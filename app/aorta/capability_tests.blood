@@ -1,0 +1,164 @@
+/// End-to-end capability verification tests for the Aorta Cardano block-producing node.
+///
+/// Verifies every host capability required by the node architecture:
+/// 1. TCP loopback + epoll readiness (`std.sys.Net` + `std.sys.Poll`) carrying Mux headers
+/// 2. Unix domain sockets + kernel peer identity (`std.sys.Unix` for NtC & KES agent)
+/// 3. Atomic durable file I/O + file locking (`std.sys.Fs`) and pure virtual swaps (`MemFs`)
+/// 4. Structured concurrency (`PoolTasks`, `Tasks.Deterministic`, `Channel`, `Mutex`, `Atomic`)
+namespace aorta
+
+priv fn write_and_read_config(path: str, payload: [u8]) -> Vec<u8>
+    needs { std.sys.Fs, std.sys.Clock }
+    fails { std.sys.IoError }
+{
+    let _ts = std.sys.Clock.now()
+    std.sys.Fs.write_atomic(path, payload)?
+    std.sys.Fs.read(path)?
+}
+
+test "TCP loopback socket and Poll exchange Ouroboros MuxHeader frames" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live } {
+        let listener: std.os.Fd = std.sys.Net.listen(
+            std.sys.SocketAddr.localhost(0u16),
+            std.sys.ListenOptions { backlog: 8 },
+        )?
+        defer std.sys.Net.close_quiet(move listener)
+        let port: u16 = std.sys.Net.local_port(listener)?
+        assert port > 0u16
+
+        let client: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+        defer std.sys.Net.close_quiet(move client)
+        let server: std.os.Fd = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close_quiet(move server)
+
+        let poller: std.sys.Poller = std.sys.Poll.open()?
+        defer { let _ = try std.sys.Poll.close(mut poller) }
+        std.sys.Poll.register_fd(
+            mut poller,
+            server.borrow(),
+            std.sys.Token { raw: 7u64 },
+            std.sys.Interest.of(.Readable),
+        )?
+
+        let hdr = aorta_types.MuxHeader {
+            timestamp: 42u32,
+            mode: .Initiator,
+            protocol_id: 2u16,
+            payload_len: 4u16,
+        }
+        let tx = std.bytes.Bytes.with_capacity(12u64)
+        hdr.encode(mut tx)?
+        tx.push_bytes(b"ping")
+        std.sys.Net.send(client, tx.view_of())?
+
+        let events: Vec<std.sys.PollEvent> = Vec.with_capacity(4u64)
+        let ready: u64 = std.sys.Poll.wait(mut poller, mut events, .Some(1_000_000_000u64))?
+        assert ready == 1u64 && events[0].token.raw == 7u64 && events[0].readable
+
+        let rx = std.bytes.Bytes.with_capacity(16u64)
+        while rx.len() < 12u64 {
+            let n = std.sys.Net.recv_upto(server, mut rx, 12u64 - rx.len())?
+            assert n > 0u64
+        }
+        let raw = rx.view_of()
+        assert aorta_types.MuxHeader.decode(raw[0..8])? == hdr
+        assert raw[8..12].eq(b"ping")
+    }
+}
+
+test "Unix domain socket supports local IPC and peer credential inspection" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("aorta_unix")?
+        defer dir.close_quiet()
+        let sock_path = std.path.join(dir.path(), "node.socket")
+
+        let listener: std.os.Fd = std.sys.Unix.listen(sock_path, 4i32)?
+        defer std.sys.Net.close_quiet(move listener)
+
+        let client: std.os.Fd = std.sys.Unix.connect(sock_path)?
+        defer std.sys.Net.close_quiet(move client)
+        let server: std.os.Fd = std.sys.Unix.accept(listener)?
+        defer std.sys.Net.close_quiet(move server)
+
+        let peer = std.sys.Unix.peer(server)?
+        assert peer == std.sys.Unix.peer(client)?
+
+        let pt_wire = aorta_types.Point.Origin.encode_cbor()
+        std.sys.Net.send(client, pt_wire.view_of())?
+        let rx = std.bytes.Bytes.with_capacity(8u64)
+        let n = std.sys.Net.recv_upto(server, mut rx, 8u64)?
+        assert n == pt_wire.len()
+        assert aorta_types.Point.decode_cbor(rx.view_of())? == aorta_types.Point.Origin
+    }
+}
+
+test "Fs supports durable writes, flock, and effect swapping with MemFs and Clock.Fixed" {
+    // 1. Virtual deterministic effect swap (zero disk I/O)
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let got = write_and_read_config("/genesis.json", b"{\"magic\":42}")?
+        assert got.view_of().eq(b"{\"magic\":42}")
+    }
+
+    // 2. Real disk durable write, flock, and nofollow bounded key read
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("aorta_fs")?
+        defer dir.close_quiet()
+        let key_path = std.path.join(dir.path(), "kes.skey")
+        let lock_path = std.path.join(dir.path(), "db.lock")
+
+        std.sys.Fs.write_durable(key_path, b"secret-envelope", std.os.SyncMode.Stable)?
+        let locked_bytes = std.sys.Fs.with_lock(lock_path, std.os.FlockMode.Exclusive) {
+            std.sys.Fs.read_regular_bounded_nofollow(key_path, 64u64)?
+        }?
+        assert locked_bytes.view_of().eq(b"secret-envelope")
+    }
+}
+
+test "PoolTasks and Tasks.Deterministic run scoped concurrent channels, mutex, and atomics" {
+    provide { std.tasks.Tasks.Deterministic } {
+        let (a, b) = all { 20u64 + 1u64, 21u64 }
+        assert a + b == 42u64
+    }
+
+    provide { std.tasks.PoolTasks } {
+        let ch = std.sync.Channel.new<u64>(4u64)
+        defer std.sync.Channel.release(move ch)
+        let shared_sum = Shared.new_mutex<u64>(0u64)
+        defer Shared.release_mutex(move shared_sum)
+        let done_count = Atomic.new<u64>(0u64)
+
+        scope {
+            let root_sink = ch.sink()
+            defer std.sync.Sink.release(move root_sink)
+
+            let t1 = fork {
+                let s1 = std.sync.Sink.share(root_sink)
+                defer std.sync.Sink.release(move s1)
+                let m1 = shared_sum.share()
+                defer Shared.release_mutex(move m1)
+                assert s1.send(10u64).is_ok()
+                Shared.with_mutex(m1) { mut acc => acc += 10u64 }
+                let _ = done_count.fetch_add(1u64, std.sync.Ordering.SeqCst)
+            }
+            let t2 = fork {
+                let s2 = std.sync.Sink.share(root_sink)
+                defer std.sync.Sink.release(move s2)
+                let m2 = shared_sum.share()
+                defer Shared.release_mutex(move m2)
+                assert s2.send(32u64).is_ok()
+                Shared.with_mutex(m2) { mut acc => acc += 32u64 }
+                let _ = done_count.fetch_add(1u64, std.sync.Ordering.SeqCst)
+            }
+            std.tasks.Task.join_ok(move t1)
+            std.tasks.Task.join_ok(move t2)
+        }
+
+        let v1 = ch.recv()?
+        let v2 = ch.recv()?
+        let total: u64 = Shared.with_mutex(shared_sum) { mut acc => acc }
+
+        assert v1 + v2 == 42u64
+        assert total == 42u64
+        assert done_count.load(std.sync.Ordering.SeqCst) == 2u64
+    }
+}
