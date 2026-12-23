@@ -1,0 +1,1011 @@
+/// Journaled crash-safe LedgerDB built on Blood's `kv.KvDb` under `<root>/ledger/`.
+///
+/// Keyspace layout (orthogonal single-byte prefixes):
+/// - `0x01 || tx_id[32] || output_index_be[8]` -> raw UTxO value bytes
+/// - `0x02 || pool_id[28]` -> pool consensus record bytes
+/// - `0x03 || seq_be[8]` -> CRC-32C-checked `UndoBlock` journal entry
+/// - `0x04 || "tip"` -> current applied `aorta_types.Tip`
+/// - `0x04 || "epoch"` -> serialized epoch / nonce state blob
+/// - `0x04 || "undo_seq"` -> latest undo sequence number (`u64` big-endian)
+/// - `0x04 || "rollback_intent"` -> durable rollback target `Point` (present ONLY while a rollback is in flight)
+/// - `0x04 || "pruned_slot"` -> highest `keep_from_slot` passed to `prune_undo_older_than` (`u64` big-endian)
+///
+/// Crash-safety guarantees:
+/// 1. `apply_block` commits all UTxO/pool/epoch mutations, the `UndoBlock`, updated `tip`,
+///    and `undo_seq` in ONE atomic `kv.WriteBatch`.
+/// 2. `rollback_to` durably records `0x04 || "rollback_intent"` first, replays undo records
+///    backwards in atomic batches, and deletes `rollback_intent` inside the final batch.
+///    If a crash interrupts a rollback, `LedgerDb.open` automatically finishes it before returning.
+namespace aorta_storage
+
+pub const PREFIX_UTXO: u8 = 0x01u8
+pub const PREFIX_POOL: u8 = 0x02u8
+pub const PREFIX_UNDO: u8 = 0x03u8
+pub const PREFIX_META: u8 = 0x04u8
+
+priv const UNDO_MAGIC: [u8; 4] = [0x41u8, 0x55u8, 0x4eu8, 0x44u8] // "AUND"
+priv const UTXO_KEY_LEN: u64 = 41u64
+priv const POOL_KEY_LEN: u64 = 29u64
+priv const UNDO_KEY_LEN: u64 = 9u64
+
+/// Unique identifier for a Cardano UTxO entry (`tx_id` + output index).
+@derive(Copy, Eq, Hash)
+pub struct UtxoKey {
+    pub tx_id: aorta_types.TxId,
+    pub output_index: u64,
+}
+
+/// Complete ledger state transition applied atomically for one block.
+pub struct LedgerBlockDelta {
+    pub point: aorta_types.Point,
+    pub block_no: aorta_types.BlockNo,
+    pub spent: Vec<UtxoKey>,
+    pub created: Vec<(UtxoKey, Vec<u8>)>,
+    pub pool_updates: Vec<(aorta_types.PoolId, Option<Vec<u8>>)>,
+    pub new_epoch_state: Option<Vec<u8>>,
+}
+
+/// Durable undo record capturing every prior value needed to reverse one applied block.
+pub struct UndoBlock {
+    pub seq: u64,
+    pub point: aorta_types.Point,
+    pub prev_tip: aorta_types.Tip,
+    pub spent_utxos: Vec<(UtxoKey, Vec<u8>)>,
+    pub created_utxos: Vec<UtxoKey>,
+    pub prev_pools: Vec<(aorta_types.PoolId, Option<Vec<u8>>)>,
+    pub prev_epoch_state: Option<Vec<u8>>,
+    pub epoch_changed: bool = false,
+}
+
+/// Linear MVCC snapshot handle over `LedgerDb`, wrapping `kv.Snapshot`.
+/// Must be released via `LedgerDb.release_snapshot` (or `LedgerSnapshot.release_closed` after DB close).
+pub linear struct LedgerSnapshot {
+    priv snap: kv.Snapshot,
+}
+
+/// Returns the underlying MVCC sequence number pinned by `snap`.
+pub fn LedgerSnapshot.seq(snap: LedgerSnapshot) -> u64 {
+    snap.snap.seq()
+}
+
+/// Consumes `snap` after its owning `LedgerDb` has already been closed.
+pub fn LedgerSnapshot.release_closed(move snap: LedgerSnapshot) -> Result<(), LedgerSnapshot> {
+    let LedgerSnapshot { snap: inner } = move snap
+    match inner.release_closed() {
+        .Ok(()) => .Ok(()),
+        .Err(back) => .Err(LedgerSnapshot { snap: back }),
+    }
+}
+
+/// Linear crash-safe LedgerDB handle wrapping `kv.KvDb`.
+/// Must be closed via `LedgerDb.close(move db)` or `LedgerDb.close_quiet(move db)`.
+pub linear struct LedgerDb {
+    priv kv: kv.KvDb,
+    priv durability: kv.Durability,
+    priv tip: aorta_types.Tip,
+    priv undo_seq: u64,
+    priv pruned_before_slot: Option<aorta_types.SlotNo>,
+}
+
+// ============================================================================
+// Key Encoding Helpers
+// ============================================================================
+
+priv fn map_kv_err(cause: kv.Error) -> StorageError {
+    .KvError { cause }
+}
+
+priv fn encode_utxo_key(k: UtxoKey) -> Vec<u8> {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(UTXO_KEY_LEN)
+    out.push_byte(PREFIX_UTXO)
+    out.push_bytes(k.tx_id.hash.bytes)
+    out.push_u64_be(k.output_index)
+    out.into_vec()
+}
+
+priv fn encode_pool_key(pid: aorta_types.PoolId) -> Vec<u8> {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(POOL_KEY_LEN)
+    out.push_byte(PREFIX_POOL)
+    out.push_bytes(pid.hash.bytes)
+    out.into_vec()
+}
+
+priv fn encode_undo_key(seq: u64) -> Vec<u8> {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(UNDO_KEY_LEN)
+    out.push_byte(PREFIX_UNDO)
+    out.push_u64_be(seq)
+    out.into_vec()
+}
+
+priv fn encode_meta_key(name: str) -> Vec<u8> {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1u64 + name.len)
+    out.push_byte(PREFIX_META)
+    out.push_str(name)
+    out.into_vec()
+}
+
+priv fn meta_tip_key() -> Vec<u8> { encode_meta_key("tip") }
+priv fn meta_epoch_key() -> Vec<u8> { encode_meta_key("epoch") }
+priv fn meta_undo_seq_key() -> Vec<u8> { encode_meta_key("undo_seq") }
+priv fn meta_rollback_intent_key() -> Vec<u8> { encode_meta_key("rollback_intent") }
+priv fn meta_pruned_slot_key() -> Vec<u8> { encode_meta_key("pruned_slot") }
+
+priv fn encode_u64_be(v: u64) -> Vec<u8> {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(8u64)
+    out.push_u64_be(v)
+    out.into_vec()
+}
+
+priv fn decode_u64_be(src: [u8]) -> u64 fails { StorageError } {
+    if src.len != 8u64 {
+        fail .CorruptChunk
+    }
+    std.bytes.load_u64_be(src, 0u64)
+}
+
+// ============================================================================
+// UndoBlock Binary Codec (CRC-32C Protected)
+// ============================================================================
+
+priv fn encode_undo_block(u: UndoBlock) -> Vec<u8> fails { StorageError } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64)
+    out.push_bytes(UNDO_MAGIC)
+    out.push_u64_le(u.seq)
+    encode_point_into(u.point, mut out)
+    encode_tip_into(u.prev_tip, mut out)
+
+    if u.spent_utxos.len() > 0xffff_ffffu64
+        || u.created_utxos.len() > 0xffff_ffffu64
+        || u.prev_pools.len() > 0xffff_ffffu64
+    {
+        fail .IntegrityError
+    }
+
+    out.push_u32_le(u.spent_utxos.len().to_u32())
+    for i in 0u64..u.spent_utxos.len() {
+        let key: UtxoKey = u.spent_utxos[i].0
+        let val: [u8] = u.spent_utxos[i].1.view_of()
+        if val.len > 0xffff_ffffu64 {
+            fail .IntegrityError
+        }
+        out.push_bytes(key.tx_id.hash.bytes)
+        out.push_u64_le(key.output_index)
+        out.push_u32_le(val.len.to_u32())
+        if val.len > 0u64 {
+            out.push_bytes(val)
+        }
+    }
+
+    out.push_u32_le(u.created_utxos.len().to_u32())
+    for i in 0u64..u.created_utxos.len() {
+        let key: UtxoKey = u.created_utxos[i]
+        out.push_bytes(key.tx_id.hash.bytes)
+        out.push_u64_le(key.output_index)
+    }
+
+    out.push_u32_le(u.prev_pools.len().to_u32())
+    for i in 0u64..u.prev_pools.len() {
+        let pid: aorta_types.PoolId = u.prev_pools[i].0
+        out.push_bytes(pid.hash.bytes)
+        match u.prev_pools[i].1 {
+            .None => out.push_byte(0u8),
+            .Some(v) => {
+                let vslice: [u8] = v.view_of()
+                if vslice.len > 0xffff_ffffu64 {
+                    fail .IntegrityError
+                }
+                out.push_byte(1u8)
+                out.push_u32_le(vslice.len.to_u32())
+                if vslice.len > 0u64 {
+                    out.push_bytes(vslice)
+                }
+            }
+        }
+    }
+
+    out.push_byte(if u.epoch_changed { 1u8 } else { 0u8 })
+    match u.prev_epoch_state {
+        .None => out.push_byte(0u8),
+        .Some(ep) => {
+            let eslice: [u8] = ep.view_of()
+            if eslice.len > 0xffff_ffffu64 {
+                fail .IntegrityError
+            }
+            out.push_byte(1u8)
+            out.push_u32_le(eslice.len.to_u32())
+            if eslice.len > 0u64 {
+                out.push_bytes(eslice)
+            }
+        }
+    }
+
+    let csum: u32 = crc32c(out.view_of())
+    out.push_u32_le(csum)
+    out.into_vec()
+}
+
+priv fn decode_undo_block(src: [u8]) -> UndoBlock fails { StorageError } {
+    if src.len < 8u64 {
+        fail .CorruptChunk
+    }
+    let crc_at: u64 = src.len - 4u64
+    let expected_crc: u32 = std.bytes.load_u32_le(src, crc_at)
+    verify_crc32c(src[0u64..crc_at], expected_crc)?
+
+    let r: std.bytes.Reader = std.bytes.Reader.new(src[0u64..crc_at])
+    let .Some(magic) = r.take(4u64) else { fail .CorruptChunk }
+    for i in 0u64..4u64 {
+        if magic[i] != UNDO_MAGIC[i] {
+            fail .CorruptChunk
+        }
+    }
+    let .Some(seq) = r.u64_le() else { fail .CorruptChunk }
+    let point: aorta_types.Point = decode_point_from(mut r)?
+    let prev_tip: aorta_types.Tip = decode_tip_from(mut r)?
+
+    let .Some(spent_count_u32) = r.u32_le() else { fail .CorruptChunk }
+    let spent_count: u64 = spent_count_u32.to_u64()
+    let spent_utxos: Vec<(UtxoKey, Vec<u8>)> = Vec.with_capacity<(UtxoKey, Vec<u8>)>(spent_count)
+    for _ in 0u64..spent_count {
+        let tx_hash: aorta_types.Hash32 = read_hash32(mut r)?
+        let .Some(out_idx) = r.u64_le() else { fail .CorruptChunk }
+        let .Some(val_len_u32) = r.u32_le() else { fail .CorruptChunk }
+        let .Some(val_slice) = r.take(val_len_u32.to_u64()) else { fail .CorruptChunk }
+        spent_utxos.push((
+            UtxoKey { tx_id: aorta_types.TxId { hash: tx_hash }, output_index: out_idx },
+            clone_u8_vec(val_slice),
+        ))
+    }
+
+    let .Some(created_count_u32) = r.u32_le() else { fail .CorruptChunk }
+    let created_count: u64 = created_count_u32.to_u64()
+    let created_utxos: Vec<UtxoKey> = Vec.with_capacity<UtxoKey>(created_count)
+    for _ in 0u64..created_count {
+        let tx_hash: aorta_types.Hash32 = read_hash32(mut r)?
+        let .Some(out_idx) = r.u64_le() else { fail .CorruptChunk }
+        created_utxos.push(UtxoKey {
+            tx_id: aorta_types.TxId { hash: tx_hash },
+            output_index: out_idx,
+        })
+    }
+
+    let .Some(pool_count_u32) = r.u32_le() else { fail .CorruptChunk }
+    let pool_count: u64 = pool_count_u32.to_u64()
+    let prev_pools: Vec<(aorta_types.PoolId, Option<Vec<u8>>)> = Vec.with_capacity<(aorta_types.PoolId, Option<Vec<u8>>)>(pool_count)
+    for _ in 0u64..pool_count {
+        let ph: aorta_types.Hash28 = read_hash28(mut r)?
+        let .Some(has_v) = r.u8() else { fail .CorruptChunk }
+        let val_opt: Option<Vec<u8>> = if has_v == 0u8 {
+            .None
+        } else if has_v == 1u8 {
+            let .Some(vlen) = r.u32_le() else { fail .CorruptChunk }
+            let .Some(vslice) = r.take(vlen.to_u64()) else { fail .CorruptChunk }
+            .Some(clone_u8_vec(vslice))
+        } else {
+            fail .CorruptChunk
+        }
+        prev_pools.push((aorta_types.PoolId { hash: ph }, val_opt))
+    }
+
+    let .Some(ep_chg_b) = r.u8() else { fail .CorruptChunk }
+    let epoch_changed: bool = if ep_chg_b == 0u8 {
+        false
+    } else if ep_chg_b == 1u8 {
+        true
+    } else {
+        fail .CorruptChunk
+    }
+
+    let .Some(has_ep_b) = r.u8() else { fail .CorruptChunk }
+    let prev_epoch_state: Option<Vec<u8>> = if has_ep_b == 0u8 {
+        .None
+    } else if has_ep_b == 1u8 {
+        let .Some(elen) = r.u32_le() else { fail .CorruptChunk }
+        let .Some(eslice) = r.take(elen.to_u64()) else { fail .CorruptChunk }
+        .Some(clone_u8_vec(eslice))
+    } else {
+        fail .CorruptChunk
+    }
+
+    if !r.is_empty() {
+        fail .CorruptChunk
+    }
+
+    UndoBlock {
+        seq,
+        point,
+        prev_tip,
+        spent_utxos,
+        created_utxos,
+        prev_pools,
+        prev_epoch_state,
+        epoch_changed,
+    }
+}
+
+// ============================================================================
+// Internal Rollback & Recovery Helpers
+// ============================================================================
+
+priv fn kv_get_wrapped(mut kdb: kv.KvDb, key: [u8]) -> Option<Vec<u8>> needs { std.sys.Fs } fails { StorageError } {
+    try {
+        kdb.get(key)?
+    } catch {
+        e => fail map_kv_err(e)
+    }
+}
+
+priv fn kv_write_batch_wrapped(
+    mut kdb: kv.KvDb,
+    batch: kv.WriteBatch,
+    dur: kv.Durability,
+) needs { std.sys.Fs } fails { StorageError } {
+    try {
+        kdb.write_batch_with(batch, dur)?
+    } catch {
+        e => fail map_kv_err(e)
+    }
+}
+
+priv fn ledger_target_is_past_pruned(
+    pruned_before_slot: Option<aorta_types.SlotNo>,
+    target: aorta_types.Point,
+) -> bool {
+    match pruned_before_slot {
+        .None => false,
+        .Some(keep_from) => match target {
+            .Origin => keep_from.raw > 0u64,
+            .Block { slot, .. } => {
+                // Undo entries with slot < keep_from were pruned; the earliest reachable
+                // rollback target is slot == keep_from - 1 (the prev_tip of keep_from).
+                if keep_from.raw == 0u64 {
+                    false
+                } else {
+                    slot.raw + 1u64 < keep_from.raw
+                }
+            }
+        },
+    }
+}
+
+/// Validates that `target` is reachable in the undo journal before mutating `rollback_intent`.
+priv fn ledger_validate_rollback_target(
+    mut db: LedgerDb,
+    target: aorta_types.Point,
+) needs { std.sys.Fs } fails { StorageError } {
+    if db.tip.point == target {
+        return
+    }
+    let cursor: aorta_types.Point = db.tip.point
+    let seq: u64 = db.undo_seq
+    while seq > 0u64 {
+        let ukey: Vec<u8> = encode_undo_key(seq)
+        let .Some(raw) = kv_get_wrapped(mut db.kv, ukey.view_of())? else { break }
+        let undo: UndoBlock = decode_undo_block(raw.view_of())?
+        if undo.seq != seq || undo.point != cursor {
+            fail .IntegrityError
+        }
+        if undo.prev_tip.point == target {
+            return
+        }
+        cursor = undo.prev_tip.point
+        seq -= 1u64
+    }
+    if ledger_target_is_past_pruned(db.pruned_before_slot, target) {
+        fail .RollbackPastImmutable
+    }
+    fail .InvalidRollbackTarget
+}
+
+/// Executes an already-durable rollback to `target` one atomic undo batch at a time,
+/// deleting `0x04 || "rollback_intent"` inside the final atomic batch.
+priv fn ledger_execute_rollback(
+    mut db: LedgerDb,
+    target: aorta_types.Point,
+) -> u64 needs { std.sys.Fs } fails { StorageError } {
+    let tip_key: Vec<u8> = meta_tip_key()
+    let epoch_key: Vec<u8> = meta_epoch_key()
+    let seq_key: Vec<u8> = meta_undo_seq_key()
+    let intent_key: Vec<u8> = meta_rollback_intent_key()
+
+    let rolled_back: u64 = 0u64
+    while db.tip.point != target {
+        if db.undo_seq == 0u64 {
+            if ledger_target_is_past_pruned(db.pruned_before_slot, target) {
+                fail .RollbackPastImmutable
+            }
+            fail .InvalidRollbackTarget
+        }
+        let seq: u64 = db.undo_seq
+        let ukey: Vec<u8> = encode_undo_key(seq)
+        let .Some(raw) = kv_get_wrapped(mut db.kv, ukey.view_of())? else {
+            if ledger_target_is_past_pruned(db.pruned_before_slot, target) {
+                fail .RollbackPastImmutable
+            }
+            fail .InvalidRollbackTarget
+        }
+        let undo: UndoBlock = decode_undo_block(raw.view_of())?
+        if undo.seq != seq || undo.point != db.tip.point {
+            fail .IntegrityError
+        }
+
+        let batch: kv.WriteBatch = kv.WriteBatch.new()
+
+        // 1. Delete UTxOs created by this block FIRST.
+        for i in 0u64..undo.created_utxos.len() {
+            let k: Vec<u8> = encode_utxo_key(undo.created_utxos[i])
+            batch.delete(k.view_of())
+        }
+
+        // 2. Restore UTxOs spent/overwritten by this block SECOND.
+        for i in 0u64..undo.spent_utxos.len() {
+            let k: Vec<u8> = encode_utxo_key(undo.spent_utxos[i].0)
+            batch.put(k.view_of(), undo.spent_utxos[i].1.view_of())
+        }
+
+        // 3. Restore prior pool records.
+        for i in 0u64..undo.prev_pools.len() {
+            let pk: Vec<u8> = encode_pool_key(undo.prev_pools[i].0)
+            match undo.prev_pools[i].1 {
+                .Some(v) => batch.put(pk.view_of(), v.view_of()),
+                .None => batch.delete(pk.view_of()),
+            }
+        }
+
+        // 4. Restore prior epoch state if this block modified it.
+        if undo.epoch_changed {
+            match undo.prev_epoch_state {
+                .Some(v) => batch.put(epoch_key.view_of(), v.view_of()),
+                .None => batch.delete(epoch_key.view_of()),
+            }
+        }
+
+        // 5. Remove consumed undo entry, rewind tip & undo_seq, and clear intent on final step.
+        let next_seq: u64 = seq - 1u64
+        batch.delete(ukey.view_of())
+        let prev_tip_bytes: Vec<u8> = encode_tip(undo.prev_tip)
+        batch.put(tip_key.view_of(), prev_tip_bytes.view_of())
+        let next_seq_bytes: Vec<u8> = encode_u64_be(next_seq)
+        batch.put(seq_key.view_of(), next_seq_bytes.view_of())
+        if undo.prev_tip.point == target {
+            batch.delete(intent_key.view_of())
+        }
+
+        kv_write_batch_wrapped(mut db.kv, batch, db.durability)?
+        db.tip = undo.prev_tip
+        db.undo_seq = next_seq
+        rolled_back += 1u64
+    }
+
+    // If rollback_intent was still present (e.g., already at target on crash recovery), clear it.
+    if kv_get_wrapped(mut db.kv, intent_key.view_of())? is .Some(_) {
+        let clear_batch: kv.WriteBatch = kv.WriteBatch.new()
+        clear_batch.delete(intent_key.view_of())
+        kv_write_batch_wrapped(mut db.kv, clear_batch, db.durability)?
+    }
+
+    rolled_back
+}
+
+priv fn ledger_load_and_recover(mut db: LedgerDb) needs { std.sys.Fs } fails { StorageError } {
+    let tip_key: Vec<u8> = meta_tip_key()
+    db.tip = match kv_get_wrapped(mut db.kv, tip_key.view_of())? {
+        .None => origin_tip(),
+        .Some(raw) => decode_tip(raw.view_of())?,
+    }
+
+    let seq_key: Vec<u8> = meta_undo_seq_key()
+    db.undo_seq = match kv_get_wrapped(mut db.kv, seq_key.view_of())? {
+        .None => 0u64,
+        .Some(raw) => decode_u64_be(raw.view_of())?,
+    }
+
+    let pruned_key: Vec<u8> = meta_pruned_slot_key()
+    db.pruned_before_slot = match kv_get_wrapped(mut db.kv, pruned_key.view_of())? {
+        .None => .None,
+        .Some(raw) => .Some(aorta_types.SlotNo { raw: decode_u64_be(raw.view_of())? }),
+    }
+
+    // Automatic crash-mid-rollback recovery: if a durable `rollback_intent` is present,
+    // finish rewinding to the recorded target before exposing the handle to callers.
+    let intent_key: Vec<u8> = meta_rollback_intent_key()
+    match kv_get_wrapped(mut db.kv, intent_key.view_of())? {
+        .None => (),
+        .Some(raw) => {
+            let target: aorta_types.Point = decode_point(raw.view_of())?
+            let _ = ledger_execute_rollback(mut db, target)?
+        }
+    }
+}
+
+// ============================================================================
+// Public LedgerDb API
+// ============================================================================
+
+/// Opens (or initializes) a `LedgerDb` under `dir` with default `kv.Config` (`Durability.Stable`).
+/// Automatically completes any in-flight crash-interrupted rollback before returning.
+pub fn LedgerDb.open(dir: str) -> LedgerDb needs { std.sys.Fs } fails { StorageError } {
+    LedgerDb.open_with(dir, kv.Config { durability: kv.Durability.Stable })?
+}
+
+/// Opens (or initializes) a `LedgerDb` under `dir` with explicit `kv.Config`.
+/// Automatically completes any in-flight crash-interrupted rollback before returning.
+pub fn LedgerDb.open_with(dir: str, config: kv.Config) -> LedgerDb needs { std.sys.Fs } fails { StorageError } {
+    let kdb: kv.KvDb = try {
+        kv.KvDb.open_with(dir, config)?
+    } catch {
+        e => fail map_kv_err(e)
+    }
+    let db: LedgerDb = LedgerDb {
+        kv: kdb,
+        durability: config.durability,
+        tip: origin_tip(),
+        undo_seq: 0u64,
+        pruned_before_slot: .None,
+    }
+    let init_res: Result<(), StorageError> = try {
+        ledger_load_and_recover(mut db)?
+        Result.Ok(())
+    } catch {
+        err => Result.Err(err)
+    }
+    match init_res {
+        .Ok(()) => db,
+        .Err(err) => {
+            LedgerDb.close_quiet(move db)
+            fail err
+        }
+    }
+}
+
+/// Atomically applies `delta` (UTxO spends/creations, pool updates, epoch state, undo journal,
+/// and updated chain tip) in a single durable `kv.WriteBatch`.
+pub fn LedgerDb.apply_block(
+    mut db: LedgerDb,
+    delta: LedgerBlockDelta,
+) needs { std.sys.Fs } fails { StorageError } {
+    let (new_slot, _) = require_block_point(delta.point)?
+    if db.tip.point is .Block { slot: cur_slot, .. } {
+        if new_slot.raw < cur_slot.raw {
+            fail .NonMonotonicSlot { last: cur_slot.raw, given: new_slot.raw }
+        }
+        if new_slot.raw == cur_slot.raw {
+            fail .DuplicateSlot { slot: new_slot.raw }
+        }
+        if delta.block_no.raw <= db.tip.block_no.raw {
+            fail .NonMonotonicBlockNo { last: db.tip.block_no.raw, given: delta.block_no.raw }
+        }
+    }
+
+    let next_seq: u64 = db.undo_seq + 1u64
+    let batch: kv.WriteBatch = kv.WriteBatch.new()
+
+    // Capture pre-block values of all spent (and any overwritten) UTxOs.
+    let spent_utxos: Vec<(UtxoKey, Vec<u8>)> = Vec.new<(UtxoKey, Vec<u8>)>()
+    let utxo_seen: std.Map<UtxoKey, bool> = std.Map.new<UtxoKey, bool>()
+    for i in 0u64..delta.spent.len() {
+        let key: UtxoKey = delta.spent[i]
+        let kbytes: Vec<u8> = encode_utxo_key(key)
+        if !utxo_seen.contains(key) {
+            utxo_seen.insert(key, true)
+            if kv_get_wrapped(mut db.kv, kbytes.view_of())? is .Some(old_val) {
+                spent_utxos.push((key, old_val))
+            }
+        }
+        batch.delete(kbytes.view_of())
+    }
+
+    let created_utxos: Vec<UtxoKey> = Vec.with_capacity<UtxoKey>(delta.created.len())
+    for i in 0u64..delta.created.len() {
+        let key: UtxoKey = delta.created[i].0
+        let kbytes: Vec<u8> = encode_utxo_key(key)
+        if !utxo_seen.contains(key) {
+            utxo_seen.insert(key, true)
+            if kv_get_wrapped(mut db.kv, kbytes.view_of())? is .Some(old_val) {
+                spent_utxos.push((key, old_val))
+            }
+        }
+        created_utxos.push(key)
+        batch.put(kbytes.view_of(), delta.created[i].1.view_of())
+    }
+
+    // Capture pre-block pool values and stage pool updates.
+    let prev_pools: Vec<(aorta_types.PoolId, Option<Vec<u8>>)> = Vec.new<(aorta_types.PoolId, Option<Vec<u8>>)>()
+    let pool_seen: std.Map<aorta_types.PoolId, bool> = std.Map.new<aorta_types.PoolId, bool>()
+    for i in 0u64..delta.pool_updates.len() {
+        let pid: aorta_types.PoolId = delta.pool_updates[i].0
+        let pbytes: Vec<u8> = encode_pool_key(pid)
+        if !pool_seen.contains(pid) {
+            pool_seen.insert(pid, true)
+            let old_pool: Option<Vec<u8>> = kv_get_wrapped(mut db.kv, pbytes.view_of())?
+            prev_pools.push((pid, old_pool))
+        }
+        match delta.pool_updates[i].1 {
+            .Some(v) => batch.put(pbytes.view_of(), v.view_of()),
+            .None => batch.delete(pbytes.view_of()),
+        }
+    }
+
+    // Capture pre-block epoch state if updated.
+    let epoch_key: Vec<u8> = meta_epoch_key()
+    let epoch_changed: bool = false
+    let prev_epoch_state: Option<Vec<u8>> = .None
+    match delta.new_epoch_state {
+        .None => (),
+        .Some(new_ep) => {
+            epoch_changed = true
+            prev_epoch_state = kv_get_wrapped(mut db.kv, epoch_key.view_of())?
+            batch.put(epoch_key.view_of(), new_ep.view_of())
+        }
+    }
+
+    let undo = UndoBlock {
+        seq: next_seq,
+        point: delta.point,
+        prev_tip: db.tip,
+        spent_utxos,
+        created_utxos,
+        prev_pools,
+        prev_epoch_state,
+        epoch_changed,
+    }
+    let undo_bytes: Vec<u8> = encode_undo_block(undo)?
+    let undo_key: Vec<u8> = encode_undo_key(next_seq)
+    batch.put(undo_key.view_of(), undo_bytes.view_of())
+
+    let new_tip = aorta_types.Tip {
+        point: delta.point,
+        block_no: delta.block_no,
+    }
+    let tip_key: Vec<u8> = meta_tip_key()
+    let tip_bytes: Vec<u8> = encode_tip(new_tip)
+    batch.put(tip_key.view_of(), tip_bytes.view_of())
+
+    let seq_key: Vec<u8> = meta_undo_seq_key()
+    let seq_bytes: Vec<u8> = encode_u64_be(next_seq)
+    batch.put(seq_key.view_of(), seq_bytes.view_of())
+
+    // Single atomic durable commit!
+    kv_write_batch_wrapped(mut db.kv, batch, db.durability)?
+    db.tip = new_tip
+    db.undo_seq = next_seq
+}
+
+/// Durably rolls back ledger state to `target`, returning the number of blocks undone.
+///
+/// Writes `0x04 || "rollback_intent"` first so a crash mid-rollback is automatically
+/// completed on the next `LedgerDb.open`.
+pub fn LedgerDb.rollback_to(
+    mut db: LedgerDb,
+    target: aorta_types.Point,
+) -> u64 needs { std.sys.Fs } fails { StorageError } {
+    if db.tip.point == target {
+        return 0u64
+    }
+    ledger_validate_rollback_target(mut db, target)?
+
+    // 1. Durably persist rollback_intent BEFORE rewinding any block.
+    let intent_key: Vec<u8> = meta_rollback_intent_key()
+    let intent_val: Vec<u8> = encode_point(target)
+    let intent_batch: kv.WriteBatch = kv.WriteBatch.new()
+    intent_batch.put(intent_key.view_of(), intent_val.view_of())
+    kv_write_batch_wrapped(mut db.kv, intent_batch, db.durability)?
+
+    // 2. Replay undo records backwards in atomic batches and clear rollback_intent on the final step.
+    ledger_execute_rollback(mut db, target)?
+}
+
+/// Prunes finalized undo journal entries strictly older than `keep_from_slot`.
+/// Returns the number of undo records removed.
+pub fn LedgerDb.prune_undo_older_than(
+    mut db: LedgerDb,
+    keep_from_slot: aorta_types.SlotNo,
+) -> u64 needs { std.sys.Fs } fails { StorageError } {
+    let entries: Vec<kv.Entry> = try {
+        db.kv.scan_prefix([PREFIX_UNDO])?
+    } catch {
+        e => fail map_kv_err(e)
+    }
+    let batch: kv.WriteBatch = kv.WriteBatch.new()
+    let pruned: u64 = 0u64
+    for i in 0u64..entries.len() {
+        let undo: UndoBlock = decode_undo_block(entries[i].value.view_of())?
+        if undo.point is .Block { slot, .. } {
+            if slot.raw < keep_from_slot.raw {
+                batch.delete(entries[i].key.view_of())
+                pruned += 1u64
+            }
+        }
+    }
+    let next_watermark: u64 = match db.pruned_before_slot {
+        .None => keep_from_slot.raw,
+        .Some(prev) => if keep_from_slot.raw > prev.raw { keep_from_slot.raw } else { prev.raw },
+    }
+    let need_wm_update: bool = match db.pruned_before_slot {
+        .None => keep_from_slot.raw > 0u64,
+        .Some(prev) => next_watermark > prev.raw,
+    }
+    if pruned == 0u64 && !need_wm_update {
+        return 0u64
+    }
+    if need_wm_update {
+        let pk: Vec<u8> = meta_pruned_slot_key()
+        let pv: Vec<u8> = encode_u64_be(next_watermark)
+        batch.put(pk.view_of(), pv.view_of())
+    }
+    kv_write_batch_wrapped(mut db.kv, batch, db.durability)?
+    if need_wm_update {
+        db.pruned_before_slot = .Some(aorta_types.SlotNo { raw: next_watermark })
+    }
+    pruned
+}
+
+/// Looks up the current value of a live UTxO.
+pub fn LedgerDb.get_utxo(mut db: LedgerDb, key: UtxoKey) -> Option<Vec<u8>> needs { std.sys.Fs } fails { StorageError } {
+    let kbytes: Vec<u8> = encode_utxo_key(key)
+    kv_get_wrapped(mut db.kv, kbytes.view_of())?
+}
+
+/// Looks up the current pool consensus record for `pool_id`.
+pub fn LedgerDb.get_pool(mut db: LedgerDb, pool_id: aorta_types.PoolId) -> Option<Vec<u8>> needs { std.sys.Fs } fails { StorageError } {
+    let pbytes: Vec<u8> = encode_pool_key(pool_id)
+    kv_get_wrapped(mut db.kv, pbytes.view_of())?
+}
+
+/// Looks up the current serialized epoch/nonce state blob.
+pub fn LedgerDb.get_epoch_state(mut db: LedgerDb) -> Option<Vec<u8>> needs { std.sys.Fs } fails { StorageError } {
+    let ekey: Vec<u8> = meta_epoch_key()
+    kv_get_wrapped(mut db.kv, ekey.view_of())?
+}
+
+/// Returns the current applied ledger tip.
+pub fn LedgerDb.tip(db: LedgerDb) -> aorta_types.Tip {
+    db.tip
+}
+
+/// Returns the latest undo sequence number (`0` when at Origin or before any block is applied).
+pub fn LedgerDb.undo_seq(db: LedgerDb) -> u64 {
+    db.undo_seq
+}
+
+/// Returns the number of live UTxO entries currently stored.
+pub fn LedgerDb.utxo_count(db: LedgerDb) -> u64 needs { std.sys.Fs } fails { StorageError } {
+    let stats: kv.ScanStats = try {
+        db.kv.scan_prefix_each([PREFIX_UTXO], |_k: [u8], _v: [u8]| { () })?
+    } catch {
+        e => fail map_kv_err(e)
+    }
+    stats.rows
+}
+
+/// Returns the number of undo journal records currently retained.
+pub fn LedgerDb.undo_count(db: LedgerDb) -> u64 needs { std.sys.Fs } fails { StorageError } {
+    let stats: kv.ScanStats = try {
+        db.kv.scan_prefix_each([PREFIX_UNDO], |_k: [u8], _v: [u8]| { () })?
+    } catch {
+        e => fail map_kv_err(e)
+    }
+    stats.rows
+}
+
+/// Captures a point-in-time MVCC snapshot of `LedgerDb`.
+pub fn LedgerDb.snapshot(mut db: LedgerDb) -> LedgerSnapshot {
+    LedgerSnapshot { snap: db.kv.snapshot() }
+}
+
+/// Releases an MVCC snapshot previously created by `db.snapshot()`.
+pub fn LedgerDb.release_snapshot(
+    mut db: LedgerDb,
+    move snap: LedgerSnapshot,
+) -> Result<(), LedgerSnapshot> {
+    let LedgerSnapshot { snap: inner } = move snap
+    match db.kv.release_snapshot(move inner) {
+        .Ok(()) => .Ok(()),
+        .Err(back) => .Err(LedgerSnapshot { snap: back }),
+    }
+}
+
+/// Reads a UTxO as of the MVCC snapshot `snap`.
+pub fn LedgerDb.get_utxo_at(
+    mut db: LedgerDb,
+    key: UtxoKey,
+    snap: LedgerSnapshot,
+) -> Option<Vec<u8>> needs { std.sys.Fs } fails { StorageError } {
+    let kbytes: Vec<u8> = encode_utxo_key(key)
+    try {
+        db.kv.get_at(kbytes.view_of(), snap.snap)?
+    } catch {
+        e => fail map_kv_err(e)
+    }
+}
+
+/// Reads a pool record as of the MVCC snapshot `snap`.
+pub fn LedgerDb.get_pool_at(
+    mut db: LedgerDb,
+    pool_id: aorta_types.PoolId,
+    snap: LedgerSnapshot,
+) -> Option<Vec<u8>> needs { std.sys.Fs } fails { StorageError } {
+    let pbytes: Vec<u8> = encode_pool_key(pool_id)
+    try {
+        db.kv.get_at(pbytes.view_of(), snap.snap)?
+    } catch {
+        e => fail map_kv_err(e)
+    }
+}
+
+/// Reads the applied chain tip as of the MVCC snapshot `snap`.
+pub fn LedgerDb.get_tip_at(
+    mut db: LedgerDb,
+    snap: LedgerSnapshot,
+) -> aorta_types.Tip needs { std.sys.Fs } fails { StorageError } {
+    let tip_key: Vec<u8> = meta_tip_key()
+    let raw_opt: Option<Vec<u8>> = try {
+        db.kv.get_at(tip_key.view_of(), snap.snap)?
+    } catch {
+        e => fail map_kv_err(e)
+    }
+    match raw_opt {
+        .None => origin_tip(),
+        .Some(raw) => decode_tip(raw.view_of())?,
+    }
+}
+
+/// Reads the epoch/nonce state blob as of the MVCC snapshot `snap`.
+pub fn LedgerDb.get_epoch_state_at(
+    mut db: LedgerDb,
+    snap: LedgerSnapshot,
+) -> Option<Vec<u8>> needs { std.sys.Fs } fails { StorageError } {
+    let ekey: Vec<u8> = meta_epoch_key()
+    try {
+        db.kv.get_at(ekey.view_of(), snap.snap)?
+    } catch {
+        e => fail map_kv_err(e)
+    }
+}
+
+/// Runs `kv.KvDb.fsck` and verifies full keyspace, metadata, and undo-journal chain integrity.
+pub fn LedgerDb.fsck(db: LedgerDb) needs { std.sys.Fs } fails { StorageError } {
+    try {
+        db.kv.fsck()?
+    } catch {
+        e => fail map_kv_err(e)
+    }
+
+    // Verify metadata prefix consistency (`0x04`).
+    let meta_entries: Vec<kv.Entry> = try {
+        db.kv.scan_prefix([PREFIX_META])?
+    } catch {
+        e => fail map_kv_err(e)
+    }
+    let tip_key: Vec<u8> = meta_tip_key()
+    let seq_key: Vec<u8> = meta_undo_seq_key()
+    let intent_key: Vec<u8> = meta_rollback_intent_key()
+    let pruned_key: Vec<u8> = meta_pruned_slot_key()
+
+    let disk_tip: aorta_types.Tip = origin_tip()
+    let disk_seq: u64 = 0u64
+    let disk_pruned: Option<aorta_types.SlotNo> = .None
+
+    for i in 0u64..meta_entries.len() {
+        let k: [u8] = meta_entries[i].key.view_of()
+        let v: [u8] = meta_entries[i].value.view_of()
+        if std.bytes.eq(k, intent_key.view_of()) {
+            // Live opened handle must never have an unresolved rollback_intent.
+            fail .IntegrityError
+        } else if std.bytes.eq(k, tip_key.view_of()) {
+            disk_tip = decode_tip(v)?
+        } else if std.bytes.eq(k, seq_key.view_of()) {
+            disk_seq = decode_u64_be(v)?
+        } else if std.bytes.eq(k, pruned_key.view_of()) {
+            disk_pruned = .Some(aorta_types.SlotNo { raw: decode_u64_be(v)? })
+        }
+    }
+
+    if disk_tip != db.tip || disk_seq != db.undo_seq || disk_pruned != db.pruned_before_slot {
+        fail .IntegrityError
+    }
+
+    // Verify undo journal chain continuity (`0x03`, sorted ascending by big-endian seq).
+    let undo_entries: Vec<kv.Entry> = try {
+        db.kv.scan_prefix([PREFIX_UNDO])?
+    } catch {
+        e => fail map_kv_err(e)
+    }
+    let prev_seq: Option<u64> = .None
+    let prev_point: Option<aorta_types.Point> = .None
+    for i in 0u64..undo_entries.len() {
+        let k: [u8] = undo_entries[i].key.view_of()
+        if k.len != UNDO_KEY_LEN {
+            fail .IntegrityError
+        }
+        let key_seq: u64 = std.bytes.load_u64_be(k, 1u64)
+        let undo: UndoBlock = decode_undo_block(undo_entries[i].value.view_of())?
+        if undo.seq != key_seq {
+            fail .IntegrityError
+        }
+        match prev_seq {
+            .Some(ps) => {
+                if key_seq != ps + 1u64 {
+                    fail .IntegrityError
+                }
+            }
+            .None => (),
+        }
+        match prev_point {
+            .Some(pp) => {
+                if undo.prev_tip.point != pp {
+                    fail .IntegrityError
+                }
+            }
+            .None => (),
+        }
+        prev_seq = .Some(key_seq)
+        prev_point = .Some(undo.point)
+    }
+
+    if !undo_entries.is_empty() {
+        match prev_seq {
+            .Some(last_s) => {
+                if last_s != db.undo_seq {
+                    fail .IntegrityError
+                }
+            }
+            .None => fail .IntegrityError,
+        }
+        match prev_point {
+            .Some(last_p) => {
+                if last_p != db.tip.point {
+                    fail .IntegrityError
+                }
+            }
+            .None => fail .IntegrityError,
+        }
+    }
+
+    // Verify UTxO and Pool key widths.
+    let bad_key: bool = false
+    let _ = try {
+        db.kv.scan_prefix_each_while([PREFIX_UTXO], |k: [u8], _v: [u8]| -> bool {
+            if k.len != UTXO_KEY_LEN {
+                bad_key = true
+                return false
+            }
+            true
+        })?
+    } catch {
+        e => fail map_kv_err(e)
+    }
+    if bad_key {
+        fail .IntegrityError
+    }
+    let _ = try {
+        db.kv.scan_prefix_each_while([PREFIX_POOL], |k: [u8], _v: [u8]| -> bool {
+            if k.len != POOL_KEY_LEN {
+                bad_key = true
+                return false
+            }
+            true
+        })?
+    } catch {
+        e => fail map_kv_err(e)
+    }
+    if bad_key {
+        fail .IntegrityError
+    }
+}
+
+/// Cleanly closes `LedgerDb`, flushing and releasing the exclusive lock on `kv.KvDb`.
+pub fn LedgerDb.close(move db: LedgerDb) needs { std.sys.Fs } fails { StorageError } {
+    let LedgerDb { kv: kdb, .. } = move db
+    try {
+        kdb.close()?
+    } catch {
+        e => fail map_kv_err(e)
+    }
+}
+
+/// Closes `LedgerDb` without propagating errors (suitable for cleanup and crash paths).
+pub fn LedgerDb.close_quiet(move db: LedgerDb) needs { std.sys.Fs } {
+    let LedgerDb { kv: kdb, .. } = move db
+    kv.KvDb.close_quiet(move kdb)
+}

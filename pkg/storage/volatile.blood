@@ -1,0 +1,630 @@
+/// VolatileDB: recent-fork Cardano block store under `<root>/volatile/`.
+///
+/// Stores recent blocks within security parameter `k` across all competing forks,
+/// supporting multiple blocks with the same `prev_hash` (forks) AND multiple blocks
+/// in the same slot (slot battles).
+///
+/// On-disk layout:
+/// - `<dir>/vol_<gen:05>.log`: append-only CRC-32C-checked block record segments
+///   `[magic:4 "AVOL"][record_len:4][crc32c:4][meta_len:4][meta_bytes][raw_envelope]`
+/// - `<dir>/gc.meta`: durable atomic CRC-32C-checked per-segment GC watermarks so
+///   partially reclaimed segments stay consistent across restarts and crashes.
+namespace aorta_storage
+
+/// Default maximum number of block records per VolatileDB log segment before rotation.
+pub const DEFAULT_VOLATILE_MAX_BLOCKS_PER_FILE: u64 = 1000u64
+
+priv const VOL_RECORD_MAGIC: [u8; 4] = [0x41u8, 0x56u8, 0x4fu8, 0x4cu8] // "AVOL"
+priv const VOL_GC_MAGIC: [u8; 4] = [0x41u8, 0x56u8, 0x47u8, 0x43u8] // "AVGC"
+
+@derive(Eq)
+priv struct VolEntry {
+    pub meta: StoredBlockMeta,
+    pub gen: u64,
+    pub offset: u64,
+    pub len: u32,
+}
+
+@derive(Copy, Eq)
+priv struct VolSegmentInfo {
+    pub byte_len: u64,
+    pub total_records: u64,
+    pub live_records: u64,
+}
+
+/// Fork-aware recent block store with segmented append-logs and garbage collection.
+pub struct VolatileDb {
+    priv dir: str,
+    priv max_blocks_per_file: u64,
+    priv entries: std.Map<aorta_types.Hash32, VolEntry>,
+    priv genesis_successors: Vec<aorta_types.Hash32>,
+    priv successors: std.Map<aorta_types.Hash32, Vec<aorta_types.Hash32>>,
+    priv segments: std.Map<u64, VolSegmentInfo>,
+    priv seg_watermarks: std.Map<u64, u64>,
+    priv active_gen: u64,
+}
+
+priv fn vol_segment_path(dir: str, gen: u64) -> str {
+    std.path.join(dir, "vol_${format_zero_padded(gen, 5u64)}.log")
+}
+
+priv fn vol_gc_meta_path(dir: str) -> str {
+    std.path.join(dir, "gc.meta")
+}
+
+priv fn parse_vol_segment_gen(name: view str) -> Option<u64> {
+    if !name.starts_with("vol_") || !name.ends_with(".log") {
+        return .None
+    }
+    if name.len <= 8u64 {
+        return .None
+    }
+    parse_ascii_u64(name[4u64..(name.len - 4u64)])
+}
+
+priv fn encode_gc_meta(watermarks: std.Map<u64, u64>) -> Vec<u8> {
+    let pairs: Vec<(u64, u64)> = watermarks.entries()
+    pairs.sort_by(|a: (u64, u64), b: (u64, u64)| -> std.Ordering {
+        if a.0 < b.0 { std.Ordering.Less }
+        else if a.0 > b.0 { std.Ordering.Greater }
+        else { std.Ordering.Equal }
+    })
+    let body_len: u64 = 4u64 + 4u64 + pairs.len() * 16u64
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(body_len + 4u64)
+    out.push_bytes(VOL_GC_MAGIC)
+    out.push_u32_le(pairs.len().to_u32())
+    for i in 0u64..pairs.len() {
+        out.push_u64_le(pairs[i].0)
+        out.push_u64_le(pairs[i].1)
+    }
+    let csum: u32 = crc32c(out.view_of())
+    out.push_u32_le(csum)
+    out.into_vec()
+}
+
+priv fn decode_gc_meta(src: [u8]) -> std.Map<u64, u64> fails { StorageError } {
+    if src.len < 12u64 {
+        fail .CorruptChunk
+    }
+    for i in 0u64..4u64 {
+        if src[i] != VOL_GC_MAGIC[i] {
+            fail .CorruptChunk
+        }
+    }
+    let crc_at: u64 = src.len - 4u64
+    let expected_crc: u32 = std.bytes.load_u32_le(src, crc_at)
+    verify_crc32c(src[0u64..crc_at], expected_crc)?
+
+    let count: u64 = std.bytes.load_u32_le(src, 4u64).to_u64()
+    let expected_len: u64 = 8u64 + count * 16u64 + 4u64
+    if src.len != expected_len {
+        fail .CorruptChunk
+    }
+    let out: std.Map<u64, u64> = std.Map.new<u64, u64>()
+    for i in 0u64..count {
+        let base: u64 = 8u64 + i * 16u64
+        let gen: u64 = std.bytes.load_u64_le(src, base)
+        let wm: u64 = std.bytes.load_u64_le(src, base + 8u64)
+        out.insert(gen, wm)
+    }
+    out
+}
+
+priv fn push_hash_unique(mut xs: Vec<aorta_types.Hash32>, h: aorta_types.Hash32) {
+    for i in 0u64..xs.len() {
+        if xs[i] == h {
+            return
+        }
+    }
+    xs.push(h)
+}
+
+priv fn remove_hash_from_vec(mut xs: Vec<aorta_types.Hash32>, target: aorta_types.Hash32) -> Vec<aorta_types.Hash32> {
+    let kept: Vec<aorta_types.Hash32> = Vec.with_capacity<aorta_types.Hash32>(xs.len())
+    for i in 0u64..xs.len() {
+        if xs[i] != target {
+            kept.push(xs[i])
+        }
+    }
+    kept
+}
+
+priv fn vol_link_successor(
+    mut genesis_successors: Vec<aorta_types.Hash32>,
+    mut successors: std.Map<aorta_types.Hash32, Vec<aorta_types.Hash32>>,
+    prev_hash: Option<aorta_types.Hash32>,
+    hash: aorta_types.Hash32,
+) {
+    match prev_hash {
+        .None => {
+            push_hash_unique(mut genesis_successors, hash)
+        }
+        .Some(parent) => {
+            let existing: Vec<aorta_types.Hash32> = match successors.get_cloned(parent) {
+                .Some(v) => v,
+                .None => Vec.new<aorta_types.Hash32>(),
+            }
+            push_hash_unique(mut existing, hash)
+            successors.insert(parent, existing)
+        }
+    }
+}
+
+priv fn vol_unlink_successor(
+    mut genesis_successors: Vec<aorta_types.Hash32>,
+    mut successors: std.Map<aorta_types.Hash32, Vec<aorta_types.Hash32>>,
+    prev_hash: Option<aorta_types.Hash32>,
+    hash: aorta_types.Hash32,
+) {
+    match prev_hash {
+        .None => {
+            genesis_successors = remove_hash_from_vec(mut genesis_successors, hash)
+        }
+        .Some(parent) => {
+            match successors.get_cloned(parent) {
+                .Some(list) => {
+                    let updated: Vec<aorta_types.Hash32> = remove_hash_from_vec(mut list, hash)
+                    if updated.is_empty() {
+                        let _ = successors.remove(parent)
+                    } else {
+                        successors.insert(parent, updated)
+                    }
+                }
+                .None => (),
+            }
+        }
+    }
+}
+
+/// Opens (or initializes) a `VolatileDb` under `dir` with `max_blocks_per_file` records per segment.
+///
+/// Rebuilds the in-memory fork graph across all surviving segments, safely truncating any torn
+/// trailing record left by a crash and cleaning up segments fully obsoleted by prior GC.
+pub fn VolatileDb.open(dir: str, max_blocks_per_file: u64) -> VolatileDb needs { std.sys.Fs } fails { StorageError } {
+    if max_blocks_per_file == 0u64 {
+        fail .IntegrityError
+    }
+    fs_ensure_dir_durable(dir)?
+
+    let gc_path: str = vol_gc_meta_path(dir)
+    let seg_watermarks: std.Map<u64, u64> = match fs_read_file_opt(gc_path)? {
+        .None => std.Map.new<u64, u64>(),
+        .Some(raw) => decode_gc_meta(raw.view_of())?,
+    }
+
+    let dir_entries: Vec<std.sys.DirEntry> = try {
+        std.sys.Fs.list(dir)?
+    } catch {
+        _ => fail .IoError
+    }
+    let gens: Vec<u64> = Vec.new<u64>()
+    for i in 0u64..dir_entries.len() {
+        let name: str = dir_entries[i].name
+        if parse_vol_segment_gen(name) is .Some(gen) {
+            push_unique_u64(mut gens, gen)
+        }
+    }
+    gens.sort_by(|a: u64, b: u64| -> std.Ordering {
+        if a < b { std.Ordering.Less }
+        else if a > b { std.Ordering.Greater }
+        else { std.Ordering.Equal }
+    })
+
+    let entries: std.Map<aorta_types.Hash32, VolEntry> = std.Map.new<aorta_types.Hash32, VolEntry>()
+    let genesis_successors: Vec<aorta_types.Hash32> = Vec.new<aorta_types.Hash32>()
+    let successors: std.Map<aorta_types.Hash32, Vec<aorta_types.Hash32>> = std.Map.new<aorta_types.Hash32, Vec<aorta_types.Hash32>>()
+    let segments: std.Map<u64, VolSegmentInfo> = std.Map.new<u64, VolSegmentInfo>()
+    let max_seen_gen: u64 = 0u64
+    let has_any_gen: bool = false
+    let gc_meta_dirty: bool = false
+
+    for gi in 0u64..gens.len() {
+        let gen: u64 = gens[gi]
+        if !has_any_gen || gen > max_seen_gen {
+            max_seen_gen = gen
+            has_any_gen = true
+        }
+        let seg_path: str = vol_segment_path(dir, gen)
+        let .Some(raw) = fs_read_file_opt(seg_path)? else { continue }
+        let slice: [u8] = raw.view_of()
+        let wm_slot: u64 = match seg_watermarks.get_cloned(gen) {
+            .Some(s) => s,
+            .None => 0u64,
+        }
+
+        let valid_end: u64 = 0u64
+        let total_recs: u64 = 0u64
+        let live_recs: u64 = 0u64
+        while valid_end < slice.len {
+            let dec_r: Result<DecodedRecord, StorageError> = try {
+                Result.Ok(decode_block_record_at(slice, valid_end, VOL_RECORD_MAGIC)?)
+            } catch {
+                e => Result.Err(e)
+            }
+            let rec: DecodedRecord = match dec_r {
+                .Ok(r) => r,
+                .Err(_) => break,
+            }
+            if rec.total_len > 0xffff_ffffu64 {
+                break
+            }
+            let .Block { slot, hash } = rec.block.meta.point else { break }
+            total_recs += 1u64
+            if slot.raw >= wm_slot && !entries.contains(hash) {
+                let prev_h: Option<aorta_types.Hash32> = rec.block.meta.prev_hash
+                let ve = VolEntry {
+                    meta: rec.block.meta,
+                    gen,
+                    offset: valid_end,
+                    len: rec.total_len.to_u32(),
+                }
+                entries.insert(hash, ve)
+                vol_link_successor(mut genesis_successors, mut successors, prev_h, hash)
+                live_recs += 1u64
+            }
+            valid_end += rec.total_len
+        }
+
+        if valid_end < slice.len {
+            fs_truncate_durable(seg_path, valid_end)?
+        }
+
+        if live_recs == 0u64 {
+            // Segment has zero live entries (empty, torn first record, or completely GC'd): unlink cleanly.
+            fs_remove_durable(seg_path, dir)?
+            if seg_watermarks.remove(gen) is .Some(_) {
+                gc_meta_dirty = true
+            }
+        } else {
+            segments.insert(
+                gen,
+                VolSegmentInfo {
+                    byte_len: valid_end,
+                    total_records: total_recs,
+                    live_records: live_recs,
+                },
+            )
+        }
+    }
+
+    // Prune any stale watermark entries referencing deleted segments.
+    let wm_keys: Vec<u64> = seg_watermarks.keys()
+    for i in 0u64..wm_keys.len() {
+        let g: u64 = wm_keys[i]
+        if !segments.contains(g) {
+            let _ = seg_watermarks.remove(g)
+            gc_meta_dirty = true
+        }
+    }
+    if gc_meta_dirty {
+        let encoded: Vec<u8> = encode_gc_meta(seg_watermarks)
+        fs_write_durable(gc_path, encoded.view_of())?
+    }
+
+    // Pick active_gen: reuse highest surviving segment if it has capacity and no GC watermark,
+    // otherwise advance to max_seen_gen + 1.
+    let active_gen: u64 = if !has_any_gen {
+        0u64
+    } else {
+        match segments.get_cloned(max_seen_gen) {
+            .Some(info) => {
+                let has_wm: bool = seg_watermarks.contains(max_seen_gen)
+                if info.total_records < max_blocks_per_file && !has_wm {
+                    max_seen_gen
+                } else {
+                    max_seen_gen + 1u64
+                }
+            }
+            .None => max_seen_gen + 1u64,
+        }
+    }
+
+    VolatileDb {
+        dir: dir.clone(),
+        max_blocks_per_file,
+        entries,
+        genesis_successors,
+        successors,
+        segments,
+        seg_watermarks,
+        active_gen,
+    }
+}
+
+/// Durably stores `block` into the VolatileDB. Idempotent on duplicate block hash.
+pub fn VolatileDb.put_block(mut db: VolatileDb, block: StoredBlock) needs { std.sys.Fs } fails { StorageError } {
+    let (_, hash) = require_block_point(block.meta.point)?
+    if db.entries.contains(hash) {
+        return
+    }
+
+    let rec_bytes: Vec<u8> = encode_block_record(VOL_RECORD_MAGIC, block)?
+    if rec_bytes.len() > 0xffff_ffffu64 {
+        fail .IntegrityError
+    }
+
+    // Rotate active segment if full or marked by a prior GC watermark.
+    let need_rotate: bool = match db.segments.get_cloned(db.active_gen) {
+        .Some(info) => info.total_records >= db.max_blocks_per_file || db.seg_watermarks.contains(db.active_gen),
+        .None => false,
+    }
+    if need_rotate {
+        db.active_gen += 1u64
+    }
+
+    let gen: u64 = db.active_gen
+    let (offset, prev_total, prev_live, is_new): (u64, u64, u64, bool) = match db.segments.get_cloned(gen) {
+        .Some(info) => (info.byte_len, info.total_records, info.live_records, false),
+        .None => (0u64, 0u64, 0u64, true),
+    }
+
+    let seg_path: str = vol_segment_path(db.dir, gen)
+    fs_append_durable(seg_path, db.dir, offset, rec_bytes.view_of(), is_new)?
+
+    let prev_h: Option<aorta_types.Hash32> = block.meta.prev_hash
+    let ve = VolEntry {
+        meta: block.meta.clone(),
+        gen,
+        offset,
+        len: rec_bytes.len().to_u32(),
+    }
+    db.entries.insert(hash, ve)
+    vol_link_successor(mut db.genesis_successors, mut db.successors, prev_h, hash)
+    db.segments.insert(
+        gen,
+        VolSegmentInfo {
+            byte_len: offset + rec_bytes.len(),
+            total_records: prev_total + 1u64,
+            live_records: prev_live + 1u64,
+        },
+    )
+}
+
+priv fn vol_read_entry(db: VolatileDb, entry: VolEntry) -> StoredBlock needs { std.sys.Fs } fails { StorageError } {
+    let seg_path: str = vol_segment_path(db.dir, entry.gen)
+    let raw: Vec<u8> = fs_read_exact_at(seg_path, entry.offset, entry.len.to_u64())?
+    let dec: DecodedRecord = decode_block_record_at(raw.view_of(), 0u64, VOL_RECORD_MAGIC)?
+    if dec.total_len != entry.len.to_u64() || dec.block.meta != entry.meta {
+        fail .IntegrityError
+    }
+    dec.block
+}
+
+/// Reads and CRC-32C-verifies a stored block by its 32-byte header hash.
+pub fn VolatileDb.get_block(db: VolatileDb, hash: aorta_types.Hash32) -> Option<StoredBlock> needs { std.sys.Fs } fails { StorageError } {
+    let .Some(entry) = db.entries.get_cloned(hash) else { return .None }
+    .Some(vol_read_entry(db, entry)?)
+}
+
+/// Returns indexed metadata for `hash` without reading the segment payload.
+pub fn VolatileDb.get_meta(db: VolatileDb, hash: aorta_types.Hash32) -> Option<StoredBlockMeta> {
+    let .Some(entry) = db.entries.get_cloned(hash) else { return .None }
+    .Some(entry.meta)
+}
+
+/// Returns true if `hash` is currently live in this VolatileDB.
+pub fn VolatileDb.has_block(db: VolatileDb, hash: aorta_types.Hash32) -> bool {
+    db.entries.contains(hash)
+}
+
+/// Returns all known child block hashes referencing `prev_hash` (`None` = genesis children).
+pub fn VolatileDb.get_successors(db: VolatileDb, prev_hash: Option<aorta_types.Hash32>) -> Vec<aorta_types.Hash32> {
+    match prev_hash {
+        .None => {
+            let out: Vec<aorta_types.Hash32> = Vec.with_capacity<aorta_types.Hash32>(db.genesis_successors.len())
+            for i in 0u64..db.genesis_successors.len() {
+                out.push(db.genesis_successors[i])
+            }
+            out
+        }
+        .Some(parent) => match db.successors.get_cloned(parent) {
+            .Some(v) => v,
+            .None => Vec.new<aorta_types.Hash32>(),
+        },
+    }
+}
+
+/// Returns all live block hashes recorded at `slot` (supports slot battles with >1 block).
+pub fn VolatileDb.get_blocks_at_slot(db: VolatileDb, slot: aorta_types.SlotNo) -> Vec<aorta_types.Hash32> {
+    let out: Vec<aorta_types.Hash32> = Vec.new<aorta_types.Hash32>()
+    let keys: Vec<aorta_types.Hash32> = db.entries.keys()
+    for i in 0u64..keys.len() {
+        let h: aorta_types.Hash32 = keys[i]
+        match db.entries.get_view(h) {
+            .Some(entry) => {
+                if entry.meta.point is .Block { slot: s, .. } {
+                    if s == slot {
+                        out.push(h)
+                    }
+                }
+            }
+            .None => (),
+        }
+    }
+    out
+}
+
+/// Returns the maximum slot number among all live volatile blocks, or `None` if empty.
+pub fn VolatileDb.get_max_slot(db: VolatileDb) -> Option<aorta_types.SlotNo> {
+    let best: Option<u64> = .None
+    let keys: Vec<aorta_types.Hash32> = db.entries.keys()
+    for i in 0u64..keys.len() {
+        match db.entries.get_view(keys[i]) {
+            .Some(entry) => {
+                if entry.meta.point is .Block { slot, .. } {
+                    match best {
+                        .None => { best = .Some(slot.raw) }
+                        .Some(cur) => {
+                            if slot.raw > cur {
+                                best = .Some(slot.raw)
+                            }
+                        }
+                    }
+                }
+            }
+            .None => (),
+        }
+    }
+    match best {
+        .None => .None,
+        .Some(raw) => .Some(aorta_types.SlotNo { raw }),
+    }
+}
+
+/// Removes all volatile blocks with `slot < less_than_slot`, durably persists GC metadata,
+/// and deletes any segment files whose live block count drops to zero.
+/// Returns the number of blocks removed.
+pub fn VolatileDb.garbage_collect(
+    mut db: VolatileDb,
+    less_than_slot: aorta_types.SlotNo,
+) -> u64 needs { std.sys.Fs } fails { StorageError } {
+    let to_remove: Vec<aorta_types.Hash32> = Vec.new<aorta_types.Hash32>()
+    let affected_gens: Vec<u64> = Vec.new<u64>()
+    let all_keys: Vec<aorta_types.Hash32> = db.entries.keys()
+    for i in 0u64..all_keys.len() {
+        let h: aorta_types.Hash32 = all_keys[i]
+        match db.entries.get_view(h) {
+            .Some(entry) => {
+                if entry.meta.point is .Block { slot, .. } {
+                    if slot.raw < less_than_slot.raw {
+                        to_remove.push(h)
+                        push_unique_u64(mut affected_gens, entry.gen)
+                    }
+                }
+            }
+            .None => (),
+        }
+    }
+
+    if to_remove.is_empty() {
+        return 0u64
+    }
+
+    // Compute updated segment watermarks and identify segments that will become empty.
+    let next_watermarks: std.Map<u64, u64> = db.seg_watermarks.clone()
+    let remove_counts: std.Map<u64, u64> = std.Map.new<u64, u64>()
+    for i in 0u64..to_remove.len() {
+        match db.entries.get_view(to_remove[i]) {
+            .Some(entry) => {
+                let prev_c: u64 = match remove_counts.get_cloned(entry.gen) {
+                    .Some(c) => c,
+                    .None => 0u64,
+                }
+                remove_counts.insert(entry.gen, prev_c + 1u64)
+            }
+            .None => (),
+        }
+    }
+
+    let empty_gens: Vec<u64> = Vec.new<u64>()
+    for i in 0u64..affected_gens.len() {
+        let g: u64 = affected_gens[i]
+        let prev_wm: u64 = match next_watermarks.get_cloned(g) {
+            .Some(w) => w,
+            .None => 0u64,
+        }
+        let new_wm: u64 = if less_than_slot.raw > prev_wm { less_than_slot.raw } else { prev_wm }
+        next_watermarks.insert(g, new_wm)
+
+        match db.segments.get_cloned(g) {
+            .Some(info) => {
+                let dec_c: u64 = match remove_counts.get_cloned(g) {
+                    .Some(c) => c,
+                    .None => 0u64,
+                }
+                if dec_c >= info.live_records {
+                    empty_gens.push(g)
+                }
+            }
+            .None => (),
+        }
+    }
+
+    // 1. Durably persist GC watermarks BEFORE unlinking any files so crash recovery stays consistent.
+    let gc_path: str = vol_gc_meta_path(db.dir)
+    let encoded_wm: Vec<u8> = encode_gc_meta(next_watermarks)
+    fs_write_durable(gc_path, encoded_wm.view_of())?
+
+    // 2. Apply in-memory removals and unlink fully reclaimed segments.
+    let removed_count: u64 = 0u64
+    for i in 0u64..to_remove.len() {
+        let h: aorta_types.Hash32 = to_remove[i]
+        match db.entries.remove(h) {
+            .Some(entry) => {
+                vol_unlink_successor(mut db.genesis_successors, mut db.successors, entry.meta.prev_hash, h)
+                match db.segments.get_cloned(entry.gen) {
+                    .Some(info) => {
+                        let new_live: u64 = if info.live_records > 0u64 { info.live_records - 1u64 } else { 0u64 }
+                        db.segments.insert(
+                            entry.gen,
+                            VolSegmentInfo {
+                                byte_len: info.byte_len,
+                                total_records: info.total_records,
+                                live_records: new_live,
+                            },
+                        )
+                    }
+                    .None => (),
+                }
+                removed_count += 1u64
+            }
+            .None => (),
+        }
+    }
+
+    let rotated_active: bool = false
+    for i in 0u64..affected_gens.len() {
+        if affected_gens[i] == db.active_gen {
+            rotated_active = true
+        }
+    }
+
+    for i in 0u64..empty_gens.len() {
+        let g: u64 = empty_gens[i]
+        let seg_path: str = vol_segment_path(db.dir, g)
+        fs_remove_durable(seg_path, db.dir)?
+        let _ = db.segments.remove(g)
+        let _ = next_watermarks.remove(g)
+    }
+
+    // Rewrite gc.meta without unlinked segment entries so it stays bounded.
+    if !empty_gens.is_empty() {
+        let pruned_wm: Vec<u8> = encode_gc_meta(next_watermarks)
+        fs_write_durable(gc_path, pruned_wm.view_of())?
+    }
+    db.seg_watermarks = next_watermarks
+
+    if rotated_active {
+        db.active_gen += 1u64
+    }
+
+    removed_count
+}
+
+/// Verifies every live entry in this VolatileDB can be read and passes CRC-32C verification.
+pub fn VolatileDb.verify_integrity(db: VolatileDb) needs { std.sys.Fs } fails { StorageError } {
+    let keys: Vec<aorta_types.Hash32> = db.entries.keys()
+    for i in 0u64..keys.len() {
+        match db.entries.get_cloned(keys[i]) {
+            .Some(entry) => {
+                let _ = vol_read_entry(db, entry)?
+            }
+            .None => fail .IntegrityError,
+        }
+    }
+}
+
+/// Returns the number of currently live blocks in this VolatileDB.
+pub fn VolatileDb.block_count(db: VolatileDb) -> u64 {
+    db.entries.len()
+}
+
+/// Returns the number of surviving segment files tracked by this VolatileDB.
+pub fn VolatileDb.segment_count(db: VolatileDb) -> u64 {
+    db.segments.len()
+}
+
+/// Returns the root directory of this VolatileDB.
+pub fn VolatileDb.dir(db: VolatileDb) -> str {
+    db.dir.clone()
+}

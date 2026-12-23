@@ -1,0 +1,376 @@
+/// Cardano `PlutusData` representation and canonical CBOR codec.
+///
+/// Matches `IntersectMBO/plutus` `PlutusCore.Data` exactly:
+/// - `Constr` tags `0..=6` -> CBOR tags `121..=127`; `7..=127` -> `1280..=1400`; `>= 128` -> tag `102 [tag, fields]`
+/// - `Bytes` `<= 64` bytes -> definite byte string; `> 64` bytes -> indefinite byte string of 64-byte chunks
+/// - `Integer` in `[-2^64, 2^64 - 1]` -> CBOR uint/nint; larger -> Tag 2 (unsigned) / Tag 3 (negative) bignum
+///   with 64-byte chunking if payload exceeds 64 bytes
+/// - `List` and `Constr` field lists encode canonically per Haskell `Codec.Serialise`:
+///   empty list -> definite `0x80`, non-empty list -> indefinite `0x9f ... 0xff`
+/// - `Map` encodes with definite map length header; decoder accepts both definite and indefinite containers
+/// - Decoder enforces the 64-byte definite byte string chunk limit (`Note [The 64-byte limit]`).
+namespace aorta_plutus
+
+priv const DATA_MAX_CHUNK_BYTES: u64 = 64u64
+priv const DATA_MAX_DEPTH: u64 = 512u64
+priv const CBOR_TAG_CONSTR_EXT: u64 = 102u64
+priv const CBOR_TAG_CONSTR_LOW_START: u64 = 121u64
+priv const CBOR_TAG_CONSTR_LOW_END: u64 = 127u64
+priv const CBOR_TAG_CONSTR_MID_START: u64 = 1280u64
+priv const CBOR_TAG_CONSTR_MID_END: u64 = 1400u64
+priv const CBOR_TAG_POS_BIGNUM: u64 = 2u64
+priv const CBOR_TAG_NEG_BIGNUM: u64 = 3u64
+
+/// Generic structured Plutus data exchanged between ledger and scripts.
+@derive(Eq)
+pub enum PlutusData {
+    Constr { tag: u64, fields: Vec<PlutusData> },
+    Map(Vec<(PlutusData, PlutusData)>),
+    List(Vec<PlutusData>),
+    Integer(std.bigint.BigInt),
+    Bytes(Vec<u8>),
+}
+
+/// Converts a non-negative `BigInt` into minimal big-endian bytes (`0` -> `[0x00]`).
+priv fn bigint_nonneg_to_be_bytes(n: std.bigint.BigInt) -> Vec<u8> {
+    if n.is_zero() {
+        let out = Vec.new<u8>()
+        out.push(0u8)
+        return out
+    }
+    let bl: u64 = n.bit_len()
+    let byte_len: u64 = (bl + 7u64) / 8u64
+    let out = Vec.with_capacity<u8>(byte_len)
+    for _ in 0..byte_len {
+        out.push(0u8)
+    }
+    let cur = n.clone()
+    let idx: u64 = byte_len
+    while idx > 0u64 {
+        idx -= 1u64
+        out[idx] = (cur.to_u64_wrapping() & 0xffu64).to_u8()
+        cur = cur.shr(8u64)
+    }
+    out
+}
+
+/// Decodes big-endian unsigned bytes into a non-negative `BigInt` (empty -> `0`).
+pub fn be_bytes_to_bigint(src: [u8]) -> std.bigint.BigInt {
+    let acc = std.bigint.BigInt.zero()
+    let i: u64 = 0u64
+    let n: u64 = src.len()
+    // Process 8 bytes at a time for efficiency on large bignums.
+    while i + 8u64 <= n {
+        let word: u64 =
+            (src[i].to_u64() << 56u64)
+            | (src[i + 1u64].to_u64() << 48u64)
+            | (src[i + 2u64].to_u64() << 40u64)
+            | (src[i + 3u64].to_u64() << 32u64)
+            | (src[i + 4u64].to_u64() << 24u64)
+            | (src[i + 5u64].to_u64() << 16u64)
+            | (src[i + 6u64].to_u64() << 8u64)
+            | src[i + 7u64].to_u64()
+        if !acc.is_zero() {
+            acc = acc.shl(64u64)
+        }
+        if word != 0u64 {
+            acc = acc.bit_or(std.bigint.BigInt.from_u64(word))
+        }
+        i += 8u64
+    }
+    while i < n {
+        if !acc.is_zero() {
+            acc = acc.shl(8u64)
+        }
+        let b: u64 = src[i].to_u64()
+        if b != 0u64 {
+            acc = acc.bit_or(std.bigint.BigInt.from_u64(b))
+        }
+        i += 1u64
+    }
+    acc
+}
+
+/// Encodes a byte slice following Cardano `PlutusCore.Data` 64-byte chunking rules.
+priv fn encode_data_bytes(bs: [u8], mut enc: cbor.Encoder) {
+    if bs.len() <= DATA_MAX_CHUNK_BYTES {
+        enc.bytes(bs)
+        return
+    }
+    enc.begin_bytes()
+    let off: u64 = 0u64
+    while off < bs.len() {
+        let rem: u64 = bs.len() - off
+        let chunk: u64 = if rem > DATA_MAX_CHUNK_BYTES { DATA_MAX_CHUNK_BYTES } else { rem }
+        enc.bytes(bs[off..off + chunk])
+        off += chunk
+    }
+    enc.end_indef()
+}
+
+/// Encodes a `BigInt` following Cardano `PlutusCore.Data.encodeInteger`.
+priv fn encode_data_integer(n: std.bigint.BigInt, mut enc: cbor.Encoder) {
+    if !n.is_neg() {
+        let fitted: Option<u64> = try {
+            .Some(n.to_u64_checked()?)
+        } catch {
+            std.Overflow => .None,
+        }
+        match fitted {
+            .Some(u) => enc.u64(u),
+            .None => {
+                enc.tag(CBOR_TAG_POS_BIGNUM)
+                let raw = bigint_nonneg_to_be_bytes(n)
+                encode_data_bytes(raw.view_of(), mut enc)
+            },
+        }
+    } else {
+        // CBOR major 1 encodes `-1 - m` for `m: u64`, covering `[-2^64, -1]`.
+        let neg_one = std.bigint.BigInt.from_i64(-1i64)
+        let mag = neg_one.sub(n)
+        let fitted: Option<u64> = try {
+            .Some(mag.to_u64_checked()?)
+        } catch {
+            std.Overflow => .None,
+        }
+        match fitted {
+            .Some(m) => enc.neg(m),
+            .None => {
+                enc.tag(CBOR_TAG_NEG_BIGNUM)
+                let raw = bigint_nonneg_to_be_bytes(mag)
+                encode_data_bytes(raw.view_of(), mut enc)
+            },
+        }
+    }
+}
+
+/// Encodes a list of `PlutusData` per Haskell `Codec.Serialise`:
+/// empty -> definite `0x80`, non-empty -> indefinite `0x9f ... 0xff`.
+priv fn encode_data_list(items: [PlutusData], mut enc: cbor.Encoder) {
+    if items.is_empty() {
+        enc.array(0u64)
+        return
+    }
+    enc.begin_array()
+    for item in items {
+        item.encode_cbor_into(mut enc)
+    }
+    enc.end_indef()
+}
+
+/// Encodes `PlutusData` canonically into `enc` (matching Haskell `serialiseData`).
+pub fn PlutusData.encode_cbor_into(d: PlutusData, mut enc: cbor.Encoder) {
+    match d {
+        .Constr { tag, fields } => {
+            if tag < 7u64 {
+                enc.tag(CBOR_TAG_CONSTR_LOW_START + tag)
+                encode_data_list(fields.view_of(), mut enc)
+            } else if tag < 128u64 {
+                enc.tag(CBOR_TAG_CONSTR_MID_START + (tag - 7u64))
+                encode_data_list(fields.view_of(), mut enc)
+            } else {
+                enc.tag(CBOR_TAG_CONSTR_EXT)
+                enc.array(2u64)
+                enc.u64(tag)
+                encode_data_list(fields.view_of(), mut enc)
+            }
+        },
+        .Map(entries) => {
+            enc.map(entries.len())
+            for pair in entries {
+                pair.0.encode_cbor_into(mut enc)
+                pair.1.encode_cbor_into(mut enc)
+            }
+        },
+        .List(items) => {
+            encode_data_list(items.view_of(), mut enc)
+        },
+        .Integer(n) => {
+            encode_data_integer(n, mut enc)
+        },
+        .Bytes(bs) => {
+            encode_data_bytes(bs.view_of(), mut enc)
+        },
+    }
+}
+
+/// Encodes `PlutusData` to canonical Cardano CBOR bytes (matching `serialiseData`).
+pub fn PlutusData.encode_cbor(d: PlutusData) -> Vec<u8> {
+    let enc = cbor.Encoder.new()
+    d.encode_cbor_into(mut enc)
+    enc.finish()
+}
+
+priv fn map_cbor_err_plutus(e: cbor.Error) -> PlutusError {
+    match e.fault {
+        .UnexpectedEof => .TruncatedInput,
+        .TrailingBytes => .TrailingBytes,
+        _ => .MalformedCbor,
+    }
+}
+
+/// Decodes a definite (`<= 64` bytes) or indefinite (each chunk `<= 64` bytes) CBOR byte string.
+priv fn decode_bounded_cbor_bytes(mut dec: cbor.Decoder, wire: [u8]) -> Vec<u8> fails { PlutusError } {
+    let ev = try { dec.next(wire)? } catch { e => fail map_cbor_err_plutus(e) }
+    match ev {
+        .Bytes { start, len } => {
+            if len > DATA_MAX_CHUNK_BYTES {
+                fail .ByteStringTooLong
+            }
+            let out = std.bytes.Bytes.with_capacity(len)
+            if len > 0u64 {
+                out.push_bytes(wire[start..start + len])
+            }
+            out.into_vec()
+        },
+        .BytesIndef => {
+            let out = std.bytes.Bytes.new()
+            loop {
+                let cev = try { dec.next(wire)? } catch { e => fail map_cbor_err_plutus(e) }
+                match cev {
+                    .Break => break out.into_vec(),
+                    .Bytes { start, len } => {
+                        if len > DATA_MAX_CHUNK_BYTES {
+                            fail .ByteStringTooLong
+                        }
+                        if len > 0u64 {
+                            out.push_bytes(wire[start..start + len])
+                        }
+                    },
+                    _ => fail .MalformedCbor,
+                }
+            }
+        },
+        _ => fail .MalformedCbor,
+    }
+}
+
+priv fn decode_data_list(mut dec: cbor.Decoder, wire: [u8], depth: u64) -> Vec<PlutusData> fails { PlutusError } {
+    let len_opt = try { dec.array(wire)? } catch { e => fail map_cbor_err_plutus(e) }
+    match len_opt {
+        .Some(n) => {
+            let items = Vec.new<PlutusData>()
+            for _ in 0..n {
+                items.push(decode_data_at(mut dec, wire, depth + 1u64)?)
+            }
+            items
+        },
+        .None => {
+            let items = Vec.new<PlutusData>()
+            loop {
+                let kind = try { dec.peek_kind(wire)? } catch { e => fail map_cbor_err_plutus(e) }
+                if kind is .Break {
+                    try { dec.break_code(wire)? } catch { e => fail map_cbor_err_plutus(e) }
+                    break items
+                }
+                items.push(decode_data_at(mut dec, wire, depth + 1u64)?)
+            }
+        },
+    }
+}
+
+priv fn decode_data_map(
+    mut dec: cbor.Decoder,
+    wire: [u8],
+    depth: u64,
+) -> Vec<(PlutusData, PlutusData)> fails { PlutusError } {
+    let len_opt = try { dec.map(wire)? } catch { e => fail map_cbor_err_plutus(e) }
+    match len_opt {
+        .Some(n) => {
+            let pairs = Vec.new<(PlutusData, PlutusData)>()
+            for _ in 0..n {
+                let k = decode_data_at(mut dec, wire, depth + 1u64)?
+                let v = decode_data_at(mut dec, wire, depth + 1u64)?
+                pairs.push((k, v))
+            }
+            pairs
+        },
+        .None => {
+            let pairs = Vec.new<(PlutusData, PlutusData)>()
+            loop {
+                let kind = try { dec.peek_kind(wire)? } catch { e => fail map_cbor_err_plutus(e) }
+                if kind is .Break {
+                    try { dec.break_code(wire)? } catch { e => fail map_cbor_err_plutus(e) }
+                    break pairs
+                }
+                let k = decode_data_at(mut dec, wire, depth + 1u64)?
+                let v = decode_data_at(mut dec, wire, depth + 1u64)?
+                pairs.push((k, v))
+            }
+        },
+    }
+}
+
+priv fn decode_data_at(mut dec: cbor.Decoder, wire: [u8], depth: u64) -> PlutusData fails { PlutusError } {
+    if depth > DATA_MAX_DEPTH {
+        fail .NestingTooDeep
+    }
+    let kind = try { dec.peek_kind(wire)? } catch { e => fail map_cbor_err_plutus(e) }
+    match kind {
+        .Unsigned => {
+            let u = try { dec.u64(wire)? } catch { e => fail map_cbor_err_plutus(e) }
+            .Integer(std.bigint.BigInt.from_u64(u))
+        },
+        .Negative => {
+            // CBOR major 1 stores `m: u64` representing `-1 - m`.
+            let m = try { dec.neg(wire)? } catch { e => fail map_cbor_err_plutus(e) }
+            let val = std.bigint.BigInt.from_i64(-1i64).sub(std.bigint.BigInt.from_u64(m))
+            .Integer(val)
+        },
+        .Bytes => {
+            .Bytes(decode_bounded_cbor_bytes(mut dec, wire)?)
+        },
+        .Array => {
+            .List(decode_data_list(mut dec, wire, depth)?)
+        },
+        .Map => {
+            .Map(decode_data_map(mut dec, wire, depth)?)
+        },
+        .Tag => {
+            let tag = try { dec.tag(wire)? } catch { e => fail map_cbor_err_plutus(e) }
+            if tag == CBOR_TAG_POS_BIGNUM {
+                let raw = decode_bounded_cbor_bytes(mut dec, wire)?
+                .Integer(be_bytes_to_bigint(raw.view_of()))
+            } else if tag == CBOR_TAG_NEG_BIGNUM {
+                let raw = decode_bounded_cbor_bytes(mut dec, wire)?
+                let mag = be_bytes_to_bigint(raw.view_of())
+                .Integer(std.bigint.BigInt.from_i64(-1i64).sub(mag))
+            } else if tag >= CBOR_TAG_CONSTR_LOW_START && tag <= CBOR_TAG_CONSTR_LOW_END {
+                let fields = decode_data_list(mut dec, wire, depth)?
+                .Constr { tag: tag - CBOR_TAG_CONSTR_LOW_START, fields }
+            } else if tag >= CBOR_TAG_CONSTR_MID_START && tag <= CBOR_TAG_CONSTR_MID_END {
+                let fields = decode_data_list(mut dec, wire, depth)?
+                .Constr { tag: (tag - CBOR_TAG_CONSTR_MID_START) + 7u64, fields }
+            } else if tag == CBOR_TAG_CONSTR_EXT {
+                let arr_opt = try { dec.array(wire)? } catch { e => fail map_cbor_err_plutus(e) }
+                let is_indef: bool = match arr_opt {
+                    .Some(n) => {
+                        if n != 2u64 { fail .MalformedCbor }
+                        false
+                    },
+                    .None => true,
+                }
+                let ctag = try { dec.u64(wire)? } catch { e => fail map_cbor_err_plutus(e) }
+                let fields = decode_data_list(mut dec, wire, depth)?
+                if is_indef {
+                    try { dec.break_code(wire)? } catch { e => fail map_cbor_err_plutus(e) }
+                }
+                .Constr { tag: ctag, fields }
+            } else {
+                fail .InvalidTag
+            }
+        },
+        _ => fail .MalformedCbor,
+    }
+}
+
+/// Decodes a standalone `PlutusData` value from Cardano CBOR wire bytes.
+pub fn PlutusData.decode_cbor(wire: [u8]) -> PlutusData fails { PlutusError } {
+    if wire.is_empty() {
+        fail .TruncatedInput
+    }
+    let dec = try { cbor.Decoder.new(wire, cbor.Options.standard())? } catch { e => fail map_cbor_err_plutus(e) }
+    let value = decode_data_at(mut dec, wire, 0u64)?
+    try { dec.expect_end()? } catch { e => fail map_cbor_err_plutus(e) }
+    value
+}

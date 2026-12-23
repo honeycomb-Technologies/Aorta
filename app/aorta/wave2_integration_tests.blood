@@ -1,0 +1,370 @@
+/// Wave 2 end-to-end integration test across all 7 library packages:
+/// `aorta_types` + `aorta_crypto` + `aorta_codec` + `aorta_ouroboros` +
+/// `aorta_consensus` + `aorta_storage` + `aorta_plutus`.
+///
+/// Proves:
+/// 1. Real Preview `ShelleyGenesis` -> `PraosParams` and `ConwayGenesis` -> Plutus V3 `CostModel`
+/// 2. Single-source-of-truth Praos leader election (`check_slot_leadership`) -> Conway block forge
+///    carrying a CBOR-wrapped Plutus V3 script in `TxWitnessSet.plutus_v3_scripts`
+/// 3. Incoming `validate_header`, `EpochNonceState.roll_block`, and `ChainSelector` adoption
+/// 4. On-chain Plutus V3 script decoded from `ConwayBlock` and evaluated under Preview V3 `CostModel`
+/// 5. Durable `ChainDb` storage (`add_and_apply_block`), MVCC `LedgerSnapshot` isolation across a
+///    fork and `rollback_to`, `promote_immutable`, and full `verify_integrity`.
+namespace aorta
+
+priv fn build_plutus_v3_always_42_cbor() -> Vec<u8> fails { aorta_plutus.PlutusError } {
+    let a = aorta_plutus.TermArena.new()
+    let eq42 = a.apply2(
+        a.builtin(.EqualsInteger),
+        a.apply(a.builtin(.UnIData), a.var(1u64)),
+        a.constant(.Integer(std.bigint.BigInt.from_i64(42i64))),
+    )
+    let body = a.force(a.apply3(
+        a.force(a.builtin(.IfThenElse)),
+        eq42,
+        a.delay(a.constant(.Unit)),
+        a.delay(a.error()),
+    ))
+    let root = a.lam(body)
+    let prog = aorta_plutus.Program {
+        version: aorta_plutus.UplcVersion.v1_1_0(),
+        arena: move a,
+        root: root,
+    }
+    aorta_plutus.encode_cbor_wrapped_script(prog)?
+}
+
+priv fn release_chain_snap(
+    mut db: aorta_storage.ChainDb,
+    move snap: aorta_storage.LedgerSnapshot,
+) needs { std.r#test.Asserts } {
+    let cur: aorta_storage.LedgerSnapshot = move snap
+    let ok: bool = true
+    loop {
+        cur = match db.release_snapshot(move cur) {
+            .Ok(()) => break,
+            .Err(back) => {
+                ok = false
+                back
+            },
+        }
+    }
+    assert ok
+}
+
+test "Wave 2 end-to-end: Preview genesis, Praos leadership, Plutus V3 script, ChainSelector, and ChainDb rollback/promotion" {
+    provide {
+        aorta_crypto.Sodium,
+        aorta_crypto.PraosVrf,
+        aorta_crypto.Secp256k1,
+        aorta_crypto.Bls12381,
+    } {
+        aorta_crypto.init()?
+
+        // 1. Parse real Preview Shelley and Conway genesis files from disk
+        let shelley_raw: Vec<u8> = Vec.new()
+        let conway_raw: Vec<u8> = Vec.new()
+        provide { std.sys.Host } {
+            shelley_raw = std.sys.Fs.read("pkg/codec/fixtures/preview-shelley-genesis.json")?
+            conway_raw = std.sys.Fs.read("pkg/codec/fixtures/preview-conway-genesis.json")?
+        }
+        let shelley_genesis = aorta_codec.ShelleyGenesis.from_json(shelley_raw.view_of())?
+        let conway_genesis = aorta_codec.ConwayGenesis.from_json(conway_raw.view_of())?
+
+        let praos_params = aorta_consensus.PraosParams.from_shelley_genesis(shelley_genesis)
+        let preview_v3_cm = aorta_plutus.CostModel.from_params(
+            .V3,
+            conway_genesis.plutus_v3_cost_model.view_of(),
+        )?
+
+        // 2. Generate pool credentials (cold Ed25519, VRF, linear Sum6KES)
+        let cold_raw: [u8; 32] = [0x51u8; 32]
+        let cold_seed = aorta_crypto.SecretSeed.from_mut_bytes(mut cold_raw)
+        defer cold_seed.wipe()
+        let cold_pk = aorta_crypto.ed25519_public_key(cold_seed)?
+        let pool_id = aorta_crypto.pool_id_from_vkey(cold_pk)?
+
+        let vrf_raw: [u8; 32] = [0x52u8; 32]
+        let vrf_seed = aorta_crypto.SecretSeed.from_mut_bytes(mut vrf_raw)
+        let (vrf_pk, vrf_sk) = aorta_crypto.vrf_keypair_from_seed(move vrf_seed)?
+        defer vrf_sk.wipe()
+        let vrf_hash = aorta_crypto.vrf_key_hash(vrf_pk)?
+
+        let kes_raw: [u8; 32] = [0x53u8; 32]
+        let kes_seed = aorta_crypto.SecretSeed.from_mut_bytes(mut kes_raw)
+        let kes_sk = aorta_crypto.Sum6KesSecretKey.from_seed(move kes_seed)?
+        defer kes_sk.wipe()
+        let kes_pk = kes_sk.public_key()?
+
+        // 3. Elect a real winning slot using exact E34 Praos leader check (`f = 1/20`, 100% stake)
+        let epoch_state = aorta_consensus.EpochNonceState.genesis(.Neutral)
+        let pool_stake: u64 = 1_000_000_000u64
+        let total_stake: u64 = 1_000_000_000u64
+
+        let won_slot: aorta_types.SlotNo = aorta_types.SlotNo { raw: 0u64 }
+        let won_vrf: Option<aorta_codec.VrfCert> = .None
+        for s in 1u64..500u64 {
+            let candidate = aorta_types.SlotNo { raw: s }
+            let outcome = aorta_consensus.check_slot_leadership(
+                candidate,
+                epoch_state.epoch_nonce,
+                vrf_sk,
+                pool_stake,
+                total_stake,
+                praos_params.active_slots_coeff,
+            )?
+            match outcome {
+                .Leader { vrf_cert, .. } => {
+                    won_slot = candidate
+                    won_vrf = .Some(vrf_cert)
+                    break
+                },
+                .NotLeader => {},
+            }
+        }
+        let .Some(vrf_cert) = won_vrf else {
+            assert false
+            return ()
+        }
+        assert won_slot.raw > 0u64
+
+        // 4. Forge Conway block containing a real CBOR-wrapped Plutus V3 validator script
+        let script_cbor = build_plutus_v3_always_42_cbor()?
+        let tx_body = aorta_codec.TxBody {
+            inputs: [
+                aorta_codec.TxInput {
+                    tx_id: aorta_types.TxId { hash: aorta_types.Hash32 { bytes: [0x61u8; 32] } },
+                    index: 0u64,
+                },
+            ],
+            outputs: [
+                aorta_codec.TxOut {
+                    address: [0x60u8, 0x01, 0x02, 0x03, 0x04],
+                    value: aorta_codec.Value.lovelace(5_000_000u64),
+                    datum: .None,
+                    script_ref: .None,
+                    format: .Babbage,
+                },
+            ],
+            fee: aorta_types.Coin { lovelace: 210_000u64 },
+            ttl: .Some(aorta_types.SlotNo { raw: 100_000u64 }),
+            certs: [],
+            withdrawals: [],
+            auxiliary_data_hash: .None,
+            validity_interval_start: .None,
+            mint: [],
+            script_data_hash: .None,
+            collateral_inputs: [],
+            required_signers: [],
+            network_id: .Some(0u8),
+            collateral_return: .None,
+            total_collateral: .None,
+            reference_inputs: [],
+            voting_procedures: [],
+            proposal_procedures: [],
+            current_treasury_value: .None,
+            treasury_donation: .None,
+        }
+        let tx_id = aorta_types.TxId { hash: aorta_crypto.blake2b_256(tx_body.encode().view_of())? }
+        let tx_wit = aorta_codec.TxWitnessSet {
+            vkey_witnesses: [],
+            native_scripts: [],
+            bootstrap_witnesses: [],
+            plutus_v1_scripts: [],
+            plutus_data: [],
+            redeemers: [],
+            plutus_v2_scripts: [],
+            plutus_v3_scripts: [script_cbor],
+        }
+        let sections = aorta_codec.ConwayBlock.encode_body_sections(
+            [tx_body.clone()],
+            [tx_wit.clone()],
+            [],
+            [],
+        )
+        let body_hash = compute_block_body_hash(
+            sections.raw_tx_bodies.view_of(),
+            sections.raw_tx_witnesses.view_of(),
+            sections.raw_aux_data.view_of(),
+            sections.raw_invalid_txs.view_of(),
+        )?
+
+        let ocert_preimage = aorta_consensus.encode_ocert_signable(
+            kes_pk.bytes,
+            0u64,
+            aorta_types.KesPeriod { raw: 0u64 },
+        )
+        let ocert_sig = aorta_crypto.ed25519_sign(cold_seed, ocert_preimage)?
+        let header_body = aorta_codec.HeaderBody {
+            block_number: aorta_types.BlockNo { raw: 0u64 },
+            slot: won_slot,
+            prev_hash: .None,
+            issuer_vkey: cold_pk.bytes,
+            vrf_vkey: vrf_pk.bytes,
+            vrf_result: vrf_cert,
+            block_body_size: sections.total_size(),
+            block_body_hash: body_hash,
+            operational_cert: aorta_codec.OperationalCert {
+                hot_vkey: kes_pk.bytes,
+                sequence_number: 0u64,
+                kes_period: aorta_types.KesPeriod { raw: 0u64 },
+                cold_signature: ocert_sig.bytes,
+            },
+            protocol_version: aorta_types.ProtocolVersion { major: 10u64, minor: 0u64 },
+        }
+        let kes_sig = kes_sk.sign(header_body.encode().view_of())?
+        let header = aorta_codec.Header.from_signed(move header_body, kes_sig.bytes)
+        let block = aorta_codec.ConwayBlock {
+            header: header,
+            tx_bodies: [tx_body],
+            tx_witnesses: [tx_wit],
+            aux_data: [],
+            invalid_txs: [],
+            raw_tx_bodies: sections.raw_tx_bodies,
+            raw_tx_witnesses: sections.raw_tx_witnesses,
+            raw_aux_data: sections.raw_aux_data,
+            raw_invalid_txs: sections.raw_invalid_txs,
+        }
+        let env_wire = aorta_codec.EraBlockEnvelope {
+            era: .Conway,
+            is_ebb: false,
+            block_bytes: block.encode_wire(),
+        }.encode()?
+
+        // 5. Decode envelope -> ConwayBlock, validate header via `aorta_consensus`, evolve nonce, select chain
+        let decoded_env = aorta_codec.EraBlockEnvelope.decode(env_wire.view_of())?
+        let decoded_blk = aorta_codec.ConwayBlock.decode(decoded_env.block_bytes.view_of())?
+
+        let val_ctx = aorta_consensus.HeaderValidationContext {
+            params: praos_params.clone(),
+            epoch_nonce: epoch_state.epoch_nonce,
+            total_active_stake: total_stake,
+            parent_tip: aorta_types.Tip { point: .Origin, block_no: aorta_types.BlockNo { raw: 0u64 } },
+            pool_info: .Some(aorta_consensus.PoolConsensusInfo {
+                pool_id: pool_id,
+                vrf_key_hash: vrf_hash,
+                stake: pool_stake,
+                last_ocert_counter: .None,
+            }),
+        }
+        let validated = aorta_consensus.validate_header(decoded_blk.header, val_ctx)?
+        assert validated.pool_id == pool_id
+        assert validated.slot == won_slot
+
+        let next_nonce = epoch_state.roll_block(
+            validated.slot,
+            .None,
+            aorta_crypto.VrfOutput { bytes: decoded_blk.header.body.vrf_result.output },
+            praos_params,
+        )
+        assert !(next_nonce.evolving_nonce == .Neutral)
+
+        let selector = aorta_consensus.ChainSelector.from_params(praos_params, false)
+            .with_tiebreaker_flavor(aorta_consensus.VrfTiebreakerFlavor.conway())
+        let switch = selector.add_header(aorta_consensus.HeaderSummary.from_validated(validated, .None))?
+        assert switch.is_some()
+        assert selector.chain_len() == 1u64
+
+        // 6. Execute the on-chain Plutus V3 script extracted from the decoded Conway block
+        let on_chain_script = decoded_blk.tx_witnesses[0].plutus_v3_scripts[0].view_of()
+        let eval_out = aorta_plutus.evaluate_script_cbor(
+            on_chain_script,
+            [aorta_plutus.PlutusData.Integer(std.bigint.BigInt.from_i64(42i64))],
+            .V3,
+            preview_v3_cm,
+            aorta_plutus.ExBudget.default_tx(),
+        )
+        match eval_out.result {
+            .Ok { value } => assert aorta_plutus.Value.equals(value, .Constant(.Unit)),
+            .Err { .. } => assert false,
+        }
+        assert eval_out.consumed.cpu > 0i64 && eval_out.consumed.mem > 0i64
+
+        // 7. Persist in `aorta_storage.ChainDb` on `MemFs`, verify MVCC snapshot isolation,
+        //    fork rollback, immutable promotion, and integrity check
+        provide { std.sys.MemFs } {
+            let db = aorta_storage.ChainDb.open("/aorta-wave2-db", aorta_storage.ChainDbConfig.default_config())?
+            defer db.close_quiet()
+
+            let pt0 = aorta_types.Point.Block { slot: validated.slot, hash: validated.header_hash }
+            let meta0 = aorta_storage.StoredBlockMeta {
+                point: pt0,
+                prev_hash: .None,
+                block_no: validated.block_no,
+                era: .Conway,
+                is_ebb: false,
+                body_size: decoded_blk.header.body.block_body_size,
+            }
+            let utxo0 = aorta_storage.UtxoKey { tx_id: tx_id, output_index: 0u64 }
+            let delta0 = aorta_storage.LedgerBlockDelta {
+                point: pt0,
+                block_no: validated.block_no,
+                spent: [],
+                created: [(utxo0, [0xaa, 0xbb, 0xcc])],
+                pool_updates: [(pool_id, .Some([0x01, 0x02]))],
+                new_epoch_state: .Some([0xee]),
+            }
+            db.add_and_apply_block(aorta_storage.StoredBlock.new(meta0, move env_wire), delta0)?
+
+            // Take MVCC snapshot at block 0 before applying a temporary fork block 1
+            let snap0 = db.snapshot()
+
+            let fork_hash = aorta_types.Hash32 { bytes: [0x99u8; 32] }
+            let fork_pt = aorta_types.Point.Block {
+                slot: aorta_types.SlotNo { raw: validated.slot.raw + 20u64 },
+                hash: fork_hash,
+            }
+            let fork_meta = aorta_storage.StoredBlockMeta {
+                point: fork_pt,
+                prev_hash: .Some(validated.header_hash),
+                block_no: aorta_types.BlockNo { raw: 1u64 },
+                era: .Conway,
+                is_ebb: false,
+                body_size: 4u64,
+            }
+            let utxo1 = aorta_storage.UtxoKey {
+                tx_id: aorta_types.TxId { hash: fork_hash },
+                output_index: 0u64,
+            }
+            let delta1 = aorta_storage.LedgerBlockDelta {
+                point: fork_pt,
+                block_no: aorta_types.BlockNo { raw: 1u64 },
+                spent: [utxo0],
+                created: [(utxo1, [0xdd])],
+                pool_updates: [],
+                new_epoch_state: .None,
+            }
+            let add_ok = try {
+                db.add_and_apply_block(aorta_storage.StoredBlock.new(fork_meta, [0x82u8, 0x07, 0x80]), delta1)?
+                // Latest state sees utxo0 spent and utxo1 created; MVCC snapshot still sees utxo0 intact!
+                assert db.get_utxo(utxo0)?.is_none()
+                assert db.get_utxo(utxo1)?.is_some()
+                assert db.get_utxo_at(utxo0, snap0)?.is_some()
+                assert db.get_utxo_at(utxo1, snap0)?.is_none()
+                assert db.get_tip_at(snap0)?.point == pt0
+                true
+            } catch {
+                e => {
+                    release_chain_snap(mut db, move snap0)
+                    fail e
+                },
+            }
+            assert add_ok
+            release_chain_snap(mut db, move snap0)
+
+            // Rollback fork block 1 -> utxo0 restored, utxo1 gone
+            let rewound = db.rollback_to(pt0)?
+            assert rewound == 1u64
+            assert db.ledger_tip().point == pt0
+            assert db.get_utxo(utxo0)?.is_some()
+            assert db.get_utxo(utxo1)?.is_none()
+
+            // Promote block 0 to ImmutableDB and verify block retrieval + full integrity
+            let promoted = db.promote_immutable([validated.header_hash])?
+            assert promoted == 1u64
+            assert db.immutable_block_count() == 1u64
+            assert db.get_block(validated.header_hash)?.is_some()
+            db.verify_integrity()?
+        }
+    }
+}

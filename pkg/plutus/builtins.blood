@@ -1,0 +1,1271 @@
+/// Plutus V1/V2/V3 builtin semantics and pre-execution costing for all 88 builtins (`0..=87`).
+///
+/// Matches `IntersectMBO/plutus` `PlutusCore.Default.Builtins`, `PlutusCore.Bitwise`,
+/// `PlutusCore.Crypto.ExpMod`, `PlutusCore.Crypto.Ed25519`, and `PlutusCore.Crypto.Secp256k1`.
+///
+/// Cryptographic builtins route through `aorta_crypto` (`Sodium`, `Secp256k1`, `Bls12381`),
+/// `std.crypto` (`sha256`, `sha3_256`, `keccak256`), and pure Blood `ripemd160`.
+namespace aorta_plutus
+
+priv const BITWISE_MAX_INPUT_LEN: u64 = 4096u64
+priv const BITWISE_MAX_OUTPUT_LEN: u64 = 8192u64
+priv const EXPMOD_MAX_BITS: u64 = 8191u64
+
+// --- Scalar extractors & slice helpers ---
+
+priv fn expect_bool(values: [CekValue], id: ValueId) -> bool fails { PlutusError } {
+    match values[id.index] {
+        .Con(.Bool(b)) => b,
+        _ => fail .TypeMismatch,
+    }
+}
+
+priv fn expect_unit(values: [CekValue], id: ValueId) fails { PlutusError } {
+    match values[id.index] {
+        .Con(.Unit) => {},
+        _ => fail .TypeMismatch,
+    }
+}
+
+priv fn push_slice(mut out: Vec<u8>, src: [u8]) {
+    for i in 0..src.len() {
+        out.push(src[i])
+    }
+}
+
+priv fn unlift_i64(n: std.bigint.BigInt) -> i64 fails { PlutusError } {
+    try {
+        n.to_i64_checked()?
+    } catch {
+        std.Overflow => fail .BuiltinError,
+    }
+}
+
+priv fn unlift_u64(n: std.bigint.BigInt) -> u64 fails { PlutusError } {
+    try {
+        n.to_u64_checked()?
+    } catch {
+        std.Overflow => fail .BuiltinError,
+    }
+}
+
+priv fn unlift_u8(n: std.bigint.BigInt) -> u8 fails { PlutusError } {
+    let u = unlift_u64(n)?
+    if u > 255u64 {
+        fail .BuiltinError
+    }
+    u.to_u8()
+}
+
+// --- Pure arithmetic, modular exponentiation, and bitwise helpers ---
+
+/// Floor division and remainder (`divideInteger` / `modInteger`):
+/// rounds quotient toward `-infinity`, remainder has divisor's sign.
+priv fn floor_div_rem(
+    a: std.bigint.BigInt,
+    b: std.bigint.BigInt,
+) -> (std.bigint.BigInt, std.bigint.BigInt) fails { PlutusError } {
+    if b.is_zero() {
+        fail .BuiltinError
+    }
+    let (q, r) = try {
+        a.div_rem(b)?
+    } catch {
+        std.DivByZero => fail .BuiltinError,
+    }
+    if !r.is_zero() && (a.is_neg() != b.is_neg()) {
+        (q.sub(std.bigint.BigInt.one()), r.add(b))
+    } else {
+        (q, r)
+    }
+}
+
+/// Checks `x < -2^8191 || x > 2^8191 - 1` (CIP-0109 `PlutusCore.Crypto.ExpMod.oob`).
+priv fn expmod_oob(x: std.bigint.BigInt) -> bool {
+    if !x.is_neg() {
+        x.bit_len() > EXPMOD_MAX_BITS
+    } else {
+        let abs_minus_one = x.abs().sub(std.bigint.BigInt.one())
+        abs_minus_one.bit_len() > EXPMOD_MAX_BITS
+    }
+}
+
+/// Extended Euclidean algorithm computing `a^-1 mod m` for `0 <= a < m` and `m > 1`.
+priv fn mod_inverse(a: std.bigint.BigInt, m: std.bigint.BigInt) -> std.bigint.BigInt fails { PlutusError } {
+    let old_r = m.clone()
+    let r = a.clone()
+    let old_t = std.bigint.BigInt.zero()
+    let t = std.bigint.BigInt.one()
+
+    while !r.is_zero() {
+        let (q, next_r) = try {
+            old_r.div_rem(r)?
+        } catch {
+            std.DivByZero => fail .BuiltinError,
+        }
+        let next_t = old_t.sub(q.mul(t))
+        old_r = move r
+        r = move next_r
+        old_t = move t
+        t = move next_t
+    }
+
+    if old_r != std.bigint.BigInt.one() {
+        fail .BuiltinError
+    }
+    if old_t.is_neg() {
+        old_t.add(m)
+    } else {
+        old_t
+    }
+}
+
+/// Binary square-and-multiply `base^exp mod modulus` for `0 <= base < modulus`, `exp >= 0`, `modulus > 1`.
+priv fn pow_mod_nonneg(
+    base: std.bigint.BigInt,
+    exp: std.bigint.BigInt,
+    modulus: std.bigint.BigInt,
+) -> std.bigint.BigInt fails { PlutusError } {
+    let res = std.bigint.BigInt.one()
+    let cur_b = base.clone()
+    let cur_e = exp.clone()
+
+    while !cur_e.is_zero() {
+        if (cur_e.to_u64_wrapping() & 1u64) == 1u64 {
+            res = try {
+                res.mul(cur_b).rem(modulus)?
+            } catch {
+                std.DivByZero => fail .BuiltinError,
+            }
+        }
+        cur_e = cur_e.shr(1u64)
+        if !cur_e.is_zero() {
+            cur_b = try {
+                cur_b.mul(cur_b).rem(modulus)?
+            } catch {
+                std.DivByZero => fail .BuiltinError,
+            }
+        }
+    }
+    res
+}
+
+/// CIP-0109 `expModInteger(base, exp, modulus)`.
+priv fn eval_exp_mod_integer(
+    base: std.bigint.BigInt,
+    exp: std.bigint.BigInt,
+    modulus: std.bigint.BigInt,
+) -> std.bigint.BigInt fails { PlutusError } {
+    if !modulus.is_pos() || modulus.bit_len() > EXPMOD_MAX_BITS {
+        fail .BuiltinError
+    }
+    if modulus == std.bigint.BigInt.one() {
+        return std.bigint.BigInt.zero()
+    }
+    if base.is_zero() && exp.is_neg() {
+        fail .BuiltinError
+    }
+    if expmod_oob(base) || expmod_oob(exp) {
+        fail .BuiltinError
+    }
+    let (_, b_red) = floor_div_rem(base, modulus)?
+    if exp.is_neg() {
+        let inv = mod_inverse(b_red, modulus)?
+        pow_mod_nonneg(inv, exp.abs(), modulus)?
+    } else {
+        pow_mod_nonneg(b_red, exp, modulus)?
+    }
+}
+
+/// CIP-0087 / CIP-0121 `integerToByteString(big_endian, width, n)`.
+priv fn eval_integer_to_bytestring(
+    big_endian: bool,
+    width: std.bigint.BigInt,
+    n: std.bigint.BigInt,
+) -> Vec<u8> fails { PlutusError } {
+    if width.is_neg() {
+        fail .BuiltinError
+    }
+    let w: u64 = unlift_u64(width)?
+    if w > BITWISE_MAX_OUTPUT_LEN {
+        fail .BuiltinError
+    }
+    if n.is_neg() {
+        fail .BuiltinError
+    }
+    if n.is_zero() {
+        let out = Vec.with_capacity<u8>(w)
+        for _ in 0..w {
+            out.push(0u8)
+        }
+        return out
+    }
+    let min_len: u64 = (n.bit_len() + 7u64) / 8u64
+    let out_len: u64 = if w == 0u64 {
+        if min_len > BITWISE_MAX_OUTPUT_LEN {
+            fail .BuiltinError
+        }
+        min_len
+    } else {
+        if min_len > w {
+            fail .BuiltinError
+        }
+        w
+    }
+
+    let out = Vec.with_capacity<u8>(out_len)
+    for _ in 0..out_len {
+        out.push(0u8)
+    }
+
+    let cur = n.clone()
+    let byte_idx: u64 = 0u64
+    while byte_idx < min_len {
+        let word: u64 = cur.to_u64_wrapping()
+        let take: u64 = if min_len - byte_idx < 8u64 { min_len - byte_idx } else { 8u64 }
+        for j in 0..take {
+            let b: u8 = ((word >> (j * 8u64)) & 0xffu64).to_u8()
+            let pos: u64 = byte_idx + j
+            if big_endian {
+                out[out_len - 1u64 - pos] = b
+            } else {
+                out[pos] = b
+            }
+        }
+        byte_idx = byte_idx + take
+        if byte_idx < min_len {
+            cur = cur.shr(64u64)
+        }
+    }
+    out
+}
+
+/// CIP-0087 / CIP-0121 `byteStringToInteger(big_endian, bs)`.
+priv fn eval_bytestring_to_integer(big_endian: bool, bs: [u8]) -> std.bigint.BigInt {
+    if bs.len() == 0u64 {
+        return std.bigint.BigInt.zero()
+    }
+    if big_endian {
+        be_bytes_to_bigint(bs)
+    } else {
+        let rev = Vec.with_capacity<u8>(bs.len())
+        let i: u64 = bs.len()
+        while i > 0u64 {
+            i = i - 1u64
+            rev.push(bs[i])
+        }
+        be_bytes_to_bigint(rev.view_of())
+    }
+}
+
+/// CIP-0122 binary bitwise operation (`op`: `0 = AND`, `1 = OR`, `2 = XOR`).
+priv fn eval_bitwise_binop(should_pad: bool, a: [u8], b: [u8], op: u8) -> Vec<u8> {
+    let a_shorter: bool = a.len() < b.len()
+    let short_len: u64 = if a_shorter { a.len() } else { b.len() }
+    let out: Vec<u8> = if should_pad {
+        if a_shorter { b.to_vec() } else { a.to_vec() }
+    } else {
+        if a_shorter { a.to_vec() } else { b.to_vec() }
+    }
+    for i in 0..short_len {
+        let x: u8 = a[i]
+        let y: u8 = b[i]
+        out[i] = if op == 0u8 {
+            x & y
+        } else if op == 1u8 {
+            x | y
+        } else {
+            x ^ y
+        }
+    }
+    out
+}
+
+/// CIP-0123 `shiftByteString(bs, n)`.
+/// Positive `n` shifts left (zero-filling right); negative `n` shifts right (zero-filling left).
+priv fn eval_shift_bytestring(bs: [u8], n: i64) -> Vec<u8> {
+    let len: u64 = bs.len()
+    if len == 0u64 || n == 0i64 {
+        return bs.to_vec()
+    }
+    let out = Vec.with_capacity<u8>(len)
+    for _ in 0..len {
+        out.push(0u8)
+    }
+    let bit_len: u64 = len * 8u64
+    let mag: u64 = std.i64.unsigned_abs(n)
+    if mag >= bit_len {
+        return out
+    }
+    let byte_shift: u64 = mag / 8u64
+    let bit_shift: u8 = (mag % 8u64).to_u8()
+    if n > 0i64 {
+        let count: u64 = len - byte_shift
+        for i in 0..count {
+            let src_idx: u64 = i + byte_shift
+            let hi: u8 = bs[src_idx] << bit_shift
+            let lo: u8 = if bit_shift > 0u8 && (src_idx + 1u64) < len {
+                bs[src_idx + 1u64] >> (8u8 - bit_shift)
+            } else {
+                0u8
+            }
+            out[i] = hi | lo
+        }
+    } else {
+        for i in byte_shift..len {
+            let src_idx: u64 = i - byte_shift
+            let lo: u8 = bs[src_idx] >> bit_shift
+            let hi: u8 = if bit_shift > 0u8 && src_idx > 0u64 {
+                bs[src_idx - 1u64] << (8u8 - bit_shift)
+            } else {
+                0u8
+            }
+            out[i] = hi | lo
+        }
+    }
+    out
+}
+
+/// CIP-0123 `rotateByteString(bs, n)`.
+priv fn eval_rotate_bytestring(bs: [u8], n: i64) -> Vec<u8> {
+    let len: u64 = bs.len()
+    if len == 0u64 || n == 0i64 {
+        return bs.to_vec()
+    }
+    let bit_len: u64 = len * 8u64
+    let r: u64 = if n >= 0i64 {
+        n.to_u64() % bit_len
+    } else {
+        let rem: u64 = std.i64.unsigned_abs(n) % bit_len
+        if rem == 0u64 { 0u64 } else { bit_len - rem }
+    }
+    if r == 0u64 {
+        return bs.to_vec()
+    }
+    let byte_rot: u64 = r / 8u64
+    let bit_rot: u8 = (r % 8u64).to_u8()
+    let out = Vec.with_capacity<u8>(len)
+    for _ in 0..len {
+        out.push(0u8)
+    }
+    for i in 0..len {
+        let idx0: u64 = (i + byte_rot) % len
+        let idx1: u64 = (idx0 + 1u64) % len
+        let hi: u8 = bs[idx0] << bit_rot
+        let lo: u8 = if bit_rot > 0u8 {
+            bs[idx1] >> (8u8 - bit_rot)
+        } else {
+            0u8
+        }
+        out[i] = hi | lo
+    }
+    out
+}
+
+/// Unsigned lexicographical byte-slice comparison (`-1`, `0`, `+1`).
+priv fn cmp_bytes(a: [u8], b: [u8]) -> i8 {
+    let n: u64 = if a.len() < b.len() { a.len() } else { b.len() }
+    for i in 0..n {
+        if a[i] < b[i] {
+            return -1i8
+        }
+        if a[i] > b[i] {
+            return 1i8
+        }
+    }
+    if a.len() < b.len() {
+        -1i8
+    } else if a.len() > b.len() {
+        1i8
+    } else {
+        0i8
+    }
+}
+
+priv fn bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn fixed_to_vec(src: [u8]) -> Vec<u8> {
+    src.to_vec()
+}
+
+/// Dispatches a saturated builtin call (`0..=87`), charging cost model budget
+/// BEFORE executing the builtin denotation.
+priv fn eval_builtin(
+    fun: BuiltinFn,
+    args: [ValueId],
+    values: [CekValue],
+    version: PlutusVersion,
+    cost_model: CostModel,
+    mut budget: ExBudget,
+    mut logs: Vec<str>,
+) -> BuiltinReturn needs {
+    aorta_crypto.Sodium,
+    aorta_crypto.Secp256k1,
+    aorta_crypto.Bls12381,
+} fails { PlutusError } {
+    match fun {
+        // --- Integer arithmetic & comparison (0..=9) ---
+        .AddInteger => {
+            let .Con(.Integer(a)) = values[args[0u64].index] else { fail .TypeMismatch }
+            let .Con(.Integer(b)) = values[args[1u64].index] else { fail .TypeMismatch }
+            budget.spend_budget(cost_model.builtin_cost(fun, integer_mem(a), integer_mem(b), 0i64))?
+            .NewConstant(.Integer(a.add(b)))
+        },
+        .SubtractInteger => {
+            let .Con(.Integer(a)) = values[args[0u64].index] else { fail .TypeMismatch }
+            let .Con(.Integer(b)) = values[args[1u64].index] else { fail .TypeMismatch }
+            budget.spend_budget(cost_model.builtin_cost(fun, integer_mem(a), integer_mem(b), 0i64))?
+            .NewConstant(.Integer(a.sub(b)))
+        },
+        .MultiplyInteger => {
+            let .Con(.Integer(a)) = values[args[0u64].index] else { fail .TypeMismatch }
+            let .Con(.Integer(b)) = values[args[1u64].index] else { fail .TypeMismatch }
+            budget.spend_budget(cost_model.builtin_cost(fun, integer_mem(a), integer_mem(b), 0i64))?
+            .NewConstant(.Integer(a.mul(b)))
+        },
+        .DivideInteger => {
+            let .Con(.Integer(a)) = values[args[0u64].index] else { fail .TypeMismatch }
+            let .Con(.Integer(b)) = values[args[1u64].index] else { fail .TypeMismatch }
+            budget.spend_budget(cost_model.builtin_cost(fun, integer_mem(a), integer_mem(b), 0i64))?
+            let (q, _) = floor_div_rem(a, b)?
+            .NewConstant(.Integer(move q))
+        },
+        .QuotientInteger => {
+            let .Con(.Integer(a)) = values[args[0u64].index] else { fail .TypeMismatch }
+            let .Con(.Integer(b)) = values[args[1u64].index] else { fail .TypeMismatch }
+            budget.spend_budget(cost_model.builtin_cost(fun, integer_mem(a), integer_mem(b), 0i64))?
+            let q = try {
+                a.div(b)?
+            } catch {
+                std.DivByZero => fail .BuiltinError,
+            }
+            .NewConstant(.Integer(move q))
+        },
+        .RemainderInteger => {
+            let .Con(.Integer(a)) = values[args[0u64].index] else { fail .TypeMismatch }
+            let .Con(.Integer(b)) = values[args[1u64].index] else { fail .TypeMismatch }
+            budget.spend_budget(cost_model.builtin_cost(fun, integer_mem(a), integer_mem(b), 0i64))?
+            let r = try {
+                a.rem(b)?
+            } catch {
+                std.DivByZero => fail .BuiltinError,
+            }
+            .NewConstant(.Integer(move r))
+        },
+        .ModInteger => {
+            let .Con(.Integer(a)) = values[args[0u64].index] else { fail .TypeMismatch }
+            let .Con(.Integer(b)) = values[args[1u64].index] else { fail .TypeMismatch }
+            budget.spend_budget(cost_model.builtin_cost(fun, integer_mem(a), integer_mem(b), 0i64))?
+            let (_, r) = floor_div_rem(a, b)?
+            .NewConstant(.Integer(move r))
+        },
+        .EqualsInteger => {
+            let .Con(.Integer(a)) = values[args[0u64].index] else { fail .TypeMismatch }
+            let .Con(.Integer(b)) = values[args[1u64].index] else { fail .TypeMismatch }
+            budget.spend_budget(cost_model.builtin_cost(fun, integer_mem(a), integer_mem(b), 0i64))?
+            .NewConstant(.Bool(a == b))
+        },
+        .LessThanInteger => {
+            let .Con(.Integer(a)) = values[args[0u64].index] else { fail .TypeMismatch }
+            let .Con(.Integer(b)) = values[args[1u64].index] else { fail .TypeMismatch }
+            budget.spend_budget(cost_model.builtin_cost(fun, integer_mem(a), integer_mem(b), 0i64))?
+            .NewConstant(.Bool(a < b))
+        },
+        .LessThanEqualsInteger => {
+            let .Con(.Integer(a)) = values[args[0u64].index] else { fail .TypeMismatch }
+            let .Con(.Integer(b)) = values[args[1u64].index] else { fail .TypeMismatch }
+            budget.spend_budget(cost_model.builtin_cost(fun, integer_mem(a), integer_mem(b), 0i64))?
+            .NewConstant(.Bool(a <= b))
+        },
+
+        // --- ByteStrings (10..=17) ---
+        .AppendByteString => {
+            let .Con(.ByteString(a)) = values[args[0u64].index] else { fail .TypeMismatch }
+            let .Con(.ByteString(b)) = values[args[1u64].index] else { fail .TypeMismatch }
+            budget.spend_budget(cost_model.builtin_cost(fun, bytestring_mem(a.view_of()), bytestring_mem(b.view_of()), 0i64))?
+            let out = Vec.with_capacity<u8>(a.len() + b.len())
+            push_slice(mut out, a.view_of())
+            push_slice(mut out, b.view_of())
+            .NewConstant(.ByteString(move out))
+        },
+        .ConsByteString => {
+            let .Con(.Integer(n)) = values[args[0u64].index] else { fail .TypeMismatch }
+            let .Con(.ByteString(bs)) = values[args[1u64].index] else { fail .TypeMismatch }
+            let byte_val: u8 = match version {
+                .V3 => {
+                    // CIP-0101 / VariantC: unlifts Word8, strictly requires 0 <= n <= 255.
+                    let b = unlift_u8(n)?
+                    budget.spend_budget(cost_model.builtin_cost(fun, 1i64, bytestring_mem(bs.view_of()), 0i64))?
+                    b
+                },
+                .V1 | .V2 => {
+                    // VariantA/B: wraps n mod 256.
+                    budget.spend_budget(cost_model.builtin_cost(fun, integer_mem(n), bytestring_mem(bs.view_of()), 0i64))?
+                    let (_, rem) = floor_div_rem(n, std.bigint.BigInt.from_u64(256u64))?
+                    rem.to_u64_wrapping().to_u8()
+                },
+            }
+            let out = Vec.with_capacity<u8>(1u64 + bs.len())
+            out.push(byte_val)
+            push_slice(mut out, bs.view_of())
+            .NewConstant(.ByteString(move out))
+        },
+        .SliceByteString => {
+            let .Con(.Integer(start_n)) = values[args[0u64].index] else { fail .TypeMismatch }
+            let .Con(.Integer(len_n)) = values[args[1u64].index] else { fail .TypeMismatch }
+            let .Con(.ByteString(bs)) = values[args[2u64].index] else { fail .TypeMismatch }
+            let start_i = unlift_i64(start_n)?
+            let len_i = unlift_i64(len_n)?
+            budget.spend_budget(cost_model.builtin_cost(fun, 1i64, 1i64, bytestring_mem(bs.view_of())))?
+            if len_i <= 0i64 {
+                .NewConstant(.ByteString(Vec.new<u8>()))
+            } else {
+                let start: u64 = if start_i <= 0i64 { 0u64 } else { start_i.to_u64() }
+                if start >= bs.len() {
+                    .NewConstant(.ByteString(Vec.new<u8>()))
+                } else {
+                    let avail: u64 = bs.len() - start
+                    let take: u64 = if len_i.to_u64() < avail { len_i.to_u64() } else { avail }
+                    let out = Vec.with_capacity<u8>(take)
+                    for i in 0..take {
+                        out.push(bs[start + i])
+                    }
+                    .NewConstant(.ByteString(move out))
+                }
+            }
+        },
+        .LengthOfByteString => {
+            let .Con(.ByteString(bs)) = values[args[0u64].index] else { fail .TypeMismatch }
+            budget.spend_budget(cost_model.builtin_cost(fun, bytestring_mem(bs.view_of()), 0i64, 0i64))?
+            .NewConstant(.Integer(std.bigint.BigInt.from_u64(bs.len())))
+        },
+        .IndexByteString => {
+            let .Con(.ByteString(bs)) = values[args[0u64].index] else { fail .TypeMismatch }
+            let .Con(.Integer(idx_n)) = values[args[1u64].index] else { fail .TypeMismatch }
+            let idx = unlift_i64(idx_n)?
+            budget.spend_budget(cost_model.builtin_cost(fun, bytestring_mem(bs.view_of()), 1i64, 0i64))?
+            if idx < 0i64 || idx.to_u64() >= bs.len() {
+                fail .BuiltinError
+            }
+            .NewConstant(.Integer(std.bigint.BigInt.from_u64(bs[idx.to_u64()].to_u64())))
+        },
+        .EqualsByteString => {
+            let .Con(.ByteString(a)) = values[args[0u64].index] else { fail .TypeMismatch }
+            let .Con(.ByteString(b)) = values[args[1u64].index] else { fail .TypeMismatch }
+            budget.spend_budget(cost_model.builtin_cost(fun, bytestring_mem(a.view_of()), bytestring_mem(b.view_of()), 0i64))?
+            .NewConstant(.Bool(bytes_eq(a.view_of(), b.view_of())))
+        },
+        .LessThanByteString => {
+            let .Con(.ByteString(a)) = values[args[0u64].index] else { fail .TypeMismatch }
+            let .Con(.ByteString(b)) = values[args[1u64].index] else { fail .TypeMismatch }
+            budget.spend_budget(cost_model.builtin_cost(fun, bytestring_mem(a.view_of()), bytestring_mem(b.view_of()), 0i64))?
+            .NewConstant(.Bool(cmp_bytes(a.view_of(), b.view_of()) < 0i8))
+        },
+        .LessThanEqualsByteString => {
+            let .Con(.ByteString(a)) = values[args[0u64].index] else { fail .TypeMismatch }
+            let .Con(.ByteString(b)) = values[args[1u64].index] else { fail .TypeMismatch }
+            budget.spend_budget(cost_model.builtin_cost(fun, bytestring_mem(a.view_of()), bytestring_mem(b.view_of()), 0i64))?
+            .NewConstant(.Bool(cmp_bytes(a.view_of(), b.view_of()) <= 0i8))
+        },
+
+        // --- Cryptography & Hashes (18..=21) ---
+        .Sha2_256 => {
+            let .Con(.ByteString(bs)) = values[args[0u64].index] else { fail .TypeMismatch }
+            budget.spend_budget(cost_model.builtin_cost(fun, bytestring_mem(bs.view_of()), 0i64, 0i64))?
+            let digest = std.crypto.sha256(bs.view_of())
+            .NewConstant(.ByteString(fixed_to_vec(digest)))
+        },
+        .Sha3_256 => {
+            let .Con(.ByteString(bs)) = values[args[0u64].index] else { fail .TypeMismatch }
+            budget.spend_budget(cost_model.builtin_cost(fun, bytestring_mem(bs.view_of()), 0i64, 0i64))?
+            let digest = std.crypto.sha3_256(bs.view_of())
+            .NewConstant(.ByteString(fixed_to_vec(digest)))
+        },
+        .Blake2b_256 => {
+            let .Con(.ByteString(bs)) = values[args[0u64].index] else { fail .TypeMismatch }
+            budget.spend_budget(cost_model.builtin_cost(fun, bytestring_mem(bs.view_of()), 0i64, 0i64))?
+            let digest = try {
+                aorta_crypto.blake2b_256(bs.view_of())?
+            } catch {
+                _ => fail .CryptoFailure,
+            }
+            .NewConstant(.ByteString(fixed_to_vec(digest.bytes)))
+        },
+        .VerifyEd25519Signature => {
+            let .Con(.ByteString(vk)) = values[args[0u64].index] else { fail .TypeMismatch }
+            let .Con(.ByteString(msg)) = values[args[1u64].index] else { fail .TypeMismatch }
+            let .Con(.ByteString(sig)) = values[args[2u64].index] else { fail .TypeMismatch }
+            budget.spend_budget(cost_model.builtin_cost(
+                fun,
+                bytestring_mem(vk.view_of()),
+                bytestring_mem(msg.view_of()),
+                bytestring_mem(sig.view_of()),
+            ))?
+            if vk.len() != 32u64 || sig.len() != 64u64 {
+                fail .BuiltinError
+            }
+            let vk_arr: [u8; 32] = [0u8; 32]
+            for i in 0..32u64 {
+                vk_arr[i] = vk[i]
+            }
+            let sig_arr: [u8; 64] = [0u8; 64]
+            for i in 0..64u64 {
+                sig_arr[i] = sig[i]
+            }
+            let status = aorta_crypto.ed25519_verify(
+                aorta_crypto.Ed25519PublicKey { bytes: vk_arr },
+                msg.view_of(),
+                aorta_crypto.Ed25519Signature { bytes: sig_arr },
+            )
+            .NewConstant(.Bool(status == .Valid))
+        },
+
+        // --- Strings (22..=25) ---
+        .AppendString => {
+            let .Con(.String(a)) = values[args[0u64].index] else { fail .TypeMismatch }
+            let .Con(.String(b)) = values[args[1u64].index] else { fail .TypeMismatch }
+            budget.spend_budget(cost_model.builtin_cost(fun, string_mem(a), string_mem(b), 0i64))?
+            .NewConstant(.String(std.text.concat(a, b)))
+        },
+        .EqualsString => {
+            let .Con(.String(a)) = values[args[0u64].index] else { fail .TypeMismatch }
+            let .Con(.String(b)) = values[args[1u64].index] else { fail .TypeMismatch }
+            budget.spend_budget(cost_model.builtin_cost(fun, string_mem(a), string_mem(b), 0i64))?
+            .NewConstant(.Bool(a == b))
+        },
+        .EncodeUtf8 => {
+            let .Con(.String(s)) = values[args[0u64].index] else { fail .TypeMismatch }
+            budget.spend_budget(cost_model.builtin_cost(fun, string_mem(s), 0i64, 0i64))?
+            .NewConstant(.ByteString(std.bytes.of_str(s)))
+        },
+        .DecodeUtf8 => {
+            let .Con(.ByteString(bs)) = values[args[0u64].index] else { fail .TypeMismatch }
+            budget.spend_budget(cost_model.builtin_cost(fun, bytestring_mem(bs.view_of()), 0i64, 0i64))?
+            let s = try {
+                std.text.from_utf8_slice(bs.view_of())?
+            } catch {
+                std.Malformed { .. } => fail .BuiltinError,
+            }
+            .NewConstant(.String(move s))
+        },
+
+        // --- Control, Unit, Trace, Pairs, Lists (26..=35) ---
+        .IfThenElse => {
+            let cond = expect_bool(values, args[0u64])?
+            budget.spend_budget(cost_model.builtin_cost(fun, 1i64, 1i64, 1i64))?
+            if cond {
+                .Existing(args[1u64])
+            } else {
+                .Existing(args[2u64])
+            }
+        },
+        .ChooseUnit => {
+            expect_unit(values, args[0u64])?
+            budget.spend_budget(cost_model.builtin_cost(fun, 1i64, 1i64, 0i64))?
+            .Existing(args[1u64])
+        },
+        .Trace => {
+            let .Con(.String(msg)) = values[args[0u64].index] else { fail .TypeMismatch }
+            budget.spend_budget(cost_model.builtin_cost(fun, 1i64, 1i64, 0i64))?
+            logs.push(msg.clone())
+            .Existing(args[1u64])
+        },
+        .FstPair => {
+            let .Con(.ProtoPair { fst, .. }) = values[args[0u64].index] else { fail .TypeMismatch }
+            budget.spend_budget(cost_model.builtin_cost(fun, 1i64, 0i64, 0i64))?
+            .NewConstant(fst.view().to_owned())
+        },
+        .SndPair => {
+            let .Con(.ProtoPair { snd, .. }) = values[args[0u64].index] else { fail .TypeMismatch }
+            budget.spend_budget(cost_model.builtin_cost(fun, 1i64, 0i64, 0i64))?
+            .NewConstant(snd.view().to_owned())
+        },
+        .ChooseList => {
+            let .Con(.ProtoList { items, .. }) = values[args[0u64].index] else { fail .TypeMismatch }
+            budget.spend_budget(cost_model.builtin_cost(fun, 0i64, 1i64, 1i64))?
+            if items.len() == 0u64 {
+                .Existing(args[1u64])
+            } else {
+                .Existing(args[2u64])
+            }
+        },
+        .MkCons => {
+            let .Con(elem) = values[args[0u64].index] else { fail .TypeMismatch }
+            let .Con(.ProtoList { elem_type, items }) = values[args[1u64].index] else { fail .TypeMismatch }
+            if elem.type_of() != elem_type {
+                fail .TypeMismatch
+            }
+            budget.spend_budget(cost_model.builtin_cost(fun, 0i64, 0i64, 0i64))?
+            let next = Vec.with_capacity<Constant>(items.len() + 1u64)
+            next.push(elem.clone())
+            for i in 0..items.len() {
+                next.push(items[i].clone())
+            }
+            .NewConstant(.ProtoList { elem_type: elem_type.clone(), items: move next })
+        },
+        .HeadList => {
+            let .Con(.ProtoList { items, .. }) = values[args[0u64].index] else { fail .TypeMismatch }
+            budget.spend_budget(cost_model.builtin_cost(fun, 0i64, 0i64, 0i64))?
+            if items.len() == 0u64 {
+                fail .BuiltinError
+            }
+            .NewConstant(items[0u64].clone())
+        },
+        .TailList => {
+            let .Con(.ProtoList { elem_type, items }) = values[args[0u64].index] else { fail .TypeMismatch }
+            budget.spend_budget(cost_model.builtin_cost(fun, 0i64, 0i64, 0i64))?
+            if items.len() == 0u64 {
+                fail .BuiltinError
+            }
+            let rest = Vec.with_capacity<Constant>(items.len() - 1u64)
+            for i in 1..items.len() {
+                rest.push(items[i].clone())
+            }
+            .NewConstant(.ProtoList { elem_type: elem_type.clone(), items: move rest })
+        },
+        .NullList => {
+            let .Con(.ProtoList { items, .. }) = values[args[0u64].index] else { fail .TypeMismatch }
+            budget.spend_budget(cost_model.builtin_cost(fun, 0i64, 0i64, 0i64))?
+            .NewConstant(.Bool(items.len() == 0u64))
+        },
+
+        // --- Data builtins (36..=46) ---
+        .ChooseData => {
+            let .Con(.Data(d)) = values[args[0u64].index] else { fail .TypeMismatch }
+            budget.spend_budget(cost_model.builtin_cost(fun, 0i64, 0i64, 0i64))?
+            match d {
+                .Constr { .. } => .Existing(args[1u64]),
+                .Map(_) => .Existing(args[2u64]),
+                .List(_) => .Existing(args[3u64]),
+                .Integer(_) => .Existing(args[4u64]),
+                .Bytes(_) => .Existing(args[5u64]),
+            }
+        },
+        .ConstrData => {
+            let .Con(.Integer(tag_n)) = values[args[0u64].index] else { fail .TypeMismatch }
+            let .Con(.ProtoList { elem_type, items }) = values[args[1u64].index] else { fail .TypeMismatch }
+            let tag = unlift_u64(tag_n)?
+            if elem_type != .Data {
+                fail .TypeMismatch
+            }
+            budget.spend_budget(cost_model.builtin_cost(fun, 1i64, 0i64, 0i64))?
+            let fields = Vec.with_capacity<PlutusData>(items.len())
+            for i in 0..items.len() {
+                match items[i] {
+                    .Data(d) => fields.push(d.clone()),
+                    _ => fail .TypeMismatch,
+                }
+            }
+            .NewConstant(.Data(.Constr { tag: tag, fields: move fields }))
+        },
+        .MapData => {
+            let .Con(.ProtoList { elem_type, items }) = values[args[0u64].index] else { fail .TypeMismatch }
+            if elem_type != ConstantType.pair(.Data, .Data) {
+                fail .TypeMismatch
+            }
+            budget.spend_budget(cost_model.builtin_cost(fun, 0i64, 0i64, 0i64))?
+            let entries = Vec.with_capacity<(PlutusData, PlutusData)>(items.len())
+            for i in 0..items.len() {
+                match items[i] {
+                    .ProtoPair { fst, snd, .. } => {
+                        let k = match fst.view() {
+                            .Data(kd) => kd.clone(),
+                            _ => fail .TypeMismatch,
+                        }
+                        let v = match snd.view() {
+                            .Data(vd) => vd.clone(),
+                            _ => fail .TypeMismatch,
+                        }
+                        entries.push((move k, move v))
+                    },
+                    _ => fail .TypeMismatch,
+                }
+            }
+            .NewConstant(.Data(.Map(move entries)))
+        },
+        .ListData => {
+            let .Con(.ProtoList { elem_type, items }) = values[args[0u64].index] else { fail .TypeMismatch }
+            if elem_type != .Data {
+                fail .TypeMismatch
+            }
+            budget.spend_budget(cost_model.builtin_cost(fun, 0i64, 0i64, 0i64))?
+            let out = Vec.with_capacity<PlutusData>(items.len())
+            for i in 0..items.len() {
+                match items[i] {
+                    .Data(d) => out.push(d.clone()),
+                    _ => fail .TypeMismatch,
+                }
+            }
+            .NewConstant(.Data(.List(move out)))
+        },
+        .IData => {
+            let .Con(.Integer(n)) = values[args[0u64].index] else { fail .TypeMismatch }
+            budget.spend_budget(cost_model.builtin_cost(fun, 0i64, 0i64, 0i64))?
+            .NewConstant(.Data(.Integer(n.clone())))
+        },
+        .BData => {
+            let .Con(.ByteString(bs)) = values[args[0u64].index] else { fail .TypeMismatch }
+            budget.spend_budget(cost_model.builtin_cost(fun, 0i64, 0i64, 0i64))?
+            .NewConstant(.Data(.Bytes(bs.clone())))
+        },
+        .UnConstrData => {
+            let .Con(.Data(d)) = values[args[0u64].index] else { fail .TypeMismatch }
+            budget.spend_budget(cost_model.builtin_cost(fun, 0i64, 0i64, 0i64))?
+            match d {
+                .Constr { tag, fields } => {
+                    let cs = Vec.with_capacity<Constant>(fields.len())
+                    for i in 0..fields.len() {
+                        cs.push(.Data(fields[i].clone()))
+                    }
+                    let list_c = Constant.list(.Data, move cs)
+                    .NewConstant(Constant.pair(.Integer(std.bigint.BigInt.from_u64(tag)), move list_c))
+                },
+                _ => fail .BuiltinError,
+            }
+        },
+        .UnMapData => {
+            let .Con(.Data(d)) = values[args[0u64].index] else { fail .TypeMismatch }
+            budget.spend_budget(cost_model.builtin_cost(fun, 0i64, 0i64, 0i64))?
+            match d {
+                .Map(entries) => {
+                    let cs = Vec.with_capacity<Constant>(entries.len())
+                    for i in 0..entries.len() {
+                        cs.push(Constant.pair(.Data(entries[i].0.clone()), .Data(entries[i].1.clone())))
+                    }
+                    .NewConstant(Constant.list(ConstantType.pair(.Data, .Data), move cs))
+                },
+                _ => fail .BuiltinError,
+            }
+        },
+        .UnListData => {
+            let .Con(.Data(d)) = values[args[0u64].index] else { fail .TypeMismatch }
+            budget.spend_budget(cost_model.builtin_cost(fun, 0i64, 0i64, 0i64))?
+            match d {
+                .List(items) => {
+                    let cs = Vec.with_capacity<Constant>(items.len())
+                    for i in 0..items.len() {
+                        cs.push(.Data(items[i].clone()))
+                    }
+                    .NewConstant(Constant.list(.Data, move cs))
+                },
+                _ => fail .BuiltinError,
+            }
+        },
+        .UnIData => {
+            let .Con(.Data(d)) = values[args[0u64].index] else { fail .TypeMismatch }
+            budget.spend_budget(cost_model.builtin_cost(fun, 0i64, 0i64, 0i64))?
+            match d {
+                .Integer(n) => .NewConstant(.Integer(n.clone())),
+                _ => fail .BuiltinError,
+            }
+        },
+        .UnBData => {
+            let .Con(.Data(d)) = values[args[0u64].index] else { fail .TypeMismatch }
+            budget.spend_budget(cost_model.builtin_cost(fun, 0i64, 0i64, 0i64))?
+            match d {
+                .Bytes(bs) => .NewConstant(.ByteString(bs.clone())),
+                _ => fail .BuiltinError,
+            }
+        },
+
+        // --- Data equality, constructors, serialization (47..=51) ---
+        .EqualsData => {
+            let .Con(.Data(a)) = values[args[0u64].index] else { fail .TypeMismatch }
+            let .Con(.Data(b)) = values[args[1u64].index] else { fail .TypeMismatch }
+            budget.spend_budget(cost_model.builtin_cost(fun, data_mem(a), data_mem(b), 0i64))?
+            .NewConstant(.Bool(a == b))
+        },
+        .MkPairData => {
+            let .Con(.Data(a)) = values[args[0u64].index] else { fail .TypeMismatch }
+            let .Con(.Data(b)) = values[args[1u64].index] else { fail .TypeMismatch }
+            budget.spend_budget(cost_model.builtin_cost(fun, 0i64, 0i64, 0i64))?
+            .NewConstant(Constant.pair(.Data(a.clone()), .Data(b.clone())))
+        },
+        .MkNilData => {
+            expect_unit(values, args[0u64])?
+            budget.spend_budget(cost_model.builtin_cost(fun, 1i64, 0i64, 0i64))?
+            .NewConstant(Constant.list(.Data, Vec.new<Constant>()))
+        },
+        .MkNilPairData => {
+            expect_unit(values, args[0u64])?
+            budget.spend_budget(cost_model.builtin_cost(fun, 1i64, 0i64, 0i64))?
+            .NewConstant(Constant.list(ConstantType.pair(.Data, .Data), Vec.new<Constant>()))
+        },
+        .SerialiseData => {
+            let .Con(.Data(d)) = values[args[0u64].index] else { fail .TypeMismatch }
+            budget.spend_budget(cost_model.builtin_cost(fun, data_mem(d), 0i64, 0i64))?
+            .NewConstant(.ByteString(d.encode_cbor()))
+        },
+
+        // --- Secp256k1 CIP-0049 (52..=53) ---
+        .VerifyEcdsaSecp256k1Signature => {
+            let .Con(.ByteString(vk)) = values[args[0u64].index] else { fail .TypeMismatch }
+            let .Con(.ByteString(msg)) = values[args[1u64].index] else { fail .TypeMismatch }
+            let .Con(.ByteString(sig)) = values[args[2u64].index] else { fail .TypeMismatch }
+            budget.spend_budget(cost_model.builtin_cost(
+                fun,
+                bytestring_mem(vk.view_of()),
+                bytestring_mem(msg.view_of()),
+                bytestring_mem(sig.view_of()),
+            ))?
+            let status = try {
+                aorta_crypto.secp256k1_verify_ecdsa_bytes(vk.view_of(), msg.view_of(), sig.view_of())?
+            } catch {
+                _ => fail .BuiltinError,
+            }
+            .NewConstant(.Bool(status == .Valid))
+        },
+        .VerifySchnorrSecp256k1Signature => {
+            let .Con(.ByteString(vk)) = values[args[0u64].index] else { fail .TypeMismatch }
+            let .Con(.ByteString(msg)) = values[args[1u64].index] else { fail .TypeMismatch }
+            let .Con(.ByteString(sig)) = values[args[2u64].index] else { fail .TypeMismatch }
+            budget.spend_budget(cost_model.builtin_cost(
+                fun,
+                bytestring_mem(vk.view_of()),
+                bytestring_mem(msg.view_of()),
+                bytestring_mem(sig.view_of()),
+            ))?
+            let status = try {
+                aorta_crypto.secp256k1_verify_schnorr_bytes(vk.view_of(), msg.view_of(), sig.view_of())?
+            } catch {
+                _ => fail .BuiltinError,
+            }
+            .NewConstant(.Bool(status == .Valid))
+        },
+
+        // --- BLS12-381 CIP-0381 (54..=70) ---
+        .Bls12_381_G1_add => {
+            let .Con(.Bls12381G1(a)) = values[args[0u64].index] else { fail .TypeMismatch }
+            let .Con(.Bls12381G1(b)) = values[args[1u64].index] else { fail .TypeMismatch }
+            budget.spend_budget(cost_model.builtin_cost(fun, 18i64, 18i64, 0i64))?
+            .NewConstant(.Bls12381G1(aorta_crypto.bls12_381_g1_add(a, b)))
+        },
+        .Bls12_381_G1_neg => {
+            let .Con(.Bls12381G1(a)) = values[args[0u64].index] else { fail .TypeMismatch }
+            budget.spend_budget(cost_model.builtin_cost(fun, 18i64, 0i64, 0i64))?
+            .NewConstant(.Bls12381G1(aorta_crypto.bls12_381_g1_neg(a)))
+        },
+        .Bls12_381_G1_scalarMul => {
+            let .Con(.Integer(s)) = values[args[0u64].index] else { fail .TypeMismatch }
+            let .Con(.Bls12381G1(p)) = values[args[1u64].index] else { fail .TypeMismatch }
+            budget.spend_budget(cost_model.builtin_cost(fun, integer_mem(s), 18i64, 0i64))?
+            .NewConstant(.Bls12381G1(aorta_crypto.bls12_381_g1_scalar_mul(s, p)))
+        },
+        .Bls12_381_G1_equal => {
+            let .Con(.Bls12381G1(a)) = values[args[0u64].index] else { fail .TypeMismatch }
+            let .Con(.Bls12381G1(b)) = values[args[1u64].index] else { fail .TypeMismatch }
+            budget.spend_budget(cost_model.builtin_cost(fun, 18i64, 18i64, 0i64))?
+            .NewConstant(.Bool(aorta_crypto.bls12_381_g1_equal(a, b)))
+        },
+        .Bls12_381_G1_compress => {
+            let .Con(.Bls12381G1(p)) = values[args[0u64].index] else { fail .TypeMismatch }
+            budget.spend_budget(cost_model.builtin_cost(fun, 18i64, 0i64, 0i64))?
+            let compressed = aorta_crypto.bls12_381_g1_compress(p)
+            .NewConstant(.ByteString(fixed_to_vec(compressed.bytes)))
+        },
+        .Bls12_381_G1_uncompress => {
+            let .Con(.ByteString(bs)) = values[args[0u64].index] else { fail .TypeMismatch }
+            budget.spend_budget(cost_model.builtin_cost(fun, bytestring_mem(bs.view_of()), 0i64, 0i64))?
+            let p = try {
+                aorta_crypto.bls12_381_g1_uncompress(bs.view_of())?
+            } catch {
+                _ => fail .BuiltinError,
+            }
+            .NewConstant(.Bls12381G1(move p))
+        },
+        .Bls12_381_G1_hashToGroup => {
+            let .Con(.ByteString(msg)) = values[args[0u64].index] else { fail .TypeMismatch }
+            let .Con(.ByteString(dst)) = values[args[1u64].index] else { fail .TypeMismatch }
+            budget.spend_budget(cost_model.builtin_cost(fun, bytestring_mem(msg.view_of()), bytestring_mem(dst.view_of()), 0i64))?
+            let p = try {
+                aorta_crypto.bls12_381_g1_hash_to_group(msg.view_of(), dst.view_of())?
+            } catch {
+                _ => fail .BuiltinError,
+            }
+            .NewConstant(.Bls12381G1(move p))
+        },
+        .Bls12_381_G2_add => {
+            let .Con(.Bls12381G2(a)) = values[args[0u64].index] else { fail .TypeMismatch }
+            let .Con(.Bls12381G2(b)) = values[args[1u64].index] else { fail .TypeMismatch }
+            budget.spend_budget(cost_model.builtin_cost(fun, 36i64, 36i64, 0i64))?
+            .NewConstant(.Bls12381G2(aorta_crypto.bls12_381_g2_add(a, b)))
+        },
+        .Bls12_381_G2_neg => {
+            let .Con(.Bls12381G2(a)) = values[args[0u64].index] else { fail .TypeMismatch }
+            budget.spend_budget(cost_model.builtin_cost(fun, 36i64, 0i64, 0i64))?
+            .NewConstant(.Bls12381G2(aorta_crypto.bls12_381_g2_neg(a)))
+        },
+        .Bls12_381_G2_scalarMul => {
+            let .Con(.Integer(s)) = values[args[0u64].index] else { fail .TypeMismatch }
+            let .Con(.Bls12381G2(p)) = values[args[1u64].index] else { fail .TypeMismatch }
+            budget.spend_budget(cost_model.builtin_cost(fun, integer_mem(s), 36i64, 0i64))?
+            .NewConstant(.Bls12381G2(aorta_crypto.bls12_381_g2_scalar_mul(s, p)))
+        },
+        .Bls12_381_G2_equal => {
+            let .Con(.Bls12381G2(a)) = values[args[0u64].index] else { fail .TypeMismatch }
+            let .Con(.Bls12381G2(b)) = values[args[1u64].index] else { fail .TypeMismatch }
+            budget.spend_budget(cost_model.builtin_cost(fun, 36i64, 36i64, 0i64))?
+            .NewConstant(.Bool(aorta_crypto.bls12_381_g2_equal(a, b)))
+        },
+        .Bls12_381_G2_compress => {
+            let .Con(.Bls12381G2(p)) = values[args[0u64].index] else { fail .TypeMismatch }
+            budget.spend_budget(cost_model.builtin_cost(fun, 36i64, 0i64, 0i64))?
+            let compressed = aorta_crypto.bls12_381_g2_compress(p)
+            .NewConstant(.ByteString(fixed_to_vec(compressed.bytes)))
+        },
+        .Bls12_381_G2_uncompress => {
+            let .Con(.ByteString(bs)) = values[args[0u64].index] else { fail .TypeMismatch }
+            budget.spend_budget(cost_model.builtin_cost(fun, bytestring_mem(bs.view_of()), 0i64, 0i64))?
+            let p = try {
+                aorta_crypto.bls12_381_g2_uncompress(bs.view_of())?
+            } catch {
+                _ => fail .BuiltinError,
+            }
+            .NewConstant(.Bls12381G2(move p))
+        },
+        .Bls12_381_G2_hashToGroup => {
+            let .Con(.ByteString(msg)) = values[args[0u64].index] else { fail .TypeMismatch }
+            let .Con(.ByteString(dst)) = values[args[1u64].index] else { fail .TypeMismatch }
+            budget.spend_budget(cost_model.builtin_cost(fun, bytestring_mem(msg.view_of()), bytestring_mem(dst.view_of()), 0i64))?
+            let p = try {
+                aorta_crypto.bls12_381_g2_hash_to_group(msg.view_of(), dst.view_of())?
+            } catch {
+                _ => fail .BuiltinError,
+            }
+            .NewConstant(.Bls12381G2(move p))
+        },
+        .Bls12_381_millerLoop => {
+            let .Con(.Bls12381G1(g1)) = values[args[0u64].index] else { fail .TypeMismatch }
+            let .Con(.Bls12381G2(g2)) = values[args[1u64].index] else { fail .TypeMismatch }
+            budget.spend_budget(cost_model.builtin_cost(fun, 18i64, 36i64, 0i64))?
+            .NewConstant(.Bls12381MlResult(aorta_crypto.bls12_381_miller_loop(g1, g2)))
+        },
+        .Bls12_381_mulMlResult => {
+            let .Con(.Bls12381MlResult(a)) = values[args[0u64].index] else { fail .TypeMismatch }
+            let .Con(.Bls12381MlResult(b)) = values[args[1u64].index] else { fail .TypeMismatch }
+            budget.spend_budget(cost_model.builtin_cost(fun, 72i64, 72i64, 0i64))?
+            .NewConstant(.Bls12381MlResult(aorta_crypto.bls12_381_mul_ml_result(a, b)))
+        },
+        .Bls12_381_finalVerify => {
+            let .Con(.Bls12381MlResult(a)) = values[args[0u64].index] else { fail .TypeMismatch }
+            let .Con(.Bls12381MlResult(b)) = values[args[1u64].index] else { fail .TypeMismatch }
+            budget.spend_budget(cost_model.builtin_cost(fun, 72i64, 72i64, 0i64))?
+            .NewConstant(.Bool(aorta_crypto.bls12_381_final_verify(a, b)))
+        },
+
+        // --- Additional hashes (71..=72) ---
+        .Keccak_256 => {
+            let .Con(.ByteString(bs)) = values[args[0u64].index] else { fail .TypeMismatch }
+            budget.spend_budget(cost_model.builtin_cost(fun, bytestring_mem(bs.view_of()), 0i64, 0i64))?
+            let digest = std.crypto.keccak256(bs.view_of())
+            .NewConstant(.ByteString(fixed_to_vec(digest)))
+        },
+        .Blake2b_224 => {
+            let .Con(.ByteString(bs)) = values[args[0u64].index] else { fail .TypeMismatch }
+            budget.spend_budget(cost_model.builtin_cost(fun, bytestring_mem(bs.view_of()), 0i64, 0i64))?
+            let digest = try {
+                aorta_crypto.blake2b_224(bs.view_of())?
+            } catch {
+                _ => fail .CryptoFailure,
+            }
+            .NewConstant(.ByteString(fixed_to_vec(digest.bytes)))
+        },
+
+        // --- CIP-0087 / CIP-0121 / CIP-0122 / CIP-0123 Bitwise builtins (73..=85) ---
+        .IntegerToByteString => {
+            let big_endian = expect_bool(values, args[0u64])?
+            let .Con(.Integer(width)) = values[args[1u64].index] else { fail .TypeMismatch }
+            let .Con(.Integer(n)) = values[args[2u64].index] else { fail .TypeMismatch }
+            budget.spend_budget(cost_model.builtin_cost(
+                fun,
+                1i64,
+                num_bytes_as_words(width),
+                integer_mem(n),
+            ))?
+            let out = eval_integer_to_bytestring(big_endian, width, n)?
+            .NewConstant(.ByteString(move out))
+        },
+        .ByteStringToInteger => {
+            let big_endian = expect_bool(values, args[0u64])?
+            let .Con(.ByteString(bs)) = values[args[1u64].index] else { fail .TypeMismatch }
+            budget.spend_budget(cost_model.builtin_cost(fun, 1i64, bytestring_mem(bs.view_of()), 0i64))?
+            .NewConstant(.Integer(eval_bytestring_to_integer(big_endian, bs.view_of())))
+        },
+        .AndByteString => {
+            let pad = expect_bool(values, args[0u64])?
+            let .Con(.ByteString(a)) = values[args[1u64].index] else { fail .TypeMismatch }
+            let .Con(.ByteString(b)) = values[args[2u64].index] else { fail .TypeMismatch }
+            budget.spend_budget(cost_model.builtin_cost(fun, 1i64, bytestring_mem(a.view_of()), bytestring_mem(b.view_of())))?
+            .NewConstant(.ByteString(eval_bitwise_binop(pad, a.view_of(), b.view_of(), 0u8)))
+        },
+        .OrByteString => {
+            let pad = expect_bool(values, args[0u64])?
+            let .Con(.ByteString(a)) = values[args[1u64].index] else { fail .TypeMismatch }
+            let .Con(.ByteString(b)) = values[args[2u64].index] else { fail .TypeMismatch }
+            budget.spend_budget(cost_model.builtin_cost(fun, 1i64, bytestring_mem(a.view_of()), bytestring_mem(b.view_of())))?
+            .NewConstant(.ByteString(eval_bitwise_binop(pad, a.view_of(), b.view_of(), 1u8)))
+        },
+        .XorByteString => {
+            let pad = expect_bool(values, args[0u64])?
+            let .Con(.ByteString(a)) = values[args[1u64].index] else { fail .TypeMismatch }
+            let .Con(.ByteString(b)) = values[args[2u64].index] else { fail .TypeMismatch }
+            budget.spend_budget(cost_model.builtin_cost(fun, 1i64, bytestring_mem(a.view_of()), bytestring_mem(b.view_of())))?
+            .NewConstant(.ByteString(eval_bitwise_binop(pad, a.view_of(), b.view_of(), 2u8)))
+        },
+        .ComplementByteString => {
+            let .Con(.ByteString(bs)) = values[args[0u64].index] else { fail .TypeMismatch }
+            budget.spend_budget(cost_model.builtin_cost(fun, bytestring_mem(bs.view_of()), 0i64, 0i64))?
+            let out = Vec.with_capacity<u8>(bs.len())
+            for i in 0..bs.len() {
+                out.push(bs[i] ^ 0xffu8)
+            }
+            .NewConstant(.ByteString(move out))
+        },
+        .ReadBit => {
+            let .Con(.ByteString(bs)) = values[args[0u64].index] else { fail .TypeMismatch }
+            let .Con(.Integer(idx_n)) = values[args[1u64].index] else { fail .TypeMismatch }
+            let idx = unlift_i64(idx_n)?
+            budget.spend_budget(cost_model.builtin_cost(fun, bytestring_mem(bs.view_of()), 1i64, 0i64))?
+            let bit_len: u64 = bs.len() * 8u64
+            if idx < 0i64 || idx.to_u64() >= bit_len {
+                fail .BuiltinError
+            }
+            let u: u64 = idx.to_u64()
+            let byte_idx: u64 = bs.len() - 1u64 - (u / 8u64)
+            let bit_idx: u8 = (u % 8u64).to_u8()
+            .NewConstant(.Bool(((bs[byte_idx] >> bit_idx) & 1u8) != 0u8))
+        },
+        .WriteBits => {
+            let .Con(.ByteString(bs)) = values[args[0u64].index] else { fail .TypeMismatch }
+            let .Con(.ProtoList { elem_type, items }) = values[args[1u64].index] else { fail .TypeMismatch }
+            let bit = expect_bool(values, args[2u64])?
+            if elem_type != .Integer {
+                fail .TypeMismatch
+            }
+            budget.spend_budget(cost_model.builtin_cost(
+                fun,
+                bytestring_mem(bs.view_of()),
+                list_mem(items.view_of()),
+                1i64,
+            ))?
+            if bs.len() > BITWISE_MAX_INPUT_LEN {
+                fail .BuiltinError
+            }
+            let out = bs.clone()
+            let len: u64 = out.len()
+            let bit_len: u64 = len * 8u64
+            for i in 0..items.len() {
+                let ix_n = match items[i] {
+                    .Integer(n) => n,
+                    _ => fail .TypeMismatch,
+                }
+                if ix_n.is_neg() {
+                    fail .BuiltinError
+                }
+                let u: u64 = unlift_u64(ix_n)?
+                if u >= bit_len {
+                    fail .BuiltinError
+                }
+                let byte_idx: u64 = len - 1u64 - (u / 8u64)
+                let mask: u8 = 1u8 << (u % 8u64).to_u8()
+                if bit {
+                    out[byte_idx] = out[byte_idx] | mask
+                } else {
+                    out[byte_idx] = out[byte_idx] & (mask ^ 0xffu8)
+                }
+            }
+            .NewConstant(.ByteString(move out))
+        },
+        .ReplicateByte => {
+            let .Con(.Integer(count)) = values[args[0u64].index] else { fail .TypeMismatch }
+            let .Con(.Integer(byte_n)) = values[args[1u64].index] else { fail .TypeMismatch }
+            let byte_val = unlift_u8(byte_n)?
+            budget.spend_budget(cost_model.builtin_cost(fun, num_bytes_as_words(count), 1i64, 0i64))?
+            if count.is_neg() {
+                fail .BuiltinError
+            }
+            let n: u64 = unlift_u64(count)?
+            if n > BITWISE_MAX_OUTPUT_LEN {
+                fail .BuiltinError
+            }
+            let out = Vec.with_capacity<u8>(n)
+            for _ in 0..n {
+                out.push(byte_val)
+            }
+            .NewConstant(.ByteString(move out))
+        },
+        .ShiftByteString => {
+            let .Con(.ByteString(bs)) = values[args[0u64].index] else { fail .TypeMismatch }
+            let .Con(.Integer(shift_n)) = values[args[1u64].index] else { fail .TypeMismatch }
+            let shift = unlift_i64(shift_n)?
+            budget.spend_budget(cost_model.builtin_cost(fun, bytestring_mem(bs.view_of()), 1i64, 0i64))?
+            .NewConstant(.ByteString(eval_shift_bytestring(bs.view_of(), shift)))
+        },
+        .RotateByteString => {
+            let .Con(.ByteString(bs)) = values[args[0u64].index] else { fail .TypeMismatch }
+            let .Con(.Integer(rot_n)) = values[args[1u64].index] else { fail .TypeMismatch }
+            let rot = unlift_i64(rot_n)?
+            budget.spend_budget(cost_model.builtin_cost(fun, bytestring_mem(bs.view_of()), 1i64, 0i64))?
+            .NewConstant(.ByteString(eval_rotate_bytestring(bs.view_of(), rot)))
+        },
+        .CountSetBits => {
+            let .Con(.ByteString(bs)) = values[args[0u64].index] else { fail .TypeMismatch }
+            budget.spend_budget(cost_model.builtin_cost(fun, bytestring_mem(bs.view_of()), 0i64, 0i64))?
+            let acc: u64 = 0u64
+            for i in 0..bs.len() {
+                acc = acc + std.u64.popcount(bs[i].to_u64())
+            }
+            .NewConstant(.Integer(std.bigint.BigInt.from_u64(acc)))
+        },
+        .FindFirstSetBit => {
+            let .Con(.ByteString(bs)) = values[args[0u64].index] else { fail .TypeMismatch }
+            budget.spend_budget(cost_model.builtin_cost(fun, bytestring_mem(bs.view_of()), 0i64, 0i64))?
+            let len: u64 = bs.len()
+            let i: u64 = len
+            let found: i64 = -1i64
+            while i > 0u64 {
+                i = i - 1u64
+                let b: u8 = bs[i]
+                if b != 0u8 {
+                    let tz: u64 = std.u64.trailing_zeros(b.to_u64())
+                    found = ((len - 1u64 - i) * 8u64 + tz).to_i64()
+                    break
+                }
+            }
+            .NewConstant(.Integer(std.bigint.BigInt.from_i64(found)))
+        },
+
+        // --- CIP-0127 RIPEMD-160 (86) ---
+        .Ripemd_160 => {
+            let .Con(.ByteString(bs)) = values[args[0u64].index] else { fail .TypeMismatch }
+            budget.spend_budget(cost_model.builtin_cost(fun, bytestring_mem(bs.view_of()), 0i64, 0i64))?
+            let digest = ripemd160(bs.view_of())
+            .NewConstant(.ByteString(fixed_to_vec(digest)))
+        },
+
+        // --- CIP-0109 ExpModInteger (87) ---
+        .ExpModInteger => {
+            let .Con(.Integer(base)) = values[args[0u64].index] else { fail .TypeMismatch }
+            let .Con(.Integer(exp)) = values[args[1u64].index] else { fail .TypeMismatch }
+            let .Con(.Integer(modulus)) = values[args[2u64].index] else { fail .TypeMismatch }
+            budget.spend_budget(cost_model.builtin_cost(
+                fun,
+                integer_mem(base),
+                integer_mem(exp),
+                integer_mem(modulus),
+            ))?
+            let res = eval_exp_mod_integer(base, exp, modulus)?
+            .NewConstant(.Integer(move res))
+        },
+    }
+}

@@ -1,0 +1,892 @@
+/// Exhaustive `verify` BFS model-checking proofs for `aorta_consensus`.
+///
+/// Every model drives the real `aorta_consensus` implementation and asserts
+/// `space.is_exhausted() == true` with zero invariant violations:
+/// 1. `OpCertCounterModel`: operational certificate counter monotonicity (`baseline <= seq <= baseline + 1`).
+/// 2. `NonceEvolutionModel`: Praos nonce evolution, Conway `ceil(4k / f)` stabilization cutoff freeze,
+///    and multi-epoch `candidate ⭒ prev_epoch_last_block` rotation.
+/// 3. `PraosChainSelModel`: Praos chain selection rollback-depth `<= k`, immutable-prefix preservation,
+///    `SwitchPlan` replay soundness, monotone tip quality, and `ForkTooDeep` enforcement.
+namespace aorta_consensus
+
+priv fn cons_inv_err(suite: str, op: str) -> verify.FailureId {
+    verify.FailureId.invariant(suite, verify.FailureKind.Custom(op.clone()))
+}
+
+// ============================================================================
+// 1. OpCert Counter Monotonicity Model
+// ============================================================================
+
+@derive(Copy, Eq, Hash)
+priv struct OpCertModelState {
+    pub last_counter: Option<u64>,
+    pub blocks_issued: u64,
+    pub max_observed: u64,
+}
+
+@derive(Copy, Eq, Ord, Hash)
+priv enum OpCertAct {
+    Issue { seq: u64 },
+    DoneStutter,
+}
+
+@derive(Copy)
+priv struct OpCertCounterModel {
+    pub max_counter: u64,
+    pub max_blocks: u64,
+}
+
+priv fn ocert_try_check(last: Option<u64>, seq: u64) -> Result<(), ConsensusError> {
+    try {
+        check_ocert_counter(last, seq)?
+        Result.Ok(())
+    } catch {
+        err => Result.Err(err),
+    }
+}
+
+impl verify.Named<OpCertAct> for OpCertCounterModel {
+    fn action_name(_m: Self, a: OpCertAct) -> str {
+        match a {
+            .Issue { .. } => "Issue",
+            .DoneStutter => "DoneStutter",
+        }
+    }
+}
+
+impl verify.Model<OpCertModelState, OpCertAct> for OpCertCounterModel {
+    fn init(_m: Self, mut out: Vec<OpCertModelState>) {
+        out.push(OpCertModelState {
+            last_counter: .None,
+            blocks_issued: 0u64,
+            max_observed: 0u64,
+        })
+    }
+
+    fn actions(m: Self, s: OpCertModelState, mut out: Vec<OpCertAct>) {
+        if s.blocks_issued >= m.max_blocks {
+            out.push(.DoneStutter)
+            return
+        }
+        for c in 0u64..(m.max_counter + 2u64) {
+            if c <= m.max_counter && ocert_try_check(s.last_counter, c) is .Ok(_) {
+                out.push(.Issue { seq: c })
+            }
+        }
+        if out.is_empty() {
+            out.push(.DoneStutter)
+        }
+    }
+
+    fn step(m: Self, s: OpCertModelState, a: OpCertAct) -> Option<OpCertModelState> {
+        match a {
+            .DoneStutter => .Some(s),
+            .Issue { seq } => {
+                if s.blocks_issued >= m.max_blocks || seq > m.max_counter {
+                    return .None
+                }
+                if !(ocert_try_check(s.last_counter, seq) is .Ok(_)) {
+                    return .None
+                }
+                let next_max = if seq > s.max_observed { seq } else { s.max_observed }
+                .Some(OpCertModelState {
+                    last_counter: .Some(seq),
+                    blocks_issued: s.blocks_issued + 1u64,
+                    max_observed: next_max,
+                })
+            }
+        }
+    }
+
+    fn check(m: Self, s: OpCertModelState, mut broken: Vec<verify.FailureId>) {
+        let baseline: u64 = match s.last_counter {
+            .Some(v) => v,
+            .None => 0u64,
+        }
+        // Exhaustively verify acceptance & exact error classification across 0..=max_counter+2.
+        for c in 0u64..(m.max_counter + 3u64) {
+            let res = ocert_try_check(s.last_counter, c)
+            if c < baseline {
+                if !(res is .Err(.OpCertCounterTooSmall)) {
+                    broken.push(cons_inv_err("ocert", "too-small-not-rejected"))
+                }
+            } else if c == baseline || c == baseline + 1u64 {
+                if !(res is .Ok(_)) {
+                    broken.push(cons_inv_err("ocert", "valid-counter-rejected"))
+                }
+            } else {
+                if !(res is .Err(.OpCertCounterOverIncremented)) {
+                    broken.push(cons_inv_err("ocert", "over-increment-not-rejected"))
+                }
+            }
+        }
+        // Monotonicity & rate-of-advance invariants.
+        if s.blocks_issued == 0u64 && !(s.last_counter is .None) {
+            broken.push(cons_inv_err("ocert", "initial-counter-present"))
+        }
+        if s.last_counter is .Some(v) && v != s.max_observed {
+            broken.push(cons_inv_err("ocert", "counter-regressed"))
+        }
+        if s.max_observed > s.blocks_issued {
+            broken.push(cons_inv_err("ocert", "jumped-faster-than-1-per-block"))
+        }
+    }
+}
+
+// ============================================================================
+// 2. Nonce Evolution & Conway Stabilization Cutoff Model
+// ============================================================================
+
+priv fn model_nonce_params() -> PraosParams {
+    // k = 1, f = 1/1 => randomness_stabilisation_window = ceil(4*1 / 1) = 4.
+    // epoch_length = 6 => cutoff at slot_in_epoch = 6 - 4 = 2.
+    // Slots 0, 1 are strictly before cutoff; slots 2, 3, 4, 5 are at/after cutoff.
+    PraosParams {
+        security_param: 1u64,
+        active_slots_coeff: rational.Rational.one(),
+        epoch_length: 6u64,
+        slots_per_kes_period: 10u64,
+        max_kes_evolutions: 62u64,
+        max_header_size: 1_100u64,
+        max_block_body_size: 65_536u64,
+    }
+}
+
+priv fn model_vrf_nonce(tag: u64) -> Nonce {
+    Nonce.from_u64(100u64 + tag)
+}
+
+priv fn model_block_hash(seq: u64) -> aorta_types.Hash32 {
+    let b: [u8; 32] = [0u8; 32]
+    write_u64_be(mut b, 24u64, seq)
+    aorta_types.Hash32 { bytes: b }
+}
+
+@derive(Eq, Hash)
+priv struct NonceModelState {
+    pub state: EpochNonceState,
+    pub epoch: u64,
+    /// Slot phase inside current epoch:
+    /// 0 = start of epoch (can roll pre-cutoff slot 1 or skip to phase 1)
+    /// 1 = at exact cutoff slot 2 (can roll slot 2 or skip to phase 2)
+    /// 2 = post-cutoff slot 4 (can roll slot 4 or tick to next epoch)
+    /// 3 = ready to tick to next epoch (or done if epoch == 2)
+    pub phase: u8,
+    pub last_block_hash: Option<aorta_types.Hash32>,
+    pub frozen_candidate: Option<Nonce>,
+    pub blocks_seen: u64,
+}
+
+@derive(Copy, Eq, Ord, Hash)
+priv enum NonceAct {
+    RollPreCutoffA,
+    RollPreCutoffB,
+    SkipPreCutoff,
+    RollAtCutoff,
+    SkipAtCutoff,
+    RollPostCutoff,
+    SkipPostCutoff,
+    TickNextEpoch,
+    DoneStutter,
+}
+
+@derive(Copy)
+priv struct NonceEvolutionModel {}
+
+impl verify.Named<NonceAct> for NonceEvolutionModel {
+    fn action_name(_m: Self, a: NonceAct) -> str {
+        match a {
+            .RollPreCutoffA => "RollPreCutoffA",
+            .RollPreCutoffB => "RollPreCutoffB",
+            .SkipPreCutoff => "SkipPreCutoff",
+            .RollAtCutoff => "RollAtCutoff",
+            .SkipAtCutoff => "SkipAtCutoff",
+            .RollPostCutoff => "RollPostCutoff",
+            .SkipPostCutoff => "SkipPostCutoff",
+            .TickNextEpoch => "TickNextEpoch",
+            .DoneStutter => "DoneStutter",
+        }
+    }
+}
+
+impl verify.Model<NonceModelState, NonceAct> for NonceEvolutionModel {
+    fn init(_m: Self, mut out: Vec<NonceModelState>) {
+        let init_n = Nonce.from_u64(0u64)
+        out.push(NonceModelState {
+            state: EpochNonceState.genesis(init_n),
+            epoch: 0u64,
+            phase: 0u8,
+            last_block_hash: .None,
+            frozen_candidate: .None,
+            blocks_seen: 0u64,
+        })
+    }
+
+    fn actions(_m: Self, s: NonceModelState, mut out: Vec<NonceAct>) {
+        if s.epoch >= 2u64 {
+            out.push(.DoneStutter)
+            return
+        }
+        if s.phase == 0u8 {
+            out.push(.RollPreCutoffA)
+            out.push(.RollPreCutoffB)
+            out.push(.SkipPreCutoff)
+        } else if s.phase == 1u8 {
+            out.push(.RollAtCutoff)
+            out.push(.SkipAtCutoff)
+        } else if s.phase == 2u8 {
+            out.push(.RollPostCutoff)
+            out.push(.SkipPostCutoff)
+        } else {
+            out.push(.TickNextEpoch)
+        }
+    }
+
+    fn step(_m: Self, s: NonceModelState, a: NonceAct) -> Option<NonceModelState> {
+        let params = model_nonce_params()
+        let base_slot: u64 = s.epoch * params.epoch_length
+        match a {
+            .DoneStutter => if s.epoch >= 2u64 { .Some(s.clone()) } else { .None },
+            .RollPreCutoffA => {
+                if s.epoch >= 2u64 || s.phase != 0u8 { return .None }
+                let next_seq = s.blocks_seen + 1u64
+                let slot = aorta_types.SlotNo { raw: base_slot + 1u64 }
+                let next_st = s.state.roll_block_nonce(slot, s.last_block_hash, model_vrf_nonce(1u64), params)
+                let next_cand = next_st.candidate_nonce
+                .Some(NonceModelState {
+                    state: next_st,
+                    epoch: s.epoch,
+                    phase: 1u8,
+                    last_block_hash: .Some(model_block_hash(next_seq)),
+                    frozen_candidate: .Some(next_cand),
+                    blocks_seen: next_seq,
+                })
+            }
+            .RollPreCutoffB => {
+                if s.epoch >= 2u64 || s.phase != 0u8 { return .None }
+                let next_seq = s.blocks_seen + 1u64
+                let slot = aorta_types.SlotNo { raw: base_slot + 1u64 }
+                let next_st = s.state.roll_block_nonce(slot, s.last_block_hash, model_vrf_nonce(2u64), params)
+                let next_cand = next_st.candidate_nonce
+                .Some(NonceModelState {
+                    state: next_st,
+                    epoch: s.epoch,
+                    phase: 1u8,
+                    last_block_hash: .Some(model_block_hash(next_seq)),
+                    frozen_candidate: .Some(next_cand),
+                    blocks_seen: next_seq,
+                })
+            }
+            .SkipPreCutoff => {
+                if s.epoch >= 2u64 || s.phase != 0u8 { return .None }
+                .Some(NonceModelState {
+                    state: s.state.clone(),
+                    epoch: s.epoch,
+                    phase: 1u8,
+                    last_block_hash: s.last_block_hash,
+                    frozen_candidate: .Some(s.state.candidate_nonce),
+                    blocks_seen: s.blocks_seen,
+                })
+            }
+            .RollAtCutoff => {
+                if s.epoch >= 2u64 || s.phase != 1u8 { return .None }
+                let next_seq = s.blocks_seen + 1u64
+                let slot = aorta_types.SlotNo { raw: base_slot + 2u64 }
+                let next_st = s.state.roll_block_nonce(slot, s.last_block_hash, model_vrf_nonce(3u64), params)
+                .Some(NonceModelState {
+                    state: next_st,
+                    epoch: s.epoch,
+                    phase: 2u8,
+                    last_block_hash: .Some(model_block_hash(next_seq)),
+                    frozen_candidate: s.frozen_candidate,
+                    blocks_seen: next_seq,
+                })
+            }
+            .SkipAtCutoff => {
+                if s.epoch >= 2u64 || s.phase != 1u8 { return .None }
+                .Some(NonceModelState {
+                    state: s.state.clone(),
+                    epoch: s.epoch,
+                    phase: 2u8,
+                    last_block_hash: s.last_block_hash,
+                    frozen_candidate: s.frozen_candidate,
+                    blocks_seen: s.blocks_seen,
+                })
+            }
+            .RollPostCutoff => {
+                if s.epoch >= 2u64 || s.phase != 2u8 { return .None }
+                let next_seq = s.blocks_seen + 1u64
+                let slot = aorta_types.SlotNo { raw: base_slot + 4u64 }
+                let next_st = s.state.roll_block_nonce(slot, s.last_block_hash, model_vrf_nonce(4u64), params)
+                .Some(NonceModelState {
+                    state: next_st,
+                    epoch: s.epoch,
+                    phase: 3u8,
+                    last_block_hash: .Some(model_block_hash(next_seq)),
+                    frozen_candidate: s.frozen_candidate,
+                    blocks_seen: next_seq,
+                })
+            }
+            .SkipPostCutoff => {
+                if s.epoch >= 2u64 || s.phase != 2u8 { return .None }
+                .Some(NonceModelState {
+                    state: s.state.clone(),
+                    epoch: s.epoch,
+                    phase: 3u8,
+                    last_block_hash: s.last_block_hash,
+                    frozen_candidate: s.frozen_candidate,
+                    blocks_seen: s.blocks_seen,
+                })
+            }
+            .TickNextEpoch => {
+                if s.epoch >= 2u64 || s.phase != 3u8 { return .None }
+                let next_ep = s.epoch + 1u64
+                let ticked = s.state.tick_epoch(aorta_types.EpochNo { raw: next_ep })
+                .Some(NonceModelState {
+                    state: ticked,
+                    epoch: next_ep,
+                    phase: 0u8,
+                    last_block_hash: s.last_block_hash,
+                    frozen_candidate: .None,
+                    blocks_seen: s.blocks_seen,
+                })
+            }
+        }
+    }
+
+    fn check(_m: Self, s: NonceModelState, mut broken: Vec<verify.FailureId>) {
+        let params = model_nonce_params()
+        let st = s.state
+        let base_slot: u64 = s.epoch * params.epoch_length
+
+        // 1. Epoch label matches tracked epoch.
+        if st.epoch.raw != s.epoch {
+            broken.push(cons_inv_err("nonce", "epoch-mismatch"))
+        }
+
+        // 2. Neutral identity law on all live nonces.
+        let live: [Nonce; 5] = [
+            st.epoch_nonce,
+            st.evolving_nonce,
+            st.candidate_nonce,
+            st.prev_epoch_last_block_nonce,
+            st.last_applied_block_nonce,
+        ]
+        for i in 0u64..5u64 {
+            if Nonce.combine(.Neutral, live[i]) != live[i]
+                || Nonce.combine(live[i], .Neutral) != live[i]
+            {
+                broken.push(cons_inv_err("nonce", "neutral-identity"))
+            }
+        }
+
+        // 3. Frozen candidate stability: once past cutoff (phase >= 1), candidate_nonce MUST stay frozen.
+        if s.frozen_candidate is .Some(frozen) && st.candidate_nonce != frozen {
+            broken.push(cons_inv_err("nonce", "candidate-mutated-after-cutoff"))
+        }
+
+        // 4. Probe pre-cutoff (slot 0, 1) vs cutoff (slot 2) vs post-cutoff (slot 5) transitions directly.
+        let probe_eta = model_vrf_nonce(99u64)
+        let pre = st.roll_block_nonce(aorta_types.SlotNo { raw: base_slot + 1u64 }, s.last_block_hash, probe_eta, params)
+        if pre.evolving_nonce != Nonce.combine(st.evolving_nonce, probe_eta)
+            || pre.candidate_nonce != pre.evolving_nonce
+        {
+            broken.push(cons_inv_err("nonce", "pre-cutoff-must-update-candidate"))
+        }
+        let at_cut = st.roll_block_nonce(aorta_types.SlotNo { raw: base_slot + 2u64 }, s.last_block_hash, probe_eta, params)
+        if at_cut.evolving_nonce != Nonce.combine(st.evolving_nonce, probe_eta)
+            || at_cut.candidate_nonce != st.candidate_nonce
+        {
+            broken.push(cons_inv_err("nonce", "at-cutoff-must-freeze-candidate"))
+        }
+        let post = st.roll_block_nonce(aorta_types.SlotNo { raw: base_slot + 5u64 }, s.last_block_hash, probe_eta, params)
+        if post.evolving_nonce != Nonce.combine(st.evolving_nonce, probe_eta)
+            || post.candidate_nonce != st.candidate_nonce
+        {
+            broken.push(cons_inv_err("nonce", "post-cutoff-must-freeze-candidate"))
+        }
+
+        // 5. Epoch tick formula and idempotency check.
+        if st.tick_epoch(st.epoch) != st {
+            broken.push(cons_inv_err("nonce", "same-epoch-tick-not-noop"))
+        }
+        let next_tick = st.tick_epoch(aorta_types.EpochNo { raw: st.epoch.raw + 1u64 })
+        if next_tick.epoch_nonce != Nonce.combine(st.candidate_nonce, st.prev_epoch_last_block_nonce)
+            || next_tick.prev_epoch_last_block_nonce != st.last_applied_block_nonce
+            || next_tick.evolving_nonce != st.evolving_nonce
+            || next_tick.candidate_nonce != st.candidate_nonce
+        {
+            broken.push(cons_inv_err("nonce", "tick-epoch-formula"))
+        }
+    }
+}
+
+// ============================================================================
+// 3. Praos Chain Selection Rollback <= k & Immutable Prefix Preservation Model
+// ============================================================================
+
+priv const CHAIN_MODEL_K: u64 = 2u64
+priv const CHAIN_MODEL_MAX_BLOCKS: u64 = 5u64
+priv const CHAIN_MODEL_ORIGIN_PARENT: u8 = 255u8
+
+/// Compact deterministic block description for BFS tree exploration.
+@derive(Copy, Eq, Hash)
+priv struct ChainNodeSpec {
+    pub parent_idx: u8,
+    pub vrf_rank: u8,
+}
+
+@derive(Eq, Hash)
+priv struct ChainSelModelState {
+    pub nodes: Vec<ChainNodeSpec>,
+}
+
+@derive(Copy, Eq, Ord, Hash)
+priv enum ChainSelAct {
+    ExtendTip,
+    ForkSiblingBetterVrf,
+    ForkSiblingWorseVrf,
+    ForkDepth2BetterVrf,
+    ExtendAltTip,
+    DoneStutter,
+}
+
+@derive(Copy)
+priv struct PraosChainSelModel {}
+
+priv fn node_hash(idx: u64) -> aorta_types.Hash32 {
+    let b: [u8; 32] = [0u8; 32]
+    b[0] = (idx + 1u64).to_u8()
+    aorta_types.Hash32 { bytes: b }
+}
+
+priv fn node_summary(idx: u64, spec: ChainNodeSpec, blocks: [HeaderSummary]) -> HeaderSummary {
+    let (prev_hash, slot, block_no): (Option<aorta_types.Hash32>, u64, u64) =
+        if spec.parent_idx == CHAIN_MODEL_ORIGIN_PARENT {
+            (.None, idx + 1u64, 0u64)
+        } else {
+            let p = blocks[spec.parent_idx.to_u64()]
+            (.Some(p.hash), p.slot.raw + 1u64 + idx, p.block_no.raw + 1u64)
+        }
+    let vrf_bytes: [u8; 32] = [0u8; 32]
+    vrf_bytes[0] = spec.vrf_rank
+    HeaderSummary {
+        hash: node_hash(idx),
+        prev_hash,
+        slot: aorta_types.SlotNo { raw: slot },
+        block_no: aorta_types.BlockNo { raw: block_no },
+        issuer_pool: aorta_types.PoolId {
+            hash: aorta_types.Hash28 { bytes: [(idx + 1u64).to_u8(); 28] },
+        },
+        ocert_seq_no: 0u64,
+        vrf_leader_value: aorta_types.Hash32 { bytes: vrf_bytes },
+    }
+}
+
+/// Replays all nodes in `specs` through a real `ChainSelector` (`k = 2, is_syncing = false`),
+/// returning the selector, built summaries, and whether any invariant broke during replay.
+priv fn replay_chain_selector(
+    specs: [ChainNodeSpec],
+) -> (ChainSelector, Vec<HeaderSummary>, Option<str>) {
+    let sel = ChainSelector.new(CHAIN_MODEL_K, 20u64, false)
+    let built: Vec<HeaderSummary> = Vec.with_capacity(specs.len())
+    let prev_best: Vec<HeaderSummary> = Vec.new()
+    let prev_imm_len: u64 = 0u64
+
+    for idx in 0u64..specs.len() {
+        let hdr = node_summary(idx, specs[idx], built.view_of())
+        built.push(hdr.clone())
+
+        let res: Result<Option<SwitchPlan>, ChainSelectorError> = try {
+            Result.Ok(sel.add_header(hdr)?)
+        } catch {
+            err => Result.Err(err),
+        }
+        match res {
+            .Err(_) => return (sel, built, .Some("valid-node-rejected")),
+            .Ok(plan_opt) => {
+                let new_best = sel.best_chain_copy()
+                let new_imm_len = sel.immutable_prefix_len()
+
+                // Immutable prefix length is monotonically non-decreasing.
+                if new_imm_len < prev_imm_len {
+                    return (sel, built, .Some("immutable-prefix-shrank"))
+                }
+                // Every previously immutable block hash MUST remain unchanged!
+                for j in 0u64..prev_imm_len {
+                    if j >= new_best.len() || new_best[j].hash != prev_best[j].hash {
+                        return (sel, built, .Some("immutable-prefix-mutated"))
+                    }
+                }
+
+                if plan_opt is .Some(plan) {
+                    // Rollback depth NEVER exceeds k in Praos mode.
+                    if plan.roll_back.len() > CHAIN_MODEL_K {
+                        return (sel, built, .Some("rollback-exceeded-k"))
+                    }
+                    // Verify SwitchPlan replay transforms prev_best -> new_best identically.
+                    if plan.roll_back.len() > prev_best.len() {
+                        return (sel, built, .Some("rollback-longer-than-chain"))
+                    }
+                    let keep_len = prev_best.len() - plan.roll_back.len()
+                    for r in 0u64..plan.roll_back.len() {
+                        let expected_rb = prev_best[prev_best.len() - 1u64 - r].hash
+                        if plan.roll_back[r] != expected_rb {
+                            return (sel, built, .Some("rollback-order-mismatch"))
+                        }
+                    }
+                    let expected_inter: aorta_types.Point = if keep_len == 0u64 {
+                        .Origin
+                    } else {
+                        let a = prev_best[keep_len - 1u64]
+                        .Block { slot: a.slot, hash: a.hash }
+                    }
+                    if plan.intersection != expected_inter {
+                        return (sel, built, .Some("intersection-mismatch"))
+                    }
+                    if keep_len + plan.roll_forward.len() != new_best.len() {
+                        return (sel, built, .Some("rollforward-len-mismatch"))
+                    }
+                    for j in 0u64..keep_len {
+                        if new_best[j].hash != prev_best[j].hash {
+                            return (sel, built, .Some("kept-prefix-changed"))
+                        }
+                    }
+                    for j in 0u64..plan.roll_forward.len() {
+                        if new_best[keep_len + j].hash != plan.roll_forward[j] {
+                            return (sel, built, .Some("rollforward-hash-mismatch"))
+                        }
+                    }
+                    // Tip quality strictly improved under compare_praos_tips.
+                    if !prev_best.is_empty() {
+                        let old_tip = prev_best[prev_best.len() - 1u64]
+                        let new_tip = new_best[new_best.len() - 1u64]
+                        if !(compare_praos_tips(old_tip, new_tip) is .PreferB) {
+                            return (sel, built, .Some("tip-not-strictly-better"))
+                        }
+                    }
+                } else {
+                    if new_best != prev_best {
+                        return (sel, built, .Some("chain-changed-without-plan"))
+                    }
+                }
+
+                prev_best = new_best
+                prev_imm_len = new_imm_len
+            }
+        }
+    }
+    (sel, built, .None)
+}
+
+/// Finds the node index in `built` matching `hash`.
+priv fn find_node_idx(built: [HeaderSummary], hash: aorta_types.Hash32) -> Option<u8> {
+    for i in 0u64..built.len() {
+        if built[i].hash == hash {
+            return .Some(i.to_u8())
+        }
+    }
+    .None
+}
+
+/// Finds the newest node not on `best_chain` whose common ancestor with `best_chain`
+/// is within depth `<= CHAIN_MODEL_K` (so extending it is a legal Praos fork action).
+priv fn find_alt_fork_tip(sel: ChainSelector, built: [HeaderSummary]) -> Option<u8> {
+    let best = sel.best_chain_copy()
+    if best.is_empty() {
+        return .None
+    }
+    let idx: u64 = built.len()
+    loop {
+        if idx == 0u64 {
+            break
+        }
+        idx = idx - 1u64
+        let h = built[idx].hash
+        let on_best: bool = false
+        for b in best {
+            if b.hash == h {
+                on_best = true
+                break
+            }
+        }
+        if !on_best {
+            // Find ancestor depth by walking prev_hash until hitting best_chain or Origin.
+            let cur: Option<aorta_types.Hash32> = built[idx].prev_hash
+            let found_common_len: u64 = 0u64
+            let steps: u64 = 0u64
+            loop {
+                let .Some(ph) = cur else { break }
+                if steps > built.len() {
+                    break
+                }
+                let hit_best: bool = false
+                for bi in 0u64..best.len() {
+                    if best[bi].hash == ph {
+                        found_common_len = bi + 1u64
+                        hit_best = true
+                        break
+                    }
+                }
+                if hit_best {
+                    break
+                }
+                let .Some(pidx) = find_node_idx(built, ph) else { break }
+                cur = built[pidx.to_u64()].prev_hash
+                steps = steps + 1u64
+            }
+            if best.len() - found_common_len <= CHAIN_MODEL_K {
+                return .Some(idx.to_u8())
+            }
+        }
+    }
+    .None
+}
+
+impl verify.Named<ChainSelAct> for PraosChainSelModel {
+    fn action_name(_m: Self, a: ChainSelAct) -> str {
+        match a {
+            .ExtendTip => "ExtendTip",
+            .ForkSiblingBetterVrf => "ForkSiblingBetterVrf",
+            .ForkSiblingWorseVrf => "ForkSiblingWorseVrf",
+            .ForkDepth2BetterVrf => "ForkDepth2BetterVrf",
+            .ExtendAltTip => "ExtendAltTip",
+            .DoneStutter => "DoneStutter",
+        }
+    }
+}
+
+impl verify.Model<ChainSelModelState, ChainSelAct> for PraosChainSelModel {
+    fn init(_m: Self, mut out: Vec<ChainSelModelState>) {
+        out.push(ChainSelModelState { nodes: Vec.new() })
+    }
+
+    fn actions(_m: Self, s: ChainSelModelState, mut out: Vec<ChainSelAct>) {
+        if s.nodes.len() >= CHAIN_MODEL_MAX_BLOCKS {
+            out.push(.DoneStutter)
+            return
+        }
+        out.push(.ExtendTip)
+        let (sel, built, err) = replay_chain_selector(s.nodes.view_of())
+        if err is .Some(_) {
+            return
+        }
+        let best_len = sel.chain_len()
+        if best_len >= 1u64 {
+            out.push(.ForkSiblingBetterVrf)
+            out.push(.ForkSiblingWorseVrf)
+        }
+        if best_len >= 2u64 {
+            out.push(.ForkDepth2BetterVrf)
+        }
+        if find_alt_fork_tip(sel, built.view_of()) is .Some(_) {
+            out.push(.ExtendAltTip)
+        }
+    }
+
+    fn step(_m: Self, s: ChainSelModelState, a: ChainSelAct) -> Option<ChainSelModelState> {
+        if a is .DoneStutter {
+            return if s.nodes.len() >= CHAIN_MODEL_MAX_BLOCKS {
+                .Some(s.clone())
+            } else {
+                .None
+            }
+        }
+        if s.nodes.len() >= CHAIN_MODEL_MAX_BLOCKS {
+            return .None
+        }
+        let (sel, built, err) = replay_chain_selector(s.nodes.view_of())
+        if err is .Some(_) {
+            return .None
+        }
+        let best = sel.best_chain_copy()
+        let next_spec_opt: Option<ChainNodeSpec> = match a {
+            .DoneStutter => .None,
+            .ExtendTip => {
+                if best.is_empty() {
+                    .Some(ChainNodeSpec { parent_idx: CHAIN_MODEL_ORIGIN_PARENT, vrf_rank: 0x50u8 })
+                } else {
+                    let tip = best[best.len() - 1u64]
+                    match find_node_idx(built.view_of(), tip.hash) {
+                        .Some(pidx) => .Some(ChainNodeSpec { parent_idx: pidx, vrf_rank: 0x50u8 }),
+                        .None => .None,
+                    }
+                }
+            }
+            .ForkSiblingBetterVrf => {
+                if best.is_empty() {
+                    .None
+                } else if best.len() == 1u64 {
+                    .Some(ChainNodeSpec { parent_idx: CHAIN_MODEL_ORIGIN_PARENT, vrf_rank: 0x10u8 })
+                } else {
+                    let parent = best[best.len() - 2u64]
+                    match find_node_idx(built.view_of(), parent.hash) {
+                        .Some(pidx) => .Some(ChainNodeSpec { parent_idx: pidx, vrf_rank: 0x10u8 }),
+                        .None => .None,
+                    }
+                }
+            }
+            .ForkSiblingWorseVrf => {
+                if best.is_empty() {
+                    .None
+                } else if best.len() == 1u64 {
+                    .Some(ChainNodeSpec { parent_idx: CHAIN_MODEL_ORIGIN_PARENT, vrf_rank: 0x90u8 })
+                } else {
+                    let parent = best[best.len() - 2u64]
+                    match find_node_idx(built.view_of(), parent.hash) {
+                        .Some(pidx) => .Some(ChainNodeSpec { parent_idx: pidx, vrf_rank: 0x90u8 }),
+                        .None => .None,
+                    }
+                }
+            }
+            .ForkDepth2BetterVrf => {
+                if best.len() < 2u64 {
+                    .None
+                } else if best.len() == 2u64 {
+                    .Some(ChainNodeSpec { parent_idx: CHAIN_MODEL_ORIGIN_PARENT, vrf_rank: 0x20u8 })
+                } else {
+                    let anc = best[best.len() - 3u64]
+                    match find_node_idx(built.view_of(), anc.hash) {
+                        .Some(pidx) => .Some(ChainNodeSpec { parent_idx: pidx, vrf_rank: 0x20u8 }),
+                        .None => .None,
+                    }
+                }
+            }
+            .ExtendAltTip => {
+                match find_alt_fork_tip(sel, built.view_of()) {
+                    .Some(pidx) => .Some(ChainNodeSpec { parent_idx: pidx, vrf_rank: 0x30u8 }),
+                    .None => .None,
+                }
+            }
+        }
+        let .Some(spec) = next_spec_opt else { return .None }
+        let next_nodes = s.nodes.clone()
+        next_nodes.push(spec)
+        .Some(ChainSelModelState { nodes: next_nodes })
+    }
+
+    fn check(_m: Self, s: ChainSelModelState, mut broken: Vec<verify.FailureId>) {
+        let (sel, _built, replay_err) = replay_chain_selector(s.nodes.view_of())
+        if replay_err is .Some(msg) {
+            broken.push(cons_inv_err("chainsel", msg))
+            return
+        }
+
+        let best = sel.best_chain_copy()
+        let best_len = best.len()
+
+        // 1. Validate contiguous height, strictly increasing slots, and prev_hash linkage.
+        for i in 0u64..best_len {
+            if best[i].block_no.raw != i {
+                broken.push(cons_inv_err("chainsel", "block-no-gap"))
+            }
+            if i == 0u64 {
+                if !(best[i].prev_hash is .None) {
+                    broken.push(cons_inv_err("chainsel", "genesis-prev-hash"))
+                }
+            } else {
+                if best[i].prev_hash != .Some(best[i - 1u64].hash)
+                    || best[i].slot.raw <= best[i - 1u64].slot.raw
+                {
+                    broken.push(cons_inv_err("chainsel", "chain-linkage-broken"))
+                }
+            }
+        }
+
+        // 2. Immutable prefix invariant: matches max(0, best_len - k) and never exceeds best_len.
+        let expected_imm: u64 = if best_len > CHAIN_MODEL_K {
+            best_len - CHAIN_MODEL_K
+        } else {
+            0u64
+        }
+        if sel.immutable_prefix_len() < expected_imm || sel.immutable_prefix_len() > best_len {
+            broken.push(cons_inv_err("chainsel", "immutable-prefix-bound"))
+        }
+
+        // 3. Exhaustive ForkTooDeep probe: every fork strictly deeper than k MUST be rejected!
+        if best_len > CHAIN_MODEL_K {
+            // Probing a competing Origin block has rollback_depth = best_len > k.
+            let origin_probe = HeaderSummary {
+                hash: aorta_types.Hash32 { bytes: [0xfeu8; 32] },
+                prev_hash: .None,
+                slot: aorta_types.SlotNo { raw: 99u64 },
+                block_no: aorta_types.BlockNo { raw: 0u64 },
+                issuer_pool: aorta_types.PoolId { hash: aorta_types.Hash28 { bytes: [0xfeu8; 28] } },
+                ocert_seq_no: 0u64,
+                vrf_leader_value: aorta_types.Hash32 { bytes: [0x00u8; 32] },
+            }
+            let origin_res: Result<Option<SwitchPlan>, ChainSelectorError> = try {
+                Result.Ok(sel.add_header(origin_probe)?)
+            } catch {
+                err => Result.Err(err),
+            }
+            if !(origin_res is .Err(.ForkTooDeep { .. })) {
+                broken.push(cons_inv_err("chainsel", "deep-origin-fork-accepted"))
+            }
+
+            // Probing any ancestor at index i with rollback_depth = best_len - (i + 1) > k.
+            let max_deep_anc = best_len - CHAIN_MODEL_K - 1u64
+            for i in 0u64..max_deep_anc {
+                let anc = best[i]
+                let probe_bytes: [u8; 32] = [0xfdu8; 32]
+                probe_bytes[1] = i.to_u8()
+                let deep_child = HeaderSummary {
+                    hash: aorta_types.Hash32 { bytes: probe_bytes },
+                    prev_hash: .Some(anc.hash),
+                    slot: aorta_types.SlotNo { raw: anc.slot.raw + 50u64 },
+                    block_no: aorta_types.BlockNo { raw: anc.block_no.raw + 1u64 },
+                    issuer_pool: aorta_types.PoolId { hash: aorta_types.Hash28 { bytes: [0xfdu8; 28] } },
+                    ocert_seq_no: 0u64,
+                    vrf_leader_value: aorta_types.Hash32 { bytes: [0x00u8; 32] },
+                }
+                let deep_res: Result<Option<SwitchPlan>, ChainSelectorError> = try {
+                    Result.Ok(sel.add_header(deep_child)?)
+                } catch {
+                    err => Result.Err(err),
+                }
+                if !(deep_res is .Err(.ForkTooDeep { .. })) {
+                    broken.push(cons_inv_err("chainsel", "deep-ancestor-fork-accepted"))
+                }
+            }
+        }
+    }
+}
+
+// ============================================================================
+// Exhaustive BFS Proof Tests
+// ============================================================================
+
+priv fn consensus_explore_opts(name: str, max_states: u64) -> verify.ExploreOptions {
+    .{ name: name.clone(), max_states: .Some(max_states), deadlock: true }
+}
+
+test "verify exhaustively proves OpCert counter monotonicity model" {
+    let m = OpCertCounterModel { max_counter: 6u64, max_blocks: 8u64 }
+    let sp = verify.spec<OpCertCounterModel, OpCertModelState, OpCertAct>(m)
+    let res = sp.try_explore(consensus_explore_opts("ocert-monotonicity", 10_000u64))
+    assert res.space.is_exhausted()
+    assert res.verdict is .Proved { stats: .Graph { states: 42u64, edges: 75u64, depth: 9u32, .. } }
+    let space = sp.explore(consensus_explore_opts("ocert-monotonicity-assert", 10_000u64))
+    assert space.is_exhausted() && space.states_len() == 42u64
+    assert verify.Named.action_name(m, OpCertAct.Issue { seq: 0u64 }) == "Issue"
+}
+
+test "verify exhaustively proves Praos nonce evolution and Conway stabilisation cutoff model" {
+    let sp = verify.spec<NonceEvolutionModel, NonceModelState, NonceAct>(NonceEvolutionModel {})
+    let res = sp.try_explore(consensus_explore_opts("nonce-evolution", 10_000u64))
+    assert res.space.is_exhausted()
+    assert res.verdict is .Proved { stats: .Graph { states: 415u64, edges: 557u64, depth: 9u32, .. } }
+    let space = sp.explore(consensus_explore_opts("nonce-evolution-assert", 10_000u64))
+    assert space.is_exhausted() && space.states_len() == 415u64
+    assert verify.Named.action_name(NonceEvolutionModel {}, NonceAct.TickNextEpoch) == "TickNextEpoch"
+}
+
+test "verify exhaustively proves Praos chain selection rollback <= k and immutable-prefix preservation" {
+    let sp = verify.spec<PraosChainSelModel, ChainSelModelState, ChainSelAct>(PraosChainSelModel {})
+    let res = sp.try_explore(consensus_explore_opts("praos-chainsel", 10_000u64))
+    assert res.space.is_exhausted()
+    assert res.verdict is .Proved { stats: .Graph { states: 333u64, edges: 593u64, depth: 6u32, .. } }
+    let space = sp.explore(consensus_explore_opts("praos-chainsel-assert", 10_000u64))
+    assert space.is_exhausted() && space.states_len() == 333u64
+    assert verify.Named.action_name(PraosChainSelModel {}, ChainSelAct.ForkDepth2BetterVrf) == "ForkDepth2BetterVrf"
+}

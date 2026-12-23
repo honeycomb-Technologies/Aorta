@@ -1,0 +1,264 @@
+/// Complete Cardano Praos block header, Operational Certificate, Sum6KES, and
+/// ECVRF validation.
+///
+/// Verified against:
+/// - `Ouroboros.Consensus.HeaderValidation.validateEnvelope`
+/// - `Ouroboros.Consensus.Shelley.Protocol.EnvelopeChecks.envelopeCheck`
+/// - `Ouroboros.Consensus.Protocol.PolyPraos.updateChainDepStatePolyPraos`
+/// - `Ouroboros.Consensus.Protocol.PolyPraos.doValidateKESSignature'`
+/// - `Ouroboros.Consensus.Protocol.PolyPraos.doValidateVRFSignature`
+/// - `Cardano.Protocol.TPraos.OCert.OCertSignable`
+namespace aorta_consensus
+
+/// Exhaustive typed Praos consensus validation failures.
+@derive(Copy, Eq, Show)
+pub enum ConsensusError {
+    UnknownPool,
+    InvalidVrfKeyHash,
+    InvalidOpCertSignature,
+    OpCertCounterTooSmall,
+    OpCertCounterOverIncremented,
+    KesPeriodBeforeStart,
+    KesPeriodExpired,
+    InvalidKesSignature,
+    InvalidVrfProof,
+    VrfOutputMismatch,
+    NotSlotLeader,
+    ZeroActiveStake,
+    HeaderTooLarge,
+    BodyTooLarge,
+    SlotNotStrictlyIncreasing,
+    InvalidBlockNumber,
+    InvalidPrevHash,
+    CryptoFailure,
+}
+
+/// Consensus-relevant stake pool state required to validate a block header from that issuer.
+@derive(Eq)
+pub struct PoolConsensusInfo {
+    pub pool_id: aorta_types.PoolId,
+    pub vrf_key_hash: aorta_types.VrfKeyHash,
+    pub stake: u64,
+    pub last_ocert_counter: Option<u64>,
+}
+
+/// Complete context supplied by the ledger/chain layer to validate an incoming Praos header.
+@derive(Eq)
+pub struct HeaderValidationContext {
+    pub params: PraosParams,
+    pub epoch_nonce: Nonce,
+    pub total_active_stake: u64,
+    pub parent_tip: aorta_types.Tip,
+    pub pool_info: Option<PoolConsensusInfo>,
+}
+
+/// Verified Praos header metadata returned upon passing all consensus checks.
+@derive(Eq)
+pub struct ValidatedHeader {
+    pub header_hash: aorta_types.Hash32,
+    pub pool_id: aorta_types.PoolId,
+    pub slot: aorta_types.SlotNo,
+    pub block_no: aorta_types.BlockNo,
+    pub vrf_leader_value: aorta_types.Hash32,
+    pub vrf_nonce_value: aorta_types.Hash32,
+    pub ocert_seq_no: u64,
+    pub kes_rel_period: u64,
+}
+
+/// Encodes the exact 48-byte signable representation of an Operational Certificate:
+/// `hot_vkey[32] || sequence_number_be64[8] || kes_period_be64[8]`.
+///
+/// Matches `Cardano.Protocol.TPraos.OCert.OCertSignable` (`SignableRepresentation`).
+/// Reused directly by both header validation and the block forger.
+pub fn encode_ocert_signable(
+    hot_vkey: [u8; 32],
+    sequence_number: u64,
+    kes_period: aorta_types.KesPeriod,
+) -> [u8; 48] {
+    let out: [u8; 48] = [0u8; 48]
+    for i in 0u64..32u64 {
+        out[i] = hot_vkey[i]
+    }
+    write_u64_be(mut out, 32u64, sequence_number)
+    write_u64_be(mut out, 40u64, kes_period.raw)
+    out
+}
+
+/// Validates Operational Certificate counter monotonicity against the last observed counter.
+///
+/// Matches `Ouroboros.Consensus.Protocol.PolyPraos.doValidateKESSignature'` with `UpperBoundOCERT`:
+/// - For a registered pool that has never issued before (`last_counter == .None`), the baseline
+///   counter is `0`, so the first block's `sequence_number` must be `0` or `1`.
+/// - For a pool with recorded `last_counter == .Some(m)`, `sequence_number` must satisfy
+///   `m <= sequence_number <= m + 1` (rejecting `< m` with `OpCertCounterTooSmall` and
+///   `> m + 1` with `OpCertCounterOverIncremented`).
+pub fn check_ocert_counter(
+    last_counter: Option<u64>,
+    sequence_number: u64,
+) fails { ConsensusError } {
+    let baseline: u64 = match last_counter {
+        .Some(m) => m,
+        .None => 0u64,
+    }
+    if sequence_number < baseline {
+        fail .OpCertCounterTooSmall
+    }
+    if sequence_number > baseline && (sequence_number - baseline) > 1u64 {
+        fail .OpCertCounterOverIncremented
+    }
+}
+
+/// Validates a full Praos block header against `ctx` in exact Cardano consensus order:
+/// 1. Chain envelope checks (`block_number`, strictly increasing `slot`, `prev_hash` against `parent_tip`).
+/// 2. Size bounds (`raw_header.len() <= max_header_size`, `block_body_size <= max_block_body_size`).
+/// 3. Pool registration check (`Blake2b-224(issuer_vkey)` matches `ctx.pool_info`).
+/// 4. KES period bounds (`ocert.kes_period <= cur_kes_period < ocert.kes_period + max_kes_evolutions`).
+/// 5. OpCert cold Ed25519 signature over `encode_ocert_signable(hot_vkey, seq, kes_period)`.
+/// 6. `Sum6KES` signature verification over exact header body CBOR bytes at relative KES period.
+/// 7. OpCert counter monotonicity (`seq == baseline || seq == baseline + 1`).
+/// 8. Registered VRF key hash match (`Blake2b-256(vrf_vkey) == pool_info.vrf_key_hash`).
+/// 9. ECVRF draft-03 proof verification against `mk_vrf_input(slot, epoch_nonce)` and output match.
+/// 10. Non-zero total active stake and exact E34 Praos leader threshold check (`check_leader_value`).
+pub fn validate_header(
+    header: aorta_codec.Header,
+    ctx: HeaderValidationContext,
+) -> ValidatedHeader needs { aorta_crypto.Sodium, aorta_crypto.PraosVrf } fails { ConsensusError } {
+    let body = header.body
+
+    // 1. Envelope checks against parent_tip (HeaderValidation.validateEnvelope)
+    match ctx.parent_tip.point {
+        .Origin => {
+            if body.block_number.raw != 0u64 {
+                fail .InvalidBlockNumber
+            }
+            if !(body.prev_hash is .None) {
+                fail .InvalidPrevHash
+            }
+        }
+        .Block { slot: parent_slot, hash: parent_hash } => {
+            if ctx.parent_tip.block_no.raw == 18_446_744_073_709_551_615u64
+                || body.block_number.raw != ctx.parent_tip.block_no.raw + 1u64
+            {
+                fail .InvalidBlockNumber
+            }
+            if body.slot.raw <= parent_slot.raw {
+                fail .SlotNotStrictlyIncreasing
+            }
+            match body.prev_hash {
+                .Some(ph) if ph == parent_hash => {}
+                _ => fail .InvalidPrevHash,
+            }
+        }
+    }
+
+    // 2. Header and body size bounds (EnvelopeChecks.envelopeCheck)
+    let header_wire = header.encode_wire()
+    if header_wire.len() > ctx.params.max_header_size {
+        fail .HeaderTooLarge
+    }
+    if body.block_body_size > ctx.params.max_block_body_size {
+        fail .BodyTooLarge
+    }
+
+    // 3. Pool registration lookup
+    let cold_vk = aorta_crypto.Ed25519PublicKey { bytes: body.issuer_vkey }
+    let pool_id = try {
+        aorta_crypto.pool_id_from_vkey(cold_vk)?
+    } catch {
+        _ => fail .CryptoFailure,
+    }
+    let .Some(pool_info) = ctx.pool_info else {
+        fail .UnknownPool
+    }
+    if pool_info.pool_id != pool_id {
+        fail .UnknownPool
+    }
+
+    // 4. KES period range check (PolyPraos.doValidateKESSignature')
+    if ctx.params.slots_per_kes_period == 0u64 {
+        fail .CryptoFailure
+    }
+    let cur_kes_period: u64 = body.slot.raw / ctx.params.slots_per_kes_period
+    let ocert = body.operational_cert
+    let start_kes: u64 = ocert.kes_period.raw
+    if cur_kes_period < start_kes {
+        fail .KesPeriodBeforeStart
+    }
+    let kes_rel_period: u64 = cur_kes_period - start_kes
+    if kes_rel_period >= ctx.params.max_kes_evolutions
+        || kes_rel_period >= aorta_crypto.SUM6_KES_TOTAL_PERIODS
+    {
+        fail .KesPeriodExpired
+    }
+
+    // 5. OpCert cold signature check
+    let ocert_msg = encode_ocert_signable(ocert.hot_vkey, ocert.sequence_number, ocert.kes_period)
+    let cold_sig = aorta_crypto.Ed25519Signature { bytes: ocert.cold_signature }
+    if !(aorta_crypto.ed25519_verify(cold_vk, ocert_msg, cold_sig) is .Valid) {
+        fail .InvalidOpCertSignature
+    }
+
+    // 6. Sum6KES signature over exact header body CBOR bytes
+    let signed_body = if !header.raw_body.is_empty() {
+        header.raw_body.clone()
+    } else {
+        body.encode()
+    }
+    let hot_vk = aorta_crypto.Sum6KesPublicKey { bytes: ocert.hot_vkey }
+    let kes_sig = aorta_crypto.Sum6KesSignature { bytes: header.body_signature }
+    let rel_kes_period = aorta_types.KesPeriod { raw: kes_rel_period }
+    if !(aorta_crypto.sum6_kes_verify(hot_vk, rel_kes_period, signed_body.view_of(), kes_sig) is .Valid) {
+        fail .InvalidKesSignature
+    }
+
+    // 7. OpCert counter monotonicity check
+    check_ocert_counter(pool_info.last_ocert_counter, ocert.sequence_number)?
+
+    // 8. Registered VRF key hash check (PolyPraos.doValidateVRFSignature)
+    let vrf_pk = aorta_crypto.VrfPublicKey { bytes: body.vrf_vkey }
+    let actual_vrf_kh = try {
+        aorta_crypto.vrf_key_hash(vrf_pk)?
+    } catch {
+        _ => fail .CryptoFailure,
+    }
+    if actual_vrf_kh != pool_info.vrf_key_hash {
+        fail .InvalidVrfKeyHash
+    }
+
+    // 9. ECVRF draft-03 proof verification & output equality check
+    let vrf_input = mk_vrf_input(body.slot, ctx.epoch_nonce)
+    let vrf_proof = aorta_crypto.Vrf03Proof { bytes: body.vrf_result.proof }
+    let .Some(verified_output) = aorta_crypto.vrf03_verify(vrf_pk, vrf_proof, vrf_input.bytes) else {
+        fail .InvalidVrfProof
+    }
+    if !std.crypto.ct_eq_fixed(verified_output.bytes, body.vrf_result.output) {
+        fail .VrfOutputMismatch
+    }
+
+    // 10. Active stake & exact E34 leader threshold check
+    if ctx.total_active_stake == 0u64 {
+        fail .ZeroActiveStake
+    }
+    let leader_val = vrf_leader_value(verified_output)
+    if !check_leader_value(leader_val, pool_info.stake, ctx.total_active_stake, ctx.params.active_slots_coeff) {
+        fail .NotSlotLeader
+    }
+
+    let nonce_val = vrf_nonce_value(verified_output)
+    let header_hash = try {
+        aorta_crypto.blake2b_256(header_wire.view_of())?
+    } catch {
+        _ => fail .CryptoFailure,
+    }
+
+    ValidatedHeader {
+        header_hash,
+        pool_id,
+        slot: body.slot,
+        block_no: body.block_number,
+        vrf_leader_value: leader_val,
+        vrf_nonce_value: nonce_val,
+        ocert_seq_no: ocert.sequence_number,
+        kes_rel_period,
+    }
+}

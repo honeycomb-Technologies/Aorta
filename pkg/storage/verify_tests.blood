@@ -1,0 +1,630 @@
+/// Exhaustive `verify` BFS model-checking proofs for `ChainDb` storage invariants
+/// plus concrete refinement verification against the real `ChainDb` implementation.
+///
+/// Proves across 100% of reachable states (`is_exhausted() == true`, 0 violations):
+/// 1. No finalized block is ever lost across `promote_immutable` + `garbage_collect`.
+/// 2. `rollback_to` never crosses `immutable_tip` (always rejects with `RollbackPastImmutable`).
+/// 3. Applying a fork, rolling back to intersection, and applying an alternate fork always
+///    preserves exact UTxO set conservation.
+/// 4. Block-before-ledger durability: every block applied to LedgerDB is present in VolatileDB
+///    or ImmutableDB.
+/// 5. Undo journal sufficiency: every volatile block above `immutable_tip` on the active chain
+///    retains its undo entry until finalized.
+namespace aorta_storage
+
+// ============================================================================
+// Finite Forking Block Universe (6 blocks across 3 slots, forks + slot battles)
+// ============================================================================
+//
+// Genesis (0, slot 0): UTxO bit 0 live (`0b0000_0001`)
+//   ├── B1 (id=1, slot=1, bno=1): spends U0, creates U1
+//   │     ├── B3 (id=3, slot=2, bno=2): spends U1, creates U3
+//   │     │     └── B6 (id=6, slot=3, bno=3): spends U3, creates U6
+//   │     └── B4 (id=4, slot=2, bno=2): spends U1, creates U4   [fork after B1]
+//   └── B2 (id=2, slot=1, bno=1): spends U0, creates U2          [slot battle at slot 1]
+//         └── B5 (id=5, slot=2, bno=2): spends U2, creates U5    [competing branch]
+
+priv const MODEL_MAX_BLK: u8 = 6u8
+
+priv fn blk_bit(id: u8) -> u8 {
+    if id == 0u8 { 0u8 } else { 1u8 << id }
+}
+
+priv fn blk_parent(id: u8) -> u8 {
+    match id {
+        1u8 => 0u8,
+        2u8 => 0u8,
+        3u8 => 1u8,
+        4u8 => 1u8,
+        5u8 => 2u8,
+        6u8 => 3u8,
+        _ => 0u8,
+    }
+}
+
+priv fn blk_slot(id: u8) -> u64 {
+    match id {
+        0u8 => 0u64,
+        1u8 => 1u64,
+        2u8 => 1u64,
+        3u8 => 2u64,
+        4u8 => 2u64,
+        5u8 => 2u64,
+        6u8 => 3u64,
+        _ => 0u64,
+    }
+}
+
+priv fn blk_spent_bit(id: u8) -> u8 {
+    match id {
+        1u8 => 1u8 << 0u8,
+        2u8 => 1u8 << 0u8,
+        3u8 => 1u8 << 1u8,
+        4u8 => 1u8 << 1u8,
+        5u8 => 1u8 << 2u8,
+        6u8 => 1u8 << 3u8,
+        _ => 0u8,
+    }
+}
+
+priv fn blk_created_bit(id: u8) -> u8 {
+    match id {
+        1u8 => 1u8 << 1u8,
+        2u8 => 1u8 << 2u8,
+        3u8 => 1u8 << 3u8,
+        4u8 => 1u8 << 4u8,
+        5u8 => 1u8 << 5u8,
+        6u8 => 1u8 << 6u8,
+        _ => 0u8,
+    }
+}
+
+/// Returns true iff `anc` is an ancestor of (or equal to) `desc` in the block DAG.
+priv fn is_ancestor_or_eq(anc: u8, desc: u8) -> bool {
+    let cur: u8 = desc
+    for _ in 0u64..8u64 {
+        if cur == anc {
+            return true
+        }
+        if cur == 0u8 {
+            return false
+        }
+        cur = blk_parent(cur)
+    }
+    false
+}
+
+/// Returns the bitmask of all non-genesis blocks on the chain from genesis to `tip`.
+priv fn chain_mask_of(tip: u8) -> u8 {
+    let mask: u8 = 0u8
+    let cur: u8 = tip
+    for _ in 0u64..8u64 {
+        if cur == 0u8 {
+            break
+        }
+        mask = mask | blk_bit(cur)
+        cur = blk_parent(cur)
+    }
+    mask
+}
+
+/// Computes the exact expected UTxO bitmask after applying the chain from genesis to `tip`.
+priv fn expected_utxo_mask(tip: u8) -> u8 {
+    1u8 << tip
+}
+
+priv fn popcount_u8(x: u8) -> u64 {
+    let n: u64 = 0u64
+    let v: u8 = x
+    for _ in 0u64..8u64 {
+        if (v & 1u8) != 0u8 {
+            n += 1u64
+        }
+        v = v >> 1u8
+    }
+    n
+}
+
+/// Finds the immediate child of `imm_tip` lying on the active chain ending at `ledger_tip`.
+priv fn next_promotable_block(imm_tip: u8, ledger_tip: u8) -> Option<u8> {
+    if imm_tip == ledger_tip || !is_ancestor_or_eq(imm_tip, ledger_tip) {
+        return .None
+    }
+    let cur: u8 = ledger_tip
+    for _ in 0u64..8u64 {
+        let p: u8 = blk_parent(cur)
+        if p == imm_tip {
+            return .Some(cur)
+        }
+        if cur == 0u8 {
+            return .None
+        }
+        cur = p
+    }
+    .None
+}
+
+// ============================================================================
+// ChainDb Formal State Model (`verify.Model`)
+// ============================================================================
+
+@derive(Copy, Eq, Hash)
+priv struct ChainModelState {
+    pub imm_mask: u8,
+    pub imm_tip: u8,
+    pub vol_mask: u8,
+    pub ledger_tip: u8,
+    pub utxo_mask: u8,
+    pub undo_mask: u8,
+}
+
+@derive(Copy, Eq, Ord, Hash)
+priv enum ChainModelAct {
+    PutVolatile { blk: u8 },
+    AddAndApply { blk: u8 },
+    RollbackTo { target: u8 },
+    PromoteNext,
+    Stutter,
+}
+
+@derive(Copy)
+priv struct ChainDbModel {}
+
+priv fn inv_fail(op: str, tag: str) -> verify.FailureId {
+    verify.FailureId.invariant(op, verify.FailureKind.Custom(tag.clone()))
+}
+
+priv fn model_try_rollback(s: ChainModelState, target: u8) -> Result<ChainModelState, StorageError> {
+    if s.imm_tip != 0u8 {
+        if target == 0u8 {
+            return .Err(.RollbackPastImmutable)
+        }
+        let imm_slot: u64 = blk_slot(s.imm_tip)
+        let tgt_slot: u64 = blk_slot(target)
+        if tgt_slot < imm_slot {
+            return .Err(.RollbackPastImmutable)
+        }
+        if tgt_slot == imm_slot && target != s.imm_tip {
+            return .Err(.RollbackPastImmutable)
+        }
+    }
+    if target == s.ledger_tip {
+        return .Ok(s)
+    }
+    if !is_ancestor_or_eq(target, s.ledger_tip) {
+        return .Err(.InvalidRollbackTarget)
+    }
+
+    // Rewind step-by-step using undo entries, verifying every step has an undo entry.
+    let cur_tip: u8 = s.ledger_tip
+    let cur_utxo: u8 = s.utxo_mask
+    let cur_undo: u8 = s.undo_mask
+    for _ in 0u64..8u64 {
+        if cur_tip == target {
+            break
+        }
+        let b: u8 = blk_bit(cur_tip)
+        if (cur_undo & b) == 0u8 {
+            return .Err(.RollbackPastImmutable)
+        }
+        // Reverse block delta: delete created, restore spent.
+        cur_utxo = (cur_utxo & (blk_created_bit(cur_tip) ^ 0xffu8)) | blk_spent_bit(cur_tip)
+        cur_undo = cur_undo & (b ^ 0xffu8)
+        cur_tip = blk_parent(cur_tip)
+    }
+    if cur_tip != target {
+        return .Err(.InvalidRollbackTarget)
+    }
+    .Ok(ChainModelState {
+        imm_mask: s.imm_mask,
+        imm_tip: s.imm_tip,
+        vol_mask: s.vol_mask,
+        ledger_tip: cur_tip,
+        utxo_mask: cur_utxo,
+        undo_mask: cur_undo,
+    })
+}
+
+priv fn model_try_step(s: ChainModelState, a: ChainModelAct) -> Result<ChainModelState, StorageError> {
+    match a {
+        .PutVolatile { blk } => {
+            if blk == 0u8 || blk > MODEL_MAX_BLK {
+                return .Err(.IntegrityError)
+            }
+            if blk_slot(blk) <= blk_slot(s.imm_tip) {
+                return .Err(.NonMonotonicSlot { last: blk_slot(s.imm_tip), given: blk_slot(blk) })
+            }
+            let b: u8 = blk_bit(blk)
+            if (s.vol_mask & b) != 0u8 || (s.imm_mask & b) != 0u8 {
+                return .Err(.IntegrityError)
+            }
+            .Ok(ChainModelState {
+                imm_mask: s.imm_mask,
+                imm_tip: s.imm_tip,
+                vol_mask: s.vol_mask | b,
+                ledger_tip: s.ledger_tip,
+                utxo_mask: s.utxo_mask,
+                undo_mask: s.undo_mask,
+            })
+        }
+        .AddAndApply { blk } => {
+            if blk == 0u8 || blk > MODEL_MAX_BLK {
+                return .Err(.IntegrityError)
+            }
+            if blk_parent(blk) != s.ledger_tip {
+                return .Err(.IntegrityError)
+            }
+            let spent: u8 = blk_spent_bit(blk)
+            if (s.utxo_mask & spent) != spent {
+                return .Err(.IntegrityError)
+            }
+            let b: u8 = blk_bit(blk)
+            // Block-before-ledger: store into VolatileDB FIRST, then commit LedgerDB delta & undo!
+            let next_vol: u8 = s.vol_mask | b
+            let next_utxo: u8 = (s.utxo_mask & (spent ^ 0xffu8)) | blk_created_bit(blk)
+            let next_undo: u8 = s.undo_mask | b
+            .Ok(ChainModelState {
+                imm_mask: s.imm_mask,
+                imm_tip: s.imm_tip,
+                vol_mask: next_vol,
+                ledger_tip: blk,
+                utxo_mask: next_utxo,
+                undo_mask: next_undo,
+            })
+        }
+        .RollbackTo { target } => {
+            if target == s.ledger_tip {
+                return .Err(.InvalidRollbackTarget)
+            }
+            model_try_rollback(s, target)
+        }
+        .PromoteNext => {
+            let .Some(next_blk) = next_promotable_block(s.imm_tip, s.ledger_tip) else {
+                return .Err(.BlockNotFound)
+            }
+            let nb: u8 = blk_bit(next_blk)
+            if (s.vol_mask & nb) == 0u8 {
+                return .Err(.BlockNotFound)
+            }
+            // Immutable-before-GC: append to ImmutableDB FIRST, then GC volatile & prune undo <= slot!
+            let next_imm_mask: u8 = s.imm_mask | nb
+            let next_imm_slot: u64 = blk_slot(next_blk)
+            let next_vol: u8 = s.vol_mask
+            let next_undo: u8 = s.undo_mask
+            for id_u64 in 1u64..(MODEL_MAX_BLK.to_u64() + 1u64) {
+                let id: u8 = id_u64.to_u8()
+                if blk_slot(id) <= next_imm_slot {
+                    let mask_inv: u8 = blk_bit(id) ^ 0xffu8
+                    next_vol = next_vol & mask_inv
+                    next_undo = next_undo & mask_inv
+                }
+            }
+            .Ok(ChainModelState {
+                imm_mask: next_imm_mask,
+                imm_tip: next_blk,
+                vol_mask: next_vol,
+                ledger_tip: s.ledger_tip,
+                utxo_mask: s.utxo_mask,
+                undo_mask: next_undo,
+            })
+        }
+        .Stutter => .Ok(s),
+    }
+}
+
+impl verify.Named<ChainModelAct> for ChainDbModel {
+    fn action_name(_m: Self, a: ChainModelAct) -> str {
+        match a {
+            .PutVolatile { .. } => "PutVolatile",
+            .AddAndApply { .. } => "AddAndApply",
+            .RollbackTo { .. } => "RollbackTo",
+            .PromoteNext => "PromoteNext",
+            .Stutter => "Stutter",
+        }
+    }
+}
+
+impl verify.Model<ChainModelState, ChainModelAct> for ChainDbModel {
+    fn init(_m: Self, mut out: Vec<ChainModelState>) {
+        out.push(ChainModelState {
+            imm_mask: 0u8,
+            imm_tip: 0u8,
+            vol_mask: 0u8,
+            ledger_tip: 0u8,
+            utxo_mask: 1u8,
+            undo_mask: 0u8,
+        })
+    }
+
+    fn actions(_m: Self, s: ChainModelState, mut out: Vec<ChainModelAct>) {
+        let added: u64 = 0u64
+        for id_u64 in 1u64..(MODEL_MAX_BLK.to_u64() + 1u64) {
+            let id: u8 = id_u64.to_u8()
+            let pv = ChainModelAct.PutVolatile { blk: id }
+            if model_try_step(s, pv) is .Ok(_) {
+                out.push(pv)
+                added += 1u64
+            }
+            let aa = ChainModelAct.AddAndApply { blk: id }
+            if model_try_step(s, aa) is .Ok(_) {
+                out.push(aa)
+                added += 1u64
+            }
+        }
+        for tgt_u64 in 0u64..(MODEL_MAX_BLK.to_u64() + 1u64) {
+            let rb = ChainModelAct.RollbackTo { target: tgt_u64.to_u8() }
+            if model_try_step(s, rb) is .Ok(_) {
+                out.push(rb)
+                added += 1u64
+            }
+        }
+        if model_try_step(s, .PromoteNext) is .Ok(_) {
+            out.push(.PromoteNext)
+            added += 1u64
+        }
+        if added == 0u64 {
+            out.push(.Stutter)
+        }
+    }
+
+    fn step(_m: Self, s: ChainModelState, a: ChainModelAct) -> Option<ChainModelState> {
+        match model_try_step(s, a) {
+            .Ok(next) => .Some(next),
+            .Err(_) => .None,
+        }
+    }
+
+    fn check(_m: Self, s: ChainModelState, mut broken: Vec<verify.FailureId>) {
+        // Invariant 1: No finalized block is ever lost across promote_immutable + GC.
+        let expected_imm: u8 = chain_mask_of(s.imm_tip)
+        if s.imm_mask != expected_imm {
+            broken.push(inv_fail("promote", "finalized-chain-exact"))
+        }
+        let readable: u8 = s.imm_mask | s.vol_mask
+        if (readable & expected_imm) != expected_imm {
+            broken.push(inv_fail("promote", "finalized-block-lost"))
+        }
+        if !is_ancestor_or_eq(s.imm_tip, s.ledger_tip) {
+            broken.push(inv_fail("rollback", "ledger-behind-immutable"))
+        }
+
+        // Invariant 2: rollback_to NEVER crosses immutable_tip, and ALWAYS succeeds on [imm_tip..ledger_tip].
+        for tgt_u64 in 0u64..(MODEL_MAX_BLK.to_u64() + 1u64) {
+            let tgt: u8 = tgt_u64.to_u8()
+            let res: Result<ChainModelState, StorageError> = model_try_rollback(s, tgt)
+            let past_imm: bool = if s.imm_tip == 0u8 {
+                false
+            } else if tgt == 0u8 {
+                true
+            } else {
+                blk_slot(tgt) < blk_slot(s.imm_tip)
+                    || (blk_slot(tgt) == blk_slot(s.imm_tip) && tgt != s.imm_tip)
+            }
+            if past_imm {
+                if !(res is .Err(.RollbackPastImmutable)) {
+                    broken.push(inv_fail("rollback", "crossed-immutable-tip"))
+                }
+            } else if is_ancestor_or_eq(tgt, s.ledger_tip) {
+                match res {
+                    .Ok(after) => {
+                        if after.ledger_tip != tgt || after.utxo_mask != expected_utxo_mask(tgt) {
+                            broken.push(inv_fail("rollback", "rollback-utxo-mismatch"))
+                        }
+                    }
+                    .Err(_) => broken.push(inv_fail("rollback", "valid-rollback-rejected")),
+                }
+            } else {
+                if !(res is .Err(.InvalidRollbackTarget)) {
+                    broken.push(inv_fail("rollback", "offchain-rollback-not-rejected"))
+                }
+            }
+        }
+
+        // Invariant 3: Exact UTxO conservation across forks, rollbacks, and alternate forks!
+        if s.utxo_mask != expected_utxo_mask(s.ledger_tip) {
+            broken.push(inv_fail("ledger", "utxo-set-mismatch"))
+        }
+        if popcount_u8(s.utxo_mask) != 1u64 {
+            broken.push(inv_fail("ledger", "utxo-coin-conservation"))
+        }
+        // Check fork-switch conservation directly: rollback to any valid ancestor + apply alternate child.
+        for anc_u64 in 0u64..(MODEL_MAX_BLK.to_u64() + 1u64) {
+            let anc: u8 = anc_u64.to_u8()
+            if model_try_rollback(s, anc) is .Ok(rewound) {
+                for alt_u64 in 1u64..(MODEL_MAX_BLK.to_u64() + 1u64) {
+                    let alt: u8 = alt_u64.to_u8()
+                    if blk_parent(alt) == anc {
+                        match model_try_step(rewound, .AddAndApply { blk: alt }) {
+                            .Ok(switched) => {
+                                if switched.utxo_mask != expected_utxo_mask(alt)
+                                    || popcount_u8(switched.utxo_mask) != 1u64
+                                {
+                                    broken.push(inv_fail("fork_switch", "alternate-fork-utxo-drift"))
+                                }
+                            }
+                            .Err(_) => broken.push(inv_fail("fork_switch", "alternate-fork-rejected")),
+                        }
+                    }
+                }
+            }
+        }
+
+        // Invariant 4: Block-before-ledger durability (every applied block is in Volatile or Immutable).
+        let active_chain: u8 = chain_mask_of(s.ledger_tip)
+        if (readable & active_chain) != active_chain {
+            broken.push(inv_fail("durability", "ledger-ahead-of-block-store"))
+        }
+
+        // Invariant 5: Undo journal covers exactly the volatile suffix (active_chain \ expected_imm).
+        let expected_undo: u8 = active_chain & (expected_imm ^ 0xffu8)
+        if s.undo_mask != expected_undo {
+            broken.push(inv_fail("undo", "undo-journal-mismatch"))
+        }
+    }
+}
+
+// ============================================================================
+// Exhaustive BFS Proof Test
+// ============================================================================
+
+test "verify exhaustively proves ChainDb immutability, rollback barrier, and UTxO conservation" {
+    let opts: verify.ExploreOptions = .{
+        name: "chaindb_invariants",
+        max_states: .Some(50_000u64),
+        deadlock: true,
+    }
+    let sp = verify.spec<ChainDbModel, ChainModelState, ChainModelAct>(ChainDbModel {})
+    let res = sp.try_explore(opts)
+    assert res.space.is_exhausted()
+    assert res.verdict is .Proved { stats: .Graph { states: 252u64, edges: 1_234u64, .. } }
+
+    let space = sp.explore(.{
+        name: "chaindb_invariants_assert",
+        max_states: .Some(50_000u64),
+        deadlock: true,
+    })
+    assert space.is_exhausted()
+    assert space.states_len() == 252u64
+    assert space.generated_edges() == 1_234u64
+    assert verify.Named.action_name(ChainDbModel {}, ChainModelAct.PromoteNext) == "PromoteNext"
+}
+
+// ============================================================================
+// Concrete Refinement Check: Real `ChainDb` vs `ChainDbModel` on `MemFs`
+// ============================================================================
+
+priv fn dag_block(id: u8) -> StoredBlock fails { StorageError } {
+    let parent: u8 = blk_parent(id)
+    let prev_tag: Option<u8> = if parent == 0u8 { .None } else { .Some(parent) }
+    make_test_block(blk_slot(id), blk_slot(id), id, prev_tag)?
+}
+
+priv fn dag_delta(id: u8) -> LedgerBlockDelta fails { StorageError } {
+    let blk: StoredBlock = dag_block(id)?
+    let parent: u8 = blk_parent(id)
+    let spent: Vec<UtxoKey> = if parent == 0u8 {
+        []
+    } else {
+        [test_utxo(parent, 0u64)]
+    }
+    let created: Vec<(UtxoKey, Vec<u8>)> = [(test_utxo(id, 0u64), bytes_vec([id, 0xaau8, 0xbbu8]))]
+    make_delta(blk, move spent, move created, [], .None)
+}
+
+priv fn dag_point(id: u8) -> aorta_types.Point {
+    if id == 0u8 {
+        return .Origin
+    }
+    .Block {
+        slot: aorta_types.SlotNo { raw: blk_slot(id) },
+        hash: test_hash32(id),
+    }
+}
+
+priv fn assert_chain_matches_model(
+    mut db: ChainDb,
+    s: ChainModelState,
+) needs { std.sys.Fs, std.r#test.Asserts } fails { StorageError } {
+    assert db.immutable_tip().point == dag_point(s.imm_tip)
+    assert db.ledger_tip().point == dag_point(s.ledger_tip)
+    for id_u64 in 1u64..(MODEL_MAX_BLK.to_u64() + 1u64) {
+        let id: u8 = id_u64.to_u8()
+        let b: u8 = blk_bit(id)
+        let expect_block: bool = ((s.imm_mask | s.vol_mask) & b) != 0u8
+        let got_block: bool = db.get_block(test_hash32(id))? is .Some(_)
+        assert got_block == expect_block
+
+        let expect_utxo: bool = (s.utxo_mask & b) != 0u8
+        let got_utxo: bool = db.get_utxo(test_utxo(id, 0u64))? is .Some(_)
+        assert got_utxo == expect_utxo
+    }
+    db.verify_integrity()?
+}
+
+test "concrete ChainDb refines ChainDbModel across forks, rollbacks, promotions, and GC" {
+    provide { std.sys.MemFs } {
+        let cfg = ChainDbConfig {
+            slots_per_chunk: 2u64,
+            volatile_max_blocks_per_file: 2u64,
+            ledger_config: kv.Config { durability: kv.Durability.Stable },
+        }
+        let db: ChainDb = ChainDb.open("/refine_chain", cfg)?
+        defer ChainDb.close_quiet(move db)
+
+        let model: ChainModelState = ChainModelState {
+            imm_mask: 0u8,
+            imm_tip: 0u8,
+            vol_mask: 0u8,
+            ledger_tip: 0u8,
+            utxo_mask: 1u8,
+            undo_mask: 0u8,
+        }
+
+        // Exercise a full scenario covering slot battles, fork switches, promotions, GC, and rollbacks:
+        // 1. Add B1 -> B3 -> B6, put competing B2 & B4 & B5 in VolatileDB
+        // 2. Rollback B6 -> B1 -> Origin, switch to B2 -> B5
+        // 3. Rollback B5 -> Origin, switch back to B1 -> B4, rollback to B1, switch to B3 -> B6
+        // 4. Promote B1, verify rollback to Origin fails RollbackPastImmutable
+        // 5. Promote B3, verify rollback to B1 fails RollbackPastImmutable while rollback to B3 succeeds!
+        let trace: Vec<ChainModelAct> = [
+            .AddAndApply { blk: 1u8 },
+            .PutVolatile { blk: 2u8 },
+            .AddAndApply { blk: 3u8 },
+            .PutVolatile { blk: 4u8 },
+            .PutVolatile { blk: 5u8 },
+            .AddAndApply { blk: 6u8 },
+            .RollbackTo { target: 1u8 },
+            .AddAndApply { blk: 4u8 },
+            .RollbackTo { target: 0u8 },
+            .AddAndApply { blk: 2u8 },
+            .AddAndApply { blk: 5u8 },
+            .RollbackTo { target: 0u8 },
+            .AddAndApply { blk: 1u8 },
+            .AddAndApply { blk: 3u8 },
+            .AddAndApply { blk: 6u8 },
+            .PromoteNext,
+            .PromoteNext,
+            .RollbackTo { target: 3u8 },
+            .AddAndApply { blk: 6u8 },
+            .PromoteNext,
+        ]
+
+        for i in 0u64..trace.len() {
+            let act: ChainModelAct = trace[i]
+            let next_model: ChainModelState = match model_try_step(model, act) {
+                .Ok(nm) => nm,
+                .Err(e) => fail e,
+            }
+            match act {
+                .PutVolatile { blk } => {
+                    db.put_volatile_block(dag_block(blk)?)?
+                }
+                .AddAndApply { blk } => {
+                    db.add_and_apply_block(dag_block(blk)?, dag_delta(blk)?)?
+                }
+                .RollbackTo { target } => {
+                    let _ = db.rollback_to(dag_point(target))?
+                }
+                .PromoteNext => {
+                    let .Some(nb) = next_promotable_block(model.imm_tip, model.ledger_tip) else {
+                        fail StorageError.BlockNotFound
+                    }
+                    let promoted: u64 = db.promote_immutable([test_hash32(nb)])?
+                    assert promoted == 1u64
+                }
+                .Stutter => (),
+            }
+            model = next_model
+            assert_chain_matches_model(mut db, model)?
+
+            // Verify every invalid rollback past immutable_tip fails identically on real ChainDb!
+            if model.imm_tip != 0u8 {
+                let past_origin: bool = match (try db.rollback_to(.Origin)) {
+                    .Err(StorageError.RollbackPastImmutable) => true,
+                    _ => false,
+                }
+                assert past_origin
+            }
+        }
+    }
+}

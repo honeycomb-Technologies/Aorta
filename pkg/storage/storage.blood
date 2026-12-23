@@ -1,0 +1,673 @@
+/// `aorta_storage`: Cardano node storage engine with ImmutableDB chunk files,
+/// VolatileDB recent-fork store, journaled crash-safe LedgerDB on `kv`, and
+/// unified `ChainDb` coordinator.
+///
+/// Checksum standard: every on-disk chunk record, index entry, volatile log
+/// record, GC metadata file, and ledger undo record is protected with
+/// **CRC-32C (Castagnoli, RFC 3720 / polynomial 0x1EDC6F41)** via
+/// `std.hash.crc32c` and verified on every read.
+namespace aorta_storage
+
+/// Typed storage errors raised across ImmutableDB, VolatileDB, LedgerDB, and ChainDb.
+@derive(Copy, Eq, Show)
+pub enum StorageError {
+    IoError,
+    KvError { cause: kv.Error },
+    CorruptChunk,
+    ChecksumMismatch { expected: u32, actual: u32 },
+    NonMonotonicSlot { last: u64, given: u64 },
+    NonMonotonicBlockNo { last: u64, given: u64 },
+    BlockNotFound,
+    RollbackPastImmutable,
+    InvalidRollbackTarget,
+    DuplicateSlot { slot: u64 },
+    CodecError { cause: aorta_types.CodecError },
+    IntegrityError,
+}
+
+/// Indexing and consensus metadata persisted alongside every raw Cardano block envelope.
+@derive(Eq, Hash)
+pub struct StoredBlockMeta {
+    pub point: aorta_types.Point,
+    pub prev_hash: Option<aorta_types.Hash32>,
+    pub block_no: aorta_types.BlockNo,
+    pub era: aorta_types.Era,
+    pub is_ebb: bool,
+    pub body_size: u64,
+}
+
+/// A stored Cardano block carrying typed metadata and its exact era-tagged CBOR wire
+/// envelope so BlockFetch and ChainSync serve blocks directly without re-encoding.
+@derive(Eq)
+pub struct StoredBlock {
+    pub meta: StoredBlockMeta,
+    pub raw_envelope: Vec<u8>,
+}
+
+/// Constructs a `StoredBlock` from typed metadata and exact era-tagged CBOR bytes.
+pub fn StoredBlock.new(meta: StoredBlockMeta, move raw_envelope: Vec<u8>) -> StoredBlock {
+    StoredBlock { meta: meta.clone(), raw_envelope }
+}
+
+/// Returns a deep copy of `b`.
+pub fn StoredBlock.clone_block(b: StoredBlock) -> StoredBlock {
+    StoredBlock {
+        meta: b.meta.clone(),
+        raw_envelope: clone_u8_vec(b.raw_envelope.view_of()),
+    }
+}
+
+/// Decodes the Ouroboros Hard-Fork Combinator `[era_tag, block_cbor]` envelope.
+pub fn StoredBlock.decode_envelope(b: StoredBlock) -> aorta_codec.EraBlockEnvelope fails { StorageError } {
+    try {
+        aorta_codec.EraBlockEnvelope.decode(b.raw_envelope.view_of())?
+    } catch {
+        cause => fail .CodecError { cause }
+    }
+}
+
+/// Returns the block's slot if `meta.point` is `.Block`, or `None` for `.Origin`.
+pub fn StoredBlockMeta.slot(m: StoredBlockMeta) -> Option<aorta_types.SlotNo> {
+    match m.point {
+        .Origin => .None,
+        .Block { slot, .. } => .Some(slot),
+    }
+}
+
+/// Returns the block's 32-byte header hash if `meta.point` is `.Block`, or `None` for `.Origin`.
+pub fn StoredBlockMeta.hash(m: StoredBlockMeta) -> Option<aorta_types.Hash32> {
+    match m.point {
+        .Origin => .None,
+        .Block { hash, .. } => .Some(hash),
+    }
+}
+
+/// Computes the CRC-32C (Castagnoli, RFC 3720 / iSCSI) checksum of `data`.
+pub fn crc32c(data: [u8]) -> u32 {
+    std.hash.crc32c(data)
+}
+
+/// Incrementally extends an existing CRC-32C (Castagnoli) checksum with `data`.
+pub fn crc32c_extend(prev: u32, data: [u8]) -> u32 {
+    std.hash.crc32c_from(prev, data)
+}
+
+/// Verifies `crc32c(data) == expected`, failing `.ChecksumMismatch` on corruption.
+pub fn verify_crc32c(data: [u8], expected: u32) fails { StorageError } {
+    let actual: u32 = crc32c(data)
+    if actual != expected {
+        fail .ChecksumMismatch { expected, actual }
+    }
+}
+
+// ============================================================================
+// Internal Binary Codecs (Era, Point, Tip, StoredBlockMeta)
+// ============================================================================
+
+priv fn origin_tip() -> aorta_types.Tip {
+    aorta_types.Tip {
+        point: .Origin,
+        block_no: aorta_types.BlockNo { raw: 0u64 },
+    }
+}
+
+priv fn clone_u8_vec(src: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(src.len)
+    if src.len > 0u64 {
+        out.push_bytes(src)
+    }
+    out
+}
+
+priv fn era_to_u8(era: aorta_types.Era) -> u8 {
+    match era {
+        .Byron => 0u8,
+        .Shelley => 1u8,
+        .Allegra => 2u8,
+        .Mary => 3u8,
+        .Alonzo => 4u8,
+        .Babbage => 5u8,
+        .Conway => 6u8,
+        .Dijkstra => 7u8,
+    }
+}
+
+priv fn era_from_u8(tag: u8) -> aorta_types.Era fails { StorageError } {
+    match tag {
+        0u8 => .Byron,
+        1u8 => .Shelley,
+        2u8 => .Allegra,
+        3u8 => .Mary,
+        4u8 => .Alonzo,
+        5u8 => .Babbage,
+        6u8 => .Conway,
+        7u8 => .Dijkstra,
+        _ => fail .CorruptChunk,
+    }
+}
+
+priv fn read_hash32(mut r: std.bytes.Reader) -> aorta_types.Hash32 fails { StorageError } {
+    let .Some(slice) = r.take(32u64) else { fail .CorruptChunk }
+    let bytes: [u8; 32] = [0u8; 32]
+    for i in 0u64..32u64 {
+        bytes[i] = slice[i]
+    }
+    aorta_types.Hash32 { bytes }
+}
+
+priv fn read_hash28(mut r: std.bytes.Reader) -> aorta_types.Hash28 fails { StorageError } {
+    let .Some(slice) = r.take(28u64) else { fail .CorruptChunk }
+    let bytes: [u8; 28] = [0u8; 28]
+    for i in 0u64..28u64 {
+        bytes[i] = slice[i]
+    }
+    aorta_types.Hash28 { bytes }
+}
+
+priv fn encode_point_into(p: aorta_types.Point, mut out: std.bytes.Bytes) {
+    match p {
+        .Origin => {
+            out.push_byte(0u8)
+        }
+        .Block { slot, hash } => {
+            out.push_byte(1u8)
+            out.push_u64_le(slot.raw)
+            out.push_bytes(hash.bytes)
+        }
+    }
+}
+
+priv fn decode_point_from(mut r: std.bytes.Reader) -> aorta_types.Point fails { StorageError } {
+    let .Some(tag) = r.u8() else { fail .CorruptChunk }
+    if tag == 0u8 {
+        return .Origin
+    }
+    if tag == 1u8 {
+        let .Some(slot_raw) = r.u64_le() else { fail .CorruptChunk }
+        let hash: aorta_types.Hash32 = read_hash32(mut r)?
+        return .Block {
+            slot: aorta_types.SlotNo { raw: slot_raw },
+            hash,
+        }
+    }
+    fail .CorruptChunk
+}
+
+priv fn encode_point(p: aorta_types.Point) -> Vec<u8> {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(41u64)
+    encode_point_into(p, mut out)
+    out.into_vec()
+}
+
+priv fn decode_point(src: [u8]) -> aorta_types.Point fails { StorageError } {
+    let r: std.bytes.Reader = std.bytes.Reader.new(src)
+    let p: aorta_types.Point = decode_point_from(mut r)?
+    if !r.is_empty() {
+        fail .CorruptChunk
+    }
+    p
+}
+
+priv fn encode_tip_into(t: aorta_types.Tip, mut out: std.bytes.Bytes) {
+    encode_point_into(t.point, mut out)
+    out.push_u64_le(t.block_no.raw)
+}
+
+priv fn decode_tip_from(mut r: std.bytes.Reader) -> aorta_types.Tip fails { StorageError } {
+    let point: aorta_types.Point = decode_point_from(mut r)?
+    let .Some(bno) = r.u64_le() else { fail .CorruptChunk }
+    aorta_types.Tip {
+        point,
+        block_no: aorta_types.BlockNo { raw: bno },
+    }
+}
+
+priv fn encode_tip(t: aorta_types.Tip) -> Vec<u8> {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(49u64)
+    encode_tip_into(t, mut out)
+    out.into_vec()
+}
+
+priv fn decode_tip(src: [u8]) -> aorta_types.Tip fails { StorageError } {
+    let r: std.bytes.Reader = std.bytes.Reader.new(src)
+    let tip: aorta_types.Tip = decode_tip_from(mut r)?
+    if !r.is_empty() {
+        fail .CorruptChunk
+    }
+    tip
+}
+
+/// Encodes `StoredBlockMeta` into `out` in deterministic fixed-width little-endian binary format.
+pub fn StoredBlockMeta.encode_into(m: StoredBlockMeta, mut out: std.bytes.Bytes) {
+    encode_point_into(m.point, mut out)
+    match m.prev_hash {
+        .None => out.push_byte(0u8),
+        .Some(h) => {
+            out.push_byte(1u8)
+            out.push_bytes(h.bytes)
+        }
+    }
+    out.push_u64_le(m.block_no.raw)
+    out.push_byte(era_to_u8(m.era))
+    out.push_byte(if m.is_ebb { 1u8 } else { 0u8 })
+    out.push_u64_le(m.body_size)
+}
+
+/// Encodes `StoredBlockMeta` to bytes.
+pub fn StoredBlockMeta.encode(m: StoredBlockMeta) -> Vec<u8> {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(96u64)
+    m.encode_into(mut out)
+    out.into_vec()
+}
+
+/// Decodes `StoredBlockMeta` from bytes, rejecting truncated, malformed, or trailing input.
+pub fn StoredBlockMeta.decode(src: [u8]) -> StoredBlockMeta fails { StorageError } {
+    let r: std.bytes.Reader = std.bytes.Reader.new(src)
+    let point: aorta_types.Point = decode_point_from(mut r)?
+    let .Some(has_prev) = r.u8() else { fail .CorruptChunk }
+    let prev_hash: Option<aorta_types.Hash32> = if has_prev == 0u8 {
+        .None
+    } else if has_prev == 1u8 {
+        .Some(read_hash32(mut r)?)
+    } else {
+        fail .CorruptChunk
+    }
+    let .Some(block_no_raw) = r.u64_le() else { fail .CorruptChunk }
+    let .Some(era_tag) = r.u8() else { fail .CorruptChunk }
+    let era: aorta_types.Era = era_from_u8(era_tag)?
+    let .Some(ebb_tag) = r.u8() else { fail .CorruptChunk }
+    let is_ebb: bool = if ebb_tag == 0u8 {
+        false
+    } else if ebb_tag == 1u8 {
+        true
+    } else {
+        fail .CorruptChunk
+    }
+    let .Some(body_size) = r.u64_le() else { fail .CorruptChunk }
+    if !r.is_empty() {
+        fail .CorruptChunk
+    }
+    StoredBlockMeta {
+        point,
+        prev_hash,
+        block_no: aorta_types.BlockNo { raw: block_no_raw },
+        era,
+        is_ebb,
+        body_size,
+    }
+}
+
+/// Extracts `(slot, hash)` from `meta.point`, rejecting `.Origin` with `.IntegrityError`.
+priv fn require_block_point(p: aorta_types.Point) -> (aorta_types.SlotNo, aorta_types.Hash32) fails { StorageError } {
+    match p {
+        .Origin => fail .IntegrityError,
+        .Block { slot, hash } => (slot, hash),
+    }
+}
+
+// ============================================================================
+// Shared Framed Block Record Encoding (ImmutableDB chunks & VolatileDB logs)
+// Layout: [magic:4][record_len:4][crc32:4][meta_len:4][meta_bytes][raw_envelope]
+// where `record_len = 4 + meta_bytes.len + raw_envelope.len` and
+// `crc32 = crc32c([meta_len:4][meta_bytes][raw_envelope])`.
+// ============================================================================
+
+priv const RECORD_HEADER_LEN: u64 = 12u64
+
+priv fn encode_block_record(magic: [u8; 4], block: StoredBlock) -> Vec<u8> fails { StorageError } {
+    let meta_bytes: Vec<u8> = block.meta.encode()
+    let env_len: u64 = block.raw_envelope.len()
+    let meta_len: u64 = meta_bytes.len()
+    let body_len: u64 = 4u64 + meta_len + env_len
+    if meta_len > 0xffff_ffffu64 || body_len > 0xffff_ffffu64 {
+        fail .IntegrityError
+    }
+    let body: std.bytes.Bytes = std.bytes.Bytes.with_capacity(body_len)
+    body.push_u32_le(meta_len.to_u32())
+    body.push_bytes(meta_bytes.view_of())
+    if env_len > 0u64 {
+        body.push_bytes(block.raw_envelope.view_of())
+    }
+    let checksum: u32 = crc32c(body.view_of())
+
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(RECORD_HEADER_LEN + body_len)
+    out.push_bytes(magic)
+    out.push_u32_le(body_len.to_u32())
+    out.push_u32_le(checksum)
+    out.push_bytes(body.view_of())
+    out.into_vec()
+}
+
+priv struct DecodedRecord {
+    pub block: StoredBlock,
+    pub total_len: u64,
+}
+
+/// Decodes and CRC32C-verifies one block record at `offset` inside `buf`.
+priv fn decode_block_record_at(
+    buf: [u8],
+    offset: u64,
+    expected_magic: [u8; 4],
+) -> DecodedRecord fails { StorageError } {
+    if offset > buf.len || buf.len - offset < RECORD_HEADER_LEN {
+        fail .CorruptChunk
+    }
+    for i in 0u64..4u64 {
+        if buf[offset + i] != expected_magic[i] {
+            fail .CorruptChunk
+        }
+    }
+    let record_len: u64 = std.bytes.load_u32_le(buf, offset + 4u64).to_u64()
+    let stored_crc: u32 = std.bytes.load_u32_le(buf, offset + 8u64)
+    if record_len < 4u64 {
+        fail .CorruptChunk
+    }
+    let body_start: u64 = offset + RECORD_HEADER_LEN
+    if buf.len - body_start < record_len {
+        fail .CorruptChunk
+    }
+    let body: [u8] = buf[body_start..(body_start + record_len)]
+    verify_crc32c(body, stored_crc)?
+
+    let meta_len: u64 = std.bytes.load_u32_le(body, 0u64).to_u64()
+    if record_len - 4u64 < meta_len {
+        fail .CorruptChunk
+    }
+    let meta_slice: [u8] = body[4u64..(4u64 + meta_len)]
+    let meta: StoredBlockMeta = StoredBlockMeta.decode(meta_slice)?
+    let _ = require_block_point(meta.point)?
+    let env_slice: [u8] = body[(4u64 + meta_len)..record_len]
+    DecodedRecord {
+        block: StoredBlock {
+            meta,
+            raw_envelope: clone_u8_vec(env_slice),
+        },
+        total_len: RECORD_HEADER_LEN + record_len,
+    }
+}
+
+// ============================================================================
+// Filename Formatting & Parsing Helpers
+// ============================================================================
+
+/// Formats `val` in base 10 left-padded with `'0'` to at least `min_width` digits.
+priv fn format_zero_padded(val: u64, min_width: u64) -> str {
+    let raw: str = "${val}"
+    if raw.len >= min_width {
+        return raw
+    }
+    let pad: u64 = min_width - raw.len
+    let out: str = std.text.with_capacity(min_width)
+    for _ in 0u64..pad {
+        out.push("0")
+    }
+    out.push(raw)
+    out
+}
+
+/// Parses an all-ASCII-digit non-empty slice into `u64`, returning `None` on invalid input.
+priv fn parse_ascii_u64(s: view str) -> Option<u64> {
+    if s.len == 0u64 || s.len > 20u64 {
+        return .None
+    }
+    let acc: u64 = 0u64
+    for i in 0u64..s.len {
+        let b: u8 = s.byte(i)
+        if b < 48u8 || b > 57u8 {
+            return .None
+        }
+        let d: u64 = (b - 48u8).to_u64()
+        if acc > (0xffff_ffff_ffff_ffffu64 - d) / 10u64 {
+            return .None
+        }
+        acc = acc * 10u64 + d
+    }
+    .Some(acc)
+}
+
+// ============================================================================
+// Durable Filesystem Helpers (`std.sys.Fs`)
+// ============================================================================
+
+priv fn fs_sync_dir(dir: str) needs { std.sys.Fs } fails { StorageError } {
+    try {
+        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir))?
+    } catch {
+        _ => fail .IoError
+    }
+}
+
+priv fn fs_ensure_one_dir(path: str) -> bool needs { std.sys.Fs } fails { StorageError } {
+    let os_path: std.path.OsPath = std.path.OsPath.from_str(path)
+    let exists_dir: Option<bool> = try {
+        let st: std.sys.Stat = std.sys.Fs.stat_follow_os(os_path)?
+        if st.kind is std.sys.FileKind.Dir {
+            .Some(true)
+        } else {
+            .Some(false)
+        }
+    } catch {
+        std.sys.IoError { kind: std.sys.IoKind.NotFound, .. } => .None,
+        _ => fail .IoError,
+    }
+    match exists_dir {
+        .Some(true) => return false,
+        .Some(false) => fail .IoError,
+        .None => (),
+    }
+    try {
+        std.sys.Fs.create_dir(path)?
+        true
+    } catch {
+        std.sys.IoError { kind: std.sys.IoKind.Exists, .. } => {
+            let st: std.sys.Stat = try {
+                std.sys.Fs.stat_follow_os(os_path)?
+            } catch {
+                _ => fail .IoError
+            }
+            if st.kind is std.sys.FileKind.Dir {
+                false
+            } else {
+                fail .IoError
+            }
+        }
+        _ => fail .IoError,
+    }
+}
+
+/// Durably creates `dir` and all missing parent components, syncing every parent
+/// directory immediately after creating its child so directory entries survive `SimFs.disk_crash()`.
+priv fn fs_ensure_dir_durable(dir: str) needs { std.sys.Fs } fails { StorageError } {
+    if dir.len == 0u64 {
+        fail .IoError
+    }
+    let root_end: u64 = if dir.byte(0u64) == 47u8 { 1u64 } else { 0u64 }
+    let cur: str = std.text.with_capacity(dir.len)
+    if root_end == 1u64 {
+        cur.push("/")
+    }
+    let has_seg: bool = false
+    let i: u64 = root_end
+    while i < dir.len {
+        while i < dir.len && dir.byte(i) == 47u8 {
+            i += 1u64
+        }
+        if i >= dir.len {
+            break
+        }
+        let start: u64 = i
+        while i < dir.len && dir.byte(i) != 47u8 {
+            i += 1u64
+        }
+        let seg: view str = dir[start..i]
+        if seg == "." {
+            continue
+        }
+        let parent_len: u64 = cur.len
+        if has_seg {
+            cur.push("/")
+        }
+        cur.push(seg)
+        let created: bool = fs_ensure_one_dir(cur)?
+        if created {
+            let parent_path: str = if parent_len > 0u64 {
+                let ps: view str = cur[0u64..parent_len]
+                let copy_p: str = std.text.with_capacity(ps.len)
+                copy_p.push(ps)
+                copy_p
+            } else {
+                "."
+            }
+            fs_sync_dir(parent_path)?
+        }
+        has_seg = true
+    }
+    let leaf: str = if cur.len > 0u64 { cur } else { "." }
+    fs_sync_dir(leaf)?
+}
+
+/// Durably appends `data` at exact `offset` in `path`, calling `Fs.sync(fd, .Stable)`.
+/// If `is_new_file` is true, also syncs `parent_dir` so the directory entry survives crashes.
+/// On write or sync failure, attempts best-effort truncation back to `offset` before failing.
+priv fn fs_append_durable(
+    path: str,
+    parent_dir: str,
+    offset: u64,
+    data: [u8],
+    is_new_file: bool,
+) needs { std.sys.Fs } fails { StorageError } {
+    let fd: std.os.Fd = try {
+        std.sys.Fs.open(path, std.sys.OpenHow.ReadWriteCreateNoFollow)?
+    } catch {
+        _ => fail .IoError
+    }
+    let write_res: Result<(), StorageError> = try {
+        let st: std.sys.Stat = std.sys.Fs.stat_fd(fd)?
+        if !(st.kind is std.sys.FileKind.File) {
+            fail .IoError
+        }
+        let written: u64 = 0u64
+        while written < data.len {
+            let n: u64 = std.sys.Fs.write_at(fd, offset + written, data[written..data.len])?
+            if n == 0u64 {
+                fail .IoError
+            }
+            written += n
+        }
+        std.sys.Fs.sync(fd, std.os.SyncMode.Stable)?
+        Result.Ok(())
+    } catch {
+        _ => {
+            let _ = (try std.sys.Fs.truncate(fd, offset)).ok()
+            let _ = (try std.sys.Fs.sync(fd, std.os.SyncMode.Stable)).ok()
+            Result.Err(StorageError.IoError)
+        }
+    }
+    let close_ok: bool = (try std.sys.Fs.close(move fd)).is_ok()
+    if write_res is .Err(err) {
+        fail err
+    }
+    if !close_ok {
+        fail .IoError
+    }
+    if is_new_file {
+        fs_sync_dir(parent_dir)?
+    }
+}
+
+/// Durably truncates an existing regular file at `path` to `new_len` and `Stable`-syncs it.
+priv fn fs_truncate_durable(path: str, new_len: u64) needs { std.sys.Fs } fails { StorageError } {
+    let fd: std.os.Fd = try {
+        std.sys.Fs.open(path, std.sys.OpenHow.ReadWriteNoFollow)?
+    } catch {
+        _ => fail .IoError
+    }
+    let trunc_res: Result<(), StorageError> = try {
+        std.sys.Fs.truncate(fd, new_len)?
+        std.sys.Fs.sync(fd, std.os.SyncMode.Stable)?
+        Result.Ok(())
+    } catch {
+        _ => Result.Err(StorageError.IoError)
+    }
+    let close_ok: bool = (try std.sys.Fs.close(move fd)).is_ok()
+    if trunc_res is .Err(err) {
+        fail err
+    }
+    if !close_ok {
+        fail .IoError
+    }
+}
+
+/// Durably replaces `path` with `data` using atomic temp-file + `Stable` sync + rename + dir sync.
+priv fn fs_write_durable(path: str, data: [u8]) needs { std.sys.Fs } fails { StorageError } {
+    try {
+        std.sys.Fs.write_durable(path, data, std.os.SyncMode.Stable)?
+    } catch {
+        _ => fail .IoError
+    }
+}
+
+/// Removes `path` (ignoring `NotFound`) and syncs `parent_dir`.
+priv fn fs_remove_durable(path: str, parent_dir: str) needs { std.sys.Fs } fails { StorageError } {
+    let removed: bool = try {
+        std.sys.Fs.remove(path)?
+        true
+    } catch {
+        std.sys.IoError { kind: std.sys.IoKind.NotFound, .. } => false,
+        _ => fail .IoError,
+    }
+    if removed {
+        fs_sync_dir(parent_dir)?
+    }
+}
+
+/// Reads the entire file at `path`, returning `None` if absent.
+priv fn fs_read_file_opt(path: str) -> Option<Vec<u8>> needs { std.sys.Fs } fails { StorageError } {
+    try {
+        .Some(std.sys.Fs.read(path)?)
+    } catch {
+        std.sys.IoError { kind: std.sys.IoKind.NotFound, .. } => .None,
+        _ => fail .IoError,
+    }
+}
+
+/// Reads exactly `len` bytes starting at `offset` from `path`.
+priv fn fs_read_exact_at(path: str, offset: u64, len: u64) -> Vec<u8> needs { std.sys.Fs } fails { StorageError } {
+    let fd: std.os.Fd = try {
+        std.sys.Fs.open(path, std.sys.OpenHow.ReadNonBlockNoFollow)?
+    } catch {
+        std.sys.IoError { kind: std.sys.IoKind.NotFound, .. } => fail .CorruptChunk,
+        _ => fail .IoError,
+    }
+    let res: Result<Vec<u8>, StorageError> = try {
+        let bytes: Vec<u8> = std.sys.Fs.read_exact_at(fd, offset, len)?
+        Result.Ok(bytes)
+    } catch {
+        std.sys.IoError { kind: std.sys.IoKind.UnexpectedEof, .. } => Result.Err(StorageError.CorruptChunk),
+        _ => Result.Err(StorageError.IoError),
+    }
+    let close_ok: bool = (try std.sys.Fs.close(move fd)).is_ok()
+    match move res {
+        .Ok(bytes) => {
+            if !close_ok {
+                fail .IoError
+            }
+            bytes
+        }
+        .Err(err) => fail err,
+    }
+}
+
+/// Returns the byte length of regular file `path`, or `None` if missing.
+priv fn fs_file_len_opt(path: str) -> Option<u64> needs { std.sys.Fs } fails { StorageError } {
+    try {
+        let st: std.sys.Stat = std.sys.Fs.stat(path)?
+        if !(st.kind is std.sys.FileKind.File) {
+            fail .CorruptChunk
+        }
+        .Some(st.len)
+    } catch {
+        std.sys.IoError { kind: std.sys.IoKind.NotFound, .. } => .None,
+        _ => fail .IoError,
+    }
+}

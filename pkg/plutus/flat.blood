@@ -1,0 +1,722 @@
+/// Untyped Plutus Core (UPLC) Flat bit-level decoder and encoder, plus CBOR-wrapped
+/// script envelope codec (`SerialisedScript`).
+///
+/// Authoritative reference: `IntersectMBO/plutus`
+/// (`UntypedPlutusCore.Core.Instance.Flat`, `PlutusCore.FlatInstances`,
+///  `PlutusCore.Flat.Decoder.*`, `PlutusCore.Flat.Encoder.*`,
+///  `PlutusLedgerApi.Common.SerialisedScript`).
+namespace aorta_plutus
+
+priv const FLAT_TERM_TAG_BITS: u8 = 4u8
+priv const FLAT_CONST_TAG_BITS: u8 = 4u8
+priv const FLAT_BUILTIN_TAG_BITS: u8 = 7u8
+priv const FLAT_MAX_TYPE_HEADER_SIZE: u64 = 32u64
+priv const FLAT_MAX_CONSTR_FIELDS: u64 = 1024u64
+priv const FLAT_MAX_CONST_DEPTH: u64 = 128u64
+
+@derive(Copy)
+priv struct BitReader {
+    byte_pos: u64,
+    used_bits: u8,
+}
+
+priv fn BitReader.new() -> BitReader {
+    BitReader { byte_pos: 0u64, used_bits: 0u8 }
+}
+
+priv fn BitReader.read_bit(mut r: BitReader, src: [u8]) -> bool fails { PlutusError } {
+    if r.byte_pos >= src.len() {
+        fail .TruncatedInput
+    }
+    let b: u8 = src[r.byte_pos]
+    let shift: u8 = 7u8 - r.used_bits
+    let bit: bool = ((b >> shift) & 1u8) != 0u8
+    if r.used_bits == 7u8 {
+        r.used_bits = 0u8
+        r.byte_pos += 1u64
+    } else {
+        r.used_bits += 1u8
+    }
+    bit
+}
+
+priv fn BitReader.read_bits_u8(mut r: BitReader, src: [u8], n: u8) -> u8 fails { PlutusError } {
+    let acc: u8 = 0u8
+    for _ in 0..n.to_u64() {
+        let bit: u8 = if r.read_bit(src)? { 1u8 } else { 0u8 }
+        acc = (acc << 1u8) | bit
+    }
+    acc
+}
+
+/// Consumes a Flat byte-alignment filler (`0* 1`) and verifies byte alignment.
+priv fn BitReader.read_filler(mut r: BitReader, src: [u8]) fails { PlutusError } {
+    loop {
+        if r.read_bit(src)? {
+            break
+        }
+    }
+    if r.used_bits != 0u8 {
+        fail .MalformedFlat
+    }
+}
+
+/// Reads an unsigned 7-bit-chunked varint fitting in `u64` (matches `dWord64`).
+priv fn BitReader.read_u64(mut r: BitReader, src: [u8]) -> u64 fails { PlutusError } {
+    let acc: u64 = 0u64
+    let shift: u64 = 0u64
+    loop {
+        let raw: u8 = r.read_bits_u8(src, 8u8)?
+        let payload: u64 = (raw & 0x7fu8).to_u64()
+        let cont: bool = (raw & 0x80u8) != 0u8
+        if shift == 63u64 {
+            if cont || payload > 1u64 {
+                fail .MalformedFlat
+            }
+            break acc | (payload << 63u64)
+        }
+        acc = acc | (payload << shift)
+        if !cont {
+            break acc
+        }
+        shift += 7u64
+    }
+}
+
+/// Reads an arbitrary-precision unsigned Natural (7-bit chunks, LSB-first, `dNatural`).
+priv fn BitReader.read_natural(mut r: BitReader, src: [u8]) -> std.bigint.BigInt fails { PlutusError } {
+    let acc = std.bigint.BigInt.zero()
+    let bit_shift: u64 = 0u64
+    let limb: u64 = 0u64
+    let limb_bits: u64 = 0u64
+    loop {
+        let raw: u8 = r.read_bits_u8(src, 8u8)?
+        let payload: u64 = (raw & 0x7fu8).to_u64()
+        let cont: bool = (raw & 0x80u8) != 0u8
+
+        if limb_bits <= 57u64 {
+            limb = limb | (payload << limb_bits)
+            limb_bits += 7u64
+        } else {
+            let avail: u64 = 64u64 - limb_bits
+            let completed: u64 = limb | (payload << limb_bits)
+            if completed != 0u64 {
+                let piece = std.bigint.BigInt.from_u64(completed).shl(bit_shift)
+                acc = acc.bit_or(piece)
+            }
+            bit_shift += 64u64
+            limb = payload >> avail
+            limb_bits = 7u64 - avail
+        }
+
+        if !cont {
+            if limb != 0u64 {
+                let piece = std.bigint.BigInt.from_u64(limb).shl(bit_shift)
+                acc = acc.bit_or(piece)
+            }
+            break acc
+        }
+    }
+}
+
+/// Reads a ZigZag-encoded signed arbitrary-precision `BigInt` (`dInteger`).
+priv fn BitReader.read_integer(mut r: BitReader, src: [u8]) -> std.bigint.BigInt fails { PlutusError } {
+    let u = r.read_natural(src)?
+    let is_odd: bool = (u.to_u64_wrapping() & 1u64) != 0u64
+    let half = u.shr(1u64)
+    if is_odd {
+        half.add(std.bigint.BigInt.one()).neg()
+    } else {
+        half
+    }
+}
+
+/// Reads a pre-aligned 255-byte-chunked Flat ByteString (`dByteString`).
+priv fn BitReader.read_bytes(mut r: BitReader, src: [u8]) -> Vec<u8> fails { PlutusError } {
+    r.read_filler(src)?
+    let out = std.bytes.Bytes.new()
+    loop {
+        if r.byte_pos >= src.len() {
+            fail .TruncatedInput
+        }
+        let chunk_len: u64 = src[r.byte_pos].to_u64()
+        r.byte_pos += 1u64
+        if chunk_len == 0u64 {
+            break out.into_vec()
+        }
+        if r.byte_pos + chunk_len > src.len() {
+            fail .TruncatedInput
+        }
+        out.push_bytes(src[r.byte_pos..r.byte_pos + chunk_len])
+        r.byte_pos += chunk_len
+    }
+}
+
+/// Reads a pre-aligned Flat UTF-8 string with strict UTF-8 validation (`dUTF8`).
+priv fn BitReader.read_string(mut r: BitReader, src: [u8]) -> str fails { PlutusError } {
+    let raw = r.read_bytes(src)?
+    try {
+        std.text.from_utf8(raw)?
+    } catch {
+        std.Malformed { .. } => fail .InvalidUtf8,
+    }
+}
+
+/// Parses the prefix-encoded Flat `DefaultUni` constant type tag list.
+/// Returns `(parsed_type, next_tag_index)`.
+priv fn parse_uni_star(tags: [u8], pos: u64, depth: u64) -> (ConstantType, u64) fails { PlutusError } {
+    if depth > FLAT_MAX_CONST_DEPTH || pos >= tags.len() {
+        fail .UnknownConstantType
+    }
+    let tag: u8 = tags[pos]
+    match tag {
+        0u8 => (.Integer, pos + 1u64),
+        1u8 => (.ByteString, pos + 1u64),
+        2u8 => (.String, pos + 1u64),
+        3u8 => (.Unit, pos + 1u64),
+        4u8 => (.Bool, pos + 1u64),
+        8u8 => (.Data, pos + 1u64),
+        9u8 => (.Bls12381G1, pos + 1u64),
+        10u8 => (.Bls12381G2, pos + 1u64),
+        11u8 => (.Bls12381MlResult, pos + 1u64),
+        7u8 => {
+            // Apply(f, a): either `7, 5, <elem>` (List) or `7, 7, 6, <fst>, <snd>` (Pair).
+            if pos + 1u64 >= tags.len() {
+                fail .UnknownConstantType
+            }
+            let next_tag: u8 = tags[pos + 1u64]
+            if next_tag == 5u8 {
+                let (elem_ty, end_pos) = parse_uni_star(tags, pos + 2u64, depth + 1u64)?
+                (ConstantType.list(move elem_ty), end_pos)
+            } else if next_tag == 7u8 {
+                if pos + 2u64 >= tags.len() || tags[pos + 2u64] != 6u8 {
+                    fail .UnknownConstantType
+                }
+                let (fst_ty, mid_pos) = parse_uni_star(tags, pos + 3u64, depth + 1u64)?
+                let (snd_ty, end_pos) = parse_uni_star(tags, mid_pos, depth + 1u64)?
+                (ConstantType.pair(move fst_ty, move snd_ty), end_pos)
+            } else {
+                fail .UnknownConstantType
+            }
+        },
+        _ => fail .UnknownConstantType,
+    }
+}
+
+priv fn BitReader.read_constant_type(mut r: BitReader, src: [u8]) -> ConstantType fails { PlutusError } {
+    let tags = Vec.new<u8>()
+    while r.read_bit(src)? {
+        if tags.len() >= FLAT_MAX_TYPE_HEADER_SIZE {
+            fail .UnknownConstantType
+        }
+        tags.push(r.read_bits_u8(src, FLAT_CONST_TAG_BITS)?)
+    }
+    if tags.is_empty() {
+        fail .UnknownConstantType
+    }
+    let (ty, consumed) = parse_uni_star(tags.view_of(), 0u64, 0u64)?
+    if consumed != tags.len() {
+        fail .UnknownConstantType
+    }
+    if ty.header_size() > FLAT_MAX_TYPE_HEADER_SIZE {
+        fail .UnknownConstantType
+    }
+    ty
+}
+
+priv fn BitReader.read_constant_value(
+    mut r: BitReader,
+    src: [u8],
+    ty: ConstantType,
+    depth: u64,
+) -> Constant fails { PlutusError } {
+    if depth > FLAT_MAX_CONST_DEPTH {
+        fail .NestingTooDeep
+    }
+    match ty {
+        .Integer => .Integer(r.read_integer(src)?),
+        .ByteString => .ByteString(r.read_bytes(src)?),
+        .String => .String(r.read_string(src)?),
+        .Unit => .Unit,
+        .Bool => .Bool(r.read_bit(src)?),
+        .Data => {
+            let raw = r.read_bytes(src)?
+            let d = PlutusData.decode_cbor(raw.view_of())?
+            .Data(move d)
+        },
+        .List(elem_box) => {
+            let items = Vec.new<Constant>()
+            while r.read_bit(src)? {
+                items.push(r.read_constant_value(src, elem_box.view(), depth + 1u64)?)
+            }
+            .ProtoList { elem_type: elem_box.get(), items }
+        },
+        .Pair { fst, snd } => {
+            let a = r.read_constant_value(src, fst.view(), depth + 1u64)?
+            let b = r.read_constant_value(src, snd.view(), depth + 1u64)?
+            .ProtoPair {
+                fst_type: fst.get(),
+                snd_type: snd.get(),
+                fst: Box.new(move a),
+                snd: Box.new(move b),
+            }
+        },
+        .Bls12381G1 | .Bls12381G2 | .Bls12381MlResult => {
+            // Per `PlutusCore.Crypto.BLS12_381.*`, BLS elements cannot be flat-decoded.
+            fail .UnsupportedConstantType
+        },
+    }
+}
+
+priv enum DecodeFrame {
+    Delay,
+    LamAbs,
+    Force,
+    ApplyFun,
+    ApplyArg { fun: TermId },
+    ConstrFields { tag: u64, fields: Vec<TermId> },
+    CaseScrut,
+    CaseBranches { scrutinee: TermId, branches: Vec<TermId> },
+}
+
+/// Iteratively decodes a UPLC `Term` into `arena` without native stack recursion.
+priv fn decode_term_iterative(
+    mut r: BitReader,
+    src: [u8],
+    version: UplcVersion,
+    mut arena: TermArena,
+) -> TermId fails { PlutusError } {
+    let frames = Vec.new<DecodeFrame>()
+    let decoding_term: bool = true
+    let produced: TermId = TermId { idx: 0u64 }
+
+    loop {
+        if decoding_term {
+            let tag: u8 = r.read_bits_u8(src, FLAT_TERM_TAG_BITS)?
+            match tag {
+                0u8 => {
+                    let db_idx = r.read_u64(src)?
+                    produced = arena.var(db_idx)
+                    decoding_term = false
+                },
+                1u8 => {
+                    frames.push(.Delay)
+                },
+                2u8 => {
+                    // `Binder DeBruijn` occupies 0 bits in Flat.
+                    frames.push(.LamAbs)
+                },
+                3u8 => {
+                    frames.push(.ApplyFun)
+                },
+                4u8 => {
+                    let ty = r.read_constant_type(src)?
+                    let val = r.read_constant_value(src, ty, 0u64)?
+                    produced = arena.constant(move val)
+                    decoding_term = false
+                },
+                5u8 => {
+                    frames.push(.Force)
+                },
+                6u8 => {
+                    produced = arena.error()
+                    decoding_term = false
+                },
+                7u8 => {
+                    let bid: u8 = r.read_bits_u8(src, FLAT_BUILTIN_TAG_BITS)?
+                    let b = BuiltinFn.from_flat_id(bid)?
+                    produced = arena.builtin(b)
+                    decoding_term = false
+                },
+                8u8 => {
+                    if !version.supports_sop() {
+                        fail .FeatureNotAvailableInVersion
+                    }
+                    let ctag = r.read_u64(src)?
+                    if r.read_bit(src)? {
+                        frames.push(.ConstrFields { tag: ctag, fields: Vec.new<TermId>() })
+                    } else {
+                        produced = arena.constr(ctag, Vec.new<TermId>())
+                        decoding_term = false
+                    }
+                },
+                9u8 => {
+                    if !version.supports_sop() {
+                        fail .FeatureNotAvailableInVersion
+                    }
+                    frames.push(.CaseScrut)
+                },
+                _ => fail .UnknownTermTag,
+            }
+        } else {
+            if frames.is_empty() {
+                break produced
+            }
+            let frame = try { frames.pop()? } catch { std.NotFound => fail .MalformedFlat }
+            match move frame {
+                .Delay => {
+                    produced = arena.delay(produced)
+                },
+                .LamAbs => {
+                    produced = arena.lam(produced)
+                },
+                .Force => {
+                    produced = arena.force(produced)
+                },
+                .ApplyFun => {
+                    frames.push(.ApplyArg { fun: produced })
+                    decoding_term = true
+                },
+                .ApplyArg { fun } => {
+                    produced = arena.apply(fun, produced)
+                },
+                .ConstrFields { tag, fields } => {
+                    fields.push(produced)
+                    if fields.len() > FLAT_MAX_CONSTR_FIELDS {
+                        fail .MalformedFlat
+                    }
+                    if r.read_bit(src)? {
+                        frames.push(.ConstrFields { tag, fields })
+                        decoding_term = true
+                    } else {
+                        produced = arena.constr(tag, move fields)
+                    }
+                },
+                .CaseScrut => {
+                    if r.read_bit(src)? {
+                        frames.push(.CaseBranches { scrutinee: produced, branches: Vec.new<TermId>() })
+                        decoding_term = true
+                    } else {
+                        produced = arena.case_term(produced, Vec.new<TermId>())
+                    }
+                },
+                .CaseBranches { scrutinee, branches } => {
+                    branches.push(produced)
+                    if r.read_bit(src)? {
+                        frames.push(.CaseBranches { scrutinee, branches })
+                        decoding_term = true
+                    } else {
+                        produced = arena.case_term(scrutinee, move branches)
+                    }
+                },
+            }
+        }
+    }
+}
+
+/// Decodes a Flat-encoded UPLC `Program` (requiring trailing filler and exact end of buffer).
+pub fn decode_flat_program(bytes: [u8]) -> Program fails { PlutusError } {
+    if bytes.is_empty() {
+        fail .TruncatedInput
+    }
+    let r = BitReader.new()
+    let major = r.read_u64(bytes)?
+    let minor = r.read_u64(bytes)?
+    let patch = r.read_u64(bytes)?
+    let version = UplcVersion { major, minor, patch }
+    let arena = TermArena.new()
+    let root = decode_term_iterative(mut r, bytes, version, mut arena)?
+    r.read_filler(bytes)?
+    if r.byte_pos != bytes.len() || r.used_bits != 0u8 {
+        fail .TrailingBytes
+    }
+    Program { version, arena, root }
+}
+
+/// Decodes an on-chain CBOR-wrapped Plutus script (`SerialisedScript`: CBOR byte string
+/// wrapping Flat UPLC program bytes).
+pub fn decode_cbor_wrapped_script(cbor_bytes: [u8]) -> Program fails { PlutusError } {
+    if cbor_bytes.is_empty() {
+        fail .TruncatedInput
+    }
+    let dec = try { cbor.Decoder.new(cbor_bytes, cbor.Options.standard())? } catch {
+        e => fail map_cbor_err_plutus(e),
+    }
+    let flat_bytes = try { dec.bytes(cbor_bytes)? } catch {
+        e => fail map_cbor_err_plutus(e),
+    }
+    try { dec.expect_end()? } catch {
+        e => fail map_cbor_err_plutus(e),
+    }
+    decode_flat_program(flat_bytes.view_of())?
+}
+
+// ---------------------------------------------------------------------------
+// Flat Encoder (for round-trip verification and programmatic script building)
+// ---------------------------------------------------------------------------
+
+priv struct BitWriter {
+    out: std.bytes.Bytes,
+    cur_byte: u8,
+    used_bits: u8,
+}
+
+priv fn BitWriter.new() -> BitWriter {
+    BitWriter {
+        out: std.bytes.Bytes.new(),
+        cur_byte: 0u8,
+        used_bits: 0u8,
+    }
+}
+
+priv fn BitWriter.write_bit(mut w: BitWriter, bit: bool) {
+    if bit {
+        let shift: u8 = 7u8 - w.used_bits
+        w.cur_byte = w.cur_byte | (1u8 << shift)
+    }
+    w.used_bits += 1u8
+    if w.used_bits == 8u8 {
+        w.out.push_byte(w.cur_byte)
+        w.cur_byte = 0u8
+        w.used_bits = 0u8
+    }
+}
+
+priv fn BitWriter.write_bits_u8(mut w: BitWriter, val: u8, n: u8) {
+    let i: u8 = n
+    while i > 0u8 {
+        i -= 1u8
+        w.write_bit(((val >> i) & 1u8) != 0u8)
+    }
+}
+
+/// Writes canonical Flat filler (`0* 1`) aligning to the next byte boundary.
+priv fn BitWriter.write_filler(mut w: BitWriter) {
+    w.out.push_byte(w.cur_byte | 1u8)
+    w.cur_byte = 0u8
+    w.used_bits = 0u8
+}
+
+priv fn BitWriter.write_u64(mut w: BitWriter, n: u64) {
+    let cur: u64 = n
+    loop {
+        let low7: u8 = (cur & 0x7fu64).to_u8()
+        cur = cur >> 7u64
+        if cur == 0u64 {
+            w.write_bits_u8(low7, 8u8)
+            break
+        }
+        w.write_bits_u8(low7 | 0x80u8, 8u8)
+    }
+}
+
+priv fn BitWriter.write_natural(mut w: BitWriter, n: std.bigint.BigInt) {
+    if n.is_zero() {
+        w.write_bits_u8(0u8, 8u8)
+        return
+    }
+    let cur = n.clone()
+    loop {
+        let low7: u8 = (cur.to_u64_wrapping() & 0x7fu64).to_u8()
+        cur = cur.shr(7u64)
+        if cur.is_zero() {
+            w.write_bits_u8(low7, 8u8)
+            break
+        }
+        w.write_bits_u8(low7 | 0x80u8, 8u8)
+    }
+}
+
+priv fn BitWriter.write_integer(mut w: BitWriter, n: std.bigint.BigInt) {
+    let zz = if !n.is_neg() {
+        n.shl(1u64)
+    } else {
+        n.neg().shl(1u64).sub(std.bigint.BigInt.one())
+    }
+    w.write_natural(zz)
+}
+
+priv fn BitWriter.write_bytes(mut w: BitWriter, data: [u8]) {
+    w.write_filler()
+    let off: u64 = 0u64
+    while off < data.len() {
+        let rem: u64 = data.len() - off
+        let chunk: u64 = if rem > 255u64 { 255u64 } else { rem }
+        w.out.push_byte(chunk.to_u8())
+        w.out.push_bytes(data[off..off + chunk])
+        off += chunk
+    }
+    w.out.push_byte(0u8)
+}
+
+priv fn collect_uni_tags(ty: ConstantType, mut tags: Vec<u8>) {
+    match ty {
+        .Integer => tags.push(0u8),
+        .ByteString => tags.push(1u8),
+        .String => tags.push(2u8),
+        .Unit => tags.push(3u8),
+        .Bool => tags.push(4u8),
+        .Data => tags.push(8u8),
+        .Bls12381G1 => tags.push(9u8),
+        .Bls12381G2 => tags.push(10u8),
+        .Bls12381MlResult => tags.push(11u8),
+        .List(inner) => {
+            tags.push(7u8)
+            tags.push(5u8)
+            collect_uni_tags(inner.view(), mut tags)
+        },
+        .Pair { fst, snd } => {
+            tags.push(7u8)
+            tags.push(7u8)
+            tags.push(6u8)
+            collect_uni_tags(fst.view(), mut tags)
+            collect_uni_tags(snd.view(), mut tags)
+        },
+    }
+}
+
+priv fn BitWriter.write_constant_value(mut w: BitWriter, c: Constant) fails { PlutusError } {
+    match c {
+        .Integer(n) => w.write_integer(n),
+        .ByteString(bs) => w.write_bytes(bs.view_of()),
+        .String(s) => {
+            let bs = std.bytes.of_str(s)
+            w.write_bytes(bs.view_of())
+        },
+        .Unit => {},
+        .Bool(b) => w.write_bit(b),
+        .Data(d) => {
+            let encoded = d.encode_cbor()
+            w.write_bytes(encoded.view_of())
+        },
+        .ProtoList { items, .. } => {
+            for item in items {
+                w.write_bit(true)
+                w.write_constant_value(item)?
+            }
+            w.write_bit(false)
+        },
+        .ProtoPair { fst, snd, .. } => {
+            w.write_constant_value(fst.view())?
+            w.write_constant_value(snd.view())?
+        },
+        .Bls12381G1(_) | .Bls12381G2(_) | .Bls12381MlResult(_) => {
+            fail .UnsupportedConstantType
+        },
+    }
+}
+
+@derive(Copy)
+priv enum EncodeWork {
+    TermNode(TermId),
+    ListCons(TermId),
+    ListNil,
+}
+
+priv fn encode_term_iterative(
+    mut w: BitWriter,
+    version: UplcVersion,
+    arena: TermArena,
+    root: TermId,
+) fails { PlutusError } {
+    let stack = Vec.new<EncodeWork>()
+    stack.push(.TermNode(root))
+
+    while !stack.is_empty() {
+        let work = try { stack.pop()? } catch { std.NotFound => fail .MalformedFlat }
+        match work {
+            .ListNil => {
+                w.write_bit(false)
+            },
+            .ListCons(tid) => {
+                w.write_bit(true)
+                stack.push(.TermNode(tid))
+            },
+            .TermNode(tid) => {
+                if tid.idx >= arena.terms.len() {
+                    fail .MalformedFlat
+                }
+                match arena.terms[tid.idx] {
+                    .Var(idx) => {
+                        w.write_bits_u8(0u8, FLAT_TERM_TAG_BITS)
+                        w.write_u64(idx)
+                    },
+                    .Delay(body) => {
+                        w.write_bits_u8(1u8, FLAT_TERM_TAG_BITS)
+                        stack.push(.TermNode(body))
+                    },
+                    .LamAbs(body) => {
+                        w.write_bits_u8(2u8, FLAT_TERM_TAG_BITS)
+                        stack.push(.TermNode(body))
+                    },
+                    .Apply { fun, arg } => {
+                        w.write_bits_u8(3u8, FLAT_TERM_TAG_BITS)
+                        stack.push(.TermNode(arg))
+                        stack.push(.TermNode(fun))
+                    },
+                    .Constant(c) => {
+                        w.write_bits_u8(4u8, FLAT_TERM_TAG_BITS)
+                        let ty = c.type_of()
+                        let tags = Vec.new<u8>()
+                        collect_uni_tags(ty, mut tags)
+                        for t in tags {
+                            w.write_bit(true)
+                            w.write_bits_u8(t, FLAT_CONST_TAG_BITS)
+                        }
+                        w.write_bit(false)
+                        w.write_constant_value(c)?
+                    },
+                    .Force(body) => {
+                        w.write_bits_u8(5u8, FLAT_TERM_TAG_BITS)
+                        stack.push(.TermNode(body))
+                    },
+                    .Error => {
+                        w.write_bits_u8(6u8, FLAT_TERM_TAG_BITS)
+                    },
+                    .Builtin(b) => {
+                        w.write_bits_u8(7u8, FLAT_TERM_TAG_BITS)
+                        w.write_bits_u8(b.to_flat_id(), FLAT_BUILTIN_TAG_BITS)
+                    },
+                    .Constr { tag, fields } => {
+                        if !version.supports_sop() {
+                            fail .FeatureNotAvailableInVersion
+                        }
+                        if fields.len() > FLAT_MAX_CONSTR_FIELDS {
+                            fail .MalformedFlat
+                        }
+                        w.write_bits_u8(8u8, FLAT_TERM_TAG_BITS)
+                        w.write_u64(tag)
+                        stack.push(.ListNil)
+                        let i: u64 = fields.len()
+                        while i > 0u64 {
+                            i -= 1u64
+                            stack.push(.ListCons(fields[i]))
+                        }
+                    },
+                    .Case { scrutinee, branches } => {
+                        if !version.supports_sop() {
+                            fail .FeatureNotAvailableInVersion
+                        }
+                        w.write_bits_u8(9u8, FLAT_TERM_TAG_BITS)
+                        stack.push(.ListNil)
+                        let i: u64 = branches.len()
+                        while i > 0u64 {
+                            i -= 1u64
+                            stack.push(.ListCons(branches[i]))
+                        }
+                        stack.push(.TermNode(scrutinee))
+                    },
+                }
+            },
+        }
+    }
+}
+
+/// Encodes a UPLC `Program` into canonical Flat bytes (including trailing alignment filler).
+pub fn encode_flat_program(prog: Program) -> Vec<u8> fails { PlutusError } {
+    let w = BitWriter.new()
+    w.write_u64(prog.version.major)
+    w.write_u64(prog.version.minor)
+    w.write_u64(prog.version.patch)
+    encode_term_iterative(mut w, prog.version, prog.arena, prog.root)?
+    w.write_filler()
+    w.out.into_vec()
+}
+
+/// Encodes a UPLC `Program` as a CBOR-wrapped byte string (`SerialisedScript`).
+pub fn encode_cbor_wrapped_script(prog: Program) -> Vec<u8> fails { PlutusError } {
+    let flat_bytes = encode_flat_program(prog)?
+    let enc = cbor.Encoder.new()
+    enc.bytes(flat_bytes.view_of())
+    enc.finish()
+}

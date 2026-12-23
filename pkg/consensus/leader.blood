@@ -1,0 +1,483 @@
+/// Exact Cardano Praos VRF derivation and E34 (`Cardano.Ledger.NonIntegral`)
+/// leader election threshold verification.
+///
+/// Zero floating-point arithmetic: all calculations run on arbitrary-precision
+/// `std.bigint.BigInt` / `rational.Rational` with exact Haskell `Data.Fixed E34`
+/// (`resolution = 10^34`) floored division semantics so every decision boundary
+/// matches `IntersectMBO/cardano-ledger` `Cardano.Ledger.NonIntegral.taylorExpCmp`
+/// and `Cardano.Protocol.TPraos.BlockHeader.checkLeaderNatValue` to the final ULP.
+///
+/// Verified against:
+/// - `Cardano.Ledger.NonIntegral` (`exp'`, `ln'`, `taylorExpCmp`, `eps = 10^-24`)
+/// - `Cardano.Ledger.BaseTypes` (`FixedPoint = Fixed E34`, `mkActiveSlotCoeff`, `activeSlotLog`)
+/// - `Cardano.Protocol.Praos.VRF` (`mkInputVRF`, `vrfLeaderValue`, `vrfNonceValue`)
+/// - `Cardano.Protocol.TPraos.BlockHeader` (`checkLeaderNatValue`)
+namespace aorta_consensus
+
+/// Praos VRF range-extension domain tag for leader election (`'L' = 0x4c`).
+priv const VRF_LEADER_TAG: u8 = 0x4cu8
+
+/// Praos VRF range-extension domain tag for evolving nonce (`'N' = 0x4e`).
+priv const VRF_NONCE_TAG: u8 = 0x4eu8
+
+/// Maximum iteration bound matching `NonIntegral.hs` (`maxN = 1000`).
+priv const NON_INTEGRAL_MAX_ITER: u64 = 1000u64
+
+/// Exact Haskell `Data.Fixed E34` fixed-point value representing `raw / 10^34`.
+@derive(Eq, Ord)
+pub struct FixedE34 {
+    pub raw: std.bigint.BigInt,
+}
+
+/// Result of `taylor_exp_cmp`, matching `Cardano.Ledger.NonIntegral.CompareResult`.
+@derive(Eq)
+pub enum TaylorCmpResult {
+    Below { approx: FixedE34, iterations: u64 },
+    Above { approx: FixedE34, iterations: u64 },
+    MaxReached { iterations: u64 },
+}
+
+/// Outcome of local slot leader election for the block forger.
+@derive(Eq)
+pub enum LeadershipOutcome {
+    NotLeader,
+    Leader {
+        vrf_cert: aorta_codec.VrfCert,
+        leader_value: aorta_types.Hash32,
+        nonce_value: aorta_types.Hash32,
+    },
+}
+
+/// Returns `10^34` as a `BigInt` (`E34` fixed-point resolution).
+priv fn e34_scale() -> std.bigint.BigInt {
+    let half = std.bigint.BigInt.from_u64(100_000_000_000_000_000u64) // 10^17
+    half.mul(half)
+}
+
+/// Returns `eps = 10^-24` scaled by `10^34` (`10^10`), matching `NonIntegral.hs`.
+priv fn e34_eps() -> std.bigint.BigInt {
+    std.bigint.BigInt.from_u64(10_000_000_000u64)
+}
+
+/// Returns `2^256` as a `BigInt` (`certNatMax` for 32-byte Blake2b-256 VRF leader hash).
+priv fn cert_nat_max() -> std.bigint.BigInt {
+    let p32 = std.bigint.BigInt.from_u64(4_294_967_296u64)
+    let p64 = p32.mul(p32)
+    let p128 = p64.mul(p64)
+    p128.mul(p128)
+}
+
+/// Interprets a 32-byte digest as an unsigned big-endian integer in `[0, 2^256 - 1]`.
+priv fn hash32_to_bigint_be(h: aorta_types.Hash32) -> std.bigint.BigInt {
+    let p32 = std.bigint.BigInt.from_u64(4_294_967_296u64)
+    let p64 = p32.mul(p32)
+    let w0 = std.bigint.BigInt.from_u64(read_u64_be(h.bytes, 0u64))
+    let w1 = std.bigint.BigInt.from_u64(read_u64_be(h.bytes, 8u64))
+    let w2 = std.bigint.BigInt.from_u64(read_u64_be(h.bytes, 16u64))
+    let w3 = std.bigint.BigInt.from_u64(read_u64_be(h.bytes, 24u64))
+    let acc1 = w0.mul(p64).add(w1)
+    let acc2 = acc1.mul(p64).add(w2)
+    acc2.mul(p64).add(w3)
+}
+
+/// Floored integer division toward `-infinity`, matching Haskell `Integral.div`.
+/// Uses only non-negative `BigInt.div_rem` so behavior is independent of signed division rounding.
+priv fn bigint_div_floor(a: std.bigint.BigInt, b: std.bigint.BigInt) -> std.bigint.BigInt {
+    if b.is_zero() {
+        return std.bigint.BigInt.zero()
+    }
+    if a.is_zero() {
+        return std.bigint.BigInt.zero()
+    }
+    let a_neg = a.is_neg()
+    let b_neg = b.is_neg()
+    let (q_abs, r_abs) = try {
+        a.abs().div_rem(b.abs())?
+    } catch {
+        std.DivByZero => (std.bigint.BigInt.zero(), std.bigint.BigInt.zero()),
+    }
+    if a_neg == b_neg {
+        q_abs
+    } else if r_abs.is_zero() {
+        q_abs.neg()
+    } else {
+        q_abs.add(std.bigint.BigInt.one()).neg()
+    }
+}
+
+/// Constructs `FixedE34` from an integer `n` (`n * 10^34`).
+pub fn FixedE34.from_i64(n: i64) -> FixedE34 {
+    FixedE34 { raw: std.bigint.BigInt.from_i64(n).mul(e34_scale()) }
+}
+
+/// Constructs `FixedE34` from a `BigInt` (`n * 10^34`).
+pub fn FixedE34.from_bigint(n: std.bigint.BigInt) -> FixedE34 {
+    FixedE34 { raw: n.mul(e34_scale()) }
+}
+
+/// Converts an exact `Rational` to `FixedE34` via Haskell `Data.Fixed.fromRational`
+/// (`MkFixed (floor (r * 10^34))`).
+pub fn FixedE34.from_rational(r: rational.Rational) -> FixedE34 {
+    let scaled_num = r.num().mul(e34_scale())
+    FixedE34 { raw: bigint_div_floor(scaled_num, r.den()) }
+}
+
+pub fn FixedE34.zero() -> FixedE34 {
+    FixedE34 { raw: std.bigint.BigInt.zero() }
+}
+
+pub fn FixedE34.one() -> FixedE34 {
+    FixedE34 { raw: e34_scale() }
+}
+
+pub fn FixedE34.add(a: FixedE34, b: FixedE34) -> FixedE34 {
+    FixedE34 { raw: a.raw.add(b.raw) }
+}
+
+pub fn FixedE34.sub(a: FixedE34, b: FixedE34) -> FixedE34 {
+    FixedE34 { raw: a.raw.sub(b.raw) }
+}
+
+pub fn FixedE34.neg(a: FixedE34) -> FixedE34 {
+    FixedE34 { raw: a.raw.neg() }
+}
+
+pub fn FixedE34.abs(a: FixedE34) -> FixedE34 {
+    FixedE34 { raw: a.raw.abs() }
+}
+
+/// `Data.Fixed.(*)`: `MkFixed (div (a * b) 10^34)`.
+pub fn FixedE34.mul(a: FixedE34, b: FixedE34) -> FixedE34 {
+    FixedE34 { raw: bigint_div_floor(a.raw.mul(b.raw), e34_scale()) }
+}
+
+/// `Data.Fixed.(/)`: `MkFixed (div (a * 10^34) b)`.
+pub fn FixedE34.div(a: FixedE34, b: FixedE34) -> FixedE34 {
+    FixedE34 { raw: bigint_div_floor(a.raw.mul(e34_scale()), b.raw) }
+}
+
+/// `Data.Fixed.ceiling`: `- (div (-a) 10^34)`.
+pub fn FixedE34.ceil_bigint(a: FixedE34) -> std.bigint.BigInt {
+    bigint_div_floor(a.raw.neg(), e34_scale()).neg()
+}
+
+/// Exact integer power `x^n` in `FixedE34`, matching `NonIntegral.ipow`.
+priv fn ipow_pos_e34(x: FixedE34, n: std.bigint.BigInt) -> FixedE34 {
+    if n.is_zero() {
+        return FixedE34.one()
+    }
+    let two = std.bigint.BigInt.from_u64(2u64)
+    let (d, m) = try {
+        n.div_rem(two)?
+    } catch {
+        std.DivByZero => (std.bigint.BigInt.zero(), std.bigint.BigInt.zero()),
+    }
+    if m.is_zero() {
+        let y = ipow_pos_e34(x, d)
+        y.mul(y)
+    } else {
+        let prev = ipow_pos_e34(x, n.sub(std.bigint.BigInt.one()))
+        x.mul(prev)
+    }
+}
+
+priv fn ipow_e34(x: FixedE34, n: std.bigint.BigInt) -> FixedE34 {
+    if n.is_neg() {
+        FixedE34.one().div(ipow_pos_e34(x, n.neg()))
+    } else {
+        ipow_pos_e34(x, n)
+    }
+}
+
+/// Matches `Cardano.Ledger.NonIntegral.taylorExp`.
+priv fn taylor_exp_e34(x: FixedE34) -> FixedE34 {
+    let eps = e34_eps()
+    let n: u64 = 1u64
+    let last_x = FixedE34.one()
+    let acc = FixedE34.one()
+    let divisor = FixedE34.one()
+    let one = FixedE34.one()
+    loop {
+        if n == NON_INTEGRAL_MAX_ITER {
+            return acc
+        }
+        let next_x = last_x.mul(x).div(divisor)
+        if next_x.raw.abs() < eps {
+            return acc
+        }
+        acc = acc.add(next_x)
+        last_x = next_x
+        divisor = divisor.add(one)
+        n = n + 1u64
+    }
+}
+
+/// Computes `exp'(x)` in `FixedE34`, matching `Cardano.Ledger.NonIntegral.exp'`.
+pub fn exp_e34(x: FixedE34) -> FixedE34 {
+    if x.raw.is_zero() {
+        return FixedE34.one()
+    }
+    if x.raw.is_neg() {
+        return FixedE34.one().div(exp_e34(x.neg()))
+    }
+    let n = x.ceil_bigint()
+    let x_scaled = x.div(FixedE34.from_bigint(n))
+    let xp = taylor_exp_e34(x_scaled)
+    ipow_e34(xp, n)
+}
+
+/// Matches `Cardano.Ledger.NonIntegral.findE`: finds integer `n` such that `e^n <= x < e^(n+1)`.
+priv fn find_e_e34(e: FixedE34, x: FixedE34) -> std.bigint.BigInt {
+    let x_lo = FixedE34.one().div(e)
+    let x_hi = e.clone()
+    let l = std.bigint.BigInt.from_i64(-1)
+    let u = std.bigint.BigInt.one()
+    let two = std.bigint.BigInt.from_u64(2u64)
+    loop {
+        if x_lo.raw <= x.raw && x.raw <= x_hi.raw {
+            break
+        }
+        x_lo = x_lo.mul(x_lo)
+        x_hi = x_hi.mul(x_hi)
+        l = l.mul(two)
+        u = u.mul(two)
+    }
+    loop {
+        if l.add(std.bigint.BigInt.one()) == u {
+            return l
+        }
+        let mid = l.add(bigint_div_floor(u.sub(l), two))
+        let xm = ipow_e34(e, mid)
+        if x.raw < xm.raw {
+            u = mid
+        } else {
+            l = mid
+        }
+    }
+}
+
+/// Computes `ln(1 + x)` for `x >= 0` via continued fraction, matching `NonIntegral.lncf`.
+priv fn lncf_e34(x: FixedE34) -> FixedE34 {
+    let eps = e34_eps()
+    // Step n = 0: a_1 = x, b_1 = 1 => aN = 1*0 + x*1 = x, bN = 1*1 + x*0 = 1, x_0 = x.
+    let a_nm2 = FixedE34.zero()
+    let b_nm2 = FixedE34.one()
+    let a_nm1 = x.clone()
+    let b_nm1 = FixedE34.one()
+    let last_val = a_nm1.div(b_nm1)
+    let n: u64 = 1u64
+    loop {
+        let k: u64 = (n + 1u64) / 2u64
+        let k_sq = std.bigint.BigInt.from_u64(k).mul(std.bigint.BigInt.from_u64(k))
+        let an = FixedE34.from_bigint(k_sq).mul(x)
+        let bn = FixedE34.from_bigint(std.bigint.BigInt.from_u64(n + 1u64))
+        let a_n = bn.mul(a_nm1).add(an.mul(a_nm2))
+        let b_n = bn.mul(b_nm1).add(an.mul(b_nm2))
+        let xn = a_n.div(b_n)
+        if n == NON_INTEGRAL_MAX_ITER {
+            return xn
+        }
+        if last_val.sub(xn).raw.abs() < eps {
+            return xn
+        }
+        last_val = xn
+        a_nm2 = a_nm1
+        b_nm2 = b_nm1
+        a_nm1 = a_n
+        b_nm1 = b_n
+        n = n + 1u64
+    }
+}
+
+/// Computes `ln'(x)` for `x > 0` in `FixedE34`, matching `Cardano.Ledger.NonIntegral.ln'`.
+pub fn ln_e34(x: FixedE34) -> FixedE34 requires x.raw.is_pos() {
+    let e = exp_e34(FixedE34.one())
+    let n = find_e_e34(e, x)
+    let y_p = ipow_e34(e, n)
+    let x_p = x.div(y_p).sub(FixedE34.one())
+    FixedE34.from_bigint(n).add(lncf_e34(x_p))
+}
+
+/// Certified Taylor-series exponential comparison matching `Cardano.Ledger.NonIntegral.taylorExpCmp`:
+/// compares `cmp` against `exp(x)` using remainder bound `bound_x`.
+pub fn taylor_exp_cmp(bound_x: FixedE34, cmp: FixedE34, x: FixedE34) -> TaylorCmpResult {
+    let n: u64 = 0u64
+    let err = x.clone()
+    let acc = FixedE34.one()
+    let divisor = FixedE34.one()
+    let one = FixedE34.one()
+    loop {
+        if n == NON_INTEGRAL_MAX_ITER {
+            return .MaxReached { iterations: n }
+        }
+        let divisor_p = divisor.add(one)
+        let err_p = err.mul(x).div(divisor_p)
+        let acc_p = acc.add(err)
+        let error_term = err_p.mul(bound_x).abs()
+        if cmp.raw >= acc_p.add(error_term).raw {
+            return .Above { approx: acc_p, iterations: n + 1u64 }
+        }
+        if cmp.raw < acc_p.sub(error_term).raw {
+            return .Below { approx: acc_p, iterations: n + 1u64 }
+        }
+        err = err_p
+        acc = acc_p
+        divisor = divisor_p
+        n = n + 1u64
+    }
+}
+
+/// Constructs the unified Praos VRF input `Blake2b-256(slot_be64 || eta0_bytes)`.
+///
+/// Matches `Cardano.Protocol.Praos.VRF.mkInputVRF`:
+/// - When `epoch_nonce` is `Neutral`, hashes only the 8 big-endian bytes of `slot`.
+/// - When `epoch_nonce` is `Hash(h)`, hashes the 40 bytes `slot_be64 || h.bytes`.
+pub fn mk_vrf_input(slot: aorta_types.SlotNo, epoch_nonce: Nonce) -> aorta_types.Hash32 {
+    match epoch_nonce {
+        .Neutral => {
+            let buf: [u8; 8] = [0u8; 8]
+            write_u64_be(mut buf, 0u64, slot.raw)
+            blake2b_256_pure(buf)
+        }
+        .Hash(h) => {
+            let buf: [u8; 40] = [0u8; 40]
+            write_u64_be(mut buf, 0u64, slot.raw)
+            for i in 0u64..32u64 {
+                buf[i + 8u64] = h.bytes[i]
+            }
+            blake2b_256_pure(buf)
+        }
+    }
+}
+
+/// Derives the range-extended Praos leader election hash `Blake2b-256([0x4c] || vrf_output_64)`.
+///
+/// Matches `Cardano.Protocol.Praos.VRF.vrfLeaderValue` (`"L" <> output`).
+pub fn vrf_leader_value(vrf_output: aorta_crypto.VrfOutput) -> aorta_types.Hash32 {
+    let buf: [u8; 65] = [0u8; 65]
+    buf[0] = VRF_LEADER_TAG
+    for i in 0u64..64u64 {
+        buf[i + 1u64] = vrf_output.bytes[i]
+    }
+    blake2b_256_pure(buf)
+}
+
+/// Derives the range-extended Praos nonce hash `Blake2b-256(Blake2b-256([0x4e] || vrf_output_64))`.
+///
+/// Matches `Cardano.Protocol.Praos.VRF.vrfNonceValue` (double Blake2b-256 with `"N"` prefix).
+pub fn vrf_nonce_value(vrf_output: aorta_crypto.VrfOutput) -> aorta_types.Hash32 {
+    let buf: [u8; 65] = [0u8; 65]
+    buf[0] = VRF_NONCE_TAG
+    for i in 0u64..64u64 {
+        buf[i + 1u64] = vrf_output.bytes[i]
+    }
+    let first = blake2b_256_pure(buf)
+    blake2b_256_pure(first.bytes)
+}
+
+/// Evaluates Cardano's exact certified Praos leader inequality:
+/// `p < 1 - (1 - f)^σ` <=> `1 / (1 - p) < exp(-σ * ln'(1 - f))`
+/// where `p = certNat / 2^256` and `σ = pool_stake / total_active_stake`.
+///
+/// Uses exact `FixedE34` arithmetic matching `Cardano.Protocol.TPraos.BlockHeader.checkLeaderNatValue`:
+/// - `c = ln'(1 - fromRational(f))` (`activeSlotLog`)
+/// - `recip_q = fromRational(2^256 / (2^256 - certNat))`
+/// - `x = -(fromRational(σ) * c)` (exact Haskell negation-after-multiply rounding)
+/// - `taylorExpCmp 3 recip_q x == Below`
+///
+/// Edge cases:
+/// - `pool_stake == 0` or `total_active_stake == 0` or `active_slots_coeff <= 0` => `false`.
+/// - `active_slots_coeff >= 1` (with `pool_stake > 0` and `total_active_stake > 0`) => `true`,
+///   matching Cardano's `activeSlotVal f == maxBound` rule.
+pub fn check_leader_value(
+    vrf_leader_hash: aorta_types.Hash32,
+    pool_stake: u64,
+    total_active_stake: u64,
+    active_slots_coeff: rational.Rational,
+) -> bool {
+    if pool_stake == 0u64 || total_active_stake == 0u64 || !active_slots_coeff.is_pos() {
+        return false
+    }
+    if active_slots_coeff.ge(rational.Rational.one()) {
+        return true
+    }
+
+    // c = activeSlotLog f = ln'(1 - fromRational f)
+    let one_minus_f = FixedE34.one().sub(FixedE34.from_rational(active_slots_coeff))
+    if !one_minus_f.raw.is_pos() {
+        return true
+    }
+    let c = ln_e34(one_minus_f)
+
+    // sigma = pool_stake / total_active_stake
+    let sigma_rat = try {
+        rational.Rational.from_bigint_ratio(
+            std.bigint.BigInt.from_u64(pool_stake),
+            std.bigint.BigInt.from_u64(total_active_stake),
+        )?
+    } catch {
+        std.DivByZero => return false,
+    }
+    let sigma_fp = FixedE34.from_rational(sigma_rat)
+
+    // Haskell: x = -fromRational σ * c  ===  -(fromRational σ * c)
+    let x = sigma_fp.mul(c).neg()
+
+    // recip_q = fromRational(2^256 / (2^256 - certNat))
+    let max_nat = cert_nat_max()
+    let cert_nat = hash32_to_bigint_be(vrf_leader_hash)
+    let denom = max_nat.sub(cert_nat)
+    let recip_q = FixedE34 { raw: bigint_div_floor(max_nat.mul(e34_scale()), denom) }
+
+    let bound_x = FixedE34.from_i64(3)
+    match taylor_exp_cmp(bound_x, recip_q, x) {
+        .Below { .. } => true,
+        .Above { .. } => false,
+        .MaxReached { .. } => false,
+    }
+}
+
+/// Single-source-of-truth local Praos slot leader election for the block forger.
+///
+/// Executes the exact same VRF input derivation (`mk_vrf_input`), IETF draft-03 ECVRF
+/// proof generation (`vrf03_prove`), range extension (`vrf_leader_value`, `vrf_nonce_value`),
+/// and exact E34 threshold test (`check_leader_value`) as incoming header validation.
+pub fn check_slot_leadership(
+    slot: aorta_types.SlotNo,
+    epoch_nonce: Nonce,
+    vrf_sk: aorta_crypto.VrfSecretKey,
+    pool_stake: u64,
+    total_active_stake: u64,
+    active_slots_coeff: rational.Rational,
+) -> LeadershipOutcome needs { aorta_crypto.Sodium, aorta_crypto.PraosVrf } fails { ConsensusError } {
+    if total_active_stake == 0u64 {
+        fail .ZeroActiveStake
+    }
+    if pool_stake == 0u64 || !active_slots_coeff.is_pos() {
+        return .NotLeader
+    }
+
+    let vrf_input = mk_vrf_input(slot, epoch_nonce)
+    let proof = try {
+        aorta_crypto.vrf03_prove(vrf_sk, vrf_input.bytes)?
+    } catch {
+        _ => fail .CryptoFailure,
+    }
+    let .Some(output) = aorta_crypto.vrf03_proof_to_hash(proof) else {
+        fail .CryptoFailure
+    }
+
+    let leader_val = vrf_leader_value(output)
+    if !check_leader_value(leader_val, pool_stake, total_active_stake, active_slots_coeff) {
+        return .NotLeader
+    }
+    let nonce_val = vrf_nonce_value(output)
+    .Leader {
+        vrf_cert: aorta_codec.VrfCert {
+            output: output.bytes,
+            proof: proof.bytes,
+        },
+        leader_value: leader_val,
+        nonce_value: nonce_val,
+    }
+}

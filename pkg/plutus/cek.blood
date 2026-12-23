@@ -1,0 +1,692 @@
+/// Iterative, stack-safe Untyped Plutus Core (UPLC) CEK machine evaluator.
+///
+/// Uses an explicit heap-allocated frame stack (`Vec<Frame>`), an arena-indexed
+/// value store (`Vec<CekValue>`), and persistent De Bruijn environments
+/// (`Vec<EnvNode>`) so arbitrarily deep recursion (Y-combinator loops, folds)
+/// never overflows the native call stack and is bounded strictly by `ExBudget`.
+///
+/// Matches `IntersectMBO/plutus` `UntypedPlutusCore.Evaluation.Machine.Cek.Internal`
+/// step-for-step for Plutus V1, V2, and V3 (Conway).
+namespace aorta_plutus
+
+/// Evaluated UPLC runtime value returned on successful CEK termination.
+pub enum Value {
+    Constant(Constant),
+    Delay { body: TermId },
+    LamAbs { body: TermId },
+    Builtin(BuiltinFn),
+    Constr { tag: u64, fields: Vec<Value> },
+}
+
+/// Structural equality for materialized CEK values (note: BLS12-381 constants
+/// use `Constant.equals` which returns `false` without `Bls12381` context).
+pub fn Value.equals(a: Value, b: Value) -> bool {
+    match a {
+        .Constant(ca) => match b {
+            .Constant(cb) => Constant.equals(ca, cb),
+            _ => false,
+        },
+        .Delay { body: ba } => match b {
+            .Delay { body: bb } => ba == bb,
+            _ => false,
+        },
+        .LamAbs { body: ba } => match b {
+            .LamAbs { body: bb } => ba == bb,
+            _ => false,
+        },
+        .Builtin(fa) => match b {
+            .Builtin(fb) => fa == fb,
+            _ => false,
+        },
+        .Constr { tag: ta, fields: fa } => match b {
+            .Constr { tag: tb, fields: fb } => {
+                if ta != tb || fa.len() != fb.len() {
+                    return false
+                }
+                for i in 0..fa.len() {
+                    if !Value.equals(fa[i], fb[i]) {
+                        return false
+                    }
+                }
+                true
+            },
+            _ => false,
+        },
+    }
+}
+
+/// Result of evaluating a UPLC program with budget accounting and trace logs.
+pub struct EvalOutcome {
+    pub result: Result<Value, PlutusError>,
+    pub consumed: ExBudget,
+    pub remaining: ExBudget,
+    pub logs: Vec<str>,
+}
+
+/// Arena handle for an internal CEK runtime value.
+@derive(Copy, Eq, Hash, Show)
+priv struct ValueId {
+    index: u64,
+}
+
+/// Arena handle for an immutable De Bruijn environment (`0` = empty environment).
+@derive(Copy, Eq, Hash, Show)
+priv struct EnvId {
+    index: u64,
+}
+
+/// Persistent linked-list node for De Bruijn environments.
+@derive(Copy)
+priv struct EnvNode {
+    val: ValueId,
+    parent: EnvId,
+}
+
+/// Internal CEK machine value stored in the value arena.
+priv enum CekValue {
+    Con(Constant),
+    Delay { body: TermId, env: EnvId },
+    LamAbs { body: TermId, env: EnvId },
+    Builtin { fun: BuiltinFn, forces_remaining: u8, args: Vec<ValueId> },
+    Constr { tag: u64, fields: Vec<ValueId> },
+}
+
+/// Result returned by `eval_builtin` so builtins never borrow `values` mutably.
+priv enum BuiltinReturn {
+    Existing(ValueId),
+    NewConstant(Constant),
+}
+
+/// Explicit continuation frame on the iterative CEK machine stack.
+priv enum CekFrame {
+    Force,
+    AwaitFunTerm { env: EnvId, arg: TermId },
+    AwaitArg { fun: ValueId },
+    AwaitFunValue { arg: ValueId },
+    Constr { env: EnvId, term_id: TermId, next_idx: u64, done: Vec<ValueId> },
+    Cases { env: EnvId, term_id: TermId },
+}
+
+/// Single step transition state in the iterative CEK loop.
+@derive(Copy)
+priv enum CekStep {
+    Compute { term: TermId, env: EnvId },
+    Return(ValueId),
+}
+
+/// Work item for iterative `validate_program` traversal.
+@derive(Copy)
+priv struct ValidateItem {
+    term: TermId,
+    depth: u64,
+}
+
+/// Validates UPLC language version compatibility, builtin version gating,
+/// V3 sums-of-products gating, and closed De Bruijn scope iteratively.
+pub fn validate_program(program: Program, version: PlutusVersion) fails { PlutusError } {
+    match version {
+        .V1 | .V2 => {
+            if program.version != UplcVersion.v1_0_0() {
+                fail .FeatureNotAvailableInVersion
+            }
+        },
+        .V3 => {
+            if program.version != UplcVersion.v1_0_0() && program.version != UplcVersion.v1_1_0() {
+                fail .FeatureNotAvailableInVersion
+            }
+        },
+    }
+
+    let num_terms: u64 = program.arena.terms.len()
+    if program.root.idx >= num_terms {
+        fail .MalformedFlat
+    }
+
+    let stack = Vec.new<ValidateItem>()
+    stack.push(ValidateItem { term: program.root, depth: 0u64 })
+
+    while stack.len() > 0u64 {
+        let item = try {
+            stack.pop()?
+        } catch {
+            std.NotFound => break,
+        }
+        if item.term.idx >= num_terms {
+            fail .MalformedFlat
+        }
+        match program.arena.terms[item.term.idx] {
+            .Var(idx) => {
+                if idx == 0u64 || idx > item.depth {
+                    fail .OpenTerm
+                }
+            },
+            .Delay(body) => {
+                stack.push(ValidateItem { term: body, depth: item.depth })
+            },
+            .LamAbs(body) => {
+                stack.push(ValidateItem { term: body, depth: item.depth + 1u64 })
+            },
+            .Apply { fun, arg } => {
+                stack.push(ValidateItem { term: arg, depth: item.depth })
+                stack.push(ValidateItem { term: fun, depth: item.depth })
+            },
+            .Constant(_) => {},
+            .Force(body) => {
+                stack.push(ValidateItem { term: body, depth: item.depth })
+            },
+            .Error => {},
+            .Builtin(b) => {
+                if !b.available_in(version) {
+                    fail .BuiltinNotAvailableInVersion
+                }
+            },
+            .Constr { fields, .. } => {
+                if version != .V3 || !program.version.supports_sop() {
+                    fail .FeatureNotAvailableInVersion
+                }
+                for i in 0..fields.len() {
+                    stack.push(ValidateItem { term: fields[i], depth: item.depth })
+                }
+            },
+            .Case { scrutinee, branches } => {
+                if version != .V3 || !program.version.supports_sop() {
+                    fail .FeatureNotAvailableInVersion
+                }
+                for i in 0..branches.len() {
+                    stack.push(ValidateItem { term: branches[i], depth: item.depth })
+                }
+                stack.push(ValidateItem { term: scrutinee, depth: item.depth })
+            },
+        }
+    }
+}
+
+priv fn push_value(mut values: Vec<CekValue>, move val: CekValue) -> ValueId {
+    let idx: u64 = values.len()
+    values.push(move val)
+    ValueId { index: idx }
+}
+
+priv fn extend_env(mut envs: Vec<EnvNode>, parent: EnvId, val: ValueId) -> EnvId {
+    envs.push(EnvNode { val: val, parent: parent })
+    EnvId { index: envs.len() }
+}
+
+priv fn lookup_env(envs: [EnvNode], env: EnvId, de_bruijn_index: u64) -> ValueId fails { PlutusError } {
+    if de_bruijn_index == 0u64 {
+        fail .OpenTerm
+    }
+    let cur: EnvId = env
+    let remaining: u64 = de_bruijn_index
+    while remaining > 1u64 {
+        if cur.index == 0u64 {
+            fail .OpenTerm
+        }
+        cur = envs[cur.index - 1u64].parent
+        remaining = remaining - 1u64
+    }
+    if cur.index == 0u64 {
+        fail .OpenTerm
+    }
+    envs[cur.index - 1u64].val
+}
+
+priv fn apply_cek_value(
+    fun_id: ValueId,
+    arg_id: ValueId,
+    mut values: Vec<CekValue>,
+    mut envs: Vec<EnvNode>,
+    version: PlutusVersion,
+    cost_model: CostModel,
+    mut budget: ExBudget,
+    mut logs: Vec<str>,
+) -> CekStep needs {
+    aorta_crypto.Sodium,
+    aorta_crypto.Secp256k1,
+    aorta_crypto.Bls12381,
+} fails { PlutusError } {
+    let tag: u8 = match values[fun_id.index] {
+        .LamAbs { .. } => 0u8,
+        .Builtin { .. } => 1u8,
+        _ => 2u8,
+    }
+    if tag == 0u8 {
+        let body: TermId = match values[fun_id.index] {
+            .LamAbs { body, .. } => body,
+            _ => fail .NonFunctionalApplication,
+        }
+        let env: EnvId = match values[fun_id.index] {
+            .LamAbs { env, .. } => env,
+            _ => fail .NonFunctionalApplication,
+        }
+        let new_env = extend_env(mut envs, env, arg_id)
+        return .Compute { term: body, env: new_env }
+    }
+    if tag != 1u8 {
+        fail .NonFunctionalApplication
+    }
+
+    let bfun: BuiltinFn = match values[fun_id.index] {
+        .Builtin { fun, .. } => fun,
+        _ => fail .NonFunctionalApplication,
+    }
+    let forces_rem: u8 = match values[fun_id.index] {
+        .Builtin { forces_remaining, .. } => forces_remaining,
+        _ => fail .NonFunctionalApplication,
+    }
+    if forces_rem > 0u8 {
+        fail .ExpectedBuiltinForce
+    }
+
+    let next_args = match values[fun_id.index] {
+        .Builtin { args, .. } => {
+            let v = Vec.with_capacity<ValueId>(args.len() + 1u64)
+            for i in 0..args.len() {
+                v.push(args[i])
+            }
+            v.push(arg_id)
+            v
+        },
+        _ => fail .NonFunctionalApplication,
+    }
+
+    let expected_args: u64 = bfun.arg_count().to_u64()
+    if next_args.len() < expected_args {
+        let partial_id = push_value(
+            mut values,
+            .Builtin { fun: bfun, forces_remaining: 0u8, args: move next_args },
+        )
+        return .Return(partial_id)
+    }
+
+    let ret = eval_builtin(
+        bfun,
+        next_args.view_of(),
+        values.view_of(),
+        version,
+        cost_model,
+        mut budget,
+        mut logs,
+    )?
+    match move ret {
+        .Existing(existing_id) => .Return(existing_id),
+        .NewConstant(c) => {
+            let res_id = push_value(mut values, .Con(move c))
+            .Return(res_id)
+        },
+    }
+}
+
+/// Work frame for iterative materialization of a `ValueId` into a standalone `Value`.
+priv struct MatConstrFrame {
+    tag: u64,
+    field_ids: Vec<ValueId>,
+    next_idx: u64,
+    done: Vec<Value>,
+}
+
+/// Iteratively converts an internal `ValueId` into a standalone public `Value`.
+priv fn materialize_value(values: [CekValue], root: ValueId) -> Value {
+    let stack = Vec.new<MatConstrFrame>()
+    let cur_id: ValueId = root
+
+    loop {
+        let produced: Value = match values[cur_id.index] {
+            .Con(c) => .Constant(c.clone()),
+            .Delay { body, .. } => .Delay { body: body },
+            .LamAbs { body, .. } => .LamAbs { body: body },
+            .Builtin { fun, .. } => .Builtin(fun),
+            .Constr { tag, fields } => {
+                if fields.len() == 0u64 {
+                    .Constr { tag: tag, fields: Vec.new<Value>() }
+                } else {
+                    let fids = Vec.with_capacity<ValueId>(fields.len())
+                    for i in 0..fields.len() {
+                        fids.push(fields[i])
+                    }
+                    let first = fids[0u64]
+                    stack.push(MatConstrFrame {
+                        tag: tag,
+                        field_ids: move fids,
+                        next_idx: 1u64,
+                        done: Vec.with_capacity<Value>(fields.len()),
+                    })
+                    cur_id = first
+                    continue
+                }
+            },
+        }
+
+        let val: Value = move produced
+        loop {
+            if stack.len() == 0u64 {
+                return val
+            }
+            let frame = try {
+                stack.pop()?
+            } catch {
+                std.NotFound => return val,
+            }
+            frame.done.push(move val)
+            if frame.next_idx < frame.field_ids.len() {
+                let next_id = frame.field_ids[frame.next_idx]
+                frame.next_idx = frame.next_idx + 1u64
+                stack.push(move frame)
+                cur_id = next_id
+                break
+            } else {
+                val = .Constr { tag: frame.tag, fields: move frame.done }
+            }
+        }
+    }
+}
+
+/// Core iterative CEK evaluation engine.
+priv fn run_cek(
+    program: Program,
+    version: PlutusVersion,
+    cost_model: CostModel,
+    mut budget: ExBudget,
+    mut logs: Vec<str>,
+) -> Value needs {
+    aorta_crypto.Sodium,
+    aorta_crypto.Secp256k1,
+    aorta_crypto.Bls12381,
+} fails { PlutusError } {
+    try {
+        aorta_crypto.init()?
+    } catch {
+        _ => fail .CryptoFailure,
+    }
+
+    validate_program(program, version)?
+    budget.spend_budget(cost_model.machine.startup)?
+
+    let values = Vec.new<CekValue>()
+    let envs = Vec.new<EnvNode>()
+    let frames = Vec.new<CekFrame>()
+    let step: CekStep = .Compute {
+        term: program.root,
+        env: EnvId { index: 0u64 },
+    }
+
+    loop {
+        match step {
+            .Compute { term, env } => {
+                match program.arena.terms[term.idx] {
+                    .Var(idx) => {
+                        budget.spend_budget(cost_model.machine.var)?
+                        let val_id = lookup_env(envs.view_of(), env, idx)?
+                        step = .Return(val_id)
+                    },
+                    .Constant(c) => {
+                        budget.spend_budget(cost_model.machine.constant)?
+                        let val_id = push_value(mut values, .Con(c.clone()))
+                        step = .Return(val_id)
+                    },
+                    .LamAbs(body) => {
+                        budget.spend_budget(cost_model.machine.lam)?
+                        let val_id = push_value(mut values, .LamAbs { body: body, env: env })
+                        step = .Return(val_id)
+                    },
+                    .Delay(body) => {
+                        budget.spend_budget(cost_model.machine.delay)?
+                        let val_id = push_value(mut values, .Delay { body: body, env: env })
+                        step = .Return(val_id)
+                    },
+                    .Force(body) => {
+                        budget.spend_budget(cost_model.machine.force)?
+                        frames.push(.Force)
+                        step = .Compute { term: body, env: env }
+                    },
+                    .Apply { fun, arg } => {
+                        budget.spend_budget(cost_model.machine.apply)?
+                        frames.push(.AwaitFunTerm { env: env, arg: arg })
+                        step = .Compute { term: fun, env: env }
+                    },
+                    .Builtin(b) => {
+                        budget.spend_budget(cost_model.machine.builtin)?
+                        let val_id = push_value(
+                            mut values,
+                            .Builtin {
+                                fun: b,
+                                forces_remaining: b.force_count(),
+                                args: Vec.new<ValueId>(),
+                            },
+                        )
+                        step = .Return(val_id)
+                    },
+                    .Constr { tag, fields } => {
+                        budget.spend_budget(cost_model.machine.constr)?
+                        if fields.len() == 0u64 {
+                            let val_id = push_value(
+                                mut values,
+                                .Constr { tag: tag, fields: Vec.new<ValueId>() },
+                            )
+                            step = .Return(val_id)
+                        } else {
+                            let first = fields[0u64]
+                            frames.push(.Constr {
+                                env: env,
+                                term_id: term,
+                                next_idx: 1u64,
+                                done: Vec.with_capacity<ValueId>(fields.len()),
+                            })
+                            step = .Compute { term: first, env: env }
+                        }
+                    },
+                    .Case { scrutinee, .. } => {
+                        budget.spend_budget(cost_model.machine.case_cost)?
+                        frames.push(.Cases { env: env, term_id: term })
+                        step = .Compute { term: scrutinee, env: env }
+                    },
+                    .Error => fail .EvaluationError,
+                }
+            },
+            .Return(val_id) => {
+                let frame = try {
+                    frames.pop()?
+                } catch {
+                    std.NotFound => return materialize_value(values.view_of(), val_id),
+                }
+                match move frame {
+                    .Force => {
+                        let ftag: u8 = match values[val_id.index] {
+                            .Delay { .. } => 0u8,
+                            .Builtin { .. } => 1u8,
+                            _ => 2u8,
+                        }
+                        if ftag == 0u8 {
+                            let body: TermId = match values[val_id.index] {
+                                .Delay { body, .. } => body,
+                                _ => fail .NonPolymorphicInstantiation,
+                            }
+                            let env: EnvId = match values[val_id.index] {
+                                .Delay { env, .. } => env,
+                                _ => fail .NonPolymorphicInstantiation,
+                            }
+                            step = .Compute { term: body, env: env }
+                        } else if ftag == 1u8 {
+                            let bfun: BuiltinFn = match values[val_id.index] {
+                                .Builtin { fun, .. } => fun,
+                                _ => fail .NonPolymorphicInstantiation,
+                            }
+                            let forces_rem: u8 = match values[val_id.index] {
+                                .Builtin { forces_remaining, .. } => forces_remaining,
+                                _ => fail .NonPolymorphicInstantiation,
+                            }
+                            if forces_rem == 0u8 {
+                                fail .UnexpectedBuiltinArg
+                            }
+                            let copied_args = match values[val_id.index] {
+                                .Builtin { args, .. } => {
+                                    let v = Vec.with_capacity<ValueId>(args.len())
+                                    for i in 0..args.len() {
+                                        v.push(args[i])
+                                    }
+                                    v
+                                },
+                                _ => fail .NonPolymorphicInstantiation,
+                            }
+                            let next_id = push_value(
+                                mut values,
+                                .Builtin {
+                                    fun: bfun,
+                                    forces_remaining: forces_rem - 1u8,
+                                    args: move copied_args,
+                                },
+                            )
+                            step = .Return(next_id)
+                        } else {
+                            fail .NonPolymorphicInstantiation
+                        }
+                    },
+                    .AwaitFunTerm { env, arg } => {
+                        frames.push(.AwaitArg { fun: val_id })
+                        step = .Compute { term: arg, env: env }
+                    },
+                    .AwaitArg { fun } => {
+                        step = apply_cek_value(
+                            fun,
+                            val_id,
+                            mut values,
+                            mut envs,
+                            version,
+                            cost_model,
+                            mut budget,
+                            mut logs,
+                        )?
+                    },
+                    .AwaitFunValue { arg } => {
+                        step = apply_cek_value(
+                            val_id,
+                            arg,
+                            mut values,
+                            mut envs,
+                            version,
+                            cost_model,
+                            mut budget,
+                            mut logs,
+                        )?
+                    },
+                    .Constr { env, term_id, next_idx, done } => {
+                        done.push(val_id)
+                        match program.arena.terms[term_id.idx] {
+                            .Constr { tag, fields } => {
+                                if next_idx < fields.len() {
+                                    let next_term = fields[next_idx]
+                                    frames.push(.Constr {
+                                        env: env,
+                                        term_id: term_id,
+                                        next_idx: next_idx + 1u64,
+                                        done: move done,
+                                    })
+                                    step = .Compute { term: next_term, env: env }
+                                } else {
+                                    let constr_id = push_value(
+                                        mut values,
+                                        .Constr { tag: tag, fields: move done },
+                                    )
+                                    step = .Return(constr_id)
+                                }
+                            },
+                            _ => fail .MalformedFlat,
+                        }
+                    },
+                    .Cases { env, term_id } => {
+                        let ctag: u64 = match values[val_id.index] {
+                            .Constr { tag, .. } => tag,
+                            _ => fail .NonConstrScrutinee,
+                        }
+                        match program.arena.terms[term_id.idx] {
+                            .Case { branches, .. } => {
+                                if ctag >= branches.len() {
+                                    fail .MissingCaseBranch
+                                }
+                                let branch_term = branches[ctag]
+                                match values[val_id.index] {
+                                    .Constr { fields, .. } => {
+                                        let n: u64 = fields.len()
+                                        let k: u64 = n
+                                        while k > 0u64 {
+                                            k = k - 1u64
+                                            frames.push(.AwaitFunValue { arg: fields[k] })
+                                        }
+                                    },
+                                    _ => fail .NonConstrScrutinee,
+                                }
+                                step = .Compute { term: branch_term, env: env }
+                            },
+                            _ => fail .MalformedFlat,
+                        }
+                    },
+                }
+            },
+        }
+    }
+}
+
+/// Evaluates a UPLC `Program` under `version`, `cost_model`, and `budget`.
+///
+/// Always returns an `EvalOutcome` containing the `Result<Value, PlutusError>`,
+/// exact consumed/remaining `ExBudget`, and any `trace` logs emitted up to
+/// completion or failure.
+pub fn evaluate_program(
+    program: Program,
+    version: PlutusVersion,
+    cost_model: CostModel,
+    budget: ExBudget,
+) -> EvalOutcome needs {
+    aorta_crypto.Sodium,
+    aorta_crypto.Secp256k1,
+    aorta_crypto.Bls12381,
+} {
+    let rem: ExBudget = budget
+    let logs = Vec.new<str>()
+    let res: Result<Value, PlutusError> = try {
+        let v = run_cek(program, version, cost_model, mut rem, mut logs)?
+        .Ok { value: move v }
+    } catch {
+        e => .Err { error: e },
+    }
+    let consumed = ExBudget.consumed(budget, rem)
+    EvalOutcome {
+        result: move res,
+        consumed: consumed,
+        remaining: rem,
+        logs: move logs,
+    }
+}
+
+/// Decodes a CBOR-wrapped on-chain Plutus script, applies `PlutusData` arguments
+/// (datum, redeemer, script context), and evaluates it with the CEK machine.
+pub fn evaluate_script_cbor(
+    cbor_bytes: [u8],
+    args: [PlutusData],
+    version: PlutusVersion,
+    cost_model: CostModel,
+    budget: ExBudget,
+) -> EvalOutcome needs {
+    aorta_crypto.Sodium,
+    aorta_crypto.Secp256k1,
+    aorta_crypto.Bls12381,
+} {
+    let prog_res: Result<Program, PlutusError> = try {
+        let p = decode_cbor_wrapped_script(cbor_bytes)?
+        .Ok { value: move p }
+    } catch {
+        e => .Err { error: e },
+    }
+    match move prog_res {
+        .Err { error } => EvalOutcome {
+            result: .Err { error: error },
+            consumed: ExBudget.zero(),
+            remaining: budget,
+            logs: Vec.new<str>(),
+        },
+        .Ok { value: prog } => {
+            let applied = apply_data_args(move prog, args)
+            evaluate_program(applied, version, cost_model, budget)
+        },
+    }
+}

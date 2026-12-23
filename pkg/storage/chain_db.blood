@@ -1,0 +1,399 @@
+/// Unified `ChainDb` coordinator combining `ImmutableDb`, `VolatileDb`, and `LedgerDb`
+/// under `<root>/`.
+///
+/// Directory layout:
+/// - `<root>/immutable/` -> append-only chunked finalized blocks (`ImmutableDb`)
+/// - `<root>/volatile/`  -> recent-fork block segments (`VolatileDb`)
+/// - `<root>/ledger/`    -> journaled crash-safe UTxO/pool/epoch store (`LedgerDb` on `kv`)
+///
+/// Enforced Cardano storage safety invariants:
+/// 1. **Block-before-ledger durability:** `add_and_apply_block` durably persists the raw
+///    block envelope in `VolatileDb` BEFORE committing its `LedgerBlockDelta` to `LedgerDb`.
+/// 2. **Immutable-before-GC durability:** `promote_immutable` durably appends confirmed
+///    blocks to `ImmutableDb` BEFORE calling `VolatileDb.garbage_collect` and
+///    `LedgerDb.prune_undo_older_than`.
+/// 3. **Immutable rollback barrier:** `rollback_to` refuses any target older than (or
+///    divergent at) `immutable_tip` with `StorageError.RollbackPastImmutable`.
+namespace aorta_storage
+
+/// Configuration for opening a `ChainDb` instance.
+pub struct ChainDbConfig {
+    pub slots_per_chunk: u64 = DEFAULT_SLOTS_PER_CHUNK,
+    pub volatile_max_blocks_per_file: u64 = DEFAULT_VOLATILE_MAX_BLOCKS_PER_FILE,
+    pub ledger_config: kv.Config = kv.Config { durability: kv.Durability.Stable },
+}
+
+/// Returns the default production `ChainDbConfig` (21,600 slots/chunk, Stable durability).
+pub fn ChainDbConfig.default_config() -> ChainDbConfig {
+    ChainDbConfig {}
+}
+
+/// Linear unified Cardano chain storage coordinator.
+/// Must be closed via `ChainDb.close(move db)` or `ChainDb.close_quiet(move db)`.
+pub linear struct ChainDb {
+    priv root: str,
+    priv immutable: ImmutableDb,
+    priv volatile: VolatileDb,
+    priv ledger: LedgerDb,
+}
+
+/// Opens (or initializes) a `ChainDb` rooted at `root`, recovering any torn chunk/volatile
+/// tails and automatically finishing any crash-interrupted ledger rollback.
+pub fn ChainDb.open(root: str, config: ChainDbConfig) -> ChainDb needs { std.sys.Fs } fails { StorageError } {
+    fs_ensure_dir_durable(root)?
+    let imm_dir: str = std.path.join(root, "immutable")
+    let vol_dir: str = std.path.join(root, "volatile")
+    let led_dir: str = std.path.join(root, "ledger")
+
+    let immutable: ImmutableDb = ImmutableDb.open(imm_dir, config.slots_per_chunk)?
+    let volatile: VolatileDb = VolatileDb.open(vol_dir, config.volatile_max_blocks_per_file)?
+    let ledger: LedgerDb = LedgerDb.open_with(led_dir, config.ledger_config)?
+
+    ChainDb {
+        root: root.clone(),
+        immutable,
+        volatile,
+        ledger,
+    }
+}
+
+/// Durably stores a candidate block into `VolatileDb` without modifying ledger state.
+/// Supports competing forks and slot battles; idempotent on duplicate hash.
+pub fn ChainDb.put_volatile_block(
+    mut db: ChainDb,
+    block: StoredBlock,
+) needs { std.sys.Fs } fails { StorageError } {
+    db.volatile.put_block(block)?
+}
+
+/// Atomically applies a `LedgerBlockDelta` to `LedgerDb` (for blocks already stored in VolatileDb).
+pub fn ChainDb.apply_ledger_delta(
+    mut db: ChainDb,
+    delta: LedgerBlockDelta,
+) needs { std.sys.Fs } fails { StorageError } {
+    db.ledger.apply_block(delta)?
+}
+
+/// Enforces **Invariant 1 (Block-before-ledger durability)**:
+/// validates `(block.meta.point, block.meta.block_no)` matches `delta`, durably persists
+/// `block` into `VolatileDb` FIRST, and commits `delta` into `LedgerDb` SECOND.
+pub fn ChainDb.add_and_apply_block(
+    mut db: ChainDb,
+    block: StoredBlock,
+    delta: LedgerBlockDelta,
+) needs { std.sys.Fs } fails { StorageError } {
+    if block.meta.point != delta.point || block.meta.block_no != delta.block_no {
+        fail .IntegrityError
+    }
+    // 1. Block durability FIRST.
+    db.volatile.put_block(block)?
+    // 2. Ledger state transition SECOND.
+    db.ledger.apply_block(delta)?
+}
+
+/// Rolls back ledger state to `target`, refusing any rollback past `immutable_tip`.
+/// Returns the number of blocks undone.
+pub fn ChainDb.rollback_to(
+    mut db: ChainDb,
+    target: aorta_types.Point,
+) -> u64 needs { std.sys.Fs } fails { StorageError } {
+    let imm_tip: aorta_types.Tip = db.immutable.tip()
+    if imm_tip.point is .Block { slot: imm_slot, hash: imm_hash } {
+        match target {
+            .Origin => fail .RollbackPastImmutable,
+            .Block { slot: tgt_slot, hash: tgt_hash } => {
+                if tgt_slot.raw < imm_slot.raw {
+                    fail .RollbackPastImmutable
+                }
+                if tgt_slot.raw == imm_slot.raw && tgt_hash != imm_hash {
+                    fail .RollbackPastImmutable
+                }
+            }
+        }
+    }
+    db.ledger.rollback_to(target)?
+}
+
+/// Enforces **Invariant 2 (Immutable-before-GC durability)**:
+/// validates and durably appends `confirmed_chain` blocks into `ImmutableDb` FIRST,
+/// and ONLY THEN calls `VolatileDb.garbage_collect` and `LedgerDb.prune_undo_older_than`.
+///
+/// Idempotent on retries where a prefix of `confirmed_chain` is already finalized in `ImmutableDb`.
+/// Returns the number of newly promoted blocks appended to `ImmutableDb`.
+pub fn ChainDb.promote_immutable(
+    mut db: ChainDb,
+    confirmed_chain: [aorta_types.Hash32],
+) -> u64 needs { std.sys.Fs } fails { StorageError } {
+    if confirmed_chain.len == 0u64 {
+        return 0u64
+    }
+
+    let imm_tip: aorta_types.Tip = db.immutable.tip()
+    let last_slot: Option<u64> = match imm_tip.point {
+        .Origin => .None,
+        .Block { slot, .. } => .Some(slot.raw),
+    }
+    let last_bno: Option<u64> = match imm_tip.point {
+        .Origin => .None,
+        .Block { .. } => .Some(imm_tip.block_no.raw),
+    }
+
+    // Phase 1: validate every block in `confirmed_chain` before mutating any store.
+    let to_append: Vec<StoredBlock> = Vec.new<StoredBlock>()
+    let staged_hashes: std.Map<aorta_types.Hash32, bool> = std.Map.new<aorta_types.Hash32, bool>()
+    let highest_slot: Option<u64> = last_slot
+
+    for i in 0u64..confirmed_chain.len {
+        let h: aorta_types.Hash32 = confirmed_chain[i]
+        if staged_hashes.contains(h) {
+            fail .IntegrityError
+        }
+        staged_hashes.insert(h, true)
+
+        if db.immutable.has_hash(h) {
+            match db.immutable.get_meta_by_hash(h) {
+                .Some(meta) => {
+                    if meta.point is .Block { slot, .. } {
+                        match highest_slot {
+                            .None => { highest_slot = .Some(slot.raw) }
+                            .Some(cur) => {
+                                if slot.raw > cur {
+                                    highest_slot = .Some(slot.raw)
+                                }
+                            }
+                        }
+                    }
+                }
+                .None => fail .IntegrityError,
+            }
+        } else {
+            let .Some(blk) = db.volatile.get_block(h)? else { fail .BlockNotFound }
+            let (slot, _) = require_block_point(blk.meta.point)?
+            match last_slot {
+                .Some(ls) => {
+                    if slot.raw < ls {
+                        fail .NonMonotonicSlot { last: ls, given: slot.raw }
+                    }
+                    if slot.raw == ls {
+                        fail .DuplicateSlot { slot: slot.raw }
+                    }
+                }
+                .None => (),
+            }
+            match last_bno {
+                .Some(lb) => {
+                    if blk.meta.block_no.raw <= lb {
+                        fail .NonMonotonicBlockNo { last: lb, given: blk.meta.block_no.raw }
+                    }
+                }
+                .None => (),
+            }
+            last_slot = .Some(slot.raw)
+            last_bno = .Some(blk.meta.block_no.raw)
+            match highest_slot {
+                .None => { highest_slot = .Some(slot.raw) }
+                .Some(cur) => {
+                    if slot.raw > cur {
+                        highest_slot = .Some(slot.raw)
+                    }
+                }
+            }
+            to_append.push(blk)
+        }
+    }
+
+    // Phase 2: Append to ImmutableDB durably FIRST.
+    let promoted: u64 = to_append.len()
+    for i in 0u64..promoted {
+        db.immutable.append_block(to_append[i])?
+    }
+
+    // Phase 3: Reclaim obsolete VolatileDB entries and finalized LedgerDB undo entries SECOND.
+    match highest_slot {
+        .Some(max_s) => {
+            let gc_cutoff = aorta_types.SlotNo { raw: max_s + 1u64 }
+            let _ = db.volatile.garbage_collect(gc_cutoff)?
+            let _ = db.ledger.prune_undo_older_than(gc_cutoff)?
+        }
+        .None => (),
+    }
+
+    promoted
+}
+
+/// Fetches a block by hash, checking `VolatileDb` first and falling back to `ImmutableDb`.
+pub fn ChainDb.get_block(
+    db: ChainDb,
+    hash: aorta_types.Hash32,
+) -> Option<StoredBlock> needs { std.sys.Fs } fails { StorageError } {
+    if db.volatile.get_block(hash)? is .Some(blk) {
+        return .Some(blk)
+    }
+    db.immutable.get_by_hash(hash)?
+}
+
+/// Fetches a block by exact `Point`, checking `VolatileDb` first and falling back to `ImmutableDb`.
+pub fn ChainDb.get_block_by_point(
+    db: ChainDb,
+    point: aorta_types.Point,
+) -> Option<StoredBlock> needs { std.sys.Fs } fails { StorageError } {
+    let .Block { slot, hash } = point else { return .None }
+    if db.volatile.get_block(hash)? is .Some(blk) {
+        if blk.meta.point is .Block { slot: bslot, .. } {
+            if bslot == slot {
+                return .Some(blk)
+            }
+        }
+    }
+    db.immutable.get_by_point(point)?
+}
+
+/// Streams finalized immutable blocks in `[lower, upper]` for Ouroboros BlockFetch.
+pub fn ChainDb.stream_immutable_range(
+    db: ChainDb,
+    lower: aorta_types.Point,
+    upper: aorta_types.Point,
+) -> Vec<StoredBlock> needs { std.sys.Fs } fails { StorageError } {
+    db.immutable.stream_range(lower, upper)?
+}
+
+/// Returns all volatile child block hashes descending from `prev_hash`.
+pub fn ChainDb.volatile_successors(
+    db: ChainDb,
+    prev_hash: Option<aorta_types.Hash32>,
+) -> Vec<aorta_types.Hash32> {
+    db.volatile.get_successors(prev_hash)
+}
+
+/// Returns the finalized tip stored in `ImmutableDb`.
+pub fn ChainDb.immutable_tip(db: ChainDb) -> aorta_types.Tip {
+    db.immutable.tip()
+}
+
+/// Returns the currently applied tip stored in `LedgerDb`.
+pub fn ChainDb.ledger_tip(db: ChainDb) -> aorta_types.Tip {
+    db.ledger.tip()
+}
+
+/// Returns the number of finalized blocks in `ImmutableDb`.
+pub fn ChainDb.immutable_block_count(db: ChainDb) -> u64 {
+    db.immutable.block_count()
+}
+
+/// Returns the number of live recent blocks in `VolatileDb`.
+pub fn ChainDb.volatile_block_count(db: ChainDb) -> u64 {
+    db.volatile.block_count()
+}
+
+/// Returns the number of live UTxOs in `LedgerDb`.
+pub fn ChainDb.ledger_utxo_count(db: ChainDb) -> u64 needs { std.sys.Fs } fails { StorageError } {
+    db.ledger.utxo_count()?
+}
+
+/// Returns the number of retained undo records in `LedgerDb`.
+pub fn ChainDb.ledger_undo_count(db: ChainDb) -> u64 needs { std.sys.Fs } fails { StorageError } {
+    db.ledger.undo_count()?
+}
+
+/// Looks up a live UTxO from `LedgerDb`.
+pub fn ChainDb.get_utxo(mut db: ChainDb, key: UtxoKey) -> Option<Vec<u8>> needs { std.sys.Fs } fails { StorageError } {
+    db.ledger.get_utxo(key)?
+}
+
+/// Looks up a live pool record from `LedgerDb`.
+pub fn ChainDb.get_pool(
+    mut db: ChainDb,
+    pool_id: aorta_types.PoolId,
+) -> Option<Vec<u8>> needs { std.sys.Fs } fails { StorageError } {
+    db.ledger.get_pool(pool_id)?
+}
+
+/// Looks up the current epoch/nonce state blob from `LedgerDb`.
+pub fn ChainDb.get_epoch_state(mut db: ChainDb) -> Option<Vec<u8>> needs { std.sys.Fs } fails { StorageError } {
+    db.ledger.get_epoch_state()?
+}
+
+/// Captures a point-in-time MVCC snapshot of `LedgerDb`.
+pub fn ChainDb.snapshot(mut db: ChainDb) -> LedgerSnapshot {
+    db.ledger.snapshot()
+}
+
+/// Releases an MVCC snapshot previously acquired from `db.snapshot()`.
+pub fn ChainDb.release_snapshot(
+    mut db: ChainDb,
+    move snap: LedgerSnapshot,
+) -> Result<(), LedgerSnapshot> {
+    db.ledger.release_snapshot(move snap)
+}
+
+/// Reads a UTxO as of the MVCC snapshot `snap`.
+pub fn ChainDb.get_utxo_at(
+    mut db: ChainDb,
+    key: UtxoKey,
+    snap: LedgerSnapshot,
+) -> Option<Vec<u8>> needs { std.sys.Fs } fails { StorageError } {
+    db.ledger.get_utxo_at(key, snap)?
+}
+
+/// Reads a pool record as of the MVCC snapshot `snap`.
+pub fn ChainDb.get_pool_at(
+    mut db: ChainDb,
+    pool_id: aorta_types.PoolId,
+    snap: LedgerSnapshot,
+) -> Option<Vec<u8>> needs { std.sys.Fs } fails { StorageError } {
+    db.ledger.get_pool_at(pool_id, snap)?
+}
+
+/// Reads the applied ledger tip as of the MVCC snapshot `snap`.
+pub fn ChainDb.get_tip_at(
+    mut db: ChainDb,
+    snap: LedgerSnapshot,
+) -> aorta_types.Tip needs { std.sys.Fs } fails { StorageError } {
+    db.ledger.get_tip_at(snap)?
+}
+
+/// Reads the epoch/nonce state blob as of the MVCC snapshot `snap`.
+pub fn ChainDb.get_epoch_state_at(
+    mut db: ChainDb,
+    snap: LedgerSnapshot,
+) -> Option<Vec<u8>> needs { std.sys.Fs } fails { StorageError } {
+    db.ledger.get_epoch_state_at(snap)?
+}
+
+/// Verifies full integrity across `ImmutableDb`, `VolatileDb`, `LedgerDb` (`fsck`),
+/// and cross-store tip consistency (`ledger_tip` is never behind `immutable_tip` when populated).
+pub fn ChainDb.verify_integrity(db: ChainDb) needs { std.sys.Fs } fails { StorageError } {
+    db.immutable.verify_integrity()?
+    db.volatile.verify_integrity()?
+    db.ledger.fsck()?
+
+    let imm_tip: aorta_types.Tip = db.immutable.tip()
+    let led_tip: aorta_types.Tip = db.ledger.tip()
+    if imm_tip.point is .Block { slot: imm_slot, hash: imm_hash } {
+        if led_tip.point is .Block { slot: led_slot, hash: led_hash } {
+            if led_slot.raw < imm_slot.raw {
+                fail .IntegrityError
+            }
+            if led_slot.raw == imm_slot.raw && led_hash != imm_hash {
+                fail .IntegrityError
+            }
+        }
+    }
+}
+
+/// Returns the root directory path of this `ChainDb`.
+pub fn ChainDb.root(db: ChainDb) -> str {
+    db.root.clone()
+}
+
+/// Cleanly closes `ChainDb` and its underlying `LedgerDb`.
+pub fn ChainDb.close(move db: ChainDb) needs { std.sys.Fs } fails { StorageError } {
+    let ChainDb { ledger, .. } = move db
+    ledger.close()?
+}
+
+/// Closes `ChainDb` without propagating errors (suitable for cleanup and crash paths).
+pub fn ChainDb.close_quiet(move db: ChainDb) needs { std.sys.Fs } {
+    let ChainDb { ledger, .. } = move db
+    LedgerDb.close_quiet(move ledger)
+}
