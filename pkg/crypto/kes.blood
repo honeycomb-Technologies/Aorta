@@ -1,0 +1,342 @@
+/// Forward-secure linear `Sum6KES` (`SumKES Blake2b_256` depth 6 over `Ed25519DSIGN`)
+/// compatible byte-for-byte with Cardano's `Cardano.Crypto.KES.Sum.Sum6KES`.
+///
+/// Raw secret key layout (608 bytes = `32 + 6 * 96`), matching `rawSerialiseSignKeyKES`:
+/// - `[0..32)`: active leaf Ed25519 seed (32B)
+/// - For each level `d` in `1..=6`, at `base = 32 + (d - 1) * 96`:
+///   - `[base..base+32)`: right subtree seed `r_1` (zeroed once evolved past half)
+///   - `[base+32..base+64)`: left subtree verification key `vk_0`
+///   - `[base+64..base+96)`: right subtree verification key `vk_1`
+///
+/// Signature layout (448 bytes = `64 + 6 * 64`), matching `rawSerialiseSigKES`:
+/// - `[0..64)`: leaf Ed25519 signature
+/// - For each level `d` in `1..=6`, at `base = 64 + (d - 1) * 64`:
+///   - `[base..base+32)`: `vk_0`
+///   - `[base+32..base+64)`: `vk_1`
+namespace aorta_crypto
+
+pub const SUM6_KES_DEPTH: u64 = 6u64
+pub const SUM6_KES_TOTAL_PERIODS: u64 = 64u64
+pub const SUM6_KES_SECRET_KEY_LEN: u64 = 608u64
+pub const SUM6_KES_PUBLIC_KEY_LEN: u64 = 32u64
+pub const SUM6_KES_SIGNATURE_LEN: u64 = 448u64
+
+/// 32-byte `Sum6KES` verification key (`Blake2b-256(vk_0 || vk_1)` at the root).
+@derive(Copy, Eq, Hash)
+pub struct Sum6KesPublicKey {
+    pub bytes: [u8; 32],
+}
+
+/// 448-byte `Sum6KES` signature (`sigma_ed25519[64] || (vk_0, vk_1) * 6`).
+@derive(Eq, Hash)
+pub struct Sum6KesSignature {
+    pub bytes: [u8; 448],
+}
+
+/// Linear forward-secure `Sum6KES` signing key covering periods `0..63`.
+///
+/// Being `linear`, Blood's type system statically forbids duplicating or silently
+/// dropping old period keys: callers must consume each key either via
+/// [[Sum6KesSecretKey.evolve]] (which scrubs spent secret material and advances
+/// the period) or [[Sum6KesSecretKey.wipe]].
+pub linear struct Sum6KesSecretKey {
+    priv bytes: [u8; 608],
+    priv current_period: u64,
+}
+
+priv fn kes_expand_seed(
+    seed: [u8; 32],
+    mut left: [u8; 32],
+    mut right: [u8; 32],
+) needs { Sodium } fails { CryptoError } {
+    let tagged: [u8; 33] = [0u8; 33]
+    defer wipe_bytes(mut tagged)
+    for i in 0..32 {
+        tagged[i + 1] = seed[i]
+    }
+    tagged[0] = 1u8
+    let rc0: i32 = Sodium.raw_blake2b(
+        mut left,
+        tagged,
+        33u64,
+        .None,
+        std.ffi.CSize.from_u64(0u64),
+    )
+    if rc0 != 0i32 {
+        fail .HashFailed
+    }
+    tagged[0] = 2u8
+    let rc1: i32 = Sodium.raw_blake2b(
+        mut right,
+        tagged,
+        33u64,
+        .None,
+        std.ffi.CSize.from_u64(0u64),
+    )
+    if rc1 != 0i32 {
+        wipe_bytes(mut left)
+        fail .HashFailed
+    }
+}
+
+priv fn kes_hash_pair(
+    vk0: [u8; 32],
+    vk1: [u8; 32],
+) -> [u8; 32] needs { Sodium } fails { CryptoError } {
+    let pair: [u8; 64] = [0u8; 64]
+    for i in 0..32 {
+        pair[i] = vk0[i]
+        pair[i + 32] = vk1[i]
+    }
+    blake2b_256(pair)?.bytes
+}
+
+priv fn kes_ed25519_pk_from_raw(seed: [u8; 32]) -> [u8; 32] needs { Sodium } fails { CryptoError } {
+    let pk: [u8; 32] = [0u8; 32]
+    let sk: [u8; 64] = [0u8; 64]
+    defer wipe_bytes(mut sk)
+    let rc: i32 = Sodium.raw_ed25519_seed_keypair(mut pk, mut sk, seed)
+    if rc != 0i32 {
+        fail .KeyDerivationFailed
+    }
+    pk
+}
+
+priv fn kes_derive_vk_tree(
+    depth: u64,
+    seed: [u8; 32],
+) -> [u8; 32] needs { Sodium } fails { CryptoError } {
+    if depth == 0u64 {
+        return kes_ed25519_pk_from_raw(seed)?
+    }
+    let r0: [u8; 32] = [0u8; 32]
+    let r1: [u8; 32] = [0u8; 32]
+    defer wipe_bytes(mut r0)
+    defer wipe_bytes(mut r1)
+    kes_expand_seed(seed, mut r0, mut r1)?
+    let vk0 = kes_derive_vk_tree(depth - 1u64, r0)?
+    let vk1 = kes_derive_vk_tree(depth - 1u64, r1)?
+    kes_hash_pair(vk0, vk1)?
+}
+
+priv fn kes_gen_subtree(
+    depth: u64,
+    seed: [u8; 32],
+    mut out: [u8],
+) -> [u8; 32] needs { Sodium } fails { CryptoError } {
+    if depth == 0u64 {
+        for i in 0..32 {
+            out[i] = seed[i]
+        }
+        return kes_ed25519_pk_from_raw(seed)?
+    }
+    let r0: [u8; 32] = [0u8; 32]
+    let r1: [u8; 32] = [0u8; 32]
+    defer wipe_bytes(mut r0)
+    defer wipe_bytes(mut r1)
+    kes_expand_seed(seed, mut r0, mut r1)?
+
+    let sub_len: u64 = 32u64 + (depth - 1u64) * 96u64
+    let vk0 = kes_gen_subtree(depth - 1u64, r0, mut out)?
+    let vk1 = kes_derive_vk_tree(depth - 1u64, r1)?
+
+    for i in 0..32 {
+        out[sub_len + i] = r1[i]
+        out[sub_len + 32u64 + i] = vk0[i]
+        out[sub_len + 64u64 + i] = vk1[i]
+    }
+    kes_hash_pair(vk0, vk1)?
+}
+
+priv fn kes_update_subtree(
+    depth: u64,
+    period: u64,
+    mut sk_bytes: [u8],
+) needs { Sodium } fails { CryptoError } {
+    let half: u64 = 1u64 << (depth - 1u64)
+    let sub_len: u64 = 32u64 + (depth - 1u64) * 96u64
+    if period + 1u64 < half {
+        kes_update_subtree(depth - 1u64, period, mut sk_bytes)?
+    } else if period + 1u64 == half {
+        let r1: [u8; 32] = [0u8; 32]
+        defer wipe_bytes(mut r1)
+        for i in 0..32 {
+            r1[i] = sk_bytes[sub_len + i]
+        }
+        // Scrub the consumed right-subtree seed and the entire spent left subtree.
+        wipe_bytes(mut sk_bytes[sub_len..sub_len + 32u64])
+        wipe_bytes(mut sk_bytes[0u64..sub_len])
+        let _vk = kes_gen_subtree(depth - 1u64, r1, mut sk_bytes)?
+    } else {
+        kes_update_subtree(depth - 1u64, period - half, mut sk_bytes)?
+    }
+}
+
+/// Generates a period-0 `Sum6KES` signing key from a linear 32-byte `SecretSeed`,
+/// consuming and scrubbing `seed` on all exit paths.
+pub fn Sum6KesSecretKey.from_seed(
+    move seed: SecretSeed,
+) -> Sum6KesSecretKey needs { Sodium } fails { CryptoError } {
+    defer seed.wipe()
+    let raw: [u8; 608] = [0u8; 608]
+    defer wipe_bytes(mut raw)
+    let _vk = kes_gen_subtree(SUM6_KES_DEPTH, seed.bytes, mut raw)?
+    let owned: [u8; 608] = raw
+    Sum6KesSecretKey {
+        bytes: owned,
+        current_period: 0u64,
+    }
+}
+
+/// Imports a raw 608-byte Cardano `Sum6KES` signing key at `period` (`0 <= period < 64`),
+/// always scrubbing the caller's `raw` buffer via `sodium_memzero`.
+pub fn Sum6KesSecretKey.from_raw_bytes(
+    mut raw: [u8; 608],
+    period: u64,
+) -> Sum6KesSecretKey needs { Sodium } fails { CryptoError } {
+    defer wipe_bytes(mut raw)
+    if period >= SUM6_KES_TOTAL_PERIODS {
+        fail .InvalidKesPeriod
+    }
+    let copied: [u8; 608] = raw
+    Sum6KesSecretKey {
+        bytes: copied,
+        current_period: period,
+    }
+}
+
+/// Returns the current active KES period (`0..63`) of `sk`.
+pub fn Sum6KesSecretKey.period(sk: Sum6KesSecretKey) -> aorta_types.KesPeriod {
+    aorta_types.KesPeriod { raw: sk.current_period }
+}
+
+/// Derives the 32-byte `Sum6KES` public verification key (`Blake2b-256(vk_0 || vk_1)`
+/// from the root level of `sk`).
+pub fn Sum6KesSecretKey.public_key(
+    sk: Sum6KesSecretKey,
+) -> Sum6KesPublicKey needs { Sodium } fails { CryptoError } {
+    let digest = blake2b_256(sk.bytes[544u64..608u64])?
+    Sum6KesPublicKey { bytes: digest.bytes }
+}
+
+/// Produces a 448-byte `Sum6KES` signature for `message` at `sk`'s current period.
+pub fn Sum6KesSecretKey.sign(
+    sk: Sum6KesSecretKey,
+    message: [u8],
+) -> Sum6KesSignature needs { Sodium } fails { CryptoError } {
+    let leaf_pk: [u8; 32] = [0u8; 32]
+    let leaf_sk: [u8; 64] = [0u8; 64]
+    defer wipe_bytes(mut leaf_sk)
+    let krc: i32 = Sodium.raw_ed25519_seed_keypair(mut leaf_pk, mut leaf_sk, sk.bytes[0u64..32u64])
+    if krc != 0i32 {
+        fail .KeyDerivationFailed
+    }
+
+    let sig: [u8; 448] = [0u8; 448]
+    let siglen: u64 = 0u64
+    let sentinel: [u8; 1] = [0u8; 1]
+    let msg_buf: [u8] = if message.len() == 0u64 { sentinel } else { message }
+    let src: i32 = Sodium.raw_ed25519_detached(
+        mut sig[0u64..64u64],
+        mut siglen,
+        msg_buf,
+        message.len(),
+        leaf_sk,
+    )
+    if src != 0i32 || siglen != 64u64 {
+        fail .SignFailed
+    }
+
+    for level in 0u64..SUM6_KES_DEPTH {
+        let sk_vk_off: u64 = 32u64 + level * 96u64 + 32u64
+        let sig_vk_off: u64 = 64u64 + level * 64u64
+        for i in 0u64..64u64 {
+            sig[sig_vk_off + i] = sk.bytes[sk_vk_off + i]
+        }
+    }
+    Sum6KesSignature { bytes: sig }
+}
+
+/// Evolves a linear `Sum6KesSecretKey` forward by one period (`t -> t + 1`),
+/// scrubbing all spent secret material via `sodium_memzero`.
+///
+/// When called at period 63, scrubs all key material and returns `.None`.
+pub fn Sum6KesSecretKey.evolve(
+    move sk: Sum6KesSecretKey,
+) -> Option<Sum6KesSecretKey> needs { Sodium } fails { CryptoError } {
+    let Sum6KesSecretKey { bytes, current_period } = move sk
+    defer wipe_bytes(mut bytes)
+    if current_period + 1u64 >= SUM6_KES_TOTAL_PERIODS {
+        return .None
+    }
+    kes_update_subtree(SUM6_KES_DEPTH, current_period, mut bytes)?
+    let next_bytes: [u8; 608] = bytes
+    .Some(Sum6KesSecretKey {
+        bytes: next_bytes,
+        current_period: current_period + 1u64,
+    })
+}
+
+/// Consumes and scrubs all 608 bytes of a `Sum6KesSecretKey` via `sodium_memzero`.
+pub fn Sum6KesSecretKey.wipe(move sk: Sum6KesSecretKey) needs { Sodium } {
+    let Sum6KesSecretKey { bytes, .. } = move sk
+    wipe_bytes(mut bytes)
+}
+
+/// Verifies a 448-byte `Sum6KES` signature against `vk`, `period`, and `message`.
+/// Rejects any `period.raw >= 64`.
+pub fn sum6_kes_verify(
+    vk: Sum6KesPublicKey,
+    period: aorta_types.KesPeriod,
+    message: [u8],
+    sig: Sum6KesSignature,
+) -> VerifyStatus needs { Sodium } {
+    if period.raw >= SUM6_KES_TOTAL_PERIODS {
+        return .Invalid
+    }
+
+    let expected_vk: [u8; 32] = vk.bytes
+    let t: u64 = period.raw
+    let digest: [u8; 32] = [0u8; 32]
+
+    for step in 0u64..SUM6_KES_DEPTH {
+        let level: u64 = SUM6_KES_DEPTH - 1u64 - step
+        let half: u64 = 1u64 << level
+        let off: u64 = 64u64 + level * 64u64
+
+        let rc: i32 = Sodium.raw_blake2b(
+            mut digest,
+            sig.bytes[off..off + 64u64],
+            64u64,
+            .None,
+            std.ffi.CSize.from_u64(0u64),
+        )
+        if rc != 0i32 {
+            return .Invalid
+        }
+        if !std.crypto.ct_eq_fixed(digest, expected_vk) {
+            return .Invalid
+        }
+
+        if t < half {
+            for i in 0u64..32u64 {
+                expected_vk[i] = sig.bytes[off + i]
+            }
+        } else {
+            for i in 0u64..32u64 {
+                expected_vk[i] = sig.bytes[off + 32u64 + i]
+            }
+            t = t - half
+        }
+    }
+
+    let leaf_sig: [u8; 64] = [0u8; 64]
+    for i in 0u64..64u64 {
+        leaf_sig[i] = sig.bytes[i]
+    }
+    ed25519_verify(
+        Ed25519PublicKey { bytes: expected_vk },
+        message,
+        Ed25519Signature { bytes: leaf_sig },
+    )
+}
