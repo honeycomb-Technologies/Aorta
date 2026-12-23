@@ -1,0 +1,574 @@
+/// Cardano node configuration loader, genesis hash verifier, devnet bootstrap
+/// stake loader, and zero-float wall-clock `SlotClock`.
+///
+/// Supports both `cardano-node` v2 nested `config.json` (`Configuration.Protocol.*`,
+/// as used on Preview/Preprod/Mainnet) and v1 flat `config.json` (`ShelleyGenesisFile`,
+/// `AlonzoGenesisFile`, `ConwayGenesisFile`).
+namespace aorta
+
+/// Maximum size for `config.json` and bootstrap stake files (4 MiB).
+pub const CONFIG_MAX_FILE_BYTES: u64 = 4_194_304u64
+
+/// Maximum size for individual genesis JSON files (32 MiB).
+pub const GENESIS_MAX_FILE_BYTES: u64 = 33_554_432u64
+
+/// Configuration, genesis, or bootstrap loading error.
+@derive(Eq, Show)
+pub enum ConfigError {
+    Io { message: str },
+    MalformedJson { message: str },
+    MissingField { field: str },
+    InvalidValue { field: str, message: str },
+    GenesisHashMismatch { file: str, expected: str, actual: str },
+    Genesis { err: aorta_codec.GenesisError },
+    Codec { err: aorta_types.CodecError },
+    Crypto { err: aorta_crypto.CryptoError },
+}
+
+/// Consensus chain selection mode parsed from `config.json`.
+@derive(Copy, Eq, Hash, Show)
+pub enum ConsensusMode {
+    PraosMode,
+    GenesisMode,
+}
+
+/// Parsed `config.json` file with genesis paths resolved relative to the config file directory.
+@derive(Eq)
+pub struct NodeConfig {
+    pub shelley_genesis_path: str,
+    pub shelley_genesis_hash: Option<aorta_types.Hash32>,
+    pub alonzo_genesis_path: str,
+    pub alonzo_genesis_hash: Option<aorta_types.Hash32>,
+    pub conway_genesis_path: str,
+    pub conway_genesis_hash: Option<aorta_types.Hash32>,
+    pub bootstrap_stake_path: Option<str>,
+    pub consensus_mode: ConsensusMode,
+    pub requires_network_magic: bool,
+    pub prometheus_addr: Option<str>,
+}
+
+/// Initial active stake pool entry loaded from an optional devnet bootstrap stake file.
+@derive(Eq)
+pub struct BootstrapPoolEntry {
+    pub pool_id: aorta_types.PoolId,
+    pub vrf_key_hash: aorta_types.VrfKeyHash,
+    pub stake: u64,
+}
+
+/// Optional initial UTxO entry loaded from a devnet bootstrap stake file.
+@derive(Eq)
+pub struct BootstrapUtxoEntry {
+    pub tx_id: aorta_types.TxId,
+    pub output_index: u64,
+    pub address: Vec<u8>,
+    pub lovelace: u64,
+}
+
+/// Optional Conway-from-genesis devnet bootstrap payload (active pools + funded UTxOs).
+@derive(Eq)
+pub struct BootstrapState {
+    pub pools: Vec<BootstrapPoolEntry>,
+    pub utxos: Vec<BootstrapUtxoEntry>,
+}
+
+/// Exact integer wall-clock slot calculator (`zero f32/f64`).
+@derive(Copy, Eq, Show)
+pub struct SlotClock {
+    /// Genesis start timestamp in Unix nanoseconds (`1970-01-01T00:00:00Z`).
+    pub system_start_ns: i64,
+    /// Duration of one slot in nanoseconds (strictly positive).
+    pub slot_length_ns: u64,
+    /// Slots per epoch (`shelley.epoch_length`).
+    pub epoch_length: u64,
+    /// Slots per KES period (`shelley.slots_per_kes_period`).
+    pub slots_per_kes_period: u64,
+}
+
+/// Converts a hex character to its 4-bit nibble value.
+priv fn hex_nibble(b: u8) -> Option<u8> {
+    if b >= 0x30u8 && b <= 0x39u8 {
+        .Some(b - 0x30u8)
+    } else if b >= 0x61u8 && b <= 0x66u8 {
+        .Some(b - 0x61u8 + 10u8)
+    } else if b >= 0x41u8 && b <= 0x46u8 {
+        .Some(b - 0x41u8 + 10u8)
+    } else {
+        .None
+    }
+}
+
+/// Decodes an even-length hexadecimal string into bytes.
+pub fn decode_hex_bytes(raw: str) -> Option<Vec<u8>> {
+    let bs: [u8] = std.bytes.of_str(raw).view_of()
+    if (bs.len() & 1u64) != 0u64 {
+        return .None
+    }
+    let out: Vec<u8> = Vec.with_capacity(bs.len() / 2u64)
+    let i: u64 = 0u64
+    while i < bs.len() {
+        let .Some(hi) = hex_nibble(bs[i]) else { return .None }
+        let .Some(lo) = hex_nibble(bs[i + 1u64]) else { return .None }
+        out.push((hi << 4u8) | lo)
+        i += 2u64
+    }
+    .Some(out)
+}
+
+/// Encodes raw bytes as lowercase hexadecimal text.
+pub fn encode_hex_bytes(bytes: [u8]) -> str {
+    let lut: [u8] = b"0123456789abcdef"
+    let out: Vec<u8> = Vec.with_capacity(bytes.len() * 2u64)
+    for b in bytes {
+        out.push(lut[(b >> 4u8).to_u64()])
+        out.push(lut[(b & 0x0fu8).to_u64()])
+    }
+    let res: Result<str, std.Malformed> = try {
+        Result.Ok(std.text.from_utf8(out)?)
+    } catch {
+        err => Result.Err(err),
+    }
+    match res {
+        .Ok(s) => s,
+        .Err(_) => "",
+    }
+}
+
+/// Decodes a 64-character hex string into `Hash32`.
+pub fn parse_hash32_hex(raw: str, field: str) -> aorta_types.Hash32 fails { ConfigError } {
+    let .Some(bytes) = decode_hex_bytes(raw) else {
+        fail ConfigError.InvalidValue { field: field.clone(), message: "invalid hexadecimal encoding" }
+    }
+    if bytes.len() != 32u64 {
+        fail ConfigError.InvalidValue { field: field.clone(), message: "expected 32-byte hex hash" }
+    }
+    let arr: [u8; 32] = [0u8; 32]
+    for i in 0u64..32u64 {
+        arr[i] = bytes[i]
+    }
+    aorta_types.Hash32 { bytes: arr }
+}
+
+/// Decodes a 56-character hex string into `Hash28`.
+pub fn parse_hash28_hex(raw: str, field: str) -> aorta_types.Hash28 fails { ConfigError } {
+    let .Some(bytes) = decode_hex_bytes(raw) else {
+        fail ConfigError.InvalidValue { field: field.clone(), message: "invalid hexadecimal encoding" }
+    }
+    if bytes.len() != 28u64 {
+        fail ConfigError.InvalidValue { field: field.clone(), message: "expected 28-byte hex hash" }
+    }
+    let arr: [u8; 28] = [0u8; 28]
+    for i in 0u64..28u64 {
+        arr[i] = bytes[i]
+    }
+    aorta_types.Hash28 { bytes: arr }
+}
+
+/// Resolves `child` relative to `base_dir` unless `child` is already absolute.
+pub fn resolve_config_path(base_dir: str, child: str) -> str {
+    if std.path.is_abs(child) || base_dir == "" || base_dir == "." {
+        child.clone()
+    } else {
+        std.path.join(base_dir, child)
+    }
+}
+
+priv fn parent_dir_of(path: str) -> str {
+    match std.path.parent_view(path) {
+        .Some(p) => "${p}",
+        .None => "",
+    }
+}
+
+priv fn optional_hash32_field(
+    node: std.json.DocNode,
+    key: str,
+) -> Option<aorta_types.Hash32> fails { ConfigError } {
+    match node.get(key) {
+        .None => .None,
+        .Some(v) => {
+            if v.is_null() {
+                .None
+            } else {
+                let .Some(s) = v.as_str() else {
+                    fail ConfigError.InvalidValue { field: key.clone(), message: "expected hex string" }
+                }
+                if s == "" {
+                    .None
+                } else {
+                    .Some(parse_hash32_hex(s, key)?)
+                }
+            }
+        }
+    }
+}
+
+priv fn required_str_field(
+    node: std.json.DocNode,
+    key: str,
+) -> str fails { ConfigError } {
+    let .Some(v) = node.get(key) else {
+        fail ConfigError.MissingField { field: key.clone() }
+    }
+    let .Some(s) = v.as_str() else {
+        fail ConfigError.InvalidValue { field: key.clone(), message: "expected string" }
+    }
+    if s == "" {
+        fail ConfigError.InvalidValue { field: key.clone(), message: "must not be empty" }
+    }
+    s
+}
+
+/// Parses a Cardano `config.json` document (v2 nested or v1 flat format) resolving
+/// relative file references against `base_dir`.
+pub fn NodeConfig.from_json_bytes(
+    bytes: [u8],
+    base_dir: str,
+) -> NodeConfig fails { ConfigError } {
+    let doc: std.json.Doc = try {
+        std.json.Doc.parse_bytes(bytes)?
+    } catch {
+        err => fail ConfigError.MalformedJson { message: err.format_in(bytes) },
+    }
+    let root: std.json.DocNode = doc.root()
+    if !root.is_object() {
+        fail ConfigError.MalformedJson { message: "config.json root must be a JSON object" }
+    }
+
+    // Detect official cardano-node v2 (`Configuration.Protocol`) vs v1 flat layout.
+    let cfg_node: std.json.DocNode = match root.get("Configuration") {
+        .Some(c) if c.is_object() => c,
+        _ => root,
+    }
+    let proto_node: std.json.DocNode = match cfg_node.get("Protocol") {
+        .Some(p) if p.is_object() => p,
+        _ => cfg_node,
+    }
+    let consensus_node: std.json.DocNode = match cfg_node.get("Consensus") {
+        .Some(c) if c.is_object() => c,
+        _ => cfg_node,
+    }
+
+    let shelley_rel: str = required_str_field(proto_node, "ShelleyGenesisFile")?
+    let alonzo_rel: str = required_str_field(proto_node, "AlonzoGenesisFile")?
+    let conway_rel: str = required_str_field(proto_node, "ConwayGenesisFile")?
+
+    let shelley_hash = optional_hash32_field(proto_node, "ShelleyGenesisHash")?
+    let alonzo_hash = optional_hash32_field(proto_node, "AlonzoGenesisHash")?
+    let conway_hash = optional_hash32_field(proto_node, "ConwayGenesisHash")?
+
+    let bootstrap_stake_path: Option<str> = match proto_node.get("BootstrapStakeFile") {
+        .Some(v) => {
+            if v.is_null() {
+                .None
+            } else {
+                let .Some(s) = v.as_str() else {
+                    fail ConfigError.InvalidValue { field: "BootstrapStakeFile", message: "expected string" }
+                }
+                if s == "" { .None } else { .Some(resolve_config_path(base_dir, s)) }
+            }
+        }
+        .None => match root.get("BootstrapStakeFile") {
+            .Some(v) => {
+                if v.is_null() {
+                    .None
+                } else {
+                    let .Some(s) = v.as_str() else {
+                        fail ConfigError.InvalidValue { field: "BootstrapStakeFile", message: "expected string" }
+                    }
+                    if s == "" { .None } else { .Some(resolve_config_path(base_dir, s)) }
+                }
+            }
+            .None => .None,
+        }
+    }
+
+    let consensus_mode: ConsensusMode = match consensus_node.get("ConsensusMode") {
+        .Some(v) => match v.as_str() {
+            .Some("PraosMode") => .PraosMode,
+            .Some("GenesisMode") => .GenesisMode,
+            _ => fail ConfigError.InvalidValue { field: "ConsensusMode", message: "expected PraosMode or GenesisMode" },
+        }
+        .None => .PraosMode,
+    }
+
+    let requires_network_magic: bool = match proto_node.get("RequiresNetworkMagic") {
+        .Some(v) => match v.as_str() {
+            .Some("RequiresNoMagic") => false,
+            .Some("RequiresMagic") => true,
+            _ => fail ConfigError.InvalidValue { field: "RequiresNetworkMagic", message: "expected RequiresMagic or RequiresNoMagic" },
+        }
+        .None => true,
+    }
+
+    let prometheus_addr: Option<str> = match root.get("hasPrometheus") {
+        .Some(arr) if arr.is_array() && arr.len() == 2u64 => {
+            let host_opt: Option<str> = match arr.at(0u64) {
+                .Some(h) => h.as_str(),
+                .None => Option.None,
+            }
+            let port_opt: Option<u64> = match arr.at(1u64) {
+                .Some(p) => p.as_u64(),
+                .None => Option.None,
+            }
+            match (host_opt, port_opt) {
+                (.Some(h), .Some(p)) if p > 0u64 && p <= 65_535u64 => .Some("${h}:${p}"),
+                _ => .None,
+            }
+        }
+        _ => .None,
+    }
+
+    NodeConfig {
+        shelley_genesis_path: resolve_config_path(base_dir, shelley_rel),
+        shelley_genesis_hash: shelley_hash,
+        alonzo_genesis_path: resolve_config_path(base_dir, alonzo_rel),
+        alonzo_genesis_hash: alonzo_hash,
+        conway_genesis_path: resolve_config_path(base_dir, conway_rel),
+        conway_genesis_hash: conway_hash,
+        bootstrap_stake_path,
+        consensus_mode,
+        requires_network_magic,
+        prometheus_addr,
+    }
+}
+
+/// Loads `config.json` from `path` with bounded file reading.
+pub fn NodeConfig.load_file(path: str) -> NodeConfig needs { std.sys.Fs } fails { ConfigError } {
+    let raw: std.bytes.Bytes = try {
+        std.sys.Fs.read_regular_bounded(path, CONFIG_MAX_FILE_BYTES)?
+    } catch {
+        err => fail ConfigError.Io { message: "failed to read config '${path}': ${err}" },
+    }
+    NodeConfig.from_json_bytes(raw.view_of(), parent_dir_of(path))?
+}
+
+/// Verified bundle of Shelley, Alonzo, and Conway genesis files plus optional devnet bootstrap state.
+pub struct LoadedGeneses {
+    pub shelley: aorta_codec.ShelleyGenesis,
+    pub alonzo: aorta_codec.AlonzoGenesis,
+    pub conway: aorta_codec.ConwayGenesis,
+    pub bootstrap: Option<BootstrapState>,
+}
+
+priv fn read_and_verify_genesis(
+    path: str,
+    expected_hash: Option<aorta_types.Hash32>,
+) -> std.bytes.Bytes needs { std.sys.Fs, aorta_crypto.Sodium } fails { ConfigError } {
+    let raw: std.bytes.Bytes = try {
+        std.sys.Fs.read_regular_bounded(path, GENESIS_MAX_FILE_BYTES)?
+    } catch {
+        err => fail ConfigError.Io { message: "failed to read genesis '${path}': ${err}" },
+    }
+    if expected_hash is .Some(exp) {
+        let actual: aorta_types.Hash32 = try {
+            aorta_crypto.blake2b_256(raw.view_of())?
+        } catch {
+            err => fail ConfigError.Crypto { err },
+        }
+        if actual != exp {
+            fail ConfigError.GenesisHashMismatch {
+                file: path.clone(),
+                expected: exp.hex(),
+                actual: actual.hex(),
+            }
+        }
+    }
+    raw
+}
+
+/// Parses an optional devnet bootstrap stake & UTxO JSON file.
+pub fn BootstrapState.from_json_bytes(bytes: [u8]) -> BootstrapState fails { ConfigError } {
+    let doc: std.json.Doc = try {
+        std.json.Doc.parse_bytes(bytes)?
+    } catch {
+        err => fail ConfigError.MalformedJson { message: err.format_in(bytes) },
+    }
+    let root: std.json.DocNode = doc.root()
+    if !root.is_object() {
+        fail ConfigError.MalformedJson { message: "bootstrap stake root must be a JSON object" }
+    }
+
+    let pools: Vec<BootstrapPoolEntry> = Vec.new()
+    if root.get("pools") is .Some(p_arr) && !p_arr.is_null() {
+        if !p_arr.is_array() {
+            fail ConfigError.InvalidValue { field: "pools", message: "expected array" }
+        }
+        let it = p_arr.elems()
+        loop {
+            let .Some(elem) = it.next(p_arr) else { break }
+            let pid_hex = required_str_field(elem, "poolId")?
+            let vrf_hex = required_str_field(elem, "vrfKeyHash")?
+            let .Some(stake_node) = elem.get("stake") else {
+                fail ConfigError.MissingField { field: "stake" }
+            }
+            let .Some(stake) = stake_node.as_u64() else {
+                fail ConfigError.InvalidValue { field: "stake", message: "expected u64 lovelace" }
+            }
+            pools.push(BootstrapPoolEntry {
+                pool_id: aorta_types.PoolId { hash: parse_hash28_hex(pid_hex, "poolId")? },
+                vrf_key_hash: aorta_types.VrfKeyHash { hash: parse_hash32_hex(vrf_hex, "vrfKeyHash")? },
+                stake,
+            })
+        }
+    }
+
+    let utxos: Vec<BootstrapUtxoEntry> = Vec.new()
+    if root.get("utxos") is .Some(u_arr) && !u_arr.is_null() {
+        if !u_arr.is_array() {
+            fail ConfigError.InvalidValue { field: "utxos", message: "expected array" }
+        }
+        let it = u_arr.elems()
+        loop {
+            let .Some(elem) = it.next(u_arr) else { break }
+            let tx_hex = required_str_field(elem, "txId")?
+            let addr_hex = required_str_field(elem, "addressHex")?
+            let .Some(idx_node) = elem.get("outputIndex") else {
+                fail ConfigError.MissingField { field: "outputIndex" }
+            }
+            let .Some(output_index) = idx_node.as_u64() else {
+                fail ConfigError.InvalidValue { field: "outputIndex", message: "expected u64" }
+            }
+            let .Some(lv_node) = elem.get("lovelace") else {
+                fail ConfigError.MissingField { field: "lovelace" }
+            }
+            let .Some(lovelace) = lv_node.as_u64() else {
+                fail ConfigError.InvalidValue { field: "lovelace", message: "expected u64" }
+            }
+            let .Some(address) = decode_hex_bytes(addr_hex) else {
+                fail ConfigError.InvalidValue { field: "addressHex", message: "invalid hex" }
+            }
+            utxos.push(BootstrapUtxoEntry {
+                tx_id: aorta_types.TxId { hash: parse_hash32_hex(tx_hex, "txId")? },
+                output_index,
+                address,
+                lovelace,
+            })
+        }
+    }
+
+    BootstrapState { pools, utxos }
+}
+
+/// Reads, hash-verifies, and decodes Shelley, Alonzo, and Conway genesis files
+/// referenced by `cfg`.
+pub fn load_geneses(cfg: NodeConfig) -> LoadedGeneses
+    needs { std.sys.Fs, aorta_crypto.Sodium }
+    fails { ConfigError }
+{
+    let s_raw = read_and_verify_genesis(cfg.shelley_genesis_path, cfg.shelley_genesis_hash)?
+    let a_raw = read_and_verify_genesis(cfg.alonzo_genesis_path, cfg.alonzo_genesis_hash)?
+    let c_raw = read_and_verify_genesis(cfg.conway_genesis_path, cfg.conway_genesis_hash)?
+
+    let shelley = try {
+        aorta_codec.ShelleyGenesis.from_json(s_raw.view_of())?
+    } catch {
+        err => fail ConfigError.Genesis { err },
+    }
+    let alonzo = try {
+        aorta_codec.AlonzoGenesis.from_json(a_raw.view_of())?
+    } catch {
+        err => fail ConfigError.Genesis { err },
+    }
+    let conway = try {
+        aorta_codec.ConwayGenesis.from_json(c_raw.view_of())?
+    } catch {
+        err => fail ConfigError.Genesis { err },
+    }
+
+    let bootstrap: Option<BootstrapState> = match cfg.bootstrap_stake_path {
+        .None => .None,
+        .Some(b_path) => {
+            let b_raw: std.bytes.Bytes = try {
+                std.sys.Fs.read_regular_bounded(b_path, CONFIG_MAX_FILE_BYTES)?
+            } catch {
+                err => fail ConfigError.Io { message: "failed to read bootstrap stake '${b_path}': ${err}" },
+            }
+            .Some(BootstrapState.from_json_bytes(b_raw.view_of())?)
+        }
+    }
+
+    LoadedGeneses { shelley, alonzo, conway, bootstrap }
+}
+
+/// Builds a zero-float `SlotClock` from `ShelleyGenesis`, with optional devnet overrides.
+pub fn SlotClock.from_genesis(
+    shelley: aorta_codec.ShelleyGenesis,
+    slot_length_ms_override: Option<u64>,
+    system_start_ns_override: Option<i64>,
+) -> SlotClock fails { ConfigError } {
+    let start_ns: i64 = match system_start_ns_override {
+        .Some(ns) => ns,
+        .None => {
+            let ts: std.time.Timestamp = try {
+                std.time.parse_rfc3339(shelley.system_start)?
+            } catch {
+                _ => fail ConfigError.InvalidValue {
+                    field: "systemStart",
+                    message: "expected RFC 3339 timestamp",
+                },
+            }
+            ts.ns
+        }
+    }
+
+    let slot_ns: u64 = match slot_length_ms_override {
+        .Some(ms) => {
+            if ms == 0u64 {
+                fail ConfigError.InvalidValue { field: "slot_length_ms", message: "must be > 0" }
+            }
+            ms * 1_000_000u64
+        }
+        .None => {
+            if !shelley.slot_length.is_pos() {
+                fail ConfigError.InvalidValue { field: "slotLength", message: "must be positive" }
+            }
+            let ns_bi = shelley.slot_length
+                .mul(rational.Rational.from_u64(1_000_000_000u64))
+                .floor_bigint()
+            let ns_res: Result<u64, std.Overflow> = try {
+                Result.Ok(ns_bi.to_u64_checked()?)
+            } catch {
+                err => Result.Err(err),
+            }
+            match ns_res {
+                .Ok(v) if v > 0u64 => v,
+                _ => fail ConfigError.InvalidValue { field: "slotLength", message: "out of u64 nanosecond range" },
+            }
+        }
+    }
+
+    if shelley.epoch_length == 0u64 || shelley.slots_per_kes_period == 0u64 {
+        fail ConfigError.InvalidValue { field: "epochLength", message: "must be > 0" }
+    }
+
+    SlotClock {
+        system_start_ns: start_ns,
+        slot_length_ns: slot_ns,
+        epoch_length: shelley.epoch_length,
+        slots_per_kes_period: shelley.slots_per_kes_period,
+    }
+}
+
+/// Computes the current slot at `wall_ns` (returns `.None` if before `systemStart`).
+pub fn SlotClock.slot_at_wall_ns(clk: SlotClock, wall_ns: i64) -> Option<aorta_types.SlotNo> {
+    if wall_ns < clk.system_start_ns {
+        return .None
+    }
+    let elapsed_ns: u64 = (wall_ns - clk.system_start_ns).to_u64()
+    .Some(aorta_types.SlotNo { raw: elapsed_ns / clk.slot_length_ns })
+}
+
+/// Computes the wall-clock Unix nanosecond start of `slot`.
+pub fn SlotClock.wall_ns_of_slot(clk: SlotClock, slot: aorta_types.SlotNo) -> i64 {
+    clk.system_start_ns + (slot.raw * clk.slot_length_ns).to_i64()
+}
+
+/// Returns the slot offset within its epoch.
+pub fn SlotClock.slot_in_epoch(clk: SlotClock, slot: aorta_types.SlotNo) -> u64 {
+    slot.raw % clk.epoch_length
+}
+
+/// Returns the absolute KES period containing `slot`.
+pub fn SlotClock.kes_period_of_slot(clk: SlotClock, slot: aorta_types.SlotNo) -> aorta_types.KesPeriod {
+    aorta_types.KesPeriod { raw: slot.raw / clk.slots_per_kes_period }
+}

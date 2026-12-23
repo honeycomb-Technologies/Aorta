@@ -1,0 +1,1932 @@
+/// Single-owner Cardano block-producing node core (`NodeCore`).
+///
+/// Owns all linear and consensus-critical state in one actor:
+/// - `ChainDb` (ImmutableDB + VolatileDB + journaled `kv` LedgerDB)
+/// - `LedgerState` (Conway UTxO, certificates, governance, epoch snapshots)
+/// - `ChainSelector` (Praos / Genesis fork choice)
+/// - `Mempool` (ledger-validated transaction pool)
+/// - `ForgingSigner` (linear `PoolCredentials` or remote `KesAgentClient` + `VrfSecretKey`)
+/// - `PeerGovernor` & `ConnManager` (topology and peer budgets)
+///
+/// Lock-free `NodeMetrics` atomics are updated on every state transition so HTTP
+/// `/metrics` scrapes and health checks never block consensus or forging.
+namespace aorta
+
+/// High-level node engine error.
+@derive(Eq, Show)
+pub enum NodeError {
+    Config { err: ConfigError },
+    Key { err: aorta_keys.KeyError },
+    Net { err: aorta_net.NetError },
+    Storage { err: aorta_storage.StorageError },
+    Ledger { err: aorta_ledger.LedgerError },
+    Consensus { err: aorta_consensus.ConsensusError },
+    Forger { err: aorta_forger.ForgerError },
+    Crypto { err: aorta_crypto.CryptoError },
+    Codec { err: aorta_types.CodecError },
+    Io { message: str },
+    InvalidState { message: str },
+}
+
+/// Linear signing credentials owned by `NodeCore`.
+pub linear enum ForgingSigner {
+    /// Relay node: never signs blocks.
+    Relay,
+    /// Local strict `0o600` key files loaded into linear `PoolCredentials`.
+    Local {
+        creds: aorta_keys.PoolCredentials,
+        paths: aorta_keys.KeyPaths,
+    },
+    /// Remote Unix-socket KES Agent (`zero KES secret bytes` in the node process).
+    RemoteAgent {
+        vrf_sk: aorta_crypto.VrfSecretKey,
+        cold_vkey: aorta_crypto.Ed25519PublicKey,
+        opcert: aorta_codec.OperationalCert,
+        agent_socket: str,
+        vrf_skey_path: str,
+        opcert_path: str,
+    },
+}
+
+/// Zeroizes and releases all secret key material held by `ForgingSigner`.
+pub fn ForgingSigner.wipe(move s: ForgingSigner) needs { aorta_crypto.Sodium } {
+    match move s {
+        .Relay => {},
+        .Local { creds, .. } => creds.wipe(),
+        .RemoteAgent { vrf_sk, .. } => vrf_sk.wipe(),
+    }
+}
+
+/// Returns `true` when `s` holds block-producing credentials.
+pub fn ForgingSigner.is_block_producer(s: ForgingSigner) -> bool {
+    match s {
+        .Relay => false,
+        .Local { .. } => true,
+        .RemoteAgent { .. } => true,
+    }
+}
+
+/// Compact record for one block along the currently selected canonical chain.
+@derive(Eq)
+pub struct CanonicalBlockRecord {
+    pub point: aorta_types.Point,
+    pub hash: aorta_types.Hash32,
+    pub prev_hash: Option<aorta_types.Hash32>,
+    pub block_no: aorta_types.BlockNo,
+    /// Hard-fork wrapped header payload `[6, #6.24(raw_header_cbor)]` for NtN ChainSync.
+    pub hfc_header_cbor: Vec<u8>,
+    pub summary: aorta_consensus.HeaderSummary,
+}
+
+/// Outcome of processing one wall-clock slot tick in `NodeCore.on_slot_tick`.
+@derive(Eq)
+pub enum SlotTickOutcome {
+    RelayTick,
+    NotLeader { slot: aorta_types.SlotNo },
+    ForgedAndAdopted {
+        slot: aorta_types.SlotNo,
+        block_no: aorta_types.BlockNo,
+        header_hash: aorta_types.Hash32,
+        tx_count: u64,
+        envelope_wire: Vec<u8>,
+    },
+    LostSlotBattle { slot: aorta_types.SlotNo },
+    ForgeSkipped { slot: aorta_types.SlotNo, reason: str },
+}
+
+/// Outcome of processing an inbound HFC-wrapped Conway block in `NodeCore.on_inbound_block`.
+@derive(Eq)
+pub enum InboundBlockOutcome {
+    Duplicate { hash: aorta_types.Hash32 },
+    Adopted {
+        slot: aorta_types.SlotNo,
+        block_no: aorta_types.BlockNo,
+        header_hash: aorta_types.Hash32,
+        rolled_back: u64,
+    },
+    StoredFork { hash: aorta_types.Hash32 },
+    Rejected { reason: str },
+}
+
+/// Single-owner linear node core holding all persistent and cryptographic state.
+pub linear struct NodeCore {
+    pub config: NodeConfig,
+    pub topology: aorta_net.TopologyConfig,
+    pub topology_path: str,
+    pub network_magic: aorta_types.NetworkMagic,
+    pub slot_clock: SlotClock,
+    pub chain_db: aorta_storage.ChainDb,
+    pub ledger: aorta_ledger.LedgerState,
+    pub selector: aorta_consensus.ChainSelector,
+    pub mempool: aorta_mempool.Mempool,
+    pub signer: ForgingSigner,
+    pub peer_gov: aorta_net.PeerGovernor,
+    pub conn_mgr: aorta_net.ConnManager,
+    pub metrics: std.sync.Shared<NodeMetrics>,
+    pub logger: NodeLogger,
+    pub canonical_chain: Vec<CanonicalBlockRecord>,
+    pub volatile_envelopes: std.Map<aorta_types.Hash32, Vec<u8>>,
+    pub prev_ledger_before_tip: Option<aorta_ledger.LedgerState>,
+    pub immutable_count_cached: u64,
+    pub max_kes_evolutions: u64,
+}
+
+/// Bridges `aorta_ledger.BlockStorageDelta` to `aorta_storage.LedgerBlockDelta` at the
+/// `app/aorta` composition boundary so `aorta_ledger` remains `caps: []`.
+pub fn bridge_ledger_storage_delta(d: aorta_ledger.BlockStorageDelta) -> aorta_storage.LedgerBlockDelta {
+    let spent: Vec<aorta_storage.UtxoKey> = Vec.with_capacity(d.spent.len())
+    for k in d.spent {
+        spent.push(aorta_storage.UtxoKey { tx_id: k.tx_id, output_index: k.output_index })
+    }
+    let created: Vec<(aorta_storage.UtxoKey, Vec<u8>)> = Vec.with_capacity(d.created.len())
+    for pair in d.created {
+        let (k, val) = pair
+        created.push((aorta_storage.UtxoKey { tx_id: k.tx_id, output_index: k.output_index }, val.clone()))
+    }
+    aorta_storage.LedgerBlockDelta {
+        point: d.point,
+        block_no: d.block_no,
+        spent,
+        created,
+        pool_updates: d.pool_updates.clone(),
+        new_epoch_state: .None,
+    }
+}
+
+/// Wraps raw Conway header CBOR bytes in the Ouroboros Hard-Fork Combinator header
+/// envelope `[6, #6.24(raw_header_cbor)]` used by NtN ChainSync `RollForward`.
+pub fn wrap_conway_hfc_header(raw_header: [u8]) -> Vec<u8> {
+    let enc = cbor.Encoder.new()
+    enc.array(2u64)
+    enc.u64(6u64)
+    enc.tag(24u64)
+    enc.bytes(raw_header)
+    enc.finish()
+}
+
+/// Unwraps an Ouroboros Hard-Fork Combinator NtN ChainSync header payload
+/// `[era_id, #6.24(raw_header_cbor)]` into `(era_id, raw_header_bytes)`.
+pub fn unwrap_hfc_header(payload: [u8]) -> Option<(u64, Vec<u8>)> {
+    let dec_res: Result<cbor.Decoder, cbor.Error> = try {
+        Result.Ok(cbor.Decoder.new(payload, cbor.Options.standard())?)
+    } catch {
+        err => Result.Err(err),
+    }
+    let .Ok(dec) = dec_res else { return .None }
+    let arr_res: Result<Option<u64>, cbor.Error> = try {
+        Result.Ok(dec.array(payload)?)
+    } catch {
+        err => Result.Err(err),
+    }
+    let .Ok(arr_len) = arr_res else { return .None }
+    if arr_len is .Some(n) && n != 2u64 {
+        return .None
+    }
+    let era_res: Result<u64, cbor.Error> = try {
+        Result.Ok(dec.u64(payload)?)
+    } catch {
+        err => Result.Err(err),
+    }
+    let .Ok(era_id) = era_res else { return .None }
+    // Byron wraps `[[is_ebb, ...], #6.24(bytes)]`; Shelley..Conway wrap `#6.24(bytes)` directly.
+    if era_id == 0u64 {
+        return .Some((0u64, Vec.new()))
+    }
+    let tag_res: Result<u64, cbor.Error> = try {
+        Result.Ok(dec.tag(payload)?)
+    } catch {
+        err => Result.Err(err),
+    }
+    let .Ok(tag_val) = tag_res else { return .None }
+    if tag_val != 24u64 {
+        return .None
+    }
+    let bytes_res: Result<Vec<u8>, cbor.Error> = try {
+        Result.Ok(dec.bytes(payload)?)
+    } catch {
+        err => Result.Err(err),
+    }
+    let .Ok(out) = bytes_res else { return .None }
+    .Some((era_id, out))
+}
+
+/// Computes `HeaderSummary` directly from a Conway block header (using real crypto hashes).
+pub fn header_summary_from_header(
+    hdr: aorta_codec.Header,
+) -> aorta_consensus.HeaderSummary needs { aorta_crypto.Sodium, aorta_crypto.PraosVrf } fails { NodeError } {
+    let raw_hdr: [u8] = if hdr.raw_header.is_empty() {
+        hdr.encode().view_of()
+    } else {
+        hdr.raw_header.view_of()
+    }
+    let hdr_hash: aorta_types.Hash32 = try {
+        aorta_crypto.blake2b_256(raw_hdr)?
+    } catch {
+        err => fail NodeError.Crypto { err },
+    }
+    let issuer_pk = aorta_crypto.Ed25519PublicKey { bytes: hdr.body.issuer_vkey }
+    let issuer_pool: aorta_types.PoolId = try {
+        aorta_crypto.pool_id_from_vkey(issuer_pk)?
+    } catch {
+        err => fail NodeError.Crypto { err },
+    }
+    let vrf_out = aorta_crypto.VrfOutput { bytes: hdr.body.vrf_result.output }
+    let leader_val: aorta_types.Hash32 = aorta_consensus.vrf_leader_value(vrf_out)
+    aorta_consensus.HeaderSummary {
+        hash: hdr_hash,
+        prev_hash: hdr.body.prev_hash,
+        slot: hdr.body.slot,
+        block_no: hdr.body.block_number,
+        issuer_pool,
+        ocert_seq_no: hdr.body.operational_cert.sequence_number,
+        vrf_leader_value: leader_val,
+    }
+}
+
+priv fn apply_bootstrap_state(
+    mut ledger: aorta_ledger.LedgerState,
+    bs: BootstrapState,
+) fails { NodeError } {
+    // 1. Insert bootstrap UTxOs while conserving exact total lovelace supply against reserves.
+    for u in bs.utxos {
+        if u.lovelace > ledger.treasury.reserves.lovelace {
+            fail NodeError.InvalidState { message: "bootstrap UTxOs exceed shelley reserves" }
+        }
+        ledger.treasury.reserves = aorta_types.Coin {
+            lovelace: ledger.treasury.reserves.lovelace - u.lovelace,
+        }
+        ledger.utxos.insert(
+            aorta_ledger.LedgerUtxoKey { tx_id: u.tx_id, output_index: u.output_index },
+            aorta_codec.TxOut {
+                address: u.address.clone(),
+                value: aorta_codec.Value.lovelace(u.lovelace),
+                datum: .None,
+                script_ref: .None,
+                format: .Babbage,
+            },
+        )
+    }
+
+    // 2. Populate Mark / Set / Go stake snapshots + pool registry for Conway-from-genesis devnets.
+    if !bs.pools.is_empty() {
+        let pool_stakes: Vec<(aorta_types.PoolId, u64)> = Vec.with_capacity(bs.pools.len())
+        let pool_vrf_hashes: Vec<(aorta_types.PoolId, aorta_types.VrfKeyHash)> = Vec.with_capacity(bs.pools.len())
+        let total_stake: u64 = 0u64
+        for p in bs.pools {
+            pool_stakes.push((p.pool_id, p.stake))
+            pool_vrf_hashes.push((p.pool_id, p.vrf_key_hash))
+            total_stake += p.stake
+        }
+        let snap = aorta_ledger.StakeSnapshot {
+            pool_stakes,
+            pool_vrf_hashes,
+            total_active_stake: total_stake,
+        }
+        ledger.snapshots.go = snap.clone()
+        ledger.snapshots.set = snap.clone()
+        ledger.snapshots.mark = snap
+    }
+}
+
+priv fn load_forging_signer(
+    mode: CredentialMode,
+    current_kes_period: aorta_types.KesPeriod,
+) -> ForgingSigner needs { std.sys.Fs, aorta_crypto.Sodium, aorta_crypto.PraosVrf } fails { NodeError } {
+    match mode {
+        .Relay => .Relay,
+        .LocalFiles { paths } => {
+            let creds: aorta_keys.PoolCredentials = try {
+                aorta_keys.PoolCredentials.load_from_files(paths, current_kes_period)?
+            } catch {
+                err => fail NodeError.Key { err },
+            }
+            .Local { creds, paths: paths.clone() }
+        }
+        .RemoteKesAgent { agent_socket, vrf_skey_path, opcert_path, .. } => {
+            let vrf_sk: aorta_crypto.VrfSecretKey = try {
+                aorta_keys.load_vrf_skey_file(vrf_skey_path)?
+            } catch {
+                err => fail NodeError.Key { err },
+            }
+            let loaded_oc_res: Result<aorta_keys.LoadedOpCert, aorta_keys.KeyError> = try {
+                Result.Ok(aorta_keys.load_opcert_file(opcert_path)?)
+            } catch {
+                err => Result.Err(err),
+            }
+            let loaded_oc: aorta_keys.LoadedOpCert = match loaded_oc_res {
+                .Ok(oc) => oc,
+                .Err(err) => {
+                    vrf_sk.wipe()
+                    fail NodeError.Key { err }
+                }
+            }
+            .RemoteAgent {
+                vrf_sk,
+                cold_vkey: loaded_oc.cold_vkey,
+                opcert: loaded_oc.opcert,
+                agent_socket: agent_socket.clone(),
+                vrf_skey_path: vrf_skey_path.clone(),
+                opcert_path: opcert_path.clone(),
+            }
+        }
+    }
+}
+
+/// Reconstructs the canonical volatile block hash path from `start_parent` to `target_hash`.
+priv fn find_volatile_path_to_tip(
+    db: aorta_storage.ChainDb,
+    start_parent: Option<aorta_types.Hash32>,
+    target_hash: aorta_types.Hash32,
+) -> Option<Vec<aorta_types.Hash32>> {
+    // Simple bounded DFS over volatile successor tree (depth <= volatile block count).
+    let stack_parent: Vec<Option<aorta_types.Hash32>> = [start_parent]
+    let stack_path: Vec<Vec<aorta_types.Hash32>> = [Vec.new()]
+    while !stack_parent.is_empty() {
+        let cur_parent_res: Result<Option<aorta_types.Hash32>, std.NotFound> = try {
+            Result.Ok(stack_parent.pop()?)
+        } catch {
+            err => Result.Err(err),
+        }
+        let .Ok(cur_parent) = cur_parent_res else { break }
+        let cur_path_res: Result<Vec<aorta_types.Hash32>, std.NotFound> = try {
+            Result.Ok(stack_path.pop()?)
+        } catch {
+            err => Result.Err(err),
+        }
+        let .Ok(cur_path) = cur_path_res else { break }
+        let children: Vec<aorta_types.Hash32> = db.volatile_successors(cur_parent)
+        for child in children {
+            let next_path = cur_path.clone()
+            next_path.push(child)
+            if child == target_hash {
+                return .Some(next_path)
+            }
+            if next_path.len() <= 4_096u64 {
+                stack_parent.push(.Some(child))
+                stack_path.push(next_path)
+            }
+        }
+    }
+    .None
+}
+
+priv fn sync_metrics_from_state(
+    shared_metrics: std.sync.Shared<NodeMetrics>,
+    ledger: aorta_ledger.LedgerState,
+    chain_db: aorta_storage.ChainDb,
+    mempool: aorta_mempool.Mempool,
+    slot_clock: SlotClock,
+    signer: ForgingSigner,
+    max_kes_evolutions: u64,
+    current_slot: aorta_types.SlotNo,
+) {
+    let tip_block_raw: u64 = ledger.tip.block_no.raw
+    let tip_slot_raw: u64 = match ledger.tip.point {
+        .Origin => 0u64,
+        .Block { slot, .. } => slot.raw,
+    }
+    let epoch_raw: u64 = ledger.current_epoch.raw
+    let slot_in_ep: u64 = slot_clock.slot_in_epoch(current_slot)
+    let imm_cnt: u64 = chain_db.immutable_block_count()
+    let vol_cnt: u64 = chain_db.volatile_block_count()
+    let utxo_cnt: u64 = ledger.utxos.len()
+    let mp_len: u64 = mempool.len()
+    let mp_bytes: u64 = mempool.total_bytes()
+    let cur_kes: u64 = slot_clock.kes_period_of_slot(current_slot).raw
+    let (has_oc, start_p, exp_p, seq_no, rem_p): (bool, u64, u64, u64, u64) = match signer {
+        .Relay => (false, 0u64, 0u64, 0u64, 0u64),
+        .Local { creds, .. } => {
+            let oc = creds.opcert()
+            let sp: u64 = oc.kes_period.raw
+            let exp: u64 = sp + max_kes_evolutions
+            let rem: u64 = if cur_kes < exp { exp - cur_kes } else { 0u64 }
+            (true, sp, exp, oc.sequence_number, rem)
+        }
+        .RemoteAgent { opcert, .. } => {
+            let sp: u64 = opcert.kes_period.raw
+            let exp: u64 = sp + max_kes_evolutions
+            let rem: u64 = if cur_kes < exp { exp - cur_kes } else { 0u64 }
+            (true, sp, exp, opcert.sequence_number, rem)
+        }
+    }
+    shared_metrics.with(|m| {
+        m.block_num.store(tip_block_raw, .Relaxed)
+        m.slot_num.store(tip_slot_raw, .Relaxed)
+        m.epoch_num.store(epoch_raw, .Relaxed)
+        m.slot_in_epoch.store(slot_in_ep, .Relaxed)
+        m.immutable_blocks.store(imm_cnt, .Relaxed)
+        m.volatile_blocks.store(vol_cnt, .Relaxed)
+        m.utxo_count.store(utxo_cnt, .Relaxed)
+        m.txs_in_mempool.store(mp_len, .Relaxed)
+        m.mempool_bytes.store(mp_bytes, .Relaxed)
+        m.kes_current_period.store(cur_kes, .Relaxed)
+        if has_oc {
+            m.opcert_start_kes_period.store(start_p, .Relaxed)
+            m.opcert_expiry_kes_period.store(exp_p, .Relaxed)
+            m.opcert_issue_no.store(seq_no, .Relaxed)
+            m.kes_remaining_periods.store(rem_p, .Relaxed)
+        }
+    })
+}
+
+/// Opens and recovers `NodeCore` from disk (`config.json`, `topology.json`, genesis files,
+/// `ChainDb`, and optional forging credentials). Idempotent across crashes and restarts.
+pub fn NodeCore.open(
+    args: RunArgs,
+    move metrics: std.sync.Shared<NodeMetrics>,
+    logger: NodeLogger,
+) -> NodeCore needs {
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Stdio,
+    aorta_crypto.Sodium,
+    aorta_crypto.PraosVrf,
+    aorta_crypto.Secp256k1,
+    aorta_crypto.Bls12381,
+} fails { NodeError } {
+    let config_res: Result<NodeConfig, NodeError> = try {
+        Result.Ok(try { NodeConfig.load_file(args.config_path)? } catch { err => fail NodeError.Config { err } })
+    } catch {
+        err => Result.Err(err),
+    }
+    let config: NodeConfig = match config_res {
+        .Ok(c) => c,
+        .Err(err) => {
+            metrics.release()
+            fail err
+        }
+    }
+    let topo_res: Result<aorta_net.TopologyConfig, NodeError> = try {
+        Result.Ok(try { aorta_net.TopologyConfig.load_file(args.topology_path)? } catch { err => fail NodeError.Net { err } })
+    } catch {
+        err => Result.Err(err),
+    }
+    let topology: aorta_net.TopologyConfig = match topo_res {
+        .Ok(t) => t,
+        .Err(err) => {
+            metrics.release()
+            fail err
+        }
+    }
+    let loaded_res: Result<LoadedGeneses, NodeError> = try {
+        Result.Ok(try { load_geneses(config)? } catch { err => fail NodeError.Config { err } })
+    } catch {
+        err => Result.Err(err),
+    }
+    let loaded: LoadedGeneses = match loaded_res {
+        .Ok(l) => l,
+        .Err(err) => {
+            metrics.release()
+            fail err
+        }
+    }
+
+    let start_override: Option<i64> = if args.system_start_now {
+        .Some(std.sys.Clock.wall().ns)
+    } else {
+        .None
+    }
+    let clk_res: Result<SlotClock, NodeError> = try {
+        Result.Ok(try { SlotClock.from_genesis(loaded.shelley, args.slot_length_ms, start_override)? } catch { err => fail NodeError.Config { err } })
+    } catch {
+        err => Result.Err(err),
+    }
+    let slot_clock: SlotClock = match clk_res {
+        .Ok(c) => c,
+        .Err(err) => {
+            metrics.release()
+            fail err
+        }
+    }
+
+    let led_res: Result<aorta_ledger.LedgerState, NodeError> = try {
+        let st: aorta_ledger.LedgerState = try {
+            aorta_ledger.LedgerState.from_geneses(loaded.shelley, loaded.alonzo, loaded.conway)?
+        } catch {
+            err => fail NodeError.Ledger { err },
+        }
+        if loaded.bootstrap is .Some(bs) {
+            apply_bootstrap_state(mut st, bs)?
+        }
+        Result.Ok(st)
+    } catch {
+        err => Result.Err(err),
+    }
+    let ledger: aorta_ledger.LedgerState = match led_res {
+        .Ok(l) => l,
+        .Err(err) => {
+            metrics.release()
+            fail err
+        }
+    }
+
+    let praos_params = aorta_consensus.PraosParams.from_shelley_genesis(loaded.shelley)
+    let is_syncing: bool = config.consensus_mode == .GenesisMode && !args.disable_peer_sync
+    let selector = aorta_consensus.ChainSelector.from_params(praos_params, is_syncing)
+
+    let db_res: Result<aorta_storage.ChainDb, NodeError> = try {
+        Result.Ok(try {
+            aorta_storage.ChainDb.open(args.database_path, aorta_storage.ChainDbConfig.default_config())?
+        } catch {
+            err => fail NodeError.Storage { err },
+        })
+    } catch {
+        err => Result.Err(err),
+    }
+    let chain_db: aorta_storage.ChainDb = match move db_res {
+        .Ok(db) => db,
+        .Err(err) => {
+            metrics.release()
+            fail err
+        }
+    }
+
+    // Wrap startup work after `chain_db` creation so linear `chain_db` closes cleanly on error.
+    let init_res: Result<(
+        aorta_ledger.LedgerState,
+        aorta_consensus.ChainSelector,
+        Vec<CanonicalBlockRecord>,
+        std.Map<aorta_types.Hash32, Vec<u8>>,
+        u64,
+    ), NodeError> = try {
+        if args.validate_db {
+            try {
+                chain_db.verify_integrity()?
+            } catch {
+                err => fail NodeError.Storage { err },
+            }
+        }
+
+        let canonical_chain: Vec<CanonicalBlockRecord> = Vec.new()
+        let volatile_envelopes: std.Map<aorta_types.Hash32, Vec<u8>> = std.Map.new()
+        let imm_tip = chain_db.immutable_tip()
+        let imm_count: u64 = 0u64
+
+        // Replay persisted immutable blocks in canonical order.
+        if imm_tip.point is .Block { .. } {
+            let imm_blocks: Vec<aorta_storage.StoredBlock> = try {
+                chain_db.stream_immutable_range(.Origin, imm_tip.point)?
+            } catch {
+                err => fail NodeError.Storage { err },
+            }
+            for sb in imm_blocks {
+                let env = try {
+                    aorta_codec.EraBlockEnvelope.decode(sb.raw_envelope.view_of())?
+                } catch {
+                    err => fail NodeError.Codec { err },
+                }
+                let blk = try {
+                    aorta_codec.ConwayBlock.decode(env.block_bytes.view_of())?
+                } catch {
+                    err => fail NodeError.Codec { err },
+                }
+                let summary = header_summary_from_header(blk.header)?
+                let _applied = try {
+                    aorta_ledger.apply_block(mut ledger, blk, true)?
+                } catch {
+                    err => fail NodeError.Ledger { err },
+                }
+                let _sw = try {
+                    selector.add_header(summary)?
+                } catch {
+                    _ => fail NodeError.InvalidState { message: "corrupted immutable chain order" },
+                }
+                canonical_chain.push(CanonicalBlockRecord {
+                    point: aorta_types.Point.Block { slot: summary.slot, hash: summary.hash },
+                    hash: summary.hash,
+                    prev_hash: summary.prev_hash,
+                    block_no: summary.block_no,
+                    hfc_header_cbor: wrap_conway_hfc_header(blk.header.raw_header.view_of()),
+                    summary,
+                })
+                imm_count += 1u64
+            }
+        }
+
+        // Replay persisted volatile canonical chain from immutable_tip to ledger_tip.
+        let led_tip = chain_db.ledger_tip()
+        if led_tip.point != imm_tip.point {
+            if led_tip.point is .Block { hash: tip_hash, .. } {
+                let start_parent: Option<aorta_types.Hash32> = match imm_tip.point {
+                    .Origin => .None,
+                    .Block { hash, .. } => .Some(hash),
+                }
+                if find_volatile_path_to_tip(chain_db, start_parent, tip_hash) is .Some(vol_path) {
+                    for h in vol_path {
+                        let sb_opt: Option<aorta_storage.StoredBlock> = try {
+                            chain_db.get_block(h)?
+                        } catch {
+                            err => fail NodeError.Storage { err },
+                        }
+                        let .Some(sb) = sb_opt else {
+                            fail NodeError.InvalidState { message: "missing volatile block during recovery" }
+                        }
+                        let env = try {
+                            aorta_codec.EraBlockEnvelope.decode(sb.raw_envelope.view_of())?
+                        } catch {
+                            err => fail NodeError.Codec { err },
+                        }
+                        let blk = try {
+                            aorta_codec.ConwayBlock.decode(env.block_bytes.view_of())?
+                        } catch {
+                            err => fail NodeError.Codec { err },
+                        }
+                        let summary = header_summary_from_header(blk.header)?
+                        let _applied = try {
+                            aorta_ledger.apply_block(mut ledger, blk, true)?
+                        } catch {
+                            err => fail NodeError.Ledger { err },
+                        }
+                        let _sw = try {
+                            selector.add_header(summary)?
+                        } catch {
+                            _ => fail NodeError.InvalidState { message: "corrupted volatile chain order" },
+                        }
+                        volatile_envelopes.insert(summary.hash, sb.raw_envelope.clone())
+                        canonical_chain.push(CanonicalBlockRecord {
+                            point: aorta_types.Point.Block { slot: summary.slot, hash: summary.hash },
+                            hash: summary.hash,
+                            prev_hash: summary.prev_hash,
+                            block_no: summary.block_no,
+                            hfc_header_cbor: wrap_conway_hfc_header(blk.header.raw_header.view_of()),
+                            summary,
+                        })
+                    }
+                }
+            }
+        }
+
+        Result.Ok((ledger, selector, canonical_chain, volatile_envelopes, imm_count))
+    } catch {
+        err => Result.Err(err),
+    }
+
+    let (recovered_ledger, recovered_selector, canonical_chain, volatile_envelopes, imm_count) =
+        match init_res {
+            .Ok(v) => v,
+            .Err(err) => {
+                chain_db.close_quiet()
+                metrics.release()
+                fail err
+            }
+        }
+
+    let cur_slot: aorta_types.SlotNo = match slot_clock.slot_at_wall_ns(std.sys.Clock.wall().ns) {
+        .Some(s) => s,
+        .None => aorta_types.SlotNo { raw: 0u64 },
+    }
+    let cur_kes: aorta_types.KesPeriod = slot_clock.kes_period_of_slot(cur_slot)
+
+    let signer_res: Result<ForgingSigner, NodeError> = try {
+        Result.Ok(load_forging_signer(args.credentials, cur_kes)?)
+    } catch {
+        err => Result.Err(err),
+    }
+    let signer: ForgingSigner = match move signer_res {
+        .Ok(s) => s,
+        .Err(err) => {
+            chain_db.close_quiet()
+            metrics.release()
+            fail err
+        }
+    }
+
+    let mp = aorta_mempool.Mempool.new(
+        recovered_ledger,
+        cur_slot,
+        aorta_mempool.MempoolConfig.from_pparams(recovered_ledger.pparams),
+    )
+
+    let gov_targets = aorta_net.GovernorTargets {
+        target_known: 100u64,
+        target_established: 20u64,
+        target_active: 10u64,
+        max_backoff_ns: 60_000_000_000u64,
+        base_backoff_ns: 1_000_000_000u64,
+    }
+    let peer_gov = aorta_net.PeerGovernor.from_topology(topology, gov_targets)
+    let conn_mgr = aorta_net.ConnManager.new(32u64, 32u64)
+
+    let is_bp_val: u64 = if signer.is_block_producer() { 1u64 } else { 0u64 }
+    metrics.with(|m| m.is_block_producer.store(is_bp_val, .Relaxed))
+    sync_metrics_from_state(
+        metrics,
+        recovered_ledger,
+        chain_db,
+        mp,
+        slot_clock,
+        signer,
+        loaded.shelley.max_kes_evolutions,
+        cur_slot,
+    )
+
+    logger.info(
+        "node",
+        "initialized node core",
+        [
+            kv_u64("network_magic", loaded.shelley.network_magic.raw.to_u64()),
+            kv_u64("recovered_blocks", canonical_chain.len()),
+            kv_u64("tip_block_no", recovered_ledger.tip.block_no.raw),
+            kv_u64("utxo_count", recovered_ledger.utxos.len()),
+            kv_str("mode", if signer.is_block_producer() { "block-producer" } else { "relay" }),
+        ],
+    )
+
+    NodeCore {
+        config,
+        topology,
+        topology_path: args.topology_path.clone(),
+        network_magic: loaded.shelley.network_magic,
+        slot_clock,
+        chain_db,
+        ledger: recovered_ledger,
+        selector: recovered_selector,
+        mempool: mp,
+        signer,
+        peer_gov,
+        conn_mgr,
+        metrics,
+        logger,
+        canonical_chain,
+        volatile_envelopes,
+        prev_ledger_before_tip: .None,
+        immutable_count_cached: imm_count,
+        max_kes_evolutions: loaded.shelley.max_kes_evolutions,
+    }
+}
+
+/// Re-inserts transactions from orphaned (rolled-back) blocks back into `core.mempool`
+/// after a chain switch, matching Ouroboros Consensus mempool preservation across forks.
+priv fn reinsert_orphaned_block_txs(
+    mut core: NodeCore,
+    orphaned_hashes: [aorta_types.Hash32],
+) needs {
+    std.sys.Fs,
+    aorta_crypto.Sodium,
+    aorta_crypto.Secp256k1,
+    aorta_crypto.Bls12381,
+} {
+    for h in orphaned_hashes {
+        let raw_opt: Option<Vec<u8>> = match core.volatile_envelopes.get_cloned(h) {
+            .Some(v) => .Some(v),
+            .None => {
+                let db_res: Result<Option<aorta_storage.StoredBlock>, aorta_storage.StorageError> = try {
+                    Result.Ok(core.chain_db.get_block(h)?)
+                } catch {
+                    err => Result.Err(err),
+                }
+                match db_res {
+                    .Ok(.Some(sb)) => .Some(sb.raw_envelope),
+                    _ => .None,
+                }
+            }
+        }
+        let .Some(raw_env) = raw_opt else { continue }
+        let env_res: Result<aorta_codec.EraBlockEnvelope, aorta_types.CodecError> = try {
+            Result.Ok(aorta_codec.EraBlockEnvelope.decode(raw_env.view_of())?)
+        } catch {
+            err => Result.Err(err),
+        }
+        let .Ok(env) = env_res else { continue }
+        let blk_res: Result<aorta_codec.ConwayBlock, aorta_types.CodecError> = try {
+            Result.Ok(aorta_codec.ConwayBlock.decode(env.block_bytes.view_of())?)
+        } catch {
+            err => Result.Err(err),
+        }
+        let .Ok(blk) = blk_res else { continue }
+        if blk.tx_bodies.len() != blk.tx_witnesses.len() {
+            continue
+        }
+        for ti in 0u64..blk.tx_bodies.len() {
+            let is_invalid: bool = for inv in blk.invalid_txs {
+                if inv == ti { break true }
+            } else {
+                false
+            }
+            if is_invalid {
+                continue
+            }
+            let aux_opt: Option<Vec<u8>> = for a in blk.aux_data {
+                if a.tx_index == ti { break .Some(a.raw_bytes.clone()) }
+            } else {
+                .None
+            }
+            let tx = aorta_codec.ConwayTx {
+                body: blk.tx_bodies[ti].clone(),
+                witness_set: blk.tx_witnesses[ti].clone(),
+                is_valid: true,
+                auxiliary_data: aux_opt,
+            }
+            let tx_raw: Vec<u8> = tx.encode()
+            let add_res: Result<aorta_mempool.MempoolEntry, aorta_mempool.MempoolError> = try {
+                Result.Ok(core.mempool.add_tx(tx, tx_raw)?)
+            } catch {
+                err => Result.Err(err),
+            }
+            let _ = add_res is .Ok(_)
+        }
+    }
+}
+
+/// Promotes blocks deeper than `security_param` from VolatileDB into ImmutableDB.
+priv fn promote_finalized_prefix(mut core: NodeCore) needs { std.sys.Fs } {
+    let k: u64 = core.ledger.praos_params.security_param
+    if k == 0u64 || core.canonical_chain.len() <= k {
+        return ()
+    }
+    let target_imm: u64 = core.canonical_chain.len() - k
+    if target_imm <= core.immutable_count_cached {
+        return ()
+    }
+    let hashes: Vec<aorta_types.Hash32> = Vec.with_capacity(target_imm - core.immutable_count_cached)
+    for i in core.immutable_count_cached..target_imm {
+        hashes.push(core.canonical_chain[i].hash)
+    }
+    let res: Result<u64, aorta_storage.StorageError> = try {
+        Result.Ok(core.chain_db.promote_immutable(hashes.view_of())?)
+    } catch {
+        err => Result.Err(err),
+    }
+    if res is .Ok(promoted) && promoted > 0u64 {
+        core.immutable_count_cached += promoted
+    }
+}
+
+/// Executes one slot tick: checks VRF leadership, handles normal or slot-battle forging,
+/// self-validates, adopts into LedgerState + ChainDb, revalidates Mempool, and updates metrics.
+pub fn NodeCore.on_slot_tick(
+    move core: NodeCore,
+    slot: aorta_types.SlotNo,
+) -> (NodeCore, SlotTickOutcome) needs {
+    std.sys.Fs,
+    std.sys.Unix,
+    std.sys.Net,
+    std.sys.Clock,
+    std.sys.Stdio,
+    aorta_crypto.Sodium,
+    aorta_crypto.PraosVrf,
+    aorta_crypto.Secp256k1,
+    aorta_crypto.Bls12381,
+} {
+    // Advance mempool evaluation slot when slot moves forward.
+    if slot.raw > core.mempool.eval_slot().raw {
+        let _ = core.mempool.sync_with_ledger(core.ledger, slot)
+    }
+
+    if !core.signer.is_block_producer() {
+        sync_metrics_from_state(
+            core.metrics,
+            core.ledger,
+            core.chain_db,
+            core.mempool,
+            core.slot_clock,
+            core.signer,
+            core.max_kes_evolutions,
+            slot,
+        )
+        return (move core, .RelayTick)
+    }
+
+    // Determine normal extension vs same-slot battle parent context.
+    let active_tip: aorta_types.Tip = core.ledger.tip
+    let is_battle: bool = match active_tip.point {
+        .Origin => false,
+        .Block { slot: tip_slot, .. } => {
+            if tip_slot.raw > slot.raw {
+                // Already past this slot.
+                sync_metrics_from_state(
+                    core.metrics,
+                    core.ledger,
+                    core.chain_db,
+                    core.mempool,
+                    core.slot_clock,
+                    core.signer,
+                    core.max_kes_evolutions,
+                    slot,
+                )
+                return (move core, .ForgeSkipped { slot, reason: "tip-ahead-of-slot" })
+            }
+            tip_slot.raw == slot.raw
+        }
+    }
+
+    let parent_ledger: aorta_ledger.LedgerState = if is_battle {
+        match core.prev_ledger_before_tip {
+            .Some(prev) => prev.clone(),
+            .None => {
+                sync_metrics_from_state(
+                    core.metrics,
+                    core.ledger,
+                    core.chain_db,
+                    core.mempool,
+                    core.slot_clock,
+                    core.signer,
+                    core.max_kes_evolutions,
+                    slot,
+                )
+                return (move core, .ForgeSkipped { slot, reason: "no-shared-parent-for-battle" })
+            }
+        }
+    } else {
+        core.ledger.clone()
+    }
+
+    let rival_summary: Option<aorta_consensus.HeaderSummary> = if is_battle {
+        core.selector.tip_summary()
+    } else {
+        .None
+    }
+
+    let eval_ledger = aorta_forger.ledger_for_slot(parent_ledger, slot)
+    let candidate_txs: Vec<aorta_codec.ConwayTx> = core.mempool.select_txs_for_block(
+        eval_ledger.pparams.max_block_body_size,
+        eval_ledger.pparams.max_block_ex_units,
+    )
+
+    let ctx = aorta_forger.ParentContext {
+        active_tip,
+        parent_ledger: parent_ledger.clone(),
+        rival_at_same_slot: rival_summary.clone(),
+    }
+
+    // Destructure linear `NodeCore` so `signer` can be moved cleanly through `forge_block_from_context_local`.
+    let NodeCore {
+        config,
+        topology,
+        topology_path,
+        network_magic,
+        slot_clock,
+        chain_db,
+        ledger,
+        selector,
+        mempool,
+        signer,
+        peer_gov,
+        conn_mgr,
+        metrics,
+        logger,
+        canonical_chain,
+        volatile_envelopes,
+        prev_ledger_before_tip,
+        immutable_count_cached,
+        max_kes_evolutions,
+    } = move core
+
+    let (next_signer, forged_opt, early_outcome): (ForgingSigner, Option<aorta_forger.ForgedBlock>, Option<SlotTickOutcome>) =
+        match move signer {
+            .Relay => (.Relay, .None, .Some(.RelayTick)),
+            .Local { creds, paths } => {
+                let win_res: Result<Option<aorta_forger.SlotLeaderWin>, aorta_forger.ForgerError> = try {
+                    Result.Ok(aorta_forger.check_pool_leadership_for_slot(eval_ledger, creds, slot)?)
+                } catch {
+                    err => Result.Err(err),
+                }
+                match win_res {
+                    .Err(err) => {
+                        metrics.with(|m| { let _ = m.forge_not_leader.fetch_add(1u64, .Relaxed) })
+                        (.Local { creds, paths }, .None, .Some(.ForgeSkipped { slot, reason: "${err}" }))
+                    }
+                    .Ok(.None) => {
+                        metrics.with(|m| { let _ = m.forge_not_leader.fetch_add(1u64, .Relaxed) })
+                        (.Local { creds, paths }, .None, .Some(.NotLeader { slot }))
+                    }
+                    .Ok(.Some(win)) => {
+                        metrics.with(|m| { let _ = m.forge_is_leader.fetch_add(1u64, .Relaxed) })
+                        if rival_summary is .Some(rival_hdr) {
+                            let oc_seq: u64 = creds.opcert().sequence_number
+                            if !aorta_forger.would_win_slot_battle(win, rival_hdr, oc_seq) {
+                                metrics.with(|m| { let _ = m.forge_didnt_adopt.fetch_add(1u64, .Relaxed) })
+                                (.Local { creds, paths }, .None, .Some(.LostSlotBattle { slot }))
+                            } else {
+                                let f_res: Result<(aorta_keys.PoolCredentials, Result<aorta_forger.ForgedBlock, aorta_forger.ForgerError>), aorta_forger.ForgerError> = try {
+                                    Result.Ok(aorta_forger.forge_block_from_context_local(
+                                        move creds,
+                                        ctx,
+                                        slot,
+                                        candidate_txs.view_of(),
+                                    )?)
+                                } catch {
+                                    err => Result.Err(err),
+                                }
+                                match move f_res {
+                                    .Ok((c_after, .Ok(fb))) => (.Local { creds: c_after, paths }, .Some(fb), .None),
+                                    .Ok((c_after, .Err(fe))) => {
+                                        metrics.with(|m| { let _ = m.forge_didnt_adopt.fetch_add(1u64, .Relaxed) })
+                                        (.Local { creds: c_after, paths }, .None, .Some(.ForgeSkipped { slot, reason: "${fe}" }))
+                                    }
+                                    .Err(fe) => {
+                                        metrics.with(|m| { let _ = m.forge_didnt_adopt.fetch_add(1u64, .Relaxed) })
+                                        (.Relay, .None, .Some(.ForgeSkipped { slot, reason: "${fe}" }))
+                                    }
+                                }
+                            }
+                        } else {
+                            let f_res: Result<(aorta_keys.PoolCredentials, Result<aorta_forger.ForgedBlock, aorta_forger.ForgerError>), aorta_forger.ForgerError> = try {
+                                Result.Ok(aorta_forger.forge_block_from_context_local(
+                                    move creds,
+                                    ctx,
+                                    slot,
+                                    candidate_txs.view_of(),
+                                )?)
+                            } catch {
+                                err => Result.Err(err),
+                            }
+                            match move f_res {
+                                .Ok((c_after, .Ok(fb))) => (.Local { creds: c_after, paths }, .Some(fb), .None),
+                                .Ok((c_after, .Err(fe))) => {
+                                    metrics.with(|m| { let _ = m.forge_didnt_adopt.fetch_add(1u64, .Relaxed) })
+                                    (.Local { creds: c_after, paths }, .None, .Some(.ForgeSkipped { slot, reason: "${fe}" }))
+                                }
+                                .Err(fe) => {
+                                    metrics.with(|m| { let _ = m.forge_didnt_adopt.fetch_add(1u64, .Relaxed) })
+                                    (.Relay, .None, .Some(.ForgeSkipped { slot, reason: "${fe}" }))
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            .RemoteAgent { vrf_sk, cold_vkey, opcert, agent_socket, vrf_skey_path, opcert_path } => {
+                let win_res: Result<Option<aorta_forger.SlotLeaderWin>, aorta_forger.ForgerError> = try {
+                    Result.Ok(aorta_forger.check_vrf_leadership_for_slot(eval_ledger, cold_vkey, vrf_sk, slot)?)
+                } catch {
+                    err => Result.Err(err),
+                }
+                match win_res {
+                    .Err(err) => {
+                        metrics.with(|m| { let _ = m.forge_not_leader.fetch_add(1u64, .Relaxed) })
+                        (
+                            .RemoteAgent { vrf_sk, cold_vkey, opcert, agent_socket, vrf_skey_path, opcert_path },
+                            .None,
+                            .Some(.ForgeSkipped { slot, reason: "${err}" }),
+                        )
+                    }
+                    .Ok(.None) => {
+                        metrics.with(|m| { let _ = m.forge_not_leader.fetch_add(1u64, .Relaxed) })
+                        (
+                            .RemoteAgent { vrf_sk, cold_vkey, opcert, agent_socket, vrf_skey_path, opcert_path },
+                            .None,
+                            .Some(.NotLeader { slot }),
+                        )
+                    }
+                    .Ok(.Some(win)) => {
+                        metrics.with(|m| { let _ = m.forge_is_leader.fetch_add(1u64, .Relaxed) })
+                        if rival_summary is .Some(rival_hdr)
+                            && !aorta_forger.would_win_slot_battle(win, rival_hdr, opcert.sequence_number)
+                        {
+                            metrics.with(|m| { let _ = m.forge_didnt_adopt.fetch_add(1u64, .Relaxed) })
+                            (
+                                .RemoteAgent { vrf_sk, cold_vkey, opcert, agent_socket, vrf_skey_path, opcert_path },
+                                .None,
+                                .Some(.LostSlotBattle { slot }),
+                            )
+                        } else {
+                            let agent = aorta_keys.KesAgentClient.new(
+                                agent_socket,
+                                aorta_keys.PeerPolicy { allowed_uid: .None, allowed_gid: .None },
+                            )
+                            let f_res: Result<aorta_forger.ForgedBlock, aorta_forger.ForgerError> = try {
+                                Result.Ok(aorta_forger.forge_block_from_context_with_kes_agent(
+                                    vrf_sk,
+                                    cold_vkey,
+                                    opcert,
+                                    agent,
+                                    ctx,
+                                    slot,
+                                    candidate_txs.view_of(),
+                                )?)
+                            } catch {
+                                err => Result.Err(err),
+                            }
+                            match f_res {
+                                .Ok(fb) => (
+                                    .RemoteAgent { vrf_sk, cold_vkey, opcert, agent_socket, vrf_skey_path, opcert_path },
+                                    .Some(fb),
+                                    .None,
+                                ),
+                                .Err(fe) => {
+                                    metrics.with(|m| { let _ = m.forge_didnt_adopt.fetch_add(1u64, .Relaxed) })
+                                    (
+                                        .RemoteAgent { vrf_sk, cold_vkey, opcert, agent_socket, vrf_skey_path, opcert_path },
+                                        .None,
+                                        .Some(.ForgeSkipped { slot, reason: "${fe}" }),
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+    let rebuilt = NodeCore {
+        config,
+        topology,
+        topology_path,
+        network_magic,
+        slot_clock,
+        chain_db,
+        ledger,
+        selector,
+        mempool,
+        signer: next_signer,
+        peer_gov,
+        conn_mgr,
+        metrics,
+        logger,
+        canonical_chain,
+        volatile_envelopes,
+        prev_ledger_before_tip,
+        immutable_count_cached,
+        max_kes_evolutions,
+    }
+
+    if early_outcome is .Some(out) {
+        sync_metrics_from_state(
+            rebuilt.metrics,
+            rebuilt.ledger,
+            rebuilt.chain_db,
+            rebuilt.mempool,
+            rebuilt.slot_clock,
+            rebuilt.signer,
+            rebuilt.max_kes_evolutions,
+            slot,
+        )
+        return (move rebuilt, out)
+    }
+
+    let .Some(forged) = forged_opt else {
+        return (move rebuilt, .NotLeader { slot })
+    }
+
+    rebuilt.metrics.with(|m| { let _ = m.forge_forged.fetch_add(1u64, .Relaxed) })
+    let env_wire = forged.envelope_wire.clone()
+    let adopt_out = rebuilt.on_inbound_block(forged.envelope_wire)
+    match adopt_out {
+        .Adopted { block_no, header_hash, .. } => {
+            rebuilt.metrics.with(|m| { let _ = m.forge_adopted.fetch_add(1u64, .Relaxed) })
+            rebuilt.logger.info(
+                "forger",
+                "forged and adopted block",
+                [
+                    kv_u64("slot", forged.slot.raw),
+                    kv_u64("block_no", block_no.raw),
+                    kv_str("hash", header_hash.hex()),
+                    kv_u64("txs", forged.included_tx_count),
+                ],
+            )
+            (
+                move rebuilt,
+                .ForgedAndAdopted {
+                    slot: forged.slot,
+                    block_no,
+                    header_hash,
+                    tx_count: forged.included_tx_count,
+                    envelope_wire: env_wire,
+                },
+            )
+        }
+        _ => {
+            rebuilt.metrics.with(|m| { let _ = m.forge_didnt_adopt.fetch_add(1u64, .Relaxed) })
+            (move rebuilt, .ForgeSkipped { slot, reason: "forged-block-not-adopted" })
+        }
+    }
+}
+
+/// Validates, selects, persists, and adopts an inbound HFC-wrapped Conway block,
+/// executing fork switches and `ChainDb` rollbacks atomically when a better fork arrives.
+pub fn NodeCore.on_inbound_block(
+    mut core: NodeCore,
+    envelope_wire: Vec<u8>,
+) -> InboundBlockOutcome needs {
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Stdio,
+    aorta_crypto.Sodium,
+    aorta_crypto.PraosVrf,
+    aorta_crypto.Secp256k1,
+    aorta_crypto.Bls12381,
+} {
+    let env_res: Result<aorta_codec.EraBlockEnvelope, aorta_types.CodecError> = try {
+        Result.Ok(aorta_codec.EraBlockEnvelope.decode(envelope_wire.view_of())?)
+    } catch {
+        err => Result.Err(err),
+    }
+    let .Ok(env) = env_res else {
+        return .Rejected { reason: "malformed-era-envelope" }
+    }
+    if env.era != .Conway || env.is_ebb {
+        return .Rejected { reason: "unsupported-era" }
+    }
+    let blk_res: Result<aorta_codec.ConwayBlock, aorta_types.CodecError> = try {
+        Result.Ok(aorta_codec.ConwayBlock.decode(env.block_bytes.view_of())?)
+    } catch {
+        err => Result.Err(err),
+    }
+    let .Ok(blk) = blk_res else {
+        return .Rejected { reason: "malformed-conway-block" }
+    }
+
+    let sum_res: Result<aorta_consensus.HeaderSummary, NodeError> = try {
+        Result.Ok(header_summary_from_header(blk.header)?)
+    } catch {
+        err => Result.Err(err),
+    }
+    let .Ok(summary) = sum_res else {
+        return .Rejected { reason: "header-summary-failed" }
+    }
+
+    // Deduplicate against already known canonical or volatile blocks.
+    if core.volatile_envelopes.contains(summary.hash) {
+        return .Duplicate { hash: summary.hash }
+    }
+    for rec in core.canonical_chain {
+        if rec.hash == summary.hash {
+            return .Duplicate { hash: summary.hash }
+        }
+    }
+
+    // Store block durably in VolatileDB before running chain selection so forks can be replayed.
+    let block_meta = aorta_storage.StoredBlockMeta {
+        point: aorta_types.Point.Block { slot: summary.slot, hash: summary.hash },
+        prev_hash: summary.prev_hash,
+        block_no: summary.block_no,
+        era: .Conway,
+        is_ebb: false,
+        body_size: blk.header.body.block_body_size,
+    }
+    let put_res: Result<(), aorta_storage.StorageError> = try {
+        core.chain_db.put_volatile_block(aorta_storage.StoredBlock.new(block_meta, envelope_wire.clone()))?
+        Result.Ok(())
+    } catch {
+        err => Result.Err(err),
+    }
+    if put_res is .Err(_) {
+        return .Rejected { reason: "volatile-db-write-failed" }
+    }
+    core.volatile_envelopes.insert(summary.hash, envelope_wire.clone())
+
+    // Fast path: extends current tip directly.
+    let extends_tip: bool = match core.ledger.tip.point {
+        .Origin => summary.prev_hash is .None,
+        .Block { hash: tip_h, .. } => summary.prev_hash == .Some(tip_h),
+    }
+
+    if extends_tip {
+        let prev_snapshot = core.ledger.clone()
+        let stage_ledger = core.ledger.clone()
+        let app_res: Result<aorta_ledger.AppliedBlock, aorta_ledger.LedgerError> = try {
+            Result.Ok(aorta_ledger.apply_block(mut stage_ledger, blk, true)?)
+        } catch {
+            err => Result.Err(err),
+        }
+        let .Ok(applied) = app_res else {
+            return .Rejected { reason: "ledger-apply-failed" }
+        }
+        let sel_res: Result<Option<aorta_consensus.SwitchPlan>, aorta_consensus.ChainSelectorError> = try {
+            Result.Ok(core.selector.add_header(summary)?)
+        } catch {
+            err => Result.Err(err),
+        }
+        if sel_res is .Err(_) {
+            return .Rejected { reason: "chain-selector-rejected-header" }
+        }
+        let delta_res: Result<(), aorta_storage.StorageError> = try {
+            core.chain_db.apply_ledger_delta(bridge_ledger_storage_delta(applied.storage_delta))?
+            Result.Ok(())
+        } catch {
+            err => Result.Err(err),
+        }
+        if delta_res is .Err(_) {
+            return .Rejected { reason: "ledger-db-apply-failed" }
+        }
+
+        core.prev_ledger_before_tip = .Some(prev_snapshot)
+        core.ledger = stage_ledger
+        core.canonical_chain.push(CanonicalBlockRecord {
+            point: aorta_types.Point.Block { slot: summary.slot, hash: summary.hash },
+            hash: summary.hash,
+            prev_hash: summary.prev_hash,
+            block_no: summary.block_no,
+            hfc_header_cbor: wrap_conway_hfc_header(blk.header.raw_header.view_of()),
+            summary: summary.clone(),
+        })
+        let next_eval_slot = aorta_types.SlotNo { raw: summary.slot.raw + 1u64 }
+        let _ = core.mempool.sync_with_ledger(core.ledger, next_eval_slot)
+        promote_finalized_prefix(mut core)
+        core.metrics.with(|m| { let _ = m.inbound_blocks_total.fetch_add(1u64, .Relaxed) })
+        sync_metrics_from_state(
+            core.metrics,
+            core.ledger,
+            core.chain_db,
+            core.mempool,
+            core.slot_clock,
+            core.signer,
+            core.max_kes_evolutions,
+            summary.slot,
+        )
+        return .Adopted {
+            slot: summary.slot,
+            block_no: summary.block_no,
+            header_hash: summary.hash,
+            rolled_back: 0u64,
+        }
+    }
+
+    // Fork / rollback path: ask ChainSelector whether the candidate chain strictly beats ours.
+    let sel_fork_res: Result<Option<aorta_consensus.SwitchPlan>, aorta_consensus.ChainSelectorError> = try {
+        Result.Ok(core.selector.add_header(summary)?)
+    } catch {
+        err => Result.Err(err),
+    }
+    let .Ok(plan_opt) = sel_fork_res else {
+        return .StoredFork { hash: summary.hash }
+    }
+    let .Some(plan) = plan_opt else {
+        return .StoredFork { hash: summary.hash }
+    }
+
+    // Stage the rollback + roll-forward in a cloned LedgerState first (atomic validation!).
+    let stage_ledger = core.ledger.clone()
+    let rb_stage_res: Result<u64, aorta_ledger.LedgerError> = try {
+        Result.Ok(aorta_ledger.rollback_to(mut stage_ledger, plan.intersection)?)
+    } catch {
+        err => Result.Err(err),
+    }
+    if rb_stage_res is .Err(_) {
+        return .Rejected { reason: "ledger-rollback-failed" }
+    }
+
+    let staged_deltas: Vec<aorta_storage.LedgerBlockDelta> = Vec.with_capacity(plan.roll_forward.len())
+    let staged_records: Vec<CanonicalBlockRecord> = Vec.with_capacity(plan.roll_forward.len())
+    let pre_tip_ledger: Option<aorta_ledger.LedgerState> = .None
+
+    for i in 0u64..plan.roll_forward.len() {
+        let h = plan.roll_forward[i]
+        let raw_opt: Option<Vec<u8>> = match core.volatile_envelopes.get_cloned(h) {
+            .Some(v) => .Some(v),
+            .None => {
+                let db_res: Result<Option<aorta_storage.StoredBlock>, aorta_storage.StorageError> = try {
+                    Result.Ok(core.chain_db.get_block(h)?)
+                } catch {
+                    err => Result.Err(err),
+                }
+                match db_res {
+                    .Ok(.Some(sb)) => .Some(sb.raw_envelope),
+                    _ => .None,
+                }
+            }
+        }
+        let .Some(raw_env) = raw_opt else {
+            return .Rejected { reason: "missing-fork-block-body" }
+        }
+        let f_env_res: Result<aorta_codec.EraBlockEnvelope, aorta_types.CodecError> = try {
+            Result.Ok(aorta_codec.EraBlockEnvelope.decode(raw_env.view_of())?)
+        } catch {
+            err => Result.Err(err),
+        }
+        let .Ok(f_env) = f_env_res else { return .Rejected { reason: "bad-fork-envelope" } }
+        let f_blk_res: Result<aorta_codec.ConwayBlock, aorta_types.CodecError> = try {
+            Result.Ok(aorta_codec.ConwayBlock.decode(f_env.block_bytes.view_of())?)
+        } catch {
+            err => Result.Err(err),
+        }
+        let .Ok(f_blk) = f_blk_res else { return .Rejected { reason: "bad-fork-block" } }
+        let f_sum_res: Result<aorta_consensus.HeaderSummary, NodeError> = try {
+            Result.Ok(header_summary_from_header(f_blk.header)?)
+        } catch {
+            err => Result.Err(err),
+        }
+        let .Ok(f_sum) = f_sum_res else { return .Rejected { reason: "bad-fork-header" } }
+
+        if i + 1u64 == plan.roll_forward.len() {
+            pre_tip_ledger = .Some(stage_ledger.clone())
+        }
+        let f_app_res: Result<aorta_ledger.AppliedBlock, aorta_ledger.LedgerError> = try {
+            Result.Ok(aorta_ledger.apply_block(mut stage_ledger, f_blk, true)?)
+        } catch {
+            err => Result.Err(err),
+        }
+        let .Ok(f_app) = f_app_res else {
+            return .Rejected { reason: "invalid-fork-block" }
+        }
+        staged_deltas.push(bridge_ledger_storage_delta(f_app.storage_delta))
+        staged_records.push(CanonicalBlockRecord {
+            point: aorta_types.Point.Block { slot: f_sum.slot, hash: f_sum.hash },
+            hash: f_sum.hash,
+            prev_hash: f_sum.prev_hash,
+            block_no: f_sum.block_no,
+            hfc_header_cbor: wrap_conway_hfc_header(f_blk.header.raw_header.view_of()),
+            summary: f_sum,
+        })
+    }
+
+    // All fork blocks passed cryptographic + Phase-1/Phase-2 validation: commit rollback + apply to ChainDb!
+    let db_rb_res: Result<u64, aorta_storage.StorageError> = try {
+        Result.Ok(core.chain_db.rollback_to(plan.intersection)?)
+    } catch {
+        err => Result.Err(err),
+    }
+    if db_rb_res is .Err(_) {
+        return .Rejected { reason: "chaindb-rollback-failed" }
+    }
+    for d in staged_deltas {
+        let d_res: Result<(), aorta_storage.StorageError> = try {
+            core.chain_db.apply_ledger_delta(d)?
+            Result.Ok(())
+        } catch {
+            err => Result.Err(err),
+        }
+        if d_res is .Err(_) {
+            return .Rejected { reason: "chaindb-fork-apply-failed" }
+        }
+    }
+
+    // Truncate canonical_chain back to `plan.intersection` and append `staged_records`.
+    let keep_len: u64 = match plan.intersection {
+        .Origin => 0u64,
+        .Block { hash: isect_h, .. } => {
+            let found: u64 = 0u64
+            for i in 0u64..core.canonical_chain.len() {
+                if core.canonical_chain[i].hash == isect_h {
+                    found = i + 1u64
+                    break
+                }
+            }
+            found
+        }
+    }
+    let orphaned_hashes: Vec<aorta_types.Hash32> = Vec.new()
+    if keep_len < core.canonical_chain.len() {
+        for i in keep_len..core.canonical_chain.len() {
+            orphaned_hashes.push(core.canonical_chain[i].hash)
+        }
+    }
+    let next_chain: Vec<CanonicalBlockRecord> = Vec.with_capacity(keep_len + staged_records.len())
+    for i in 0u64..keep_len {
+        next_chain.push(core.canonical_chain[i].clone())
+    }
+    for rec in staged_records {
+        next_chain.push(rec.clone())
+    }
+    core.canonical_chain = next_chain
+    core.prev_ledger_before_tip = pre_tip_ledger
+    core.ledger = stage_ledger
+
+    let rolled_back_count: u64 = plan.roll_back.len()
+    if rolled_back_count > 0u64 {
+        core.metrics.with(|m| { let _ = m.rollbacks_total.fetch_add(1u64, .Relaxed) })
+    }
+    core.metrics.with(|m| { let _ = m.inbound_blocks_total.fetch_add(1u64, .Relaxed) })
+    let _ = core.mempool.sync_with_ledger(core.ledger, aorta_types.SlotNo { raw: summary.slot.raw + 1u64 })
+    if !orphaned_hashes.is_empty() {
+        reinsert_orphaned_block_txs(mut core, orphaned_hashes.view_of())
+    }
+    promote_finalized_prefix(mut core)
+    sync_metrics_from_state(
+        core.metrics,
+        core.ledger,
+        core.chain_db,
+        core.mempool,
+        core.slot_clock,
+        core.signer,
+        core.max_kes_evolutions,
+        summary.slot,
+    )
+    core.logger.info(
+        "chain",
+        "switched fork",
+        [
+            kv_u64("rolled_back", rolled_back_count),
+            kv_u64("applied", plan.roll_forward.len()),
+            kv_u64("tip_slot", summary.slot.raw),
+            kv_u64("tip_block_no", summary.block_no.raw),
+        ],
+    )
+    .Adopted {
+        slot: summary.slot,
+        block_no: summary.block_no,
+        header_hash: summary.hash,
+        rolled_back: rolled_back_count,
+    }
+}
+
+/// Validates and admits a submitted Conway transaction into the node's `Mempool`.
+pub fn NodeCore.on_submit_tx(
+    mut core: NodeCore,
+    era_id: u16,
+    tx_cbor: Vec<u8>,
+) -> Result<aorta_types.TxId, str> needs {
+    aorta_crypto.Sodium,
+    aorta_crypto.Secp256k1,
+    aorta_crypto.Bls12381,
+} {
+    if era_id != 6u16 {
+        return .Err("unsupported era id ${era_id}; expected Conway (6)")
+    }
+    let tx_res: Result<aorta_codec.ConwayTx, aorta_types.CodecError> = try {
+        Result.Ok(aorta_codec.ConwayTx.decode(tx_cbor.view_of())?)
+    } catch {
+        err => Result.Err(err),
+    }
+    let .Ok(tx) = tx_res else {
+        return .Err("malformed Conway transaction CBOR")
+    }
+    let add_res: Result<aorta_mempool.MempoolEntry, aorta_mempool.MempoolError> = try {
+        Result.Ok(core.mempool.add_tx(tx, tx_cbor)?)
+    } catch {
+        err => Result.Err(err),
+    }
+    match add_res {
+        .Ok(entry) => {
+            let mp_len = core.mempool.len()
+            let mp_bytes = core.mempool.total_bytes()
+            core.metrics.with(|m| {
+                let _ = m.txs_processed_total.fetch_add(1u64, .Relaxed)
+                m.txs_in_mempool.store(mp_len, .Relaxed)
+                m.mempool_bytes.store(mp_bytes, .Relaxed)
+            })
+            .Ok(entry.tx_id)
+        }
+        .Err(err) => .Err("${err}"),
+    }
+}
+
+/// Authoritative NtC `LocalStateQuery` query keys shared by server (`NodeCore`) and client (`aorta query`).
+pub const LOCAL_QUERY_TIP: str = "get-tip"
+pub const LOCAL_QUERY_ERA: str = "get-current-era"
+pub const LOCAL_QUERY_EPOCH: str = "get-epoch-no"
+pub const LOCAL_QUERY_UTXO_COUNT: str = "get-utxo-count"
+pub const LOCAL_QUERY_BLOCK_NO: str = "get-block-no"
+
+/// Next ChainSync step computed by `NodeCore.on_next_header_after`.
+@derive(Eq)
+pub enum ChainSyncStep {
+    RollForward {
+        hfc_header_cbor: Vec<u8>,
+        next_point: aorta_types.Point,
+        tip: aorta_types.Tip,
+    },
+    RollBackward {
+        point: aorta_types.Point,
+        tip: aorta_types.Tip,
+    },
+    AtTip {
+        tip: aorta_types.Tip,
+    },
+}
+
+/// Serves an NtC `LocalStateQuery` query CBOR payload and returns canonical CBOR result bytes.
+///
+/// Supported query texts:
+/// - `"get-tip"` -> `[block_no, slot, hash_bytes]` (or `[0]` at Origin)
+/// - `"get-current-era"` -> `"Conway"`
+/// - `"get-epoch-no"` -> `u64`
+/// - `"get-utxo-count"` -> `u64`
+/// - `"get-block-no"` -> `u64`
+pub fn NodeCore.on_local_query(core: NodeCore, query_cbor: [u8]) -> Vec<u8> {
+    let q_str: Option<str> = {
+        let d_res: Result<cbor.Decoder, cbor.Error> = try {
+            Result.Ok(cbor.Decoder.new(query_cbor, cbor.Options.standard())?)
+        } catch {
+            err => Result.Err(err),
+        }
+        match move d_res {
+            .Ok(dec) => {
+                let t_res: Result<str, cbor.Error> = try {
+                    Result.Ok(dec.text(query_cbor)?)
+                } catch {
+                    err => Result.Err(err),
+                }
+                match t_res {
+                    .Ok(s) => .Some(s),
+                    .Err(_) => .None,
+                }
+            }
+            .Err(_) => .None,
+        }
+    }
+
+    let enc = cbor.Encoder.new()
+    match q_str {
+        .Some(q) => {
+            if q == LOCAL_QUERY_TIP {
+                match core.ledger.tip.point {
+                    .Origin => {
+                        enc.array(1u64)
+                        enc.u64(0u64)
+                    }
+                    .Block { slot, hash } => {
+                        enc.array(3u64)
+                        enc.u64(core.ledger.tip.block_no.raw)
+                        enc.u64(slot.raw)
+                        enc.bytes(hash.bytes)
+                    }
+                }
+            } else if q == LOCAL_QUERY_ERA {
+                enc.text("Conway")
+            } else if q == LOCAL_QUERY_EPOCH {
+                enc.u64(core.ledger.current_epoch.raw)
+            } else if q == LOCAL_QUERY_UTXO_COUNT {
+                enc.u64(core.ledger.utxos.len())
+            } else if q == LOCAL_QUERY_BLOCK_NO {
+                enc.u64(core.ledger.tip.block_no.raw)
+            } else {
+                enc.array(2u64)
+                enc.text("error")
+                enc.text("unknown-query")
+            }
+        }
+        .None => {
+            enc.array(2u64)
+            enc.text("error")
+            enc.text("unknown-query")
+        }
+    }
+    enc.finish()
+}
+
+/// Finds the highest common point between `points` and `core.canonical_chain` for ChainSync.
+pub fn NodeCore.on_find_intersect(
+    core: NodeCore,
+    points: [aorta_types.Point],
+) -> (Option<aorta_types.Point>, aorta_types.Tip) {
+    let tip = core.ledger.tip
+    for pt in points {
+        match pt {
+            .Origin => return (.Some(.Origin), tip),
+            .Block { hash, .. } => {
+                for rec in core.canonical_chain {
+                    if rec.hash == hash && rec.point == pt {
+                        return (.Some(pt), tip)
+                    }
+                }
+            }
+        }
+    }
+    (.None, tip)
+}
+
+/// Returns the next canonical ChainSync step after `cursor` (`RollForward`, `RollBackward` if
+/// `cursor` was orphaned by a chain switch, or `AtTip` when caught up).
+pub fn NodeCore.on_next_header_after(
+    core: NodeCore,
+    cursor: aorta_types.Point,
+) -> ChainSyncStep {
+    let tip = core.ledger.tip
+    match cursor {
+        .Origin => {
+            if core.canonical_chain.is_empty() {
+                .AtTip { tip }
+            } else {
+                let rec = core.canonical_chain[0]
+                .RollForward {
+                    hfc_header_cbor: rec.hfc_header_cbor.clone(),
+                    next_point: rec.point,
+                    tip,
+                }
+            }
+        }
+        .Block { hash, .. } => {
+            let found_idx: Option<u64> = for i in 0u64..core.canonical_chain.len() {
+                if core.canonical_chain[i].hash == hash {
+                    break .Some(i)
+                }
+            } else {
+                .None
+            }
+            match found_idx {
+                .None => .RollBackward { point: .Origin, tip },
+                .Some(idx) => {
+                    if idx + 1u64 < core.canonical_chain.len() {
+                        let rec = core.canonical_chain[idx + 1u64]
+                        .RollForward {
+                            hfc_header_cbor: rec.hfc_header_cbor.clone(),
+                            next_point: rec.point,
+                            tip,
+                        }
+                    } else {
+                        .AtTip { tip }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Collects raw HFC block envelopes in the inclusive range `[lower, upper]` for BlockFetch.
+pub fn NodeCore.on_block_range(
+    core: NodeCore,
+    lower: aorta_types.Point,
+    upper: aorta_types.Point,
+) -> Vec<Vec<u8>> needs { std.sys.Fs } {
+    let out: Vec<Vec<u8>> = Vec.new()
+    let start_idx: Option<u64> = match lower {
+        .Origin => if core.canonical_chain.is_empty() { .None } else { .Some(0u64) },
+        .Block { hash, .. } => {
+            let found: Option<u64> = .None
+            for i in 0u64..core.canonical_chain.len() {
+                if core.canonical_chain[i].hash == hash {
+                    found = .Some(i)
+                    break
+                }
+            }
+            found
+        }
+    }
+    let end_idx: Option<u64> = match upper {
+        .Origin => .None,
+        .Block { hash, .. } => {
+            let found: Option<u64> = .None
+            for i in 0u64..core.canonical_chain.len() {
+                if core.canonical_chain[i].hash == hash {
+                    found = .Some(i)
+                    break
+                }
+            }
+            found
+        }
+    }
+    let (.Some(s), .Some(e)) = (start_idx, end_idx) else {
+        return out
+    }
+    if s > e {
+        return out
+    }
+    for i in s..(e + 1u64) {
+        let h = core.canonical_chain[i].hash
+        match core.volatile_envelopes.get_cloned(h) {
+            .Some(wire) => out.push(wire),
+            .None => {
+                let db_res: Result<Option<aorta_storage.StoredBlock>, aorta_storage.StorageError> = try {
+                    Result.Ok(core.chain_db.get_block(h)?)
+                } catch {
+                    err => Result.Err(err),
+                }
+                if db_res is .Ok(.Some(sb)) {
+                    out.push(sb.raw_envelope)
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Atomically reloads pool credentials (preserving old keys on error) and `topology.json`
+/// in response to `SIGHUP`.
+pub fn NodeCore.on_hot_reload(
+    move core: NodeCore,
+) -> (NodeCore, bool) needs {
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Stdio,
+    aorta_crypto.Sodium,
+    aorta_crypto.PraosVrf,
+} {
+    let cur_slot: aorta_types.SlotNo = match core.slot_clock.slot_at_wall_ns(std.sys.Clock.wall().ns) {
+        .Some(s) => s,
+        .None => aorta_types.SlotNo { raw: 0u64 },
+    }
+    let cur_kes: aorta_types.KesPeriod = core.slot_clock.kes_period_of_slot(cur_slot)
+
+    let NodeCore {
+        config,
+        topology,
+        topology_path,
+        network_magic,
+        slot_clock,
+        chain_db,
+        ledger,
+        selector,
+        mempool,
+        signer,
+        peer_gov,
+        conn_mgr,
+        metrics,
+        logger,
+        canonical_chain,
+        volatile_envelopes,
+        prev_ledger_before_tip,
+        immutable_count_cached,
+        max_kes_evolutions,
+    } = move core
+
+    let (next_signer, creds_ok): (ForgingSigner, bool) = match move signer {
+        .Relay => (.Relay, true),
+        .Local { creds, paths } => {
+            let (updated, outcome) = aorta_keys.PoolCredentials.hot_reload(move creds, paths, cur_kes)
+            match outcome {
+                .Reloaded => (.Local { creds: updated, paths }, true),
+                .PreservedOnError { error } => {
+                    logger.warn("keys", "hot reload failed; preserved existing credentials", [kv_str("error", "${error}")])
+                    (.Local { creds: updated, paths }, false)
+                }
+            }
+        }
+        .RemoteAgent { vrf_sk, cold_vkey, opcert, agent_socket, vrf_skey_path, opcert_path } => {
+            let oc_res: Result<aorta_keys.LoadedOpCert, aorta_keys.KeyError> = try {
+                Result.Ok(aorta_keys.load_opcert_file(opcert_path)?)
+            } catch {
+                err => Result.Err(err),
+            }
+            match oc_res {
+                .Ok(loaded_oc) => (
+                    .RemoteAgent {
+                        vrf_sk,
+                        cold_vkey: loaded_oc.cold_vkey,
+                        opcert: loaded_oc.opcert,
+                        agent_socket,
+                        vrf_skey_path,
+                        opcert_path,
+                    },
+                    true,
+                ),
+                .Err(err) => {
+                    logger.warn("keys", "remote opcert hot reload failed; preserved existing opcert", [kv_str("error", "${err}")])
+                    (.RemoteAgent { vrf_sk, cold_vkey, opcert, agent_socket, vrf_skey_path, opcert_path }, false)
+                }
+            }
+        }
+    }
+
+    let topo_res: Result<aorta_net.TopologyConfig, aorta_net.NetError> = try {
+        Result.Ok(aorta_net.TopologyConfig.load_file(topology_path)?)
+    } catch {
+        err => Result.Err(err),
+    }
+    let (next_topology, next_gov, topo_ok): (aorta_net.TopologyConfig, aorta_net.PeerGovernor, bool) = match topo_res {
+        .Ok(new_topo) => {
+            let gov_targets = aorta_net.GovernorTargets {
+                target_known: 100u64,
+                target_established: 20u64,
+                target_active: 10u64,
+                max_backoff_ns: 60_000_000_000u64,
+                base_backoff_ns: 1_000_000_000u64,
+            }
+            let new_gov = aorta_net.PeerGovernor.from_topology(new_topo, gov_targets)
+            (new_topo, new_gov, true)
+        }
+        .Err(_) => {
+            logger.warn("net", "topology reload failed; preserved existing topology", [])
+            (topology, peer_gov, false)
+        }
+    }
+
+    let ok: bool = creds_ok && topo_ok
+    if ok {
+        metrics.with(|m| { let _ = m.hot_reloads_total.fetch_add(1u64, .Relaxed) })
+        logger.info("node", "hot reload succeeded", [kv_u64("kes_period", cur_kes.raw)])
+    }
+    sync_metrics_from_state(
+        metrics,
+        ledger,
+        chain_db,
+        mempool,
+        slot_clock,
+        next_signer,
+        max_kes_evolutions,
+        cur_slot,
+    )
+
+    (
+        NodeCore {
+            config,
+            topology: next_topology,
+            topology_path,
+            network_magic,
+            slot_clock,
+            chain_db,
+            ledger,
+            selector,
+            mempool,
+            signer: next_signer,
+            peer_gov: next_gov,
+            conn_mgr,
+            metrics,
+            logger,
+            canonical_chain,
+            volatile_envelopes,
+            prev_ledger_before_tip,
+            immutable_count_cached,
+            max_kes_evolutions,
+        },
+        ok,
+    )
+}
+
+/// Gracefully shuts down `NodeCore`, closing `ChainDb` durably and wiping all secret keys.
+pub fn NodeCore.close(move core: NodeCore) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, aorta_crypto.Sodium } {
+    core.metrics.with(|m| m.up.store(0u64, .Relaxed))
+    core.logger.info(
+        "node",
+        "shutting down cleanly",
+        [
+            kv_u64("tip_block_no", core.ledger.tip.block_no.raw),
+            kv_u64("canonical_blocks", core.canonical_chain.len()),
+        ],
+    )
+    let NodeCore { chain_db, signer, metrics, .. } = move core
+    signer.wipe()
+    chain_db.close_quiet()
+    metrics.release()
+}

@@ -1,0 +1,1750 @@
+/// Live concurrent block-producing node runtime and actor supervision.
+///
+/// Architecture:
+/// - The main actor loop is the single owner of linear `NodeCore` (`ChainDb`,
+///   `LedgerState`, `ChainSelector`, `Mempool`, `ForgingSigner`).
+/// - All concurrent subsystems run inside one structured `scope` and talk to
+///   the actor over `Channel<NodeCommand>` with one-shot linear reply sinks:
+///   1. Signal watcher (`SIGINT`, `SIGTERM`, `SIGHUP`)
+///   2. Slot clock ticker (wall-clock zero-float `SlotClock`)
+///   3. NtN TCP listener + fixed 4-worker multiplexed handler pool (`KeepAlive`,
+///      `ChainSync`, `BlockFetch`, `TxSubmission2`)
+///   4. NtN outbound peer sync workers (DNS + backoff + `ChainSync` + `BlockFetch`)
+///   5. NtC Unix socket listener + fixed 2-worker multiplexed handler pool
+///      (`LocalStateQuery`, `LocalTxSubmission`, `LocalTxMonitor`, `LocalChainSync`)
+///   6. HTTP Prometheus `/metrics`, `/healthz`, and `/readyz` server (lock-free atomics)
+namespace aorta
+
+priv const RUNTIME_POLL_STEP_NS: u64 = 50_000_000u64
+priv const RUNTIME_RPC_TIMEOUT_NS: u64 = 5_000_000_000u64
+priv const RUNTIME_NET_STEP_NS: u64 = 200_000_000u64
+priv const RUNTIME_HANDSHAKE_TIMEOUT_NS: u64 = 5_000_000_000u64
+priv const NTN_ACCEPT_TOKEN: std.sys.Token = std.sys.Token { raw: 101u64 }
+priv const NTC_ACCEPT_TOKEN: std.sys.Token = std.sys.Token { raw: 102u64 }
+
+/// Reply to a `ChainSync` `FindIntersect` RPC.
+@derive(Eq)
+pub struct IntersectReply {
+    pub found: Option<aorta_types.Point>,
+    pub tip: aorta_types.Tip,
+}
+
+/// Reply to a `ChainSync` `RequestNext` RPC.
+@derive(Eq)
+pub struct NextHeaderReply {
+    pub step: ChainSyncStep,
+}
+
+/// Reply to an `NtC` `LocalTxMonitor` snapshot RPC.
+@derive(Eq)
+pub struct MempoolSnapReply {
+    pub slot: aorta_types.SlotNo,
+    pub capacity_bytes: u32,
+    pub size_bytes: u32,
+    pub tx_count: u32,
+    pub txs: Vec<(aorta_types.TxId, Vec<u8>)>,
+}
+
+/// Reply to a `TxSubmission2` IDs request.
+@derive(Eq)
+pub struct TxIdsRpcReply {
+    pub entries: Vec<(u64, aorta_types.TxId, u32)>,
+}
+
+/// Reply to a `GetTip` RPC used by outbound peer sync workers.
+@derive(Copy, Eq)
+pub struct TipReply {
+    pub tip: aorta_types.Tip,
+    pub slot: aorta_types.SlotNo,
+}
+
+/// Typed command sent over the single-owner actor `Channel<NodeCommand>`.
+pub linear enum NodeCommand {
+    SlotTick { slot: aorta_types.SlotNo },
+    InboundBlock { envelope_wire: Vec<u8> },
+    SubmitTx {
+        era_id: u16,
+        tx_cbor: Vec<u8>,
+        reply: std.sync.Sink<Result<aorta_types.TxId, str>>,
+    },
+    LocalQuery {
+        query_cbor: Vec<u8>,
+        reply: std.sync.Sink<Vec<u8>>,
+    },
+    FindIntersect {
+        points: Vec<aorta_types.Point>,
+        reply: std.sync.Sink<IntersectReply>,
+    },
+    NextHeader {
+        cursor: aorta_types.Point,
+        reply: std.sync.Sink<NextHeaderReply>,
+    },
+    BlockRange {
+        lower: aorta_types.Point,
+        upper: aorta_types.Point,
+        reply: std.sync.Sink<Vec<Vec<u8>>>,
+    },
+    GetMempoolSnap {
+        reply: std.sync.Sink<MempoolSnapReply>,
+    },
+    GetTxIdsAfter {
+        after_seq: u64,
+        limit: u64,
+        reply: std.sync.Sink<TxIdsRpcReply>,
+    },
+    GetTxBodies {
+        ids: Vec<aorta_types.TxId>,
+        reply: std.sync.Sink<Vec<Vec<u8>>>,
+    },
+    GetTip {
+        reply: std.sync.Sink<TipReply>,
+    },
+    HotReload,
+    Shutdown,
+}
+
+/// Releases any linear reply sink held inside an unprocessed `NodeCommand`.
+pub fn NodeCommand.drop_quiet(move cmd: NodeCommand) {
+    match move cmd {
+        .SlotTick { .. } => {},
+        .InboundBlock { .. } => {},
+        .SubmitTx { reply, .. } => std.sync.Sink.release(move reply),
+        .LocalQuery { reply, .. } => std.sync.Sink.release(move reply),
+        .FindIntersect { reply, .. } => std.sync.Sink.release(move reply),
+        .NextHeader { reply, .. } => std.sync.Sink.release(move reply),
+        .BlockRange { reply, .. } => std.sync.Sink.release(move reply),
+        .GetMempoolSnap { reply } => std.sync.Sink.release(move reply),
+        .GetTxIdsAfter { reply, .. } => std.sync.Sink.release(move reply),
+        .GetTxBodies { reply, .. } => std.sync.Sink.release(move reply),
+        .GetTip { reply } => std.sync.Sink.release(move reply),
+        .HotReload => {},
+        .Shutdown => {},
+    }
+}
+
+priv fn send_cmd_quiet(sink: std.sync.Sink<NodeCommand>, move cmd: NodeCommand) -> bool {
+    match sink.send(move cmd) {
+        .Ok(()) => true,
+        .Err(.Full { item }) => {
+            item.drop_quiet()
+            false
+        }
+        .Err(.Closed { item }) => {
+            item.drop_quiet()
+            false
+        }
+    }
+}
+
+priv fn send_reply_quiet<R: std.Portable>(move reply: std.sync.Sink<R>, move value: R) {
+    let _ = reply.send(move value)
+    std.sync.Sink.release(move reply)
+}
+
+/// Sends a one-shot RPC command to `NodeCore` and waits up to `RUNTIME_RPC_TIMEOUT_NS`.
+priv fn rpc_submit_tx(
+    sink: std.sync.Sink<NodeCommand>,
+    era_id: u16,
+    move tx_cbor: Vec<u8>,
+) -> Option<Result<aorta_types.TxId, str>> {
+    let ch = std.sync.Channel.new<Result<aorta_types.TxId, str>>(1u64)
+    defer std.sync.Channel.release(move ch)
+    let r_sink = ch.sink()
+    if !send_cmd_quiet(sink, .SubmitTx { era_id, tx_cbor, reply: move r_sink }) {
+        return .None
+    }
+    match ch.recv_timeout(RUNTIME_RPC_TIMEOUT_NS) {
+        .Ok(v) => .Some(v),
+        .Err(_) => .None,
+    }
+}
+
+priv fn rpc_local_query(sink: std.sync.Sink<NodeCommand>, move query_cbor: Vec<u8>) -> Option<Vec<u8>> {
+    let ch = std.sync.Channel.new<Vec<u8>>(1u64)
+    defer std.sync.Channel.release(move ch)
+    let r_sink = ch.sink()
+    if !send_cmd_quiet(sink, .LocalQuery { query_cbor, reply: move r_sink }) {
+        return .None
+    }
+    match ch.recv_timeout(RUNTIME_RPC_TIMEOUT_NS) {
+        .Ok(v) => .Some(v),
+        .Err(_) => .None,
+    }
+}
+
+priv fn rpc_find_intersect(
+    sink: std.sync.Sink<NodeCommand>,
+    move points: Vec<aorta_types.Point>,
+) -> Option<IntersectReply> {
+    let ch = std.sync.Channel.new<IntersectReply>(1u64)
+    defer std.sync.Channel.release(move ch)
+    let r_sink = ch.sink()
+    if !send_cmd_quiet(sink, .FindIntersect { points, reply: move r_sink }) {
+        return .None
+    }
+    match ch.recv_timeout(RUNTIME_RPC_TIMEOUT_NS) {
+        .Ok(v) => .Some(v),
+        .Err(_) => .None,
+    }
+}
+
+priv fn rpc_next_header(
+    sink: std.sync.Sink<NodeCommand>,
+    cursor: aorta_types.Point,
+) -> Option<NextHeaderReply> {
+    let ch = std.sync.Channel.new<NextHeaderReply>(1u64)
+    defer std.sync.Channel.release(move ch)
+    let r_sink = ch.sink()
+    if !send_cmd_quiet(sink, .NextHeader { cursor, reply: move r_sink }) {
+        return .None
+    }
+    match ch.recv_timeout(RUNTIME_RPC_TIMEOUT_NS) {
+        .Ok(v) => .Some(v),
+        .Err(_) => .None,
+    }
+}
+
+priv fn rpc_block_range(
+    sink: std.sync.Sink<NodeCommand>,
+    lower: aorta_types.Point,
+    upper: aorta_types.Point,
+) -> Option<Vec<Vec<u8>>> {
+    let ch = std.sync.Channel.new<Vec<Vec<u8>>>(1u64)
+    defer std.sync.Channel.release(move ch)
+    let r_sink = ch.sink()
+    if !send_cmd_quiet(sink, .BlockRange { lower, upper, reply: move r_sink }) {
+        return .None
+    }
+    match ch.recv_timeout(RUNTIME_RPC_TIMEOUT_NS) {
+        .Ok(v) => .Some(v),
+        .Err(_) => .None,
+    }
+}
+
+priv fn rpc_mempool_snap(sink: std.sync.Sink<NodeCommand>) -> Option<MempoolSnapReply> {
+    let ch = std.sync.Channel.new<MempoolSnapReply>(1u64)
+    defer std.sync.Channel.release(move ch)
+    let r_sink = ch.sink()
+    if !send_cmd_quiet(sink, .GetMempoolSnap { reply: move r_sink }) {
+        return .None
+    }
+    match ch.recv_timeout(RUNTIME_RPC_TIMEOUT_NS) {
+        .Ok(v) => .Some(v),
+        .Err(_) => .None,
+    }
+}
+
+priv fn rpc_tx_ids_after(
+    sink: std.sync.Sink<NodeCommand>,
+    after_seq: u64,
+    limit: u64,
+) -> Option<TxIdsRpcReply> {
+    let ch = std.sync.Channel.new<TxIdsRpcReply>(1u64)
+    defer std.sync.Channel.release(move ch)
+    let r_sink = ch.sink()
+    if !send_cmd_quiet(sink, .GetTxIdsAfter { after_seq, limit, reply: move r_sink }) {
+        return .None
+    }
+    match ch.recv_timeout(RUNTIME_RPC_TIMEOUT_NS) {
+        .Ok(v) => .Some(v),
+        .Err(_) => .None,
+    }
+}
+
+priv fn rpc_tx_bodies(
+    sink: std.sync.Sink<NodeCommand>,
+    move ids: Vec<aorta_types.TxId>,
+) -> Option<Vec<Vec<u8>>> {
+    let ch = std.sync.Channel.new<Vec<Vec<u8>>>(1u64)
+    defer std.sync.Channel.release(move ch)
+    let r_sink = ch.sink()
+    if !send_cmd_quiet(sink, .GetTxBodies { ids, reply: move r_sink }) {
+        return .None
+    }
+    match ch.recv_timeout(RUNTIME_RPC_TIMEOUT_NS) {
+        .Ok(v) => .Some(v),
+        .Err(_) => .None,
+    }
+}
+
+priv fn rpc_get_tip(sink: std.sync.Sink<NodeCommand>) -> Option<TipReply> {
+    let ch = std.sync.Channel.new<TipReply>(1u64)
+    defer std.sync.Channel.release(move ch)
+    let r_sink = ch.sink()
+    if !send_cmd_quiet(sink, .GetTip { reply: move r_sink }) {
+        return .None
+    }
+    match ch.recv_timeout(RUNTIME_RPC_TIMEOUT_NS) {
+        .Ok(v) => .Some(v),
+        .Err(_) => .None,
+    }
+}
+
+priv fn push_unique_peer(mut out: Vec<aorta_net.PeerEndpoint>, address: str, port: u16) {
+    let ep = aorta_net.PeerEndpoint.new(address, port)
+    let dup = for existing in out {
+        if existing == ep {
+            break true
+        }
+    } else {
+        false
+    }
+    if !dup {
+        out.push(ep)
+    }
+}
+
+/// Extracts all unique peer endpoints from `TopologyConfig` (`bootstrapPeers`, `localRoots`, `publicRoots`).
+pub fn extract_topology_peers(topo: aorta_net.TopologyConfig) -> Vec<aorta_net.PeerEndpoint> {
+    let out: Vec<aorta_net.PeerEndpoint> = Vec.new()
+    for ap in topo.bootstrap_peers {
+        push_unique_peer(mut out, ap.address, ap.port)
+    }
+    for grp in topo.local_roots {
+        for ap in grp.access_points {
+            push_unique_peer(mut out, ap.address, ap.port)
+        }
+    }
+    for grp in topo.public_roots {
+        for ap in grp.access_points {
+            push_unique_peer(mut out, ap.address, ap.port)
+        }
+    }
+    out
+}
+
+/// Resolves an IP literal or DNS hostname + port to a `std.sys.SocketAddr`.
+pub fn resolve_peer_socket_addr(
+    host: str,
+    port: u16,
+) -> Option<std.sys.SocketAddr> needs { std.sys.Dns } {
+    let ip_res: Result<std.sys.SocketAddr, std.Malformed> = try {
+        Result.Ok(std.sys.SocketAddr.parse_ip(host, port)?)
+    } catch {
+        err => Result.Err(err),
+    }
+    if ip_res is .Ok(addr) {
+        return .Some(addr)
+    }
+    let dns_res: Result<Vec<str>, std.sys.DnsError> = try {
+        Result.Ok(std.sys.Dns.resolve(host)?)
+    } catch {
+        err => Result.Err(err),
+    }
+    let .Ok(hosts) = dns_res else { return .None }
+    let addrs_res: Result<Vec<std.sys.SocketAddr>, std.Malformed> = try {
+        Result.Ok(std.sys.SocketAddr.from_dns(hosts, port)?)
+    } catch {
+        err => Result.Err(err),
+    }
+    match addrs_res {
+        .Ok(addrs) if !addrs.is_empty() => .Some(addrs[0]),
+        _ => .None,
+    }
+}
+
+/// Parses `"host:port"` into a `std.sys.SocketAddr`.
+pub fn parse_bind_addr(raw: str) -> Option<std.sys.SocketAddr> {
+    let parsed: Result<std.sys.SocketAddr, std.Malformed> = try {
+        Result.Ok(std.sys.SocketAddr.parse(raw)?)
+    } catch {
+        err => Result.Err(err),
+    }
+    match parsed {
+        .Ok(a) => .Some(a),
+        .Err(_) => .None,
+    }
+}
+
+// ============================================================================
+// Multiplexed NtN Inbound Connection Handler
+// ============================================================================
+
+priv fn handle_ntn_connection(
+    move fd: std.os.Fd,
+    magic: aorta_types.NetworkMagic,
+    cmd_sink: std.sync.Sink<NodeCommand>,
+    metrics: std.sync.Shared<NodeMetrics>,
+    shutdown_flag: std.sync.Atomic<u64>,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let bearer_res: Result<aorta_net.MuxBearer, aorta_net.NetError> = try {
+        Result.Ok(aorta_net.MuxBearer.from_tcp_accepted(move fd)?)
+    } catch {
+        err => Result.Err(err),
+    }
+    let .Ok(bearer) = move bearer_res else { return () }
+    defer aorta_net.MuxBearer.close_quiet(move bearer)
+
+    let ntn_data = aorta_ouroboros.NtnVersionData {
+        network_magic: magic,
+        initiator_only_diffusion_mode: false,
+        peer_sharing: .Disabled,
+        query: false,
+    }
+    let offers = aorta_ouroboros.default_ntn_offers(ntn_data)
+    let hs_res: Result<aorta_net.NegotiatedNtn, aorta_net.NetError> = try {
+        Result.Ok(aorta_net.ntn_handshake_server(mut bearer, offers.view_of(), .Some(RUNTIME_HANDSHAKE_TIMEOUT_NS))?)
+    } catch {
+        err => Result.Err(err),
+    }
+    if hs_res is .Err(_) {
+        return ()
+    }
+
+    metrics.with(|m| { let _ = m.connected_peers.fetch_add(1u64, .Relaxed) })
+    defer metrics.with(|m| { let _ = m.connected_peers.fetch_sub(1u64, .Relaxed) })
+
+    let protos: [aorta_ouroboros.MiniProtocolId; 4] = [.KeepAlive, .ChainSync, .BlockFetch, .TxSubmission]
+    let ka_srv = aorta_net.KeepAliveServerSession.new().with_timeout(.Some(RUNTIME_RPC_TIMEOUT_NS))
+    let cs_srv = aorta_net.ChainSyncServerSession.new_ntn().with_timeout(.Some(RUNTIME_RPC_TIMEOUT_NS))
+    let bf_srv = aorta_net.BlockFetchServerSession.new().with_timeout(.Some(RUNTIME_RPC_TIMEOUT_NS))
+    let tx_srv = aorta_net.TxSubmissionClientSession.new().with_timeout(.Some(RUNTIME_RPC_TIMEOUT_NS))
+    let cs_cursor: aorta_types.Point = .Origin
+    let cs_awaiting: bool = false
+    let tx_last_seq: u64 = 0u64
+
+    while shutdown_flag.load(.Relaxed) == 0u64 {
+        // If ChainSync previously sent AwaitReply, poll for a new block or rollback before blocking on socket.
+        if cs_awaiting {
+            if rpc_next_header(cmd_sink, cs_cursor) is .Some(reply) {
+                match move reply.step {
+                    .RollForward { hfc_header_cbor, next_point, tip } => {
+                        let s_res: Result<(), aorta_net.NetError> = try {
+                            cs_srv.send_roll_forward(mut bearer, move hfc_header_cbor, tip)?
+                            Result.Ok(())
+                        } catch {
+                            err => Result.Err(err),
+                        }
+                        if s_res is .Err(_) { break }
+                        cs_cursor = next_point
+                        cs_awaiting = false
+                        continue
+                    }
+                    .RollBackward { point, tip } => {
+                        let s_res: Result<(), aorta_net.NetError> = try {
+                            cs_srv.send_roll_backward(mut bearer, point, tip)?
+                            Result.Ok(())
+                        } catch {
+                            err => Result.Err(err),
+                        }
+                        if s_res is .Err(_) { break }
+                        cs_cursor = point
+                        cs_awaiting = false
+                        continue
+                    }
+                    .AtTip { .. } => {},
+                }
+            }
+        }
+
+        let ready_res: Result<aorta_ouroboros.MiniProtocolId, aorta_net.NetError> = try {
+            Result.Ok(bearer.wait_ready_proto(protos, .Some(RUNTIME_NET_STEP_NS))?)
+        } catch {
+            err => Result.Err(err),
+        }
+        let ready: aorta_ouroboros.MiniProtocolId = match ready_res {
+            .Ok(p) => p,
+            .Err(.Timeout) => continue,
+            .Err(_) => break,
+        }
+
+        match ready {
+            .KeepAlive => {
+                let r: Result<aorta_net.KeepAliveServed, aorta_net.NetError> = try {
+                    Result.Ok(ka_srv.serve_next(mut bearer)?)
+                } catch {
+                    err => Result.Err(err),
+                }
+                if r is .Err(_) { break }
+            }
+            .ChainSync => {
+                let req_res: Result<aorta_net.ChainSyncRequest, aorta_net.NetError> = try {
+                    Result.Ok(cs_srv.recv_request(mut bearer)?)
+                } catch {
+                    err => Result.Err(err),
+                }
+                let .Ok(req) = req_res else { break }
+                match move req {
+                    .FindIntersect { points } => {
+                        let .Some(reply) = rpc_find_intersect(cmd_sink, move points) else { break }
+                        let s_res: Result<(), aorta_net.NetError> = try {
+                            match reply.found {
+                                .Some(pt) => {
+                                    cs_cursor = pt
+                                    cs_srv.send_intersect_found(mut bearer, pt, reply.tip)?
+                                }
+                                .None => {
+                                    cs_srv.send_intersect_not_found(mut bearer, reply.tip)?
+                                }
+                            }
+                            Result.Ok(())
+                        } catch {
+                            err => Result.Err(err),
+                        }
+                        if s_res is .Err(_) { break }
+                    }
+                    .RequestNext => {
+                        let .Some(reply) = rpc_next_header(cmd_sink, cs_cursor) else { break }
+                        let s_res: Result<(), aorta_net.NetError> = try {
+                            match move reply.step {
+                                .RollForward { hfc_header_cbor, next_point, tip } => {
+                                    cs_cursor = next_point
+                                    cs_srv.send_roll_forward(mut bearer, move hfc_header_cbor, tip)?
+                                }
+                                .RollBackward { point, tip } => {
+                                    cs_cursor = point
+                                    cs_srv.send_roll_backward(mut bearer, point, tip)?
+                                }
+                                .AtTip { .. } => {
+                                    cs_awaiting = true
+                                    cs_srv.send_await_reply(mut bearer)?
+                                }
+                            }
+                            Result.Ok(())
+                        } catch {
+                            err => Result.Err(err),
+                        }
+                        if s_res is .Err(_) { break }
+                    }
+                    .Done => break,
+                }
+            }
+            .BlockFetch => {
+                let req_res: Result<aorta_net.BlockFetchRequest, aorta_net.NetError> = try {
+                    Result.Ok(bf_srv.recv_request(mut bearer)?)
+                } catch {
+                    err => Result.Err(err),
+                }
+                let .Ok(req) = req_res else { break }
+                match req {
+                    .RequestRange { lower, upper } => {
+                        let .Some(blocks) = rpc_block_range(cmd_sink, lower, upper) else { break }
+                        let s_res: Result<(), aorta_net.NetError> = try {
+                            if blocks.is_empty() {
+                                bf_srv.send_no_blocks(mut bearer)?
+                            } else {
+                                bf_srv.send_batch(mut bearer, move blocks)?
+                            }
+                            Result.Ok(())
+                        } catch {
+                            err => Result.Err(err),
+                        }
+                        if s_res is .Err(_) { break }
+                    }
+                    .ClientDone => break,
+                }
+            }
+            .TxSubmission => {
+                let req_res: Result<aorta_net.TxSubmissionServerRequest, aorta_net.NetError> = try {
+                    Result.Ok(tx_srv.recv_request(mut bearer)?)
+                } catch {
+                    err => Result.Err(err),
+                }
+                let .Ok(req) = req_res else { break }
+                match move req {
+                    .RequestTxIds { req: count, .. } => {
+                        let .Some(reply) = rpc_tx_ids_after(cmd_sink, tx_last_seq, count.to_u64()) else { break }
+                        let tx_ids: Vec<aorta_ouroboros.TxIdAndSize> = Vec.with_capacity(reply.entries.len())
+                        for item in reply.entries {
+                            let (seq, tx_id, sz) = item
+                            if seq > tx_last_seq { tx_last_seq = seq }
+                            tx_ids.push(aorta_ouroboros.TxIdAndSize {
+                                era_tx_id: aorta_ouroboros.EraTxId { era_id: 6u16, tx_id },
+                                size: sz,
+                            })
+                        }
+                        let s_res: Result<(), aorta_net.NetError> = try {
+                            tx_srv.reply_tx_ids(mut bearer, move tx_ids)?
+                            Result.Ok(())
+                        } catch {
+                            err => Result.Err(err),
+                        }
+                        if s_res is .Err(_) { break }
+                    }
+                    .RequestTxs { tx_ids } => {
+                        let plain_ids: Vec<aorta_types.TxId> = Vec.with_capacity(tx_ids.len())
+                        for et in tx_ids {
+                            plain_ids.push(et.tx_id)
+                        }
+                        let .Some(raw_txs) = rpc_tx_bodies(cmd_sink, move plain_ids) else { break }
+                        let era_txs: Vec<aorta_ouroboros.EraTxBody> = Vec.with_capacity(raw_txs.len())
+                        for body in raw_txs {
+                            era_txs.push(aorta_ouroboros.EraTxBody { era_id: 6u16, body: body.clone() })
+                        }
+                        let s_res: Result<(), aorta_net.NetError> = try {
+                            tx_srv.reply_txs(mut bearer, move era_txs)?
+                            Result.Ok(())
+                        } catch {
+                            err => Result.Err(err),
+                        }
+                        if s_res is .Err(_) { break }
+                    }
+                }
+            }
+            _ => break,
+        }
+    }
+}
+
+priv fn run_ntn_worker(
+    conn_ch: std.sync.Channel<std.os.Fd>,
+    magic: aorta_types.NetworkMagic,
+    cmd_sink: std.sync.Sink<NodeCommand>,
+    metrics: std.sync.Shared<NodeMetrics>,
+    shutdown_flag: std.sync.Atomic<u64>,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    while shutdown_flag.load(.Relaxed) == 0u64 {
+        match conn_ch.recv_timeout(RUNTIME_POLL_STEP_NS) {
+            .Ok(fd) => handle_ntn_connection(move fd, magic, cmd_sink, metrics, shutdown_flag),
+            .Err(.Timeout) => continue,
+            .Err(.Closed) => break,
+        }
+    }
+}
+
+priv fn run_ntn_tcp_server(
+    move listener: std.os.Fd,
+    magic: aorta_types.NetworkMagic,
+    cmd_sink: std.sync.Sink<NodeCommand>,
+    metrics: std.sync.Shared<NodeMetrics>,
+    shutdown_flag: std.sync.Atomic<u64>,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+    defer std.sys.Net.close_quiet(move listener)
+    let nb_res: Result<(), std.sys.IoError> = try {
+        std.sys.Net.set_nonblocking(listener, true)?
+        Result.Ok(())
+    } catch {
+        err => Result.Err(err),
+    }
+    if nb_res is .Err(_) { return () }
+
+    let poller_res: Result<std.sys.Poller, std.sys.IoError> = try {
+        Result.Ok(std.sys.Poll.open()?)
+    } catch {
+        err => Result.Err(err),
+    }
+    let .Ok(poller) = poller_res else { return () }
+    defer {
+        let _c: Result<(), std.sys.IoError> = try {
+            std.sys.Poll.close(mut poller)?
+            Result.Ok(())
+        } catch {
+            err => Result.Err(err),
+        }
+        let _ = _c is .Ok(_)
+    }
+    let reg_res: Result<(), std.sys.IoError> = try {
+        std.sys.Poll.register_fd(mut poller, listener.borrow(), NTN_ACCEPT_TOKEN, std.sys.Interest.of(.Readable))?
+        Result.Ok(())
+    } catch {
+        err => Result.Err(err),
+    }
+    if reg_res is .Err(_) { return () }
+
+    let conn_ch = std.sync.Channel.new<std.os.Fd>(16u64)
+    let conn_sink = conn_ch.sink()
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(8u64)
+
+    scope {
+        let w0 = fork {
+            let s = std.sync.Sink.share(cmd_sink)
+            defer std.sync.Sink.release(move s)
+            let m = metrics.share()
+            defer m.release()
+            run_ntn_worker(conn_ch, magic, s, m, shutdown_flag)
+        }
+        let w1 = fork {
+            let s = std.sync.Sink.share(cmd_sink)
+            defer std.sync.Sink.release(move s)
+            let m = metrics.share()
+            defer m.release()
+            run_ntn_worker(conn_ch, magic, s, m, shutdown_flag)
+        }
+        let w2 = fork {
+            let s = std.sync.Sink.share(cmd_sink)
+            defer std.sync.Sink.release(move s)
+            let m = metrics.share()
+            defer m.release()
+            run_ntn_worker(conn_ch, magic, s, m, shutdown_flag)
+        }
+        let w3 = fork {
+            let s = std.sync.Sink.share(cmd_sink)
+            defer std.sync.Sink.release(move s)
+            let m = metrics.share()
+            defer m.release()
+            run_ntn_worker(conn_ch, magic, s, m, shutdown_flag)
+        }
+
+        while shutdown_flag.load(.Relaxed) == 0u64 {
+            events.clear()
+            let pr: Result<u64, std.sys.IoError> = try {
+                Result.Ok(std.sys.Poll.wait(mut poller, mut events, .Some(RUNTIME_POLL_STEP_NS))?)
+            } catch {
+                err => Result.Err(err),
+            }
+            if pr is .Err(_) { continue }
+            loop {
+                if shutdown_flag.load(.Relaxed) != 0u64 { break }
+                let acc: Result<std.os.Fd, std.sys.IoError> = try {
+                    Result.Ok(std.sys.Net.accept_nonblocking(listener)?)
+                } catch {
+                    err => Result.Err(err),
+                }
+                match move acc {
+                    .Ok(fd) => {
+                        match conn_sink.try_send(move fd) {
+                            .Ok(()) => {},
+                            .Err(.Full { item }) => std.sys.Net.close_quiet(move item),
+                            .Err(.Closed { item }) => std.sys.Net.close_quiet(move item),
+                        }
+                    }
+                    .Err(err) => {
+                        if err.is_interrupted() { continue }
+                        break
+                    }
+                }
+            }
+        }
+
+        std.sync.Sink.close(conn_sink)
+        std.sync.Sink.release(move conn_sink)
+        std.tasks.Task.join_ok(move w0)
+        std.tasks.Task.join_ok(move w1)
+        std.tasks.Task.join_ok(move w2)
+        std.tasks.Task.join_ok(move w3)
+    }
+    std.sync.Channel.close_drain(move conn_ch, |move fd| std.sys.Net.close_quiet(move fd))
+}
+
+// ============================================================================
+// Multiplexed NtC Unix Socket Server
+// ============================================================================
+
+priv fn handle_ntc_connection(
+    move fd: std.os.Fd,
+    magic: aorta_types.NetworkMagic,
+    cmd_sink: std.sync.Sink<NodeCommand>,
+    shutdown_flag: std.sync.Atomic<u64>,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let bearer_res: Result<aorta_net.MuxBearer, aorta_net.NetError> = try {
+        Result.Ok(aorta_net.MuxBearer.from_unix_accepted(move fd)?)
+    } catch {
+        err => Result.Err(err),
+    }
+    let .Ok(bearer) = move bearer_res else { return () }
+    defer aorta_net.MuxBearer.close_quiet(move bearer)
+
+    let ntc_data = aorta_ouroboros.NtcVersionData {
+        network_magic: magic,
+        query: false,
+    }
+    let offers = aorta_ouroboros.default_ntc_offers(ntc_data)
+    let hs_res: Result<aorta_net.NegotiatedNtc, aorta_net.NetError> = try {
+        Result.Ok(aorta_net.ntc_handshake_server(mut bearer, offers.view_of(), .Some(RUNTIME_HANDSHAKE_TIMEOUT_NS))?)
+    } catch {
+        err => Result.Err(err),
+    }
+    if hs_res is .Err(_) { return () }
+
+    let protos: [aorta_ouroboros.MiniProtocolId; 4] = [
+        .LocalChainSync,
+        .LocalTxSubmission,
+        .LocalStateQuery,
+        .LocalTxMonitor,
+    ]
+    let lcs_srv = aorta_net.ChainSyncServerSession.new_ntc().with_timeout(.Some(RUNTIME_RPC_TIMEOUT_NS))
+    let lts_srv = aorta_net.LocalTxSubmissionServerSession.new().with_timeout(.Some(RUNTIME_RPC_TIMEOUT_NS))
+    let lsq_srv = aorta_net.LocalStateQueryServerSession.new().with_timeout(.Some(RUNTIME_RPC_TIMEOUT_NS))
+    let ltm_srv = aorta_net.LocalTxMonitorServerSession.new().with_timeout(.Some(RUNTIME_RPC_TIMEOUT_NS))
+    let lcs_cursor: aorta_types.Point = .Origin
+    let ltm_snap: Option<MempoolSnapReply> = .None
+    let ltm_idx: u64 = 0u64
+
+    while shutdown_flag.load(.Relaxed) == 0u64 {
+        let ready_res: Result<aorta_ouroboros.MiniProtocolId, aorta_net.NetError> = try {
+            Result.Ok(bearer.wait_ready_proto(protos, .Some(RUNTIME_NET_STEP_NS))?)
+        } catch {
+            err => Result.Err(err),
+        }
+        let ready: aorta_ouroboros.MiniProtocolId = match ready_res {
+            .Ok(p) => p,
+            .Err(.Timeout) => continue,
+            .Err(_) => break,
+        }
+
+        match ready {
+            .LocalTxSubmission => {
+                let req_res: Result<aorta_net.LocalTxSubmitRequest, aorta_net.NetError> = try {
+                    Result.Ok(lts_srv.recv_submit(mut bearer)?)
+                } catch {
+                    err => Result.Err(err),
+                }
+                let .Ok(req) = req_res else { break }
+                match move req {
+                    .SubmitTx { era_id, tx_cbor } => {
+                        let .Some(res) = rpc_submit_tx(cmd_sink, era_id, move tx_cbor) else { break }
+                        let s_res: Result<(), aorta_net.NetError> = try {
+                            match res {
+                                .Ok(_) => lts_srv.accept(mut bearer)?,
+                                .Err(reason) => {
+                                    let enc = cbor.Encoder.new()
+                                    enc.text(reason)
+                                    lts_srv.reject(mut bearer, enc.finish())?
+                                }
+                            }
+                            Result.Ok(())
+                        } catch {
+                            err => Result.Err(err),
+                        }
+                        if s_res is .Err(_) { break }
+                    }
+                    .Done => break,
+                }
+            }
+            .LocalStateQuery => {
+                let req_res: Result<aorta_net.LocalStateQueryRequest, aorta_net.NetError> = try {
+                    Result.Ok(lsq_srv.recv_request(mut bearer)?)
+                } catch {
+                    err => Result.Err(err),
+                }
+                let .Ok(req) = req_res else { break }
+                match move req {
+                    .Acquire { .. } | .AcquireVolatileTip | .AcquireImmutableTip |
+                    .ReAcquire { .. } | .ReAcquireVolatileTip | .ReAcquireImmutableTip => {
+                        let s_res: Result<(), aorta_net.NetError> = try {
+                            lsq_srv.send_acquired(mut bearer)?
+                            Result.Ok(())
+                        } catch {
+                            err => Result.Err(err),
+                        }
+                        if s_res is .Err(_) { break }
+                    }
+                    .Query { query_cbor } => {
+                        let .Some(resp) = rpc_local_query(cmd_sink, move query_cbor) else { break }
+                        let s_res: Result<(), aorta_net.NetError> = try {
+                            lsq_srv.send_result(mut bearer, move resp)?
+                            Result.Ok(())
+                        } catch {
+                            err => Result.Err(err),
+                        }
+                        if s_res is .Err(_) { break }
+                    }
+                    .Release => {},
+                    .Done => break,
+                }
+            }
+            .LocalTxMonitor => {
+                let req_res: Result<aorta_net.LocalTxMonitorRequest, aorta_net.NetError> = try {
+                    Result.Ok(ltm_srv.recv_request(mut bearer)?)
+                } catch {
+                    err => Result.Err(err),
+                }
+                let .Ok(req) = req_res else { break }
+                match req {
+                    .Acquire => {
+                        let .Some(snap) = rpc_mempool_snap(cmd_sink) else { break }
+                        let snap_slot = snap.slot
+                        ltm_snap = .Some(snap)
+                        ltm_idx = 0u64
+                        let s_res: Result<(), aorta_net.NetError> = try {
+                            ltm_srv.send_acquired(mut bearer, snap_slot)?
+                            Result.Ok(())
+                        } catch {
+                            err => Result.Err(err),
+                        }
+                        if s_res is .Err(_) { break }
+                    }
+                    .Release => {
+                        ltm_snap = .None
+                        ltm_idx = 0u64
+                    }
+                    .GetSizes => {
+                        let sizes = match ltm_snap {
+                            .Some(snap) => aorta_ouroboros.MempoolSizes {
+                                capacity: snap.capacity_bytes,
+                                size: snap.size_bytes,
+                                num_txs: snap.tx_count,
+                            },
+                            .None => aorta_ouroboros.MempoolSizes {
+                                capacity: 0u32,
+                                size: 0u32,
+                                num_txs: 0u32,
+                            },
+                        }
+                        let s_res: Result<(), aorta_net.NetError> = try {
+                            ltm_srv.send_sizes(mut bearer, sizes)?
+                            Result.Ok(())
+                        } catch {
+                            err => Result.Err(err),
+                        }
+                        if s_res is .Err(_) { break }
+                    }
+                    .NextTx => {
+                        let item_opt: Option<aorta_ouroboros.MonitoredTx> = match ltm_snap {
+                            .Some(snap) if ltm_idx < snap.txs.len() => {
+                                let (_, raw) = snap.txs[ltm_idx]
+                                ltm_idx += 1u64
+                                .Some(aorta_ouroboros.MonitoredTx { era_id: 6u8, tx_cbor: raw.clone() })
+                            }
+                            _ => .None,
+                        }
+                        let s_res: Result<(), aorta_net.NetError> = try {
+                            ltm_srv.send_next_tx(mut bearer, move item_opt)?
+                            Result.Ok(())
+                        } catch {
+                            err => Result.Err(err),
+                        }
+                        if s_res is .Err(_) { break }
+                    }
+                    .HasTx { tx_id, .. } => {
+                        let found: bool = false
+                        if ltm_snap is .Some(snap) {
+                            for pair in snap.txs {
+                                if pair.0 == tx_id { found = true; break }
+                            }
+                        }
+                        let s_res: Result<(), aorta_net.NetError> = try {
+                            ltm_srv.send_has_tx(mut bearer, found)?
+                            Result.Ok(())
+                        } catch {
+                            err => Result.Err(err),
+                        }
+                        if s_res is .Err(_) { break }
+                    }
+                    .GetMeasures => {
+                        let cnt: u32 = match ltm_snap {
+                            .Some(snap) => snap.tx_count,
+                            .None => 0u32,
+                        }
+                        let s_res: Result<(), aorta_net.NetError> = try {
+                            ltm_srv.send_measures(mut bearer, cnt, Vec.new())?
+                            Result.Ok(())
+                        } catch {
+                            err => Result.Err(err),
+                        }
+                        if s_res is .Err(_) { break }
+                    }
+                    .Done => break,
+                }
+            }
+            .LocalChainSync => {
+                let req_res: Result<aorta_net.ChainSyncRequest, aorta_net.NetError> = try {
+                    Result.Ok(lcs_srv.recv_request(mut bearer)?)
+                } catch {
+                    err => Result.Err(err),
+                }
+                let .Ok(req) = req_res else { break }
+                match move req {
+                    .FindIntersect { points } => {
+                        let .Some(reply) = rpc_find_intersect(cmd_sink, move points) else { break }
+                        let s_res: Result<(), aorta_net.NetError> = try {
+                            match reply.found {
+                                .Some(pt) => {
+                                    lcs_cursor = pt
+                                    lcs_srv.send_intersect_found(mut bearer, pt, reply.tip)?
+                                }
+                                .None => lcs_srv.send_intersect_not_found(mut bearer, reply.tip)?,
+                            }
+                            Result.Ok(())
+                        } catch {
+                            err => Result.Err(err),
+                        }
+                        if s_res is .Err(_) { break }
+                    }
+                    .RequestNext => {
+                        let .Some(reply) = rpc_next_header(cmd_sink, lcs_cursor) else { break }
+                        let s_res: Result<(), aorta_net.NetError> = try {
+                            match move reply.step {
+                                .RollForward { hfc_header_cbor, next_point, tip } => {
+                                    lcs_cursor = next_point
+                                    lcs_srv.send_roll_forward(mut bearer, move hfc_header_cbor, tip)?
+                                }
+                                .RollBackward { point, tip } => {
+                                    lcs_cursor = point
+                                    lcs_srv.send_roll_backward(mut bearer, point, tip)?
+                                }
+                                .AtTip { .. } => lcs_srv.send_await_reply(mut bearer)?,
+                            }
+                            Result.Ok(())
+                        } catch {
+                            err => Result.Err(err),
+                        }
+                        if s_res is .Err(_) { break }
+                    }
+                    .Done => break,
+                }
+            }
+            _ => break,
+        }
+    }
+}
+
+priv fn run_ntc_worker(
+    conn_ch: std.sync.Channel<std.os.Fd>,
+    magic: aorta_types.NetworkMagic,
+    cmd_sink: std.sync.Sink<NodeCommand>,
+    shutdown_flag: std.sync.Atomic<u64>,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    while shutdown_flag.load(.Relaxed) == 0u64 {
+        match conn_ch.recv_timeout(RUNTIME_POLL_STEP_NS) {
+            .Ok(fd) => handle_ntc_connection(move fd, magic, cmd_sink, shutdown_flag),
+            .Err(.Timeout) => continue,
+            .Err(.Closed) => break,
+        }
+    }
+}
+
+priv fn run_ntc_unix_server(
+    move listener: std.os.Fd,
+    magic: aorta_types.NetworkMagic,
+    cmd_sink: std.sync.Sink<NodeCommand>,
+    shutdown_flag: std.sync.Atomic<u64>,
+) needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+    defer std.sys.Net.close_quiet(move listener)
+    let nb_res: Result<(), std.sys.IoError> = try {
+        std.sys.Net.set_nonblocking(listener, true)?
+        Result.Ok(())
+    } catch {
+        err => Result.Err(err),
+    }
+    if nb_res is .Err(_) { return () }
+
+    let poller_res: Result<std.sys.Poller, std.sys.IoError> = try {
+        Result.Ok(std.sys.Poll.open()?)
+    } catch {
+        err => Result.Err(err),
+    }
+    let .Ok(poller) = poller_res else { return () }
+    defer {
+        let _c: Result<(), std.sys.IoError> = try {
+            std.sys.Poll.close(mut poller)?
+            Result.Ok(())
+        } catch {
+            err => Result.Err(err),
+        }
+        let _ = _c is .Ok(_)
+    }
+    let reg_res: Result<(), std.sys.IoError> = try {
+        std.sys.Poll.register_fd(mut poller, listener.borrow(), NTC_ACCEPT_TOKEN, std.sys.Interest.of(.Readable))?
+        Result.Ok(())
+    } catch {
+        err => Result.Err(err),
+    }
+    if reg_res is .Err(_) { return () }
+
+    let conn_ch = std.sync.Channel.new<std.os.Fd>(8u64)
+    let conn_sink = conn_ch.sink()
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(8u64)
+
+    scope {
+        let w0 = fork {
+            let s = std.sync.Sink.share(cmd_sink)
+            defer std.sync.Sink.release(move s)
+            run_ntc_worker(conn_ch, magic, s, shutdown_flag)
+        }
+        let w1 = fork {
+            let s = std.sync.Sink.share(cmd_sink)
+            defer std.sync.Sink.release(move s)
+            run_ntc_worker(conn_ch, magic, s, shutdown_flag)
+        }
+
+        while shutdown_flag.load(.Relaxed) == 0u64 {
+            events.clear()
+            let pr: Result<u64, std.sys.IoError> = try {
+                Result.Ok(std.sys.Poll.wait(mut poller, mut events, .Some(RUNTIME_POLL_STEP_NS))?)
+            } catch {
+                err => Result.Err(err),
+            }
+            if pr is .Err(_) { continue }
+            if events.is_empty() { continue }
+            let acc: Result<std.os.Fd, std.sys.IoError> = try {
+                Result.Ok(std.sys.Unix.accept(listener)?)
+            } catch {
+                err => Result.Err(err),
+            }
+            match move acc {
+                .Ok(fd) => {
+                    match conn_sink.try_send(move fd) {
+                        .Ok(()) => {},
+                        .Err(.Full { item }) => std.sys.Net.close_quiet(move item),
+                        .Err(.Closed { item }) => std.sys.Net.close_quiet(move item),
+                    }
+                }
+                .Err(_) => {},
+            }
+        }
+
+        std.sync.Sink.close(conn_sink)
+        std.sync.Sink.release(move conn_sink)
+        std.tasks.Task.join_ok(move w0)
+        std.tasks.Task.join_ok(move w1)
+    }
+    std.sync.Channel.close_drain(move conn_ch, |move fd| std.sys.Net.close_quiet(move fd))
+}
+
+// ============================================================================
+// Outbound NtN Peer Sync Worker (ChainSync + BlockFetch)
+// ============================================================================
+
+priv fn sleep_interruptible(total_ms: u64, shutdown_flag: std.sync.Atomic<u64>) needs { std.sys.Clock } {
+    let waited: u64 = 0u64
+    while waited < total_ms && shutdown_flag.load(.Relaxed) == 0u64 {
+        let step: u64 = if total_ms - waited > 40u64 { 40u64 } else { total_ms - waited }
+        std.time.sleep(std.time.millis(step.to_i64()))
+        waited += step
+    }
+}
+
+priv fn sync_one_peer_session(
+    addr: std.sys.SocketAddr,
+    magic: aorta_types.NetworkMagic,
+    cmd_sink: std.sync.Sink<NodeCommand>,
+    metrics: std.sync.Shared<NodeMetrics>,
+    shutdown_flag: std.sync.Atomic<u64>,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, aorta_crypto.Sodium } {
+    let b_res: Result<aorta_net.MuxBearer, aorta_net.NetError> = try {
+        Result.Ok(aorta_net.MuxBearer.connect_tcp(addr, .Some(2_000_000_000u64))?)
+    } catch {
+        err => Result.Err(err),
+    }
+    let .Ok(bearer) = move b_res else { return () }
+    defer aorta_net.MuxBearer.close_quiet(move bearer)
+
+    let ntn_data = aorta_ouroboros.NtnVersionData {
+        network_magic: magic,
+        initiator_only_diffusion_mode: true,
+        peer_sharing: .Disabled,
+        query: false,
+    }
+    let offers = aorta_ouroboros.default_ntn_offers(ntn_data)
+    let hs_res: Result<aorta_net.NegotiatedNtn, aorta_net.NetError> = try {
+        Result.Ok(aorta_net.ntn_handshake_client(mut bearer, offers.view_of(), .Some(RUNTIME_HANDSHAKE_TIMEOUT_NS))?)
+    } catch {
+        err => Result.Err(err),
+    }
+    if hs_res is .Err(_) { return () }
+
+    metrics.with(|m| { let _ = m.connected_peers.fetch_add(1u64, .Relaxed) })
+    defer metrics.with(|m| { let _ = m.connected_peers.fetch_sub(1u64, .Relaxed) })
+
+    let cs_cli = aorta_net.ChainSyncClientSession.new_ntn().with_timeout(.Some(500_000_000u64))
+    let bf_cli = aorta_net.BlockFetchClientSession.new().with_timeout(.Some(RUNTIME_RPC_TIMEOUT_NS))
+
+    // Start intersection from our current tip (or Origin).
+    let pts: Vec<aorta_types.Point> = Vec.new()
+    if rpc_get_tip(cmd_sink) is .Some(tr) {
+        if tr.tip.point is .Block { .. } {
+            pts.push(tr.tip.point)
+        }
+    }
+    pts.push(.Origin)
+    let isect_res: Result<aorta_net.IntersectOutcome, aorta_net.NetError> = try {
+        Result.Ok(cs_cli.find_intersect(mut bearer, move pts)?)
+    } catch {
+        err => Result.Err(err),
+    }
+    if isect_res is .Err(_) { return () }
+
+    while shutdown_flag.load(.Relaxed) == 0u64 {
+        let next_res: Result<aorta_net.ChainSyncNext, aorta_net.NetError> = try {
+            Result.Ok(cs_cli.request_next(mut bearer)?)
+        } catch {
+            err => Result.Err(err),
+        }
+        match move next_res {
+            .Err(.Timeout) => continue,
+            .Err(_) => break,
+            .Ok(.RollBackward { .. }) => continue,
+            .Ok(.RollForward { payload_cbor, .. }) => {
+                if unwrap_hfc_header(payload_cbor.view_of()) is .Some((era_id, raw_hdr)) {
+                    if era_id == 6u64 && !raw_hdr.is_empty() {
+                        let hdr_res: Result<aorta_codec.Header, aorta_types.CodecError> = try {
+                            Result.Ok(aorta_codec.Header.decode(raw_hdr.view_of())?)
+                        } catch {
+                            err => Result.Err(err),
+                        }
+                        if hdr_res is .Ok(hdr) {
+                            let hash_res: Result<aorta_types.Hash32, aorta_crypto.CryptoError> = try {
+                                Result.Ok(aorta_crypto.blake2b_256(raw_hdr.view_of())?)
+                            } catch {
+                                err => Result.Err(err),
+                            }
+                            if hash_res is .Ok(hdr_hash) {
+                                let pt = aorta_types.Point.Block { slot: hdr.body.slot, hash: hdr_hash }
+                                let bf_res: Result<aorta_net.BlockFetchBatch, aorta_net.NetError> = try {
+                                    Result.Ok(bf_cli.request_range_collect(mut bearer, pt, pt)?)
+                                } catch {
+                                    err => Result.Err(err),
+                                }
+                                if bf_res is .Ok(.Blocks { blocks }) {
+                                    for blk_wire in blocks {
+                                        let _ = send_cmd_quiet(cmd_sink, .InboundBlock { envelope_wire: blk_wire.clone() })
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn run_outbound_peer_sync_loop(
+    peer: aorta_net.PeerEndpoint,
+    magic: aorta_types.NetworkMagic,
+    cmd_sink: std.sync.Sink<NodeCommand>,
+    metrics: std.sync.Shared<NodeMetrics>,
+    shutdown_flag: std.sync.Atomic<u64>,
+) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, aorta_crypto.Sodium } {
+    let backoff_ms: u64 = 100u64
+    while shutdown_flag.load(.Relaxed) == 0u64 {
+        if resolve_peer_socket_addr(peer.address, peer.port) is .Some(addr) {
+            sync_one_peer_session(addr, magic, cmd_sink, metrics, shutdown_flag)
+        }
+        if shutdown_flag.load(.Relaxed) != 0u64 {
+            break
+        }
+        sleep_interruptible(backoff_ms, shutdown_flag)
+        if backoff_ms < 2_000u64 {
+            backoff_ms *= 2u64
+        }
+    }
+}
+
+// ============================================================================
+// Slot Clock Ticker
+// ============================================================================
+
+priv fn poll_pending_signals(
+    sig_watcher: Option<std.sys.SignalWatcher>,
+    move core: NodeCore,
+    shutdown_flag: std.sync.Atomic<u64>,
+) -> (NodeCore, bool)
+    needs {
+        std.sys.Fs,
+        std.sys.Clock,
+        std.sys.Signals,
+        std.sys.Stdio,
+        aorta_crypto.Sodium,
+        aorta_crypto.PraosVrf,
+    }
+{
+    let .Some(w) = sig_watcher else { return (move core, true) }
+    let active: NodeCore = move core
+    loop {
+        let sr: Result<Option<std.sys.Signal>, std.sys.IoError> = try {
+            Result.Ok(std.sys.Signals.try_recv(w)?)
+        } catch {
+            err => Result.Err(err),
+        }
+        match sr {
+            .Ok(.Some(.Hup)) => {
+                let (next_core, _ok) = active.on_hot_reload()
+                active = move next_core
+            }
+            .Ok(.Some(.Int)) | .Ok(.Some(.Term)) => {
+                shutdown_flag.store(1u64, .Relaxed)
+                return (move active, false)
+            }
+            _ => return (move active, true),
+        }
+    }
+}
+
+priv fn run_slot_ticker(
+    slot_clock: SlotClock,
+    max_slots: Option<u64>,
+    cmd_sink: std.sync.Sink<NodeCommand>,
+    shutdown_flag: std.sync.Atomic<u64>,
+) needs { std.sys.Clock } {
+    let ticks_sent: u64 = 0u64
+    let last_slot: Option<u64> = .None
+    while shutdown_flag.load(.Relaxed) == 0u64 {
+        let now_ns: i64 = std.sys.Clock.wall().ns
+        match slot_clock.slot_at_wall_ns(now_ns) {
+            .None => {
+                sleep_interruptible(25u64, shutdown_flag)
+            }
+            .Some(cur_slot) => {
+                let should_fire: bool = match last_slot {
+                    .None => true,
+                    .Some(prev) => cur_slot.raw > prev,
+                }
+                if should_fire {
+                    let start_s: u64 = match last_slot {
+                        .None => cur_slot.raw,
+                        .Some(prev) => prev + 1u64,
+                    }
+                    let s: u64 = start_s
+                    while s <= cur_slot.raw && shutdown_flag.load(.Relaxed) == 0u64 {
+                        let _ = send_cmd_quiet(cmd_sink, .SlotTick { slot: aorta_types.SlotNo { raw: s } })
+                        last_slot = .Some(s)
+                        ticks_sent += 1u64
+                        if max_slots is .Some(limit) && ticks_sent >= limit {
+                            shutdown_flag.store(1u64, .Relaxed)
+                            let _ = send_cmd_quiet(cmd_sink, .Shutdown)
+                            return ()
+                        }
+                        s += 1u64
+                    }
+                }
+                let next_slot_ns: i64 = slot_clock.wall_ns_of_slot(aorta_types.SlotNo { raw: cur_slot.raw + 1u64 })
+                let rem_ns: i64 = next_slot_ns - std.sys.Clock.wall().ns
+                let sleep_ms: u64 = if rem_ns <= 1_000_000i64 {
+                    1u64
+                } else {
+                    let ms = (rem_ns / 1_000_000i64).to_u64()
+                    if ms > 50u64 { 50u64 } else { ms }
+                }
+                sleep_interruptible(sleep_ms, shutdown_flag)
+            }
+        }
+    }
+}
+
+// ============================================================================
+// Single-Owner Node Actor Dispatch & Full Node Runner
+// ============================================================================
+
+/// Processes one `NodeCommand` against the single-owner linear `NodeCore`, returning
+/// `(next_core, keep_running)`.
+pub fn dispatch_node_command(
+    move core: NodeCore,
+    move cmd: NodeCommand,
+) -> (NodeCore, bool) needs {
+    std.sys.Fs,
+    std.sys.Unix,
+    std.sys.Net,
+    std.sys.Clock,
+    std.sys.Stdio,
+    aorta_crypto.Sodium,
+    aorta_crypto.PraosVrf,
+    aorta_crypto.Secp256k1,
+    aorta_crypto.Bls12381,
+} {
+    match move cmd {
+        .SlotTick { slot } => {
+            let (next_core, _out) = core.on_slot_tick(slot)
+            (move next_core, true)
+        }
+        .InboundBlock { envelope_wire } => {
+            let _out = core.on_inbound_block(envelope_wire)
+            (move core, true)
+        }
+        .SubmitTx { era_id, tx_cbor, reply } => {
+            let res = core.on_submit_tx(era_id, tx_cbor)
+            send_reply_quiet(move reply, res)
+            (move core, true)
+        }
+        .LocalQuery { query_cbor, reply } => {
+            let resp = core.on_local_query(query_cbor.view_of())
+            send_reply_quiet(move reply, move resp)
+            (move core, true)
+        }
+        .FindIntersect { points, reply } => {
+            let (found, tip) = core.on_find_intersect(points.view_of())
+            send_reply_quiet(move reply, IntersectReply { found, tip })
+            (move core, true)
+        }
+        .NextHeader { cursor, reply } => {
+            let step = core.on_next_header_after(cursor)
+            send_reply_quiet(move reply, NextHeaderReply { step })
+            (move core, true)
+        }
+        .BlockRange { lower, upper, reply } => {
+            let blocks = core.on_block_range(lower, upper)
+            send_reply_quiet(move reply, move blocks)
+            (move core, true)
+        }
+        .GetMempoolSnap { reply } => {
+            let snap = core.mempool.snapshot()
+            let txs: Vec<(aorta_types.TxId, Vec<u8>)> = Vec.with_capacity(snap.entries.len())
+            for e in snap.entries {
+                txs.push((e.tx_id, e.raw_bytes.clone()))
+            }
+            let out = MempoolSnapReply {
+                slot: snap.slot,
+                capacity_bytes: snap.capacity_bytes.to_u32(),
+                size_bytes: snap.total_bytes.to_u32(),
+                tx_count: snap.len().to_u32(),
+                txs,
+            }
+            send_reply_quiet(move reply, move out)
+            (move core, true)
+        }
+        .GetTxIdsAfter { after_seq, limit, reply } => {
+            let entries = core.mempool.tx_ids_after(after_seq, limit)
+            send_reply_quiet(move reply, TxIdsRpcReply { entries })
+            (move core, true)
+        }
+        .GetTxBodies { ids, reply } => {
+            let bodies = core.mempool.get_tx_bodies_by_ids(ids.view_of())
+            send_reply_quiet(move reply, move bodies)
+            (move core, true)
+        }
+        .GetTip { reply } => {
+            let slot: aorta_types.SlotNo = match core.ledger.tip.point {
+                .Origin => aorta_types.SlotNo { raw: 0u64 },
+                .Block { slot: s, .. } => s,
+            }
+            send_reply_quiet(move reply, TipReply { tip: core.ledger.tip, slot })
+            (move core, true)
+        }
+        .HotReload => {
+            let (next_core, _ok) = core.on_hot_reload()
+            (move next_core, true)
+        }
+        .Shutdown => (move core, false),
+    }
+}
+
+priv fn remove_stale_socket_if_present(path: str) needs { std.sys.Fs } {
+    let ex_res: Result<bool, std.sys.IoError> = try {
+        Result.Ok(std.sys.Fs.exists(path)?)
+    } catch {
+        err => Result.Err(err),
+    }
+    if ex_res is .Ok(true) {
+        let rm_res: Result<(), std.sys.IoError> = try {
+            std.sys.Fs.remove(path)?
+            Result.Ok(())
+        } catch {
+            err => Result.Err(err),
+        }
+        let _ = rm_res is .Ok(_)
+    }
+}
+
+/// Summary returned when `run_node_with_shutdown` completes cleanly.
+@derive(Eq)
+pub struct NodeRunSummary {
+    pub final_tip: aorta_types.Tip,
+    pub metrics: MetricsSnapshot,
+    pub canonical_blocks: u64,
+    pub utxo_count: u64,
+}
+
+priv fn push_fd_quiet(ch: std.sync.Channel<std.os.Fd>, move fd: std.os.Fd) needs { std.sys.Net } {
+    match ch.send(move fd) {
+        .Ok(()) => {},
+        .Err(.Full { item }) => std.sys.Net.close_quiet(move item),
+        .Err(.Closed { item }) => std.sys.Net.close_quiet(move item),
+    }
+}
+
+/// Starts and runs the full Aorta block-producing/relay node until signaled via
+/// `SIGINT`/`SIGTERM`, `--max-slots`, or external `external_shutdown` atomic.
+pub fn run_node_with_shutdown(
+    args: RunArgs,
+    external_shutdown: std.sync.Atomic<u64>,
+) -> NodeRunSummary needs {
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Unix,
+    std.sys.Dns,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Signals,
+    std.sys.Stdio,
+    std.tasks.Tasks,
+    aorta_crypto.Sodium,
+    aorta_crypto.PraosVrf,
+    aorta_crypto.Secp256k1,
+    aorta_crypto.Bls12381,
+} fails { NodeError } {
+    let logger = NodeLogger.new(args.log_level, args.log_format)
+
+    // Open the signal watcher on the parent thread BEFORE any `fork` spawns OS worker
+    // threads so Linux `pthread_sigmask(SIG_BLOCK)` is inherited by every carrier thread.
+    let sig_watcher_opt: Option<std.sys.SignalWatcher> = {
+        let w_res: Result<std.sys.SignalWatcher, std.sys.IoError> = try {
+            Result.Ok(std.sys.Signals.open([.Int, .Term, .Hup])?)
+        } catch {
+            err => Result.Err(err),
+        }
+        match move w_res {
+            .Ok(w) => .Some(move w),
+            .Err(_) => .None,
+        }
+    }
+    defer {
+        if move sig_watcher_opt is .Some(w) {
+            let _c: Result<(), std.sys.IoError> = try {
+                std.sys.Signals.close(move w)?
+                Result.Ok(())
+            } catch {
+                err => Result.Err(err),
+            }
+            let _ = _c is .Ok(_)
+        }
+    }
+
+    let is_bp: bool = !(args.credentials is .Relay)
+    let root_metrics = std.sync.Shared.new(NodeMetrics.new(is_bp))
+    defer root_metrics.release()
+
+    let core_res: Result<NodeCore, NodeError> = try {
+        Result.Ok(NodeCore.open(args, root_metrics.share(), logger)?)
+    } catch {
+        err => Result.Err(err),
+    }
+    let core: NodeCore = match move core_res {
+        .Ok(c) => c,
+        .Err(err) => fail err,
+    }
+
+    let magic = core.network_magic
+    let slot_clock = core.slot_clock
+    let peers: Vec<aorta_net.PeerEndpoint> = if args.disable_peer_sync {
+        Vec.new()
+    } else {
+        extract_topology_peers(core.topology)
+    }
+
+    // Bind optional NtN TCP listener, NtC Unix listener, and HTTP metrics listener before entering scope.
+    let ntn_listener: Option<std.os.Fd> = if args.port > 0u16 {
+        let addr_res: Result<std.sys.SocketAddr, std.Malformed> = try {
+            Result.Ok(std.sys.SocketAddr.parse_ip(args.host_addr, args.port)?)
+        } catch {
+            err => Result.Err(err),
+        }
+        let .Ok(bind_addr) = addr_res else {
+            core.close()
+            fail NodeError.InvalidState { message: "invalid --host-addr '${args.host_addr}'" }
+        }
+        let l_res: Result<std.os.Fd, std.sys.IoError> = try {
+            Result.Ok(std.sys.Net.listen(bind_addr, std.sys.ListenOptions { backlog: 16 })?)
+        } catch {
+            err => Result.Err(err),
+        }
+        match move l_res {
+            .Ok(fd) => {
+                logger.info("net", "listening for NtN TCP peers", [kv_str("addr", "${args.host_addr}:${args.port}")])
+                .Some(move fd)
+            }
+            .Err(err) => {
+                core.close()
+                fail NodeError.Io { message: "failed to listen on ${args.host_addr}:${args.port}: ${err}" }
+            }
+        }
+    } else {
+        .None
+    }
+
+    let ntc_listener: Option<std.os.Fd> = match args.socket_path {
+        .None => .None,
+        .Some(sock_p) => {
+            remove_stale_socket_if_present(sock_p)
+            let l_res: Result<std.os.Fd, std.sys.IoError> = try {
+                Result.Ok(std.sys.Unix.listen(sock_p, 8i32)?)
+            } catch {
+                err => Result.Err(err),
+            }
+            match move l_res {
+                .Ok(fd) => {
+                    logger.info("ntc", "listening on NtC Unix socket", [kv_str("socket", sock_p)])
+                    .Some(move fd)
+                }
+                .Err(err) => {
+                    if move ntn_listener is .Some(f) { std.sys.Net.close_quiet(move f) }
+                    core.close()
+                    fail NodeError.Io { message: "failed to bind NtC socket '${sock_p}': ${err}" }
+                }
+            }
+        }
+    }
+
+    let eff_metrics_addr: Option<str> = match args.metrics_addr {
+        .Some(a) => .Some(a.clone()),
+        .None => core.config.prometheus_addr.clone(),
+    }
+    let http_listener: Option<std.os.Fd> = match eff_metrics_addr {
+        .None => .None,
+        .Some(addr_str) => {
+            let .Some(bind_addr) = parse_bind_addr(addr_str) else {
+                if move ntc_listener is .Some(f) { std.sys.Net.close_quiet(move f) }
+                if move ntn_listener is .Some(f) { std.sys.Net.close_quiet(move f) }
+                core.close()
+                fail NodeError.InvalidState { message: "invalid --metrics-addr '${addr_str}'" }
+            }
+            let l_res: Result<std.os.Fd, std.sys.IoError> = try {
+                Result.Ok(std.sys.Net.listen(bind_addr, std.sys.ListenOptions { backlog: 8 })?)
+            } catch {
+                err => Result.Err(err),
+            }
+            match move l_res {
+                .Ok(fd) => {
+                    logger.info("metrics", "serving Prometheus /metrics and /healthz", [kv_str("addr", addr_str)])
+                    .Some(move fd)
+                }
+                .Err(err) => {
+                    if move ntc_listener is .Some(f) { std.sys.Net.close_quiet(move f) }
+                    if move ntn_listener is .Some(f) { std.sys.Net.close_quiet(move f) }
+                    core.close()
+                    fail NodeError.Io { message: "failed to listen on metrics addr '${addr_str}': ${err}" }
+                }
+            }
+        }
+    }
+
+    // Transfer optional linear listener FDs into forked workers via bounded channels so `fork` never captures linear locals!
+    let ntn_fd_ch = std.sync.Channel.new<std.os.Fd>(1u64)
+    let ntc_fd_ch = std.sync.Channel.new<std.os.Fd>(1u64)
+    let http_fd_ch = std.sync.Channel.new<std.os.Fd>(1u64)
+    if move ntn_listener is .Some(fd) {
+        push_fd_quiet(ntn_fd_ch, move fd)
+    }
+    if move ntc_listener is .Some(fd) {
+        push_fd_quiet(ntc_fd_ch, move fd)
+    }
+    if move http_listener is .Some(fd) {
+        push_fd_quiet(http_fd_ch, move fd)
+    }
+    ntn_fd_ch.close()
+    ntc_fd_ch.close()
+    http_fd_ch.close()
+
+    let cmd_ch = std.sync.Channel.new<NodeCommand>(128u64)
+    let root_cmd_sink = cmd_ch.sink()
+    let max_slots = args.max_slots
+
+    let final_core: NodeCore = scope {
+        let tick_task = fork {
+            let s = std.sync.Sink.share(root_cmd_sink)
+            defer std.sync.Sink.release(move s)
+            run_slot_ticker(slot_clock, max_slots, s, external_shutdown)
+        }
+
+        let ntn_srv_task = fork {
+            let s = std.sync.Sink.share(root_cmd_sink)
+            defer std.sync.Sink.release(move s)
+            let m = root_metrics.share()
+            defer m.release()
+            match ntn_fd_ch.try_recv() {
+                .Ok(fd) => run_ntn_tcp_server(move fd, magic, s, m, external_shutdown),
+                .Err(_) => {},
+            }
+        }
+
+        let ntc_srv_task = fork {
+            provide { std.sys.Unix.Live } {
+                let s = std.sync.Sink.share(root_cmd_sink)
+                defer std.sync.Sink.release(move s)
+                match ntc_fd_ch.try_recv() {
+                    .Ok(fd) => run_ntc_unix_server(move fd, magic, s, external_shutdown),
+                    .Err(_) => {},
+                }
+            }
+        }
+
+        let http_srv_task = fork {
+            let m = root_metrics.share()
+            defer m.release()
+            match http_fd_ch.try_recv() {
+                .Ok(fd) => run_metrics_http_server(move fd, m, external_shutdown),
+                .Err(_) => {},
+            }
+        }
+
+        let peer0_opt: Option<aorta_net.PeerEndpoint> = if peers.len() > 0u64 { .Some(peers[0].clone()) } else { .None }
+        let peer1_opt: Option<aorta_net.PeerEndpoint> = if peers.len() > 1u64 { .Some(peers[1].clone()) } else { .None }
+        let peer2_opt: Option<aorta_net.PeerEndpoint> = if peers.len() > 2u64 { .Some(peers[2].clone()) } else { .None }
+        let peer3_opt: Option<aorta_net.PeerEndpoint> = if peers.len() > 3u64 { .Some(peers[3].clone()) } else { .None }
+
+        let peer0_task = fork {
+            let s = std.sync.Sink.share(root_cmd_sink)
+            defer std.sync.Sink.release(move s)
+            let m = root_metrics.share()
+            defer m.release()
+            if peer0_opt is .Some(p) {
+                run_outbound_peer_sync_loop(p, magic, s, m, external_shutdown)
+            }
+        }
+        let peer1_task = fork {
+            let s = std.sync.Sink.share(root_cmd_sink)
+            defer std.sync.Sink.release(move s)
+            let m = root_metrics.share()
+            defer m.release()
+            if peer1_opt is .Some(p) {
+                run_outbound_peer_sync_loop(p, magic, s, m, external_shutdown)
+            }
+        }
+        let peer2_task = fork {
+            let s = std.sync.Sink.share(root_cmd_sink)
+            defer std.sync.Sink.release(move s)
+            let m = root_metrics.share()
+            defer m.release()
+            if peer2_opt is .Some(p) {
+                run_outbound_peer_sync_loop(p, magic, s, m, external_shutdown)
+            }
+        }
+        let peer3_task = fork {
+            let s = std.sync.Sink.share(root_cmd_sink)
+            defer std.sync.Sink.release(move s)
+            let m = root_metrics.share()
+            defer m.release()
+            if peer3_opt is .Some(p) {
+                run_outbound_peer_sync_loop(p, magic, s, m, external_shutdown)
+            }
+        }
+
+        // Single-owner NodeCore event loop runs directly on the parent scope thread!
+        let active_core: NodeCore = move core
+        loop {
+            let (after_sig, sig_keep) = poll_pending_signals(sig_watcher_opt, move active_core, external_shutdown)
+            active_core = move after_sig
+            if !sig_keep || external_shutdown.load(.Relaxed) != 0u64 {
+                break
+            }
+            match cmd_ch.recv_timeout(RUNTIME_POLL_STEP_NS) {
+                .Ok(cmd) => {
+                    let (next_core, keep_running) = dispatch_node_command(move active_core, move cmd)
+                    active_core = move next_core
+                    if !keep_running {
+                        break
+                    }
+                }
+                .Err(.Timeout) => continue,
+                .Err(.Closed) => break,
+            }
+        }
+
+        // Signal all workers to exit and join them deterministically.
+        external_shutdown.store(1u64, .Relaxed)
+        std.sync.Sink.close(root_cmd_sink)
+
+        std.tasks.Task.join_ok(move tick_task)
+        std.tasks.Task.join_ok(move ntn_srv_task)
+        std.tasks.Task.join_ok(move ntc_srv_task)
+        std.tasks.Task.join_ok(move http_srv_task)
+        std.tasks.Task.join_ok(move peer0_task)
+        std.tasks.Task.join_ok(move peer1_task)
+        std.tasks.Task.join_ok(move peer2_task)
+        std.tasks.Task.join_ok(move peer3_task)
+        move active_core
+    }
+
+    std.sync.Sink.release(move root_cmd_sink)
+    std.sync.Channel.close_drain(move cmd_ch, |move c| c.drop_quiet())
+    std.sync.Channel.close_drain(move ntn_fd_ch, |move f| std.sys.Net.close_quiet(move f))
+    std.sync.Channel.close_drain(move ntc_fd_ch, |move f| std.sys.Net.close_quiet(move f))
+    std.sync.Channel.close_drain(move http_fd_ch, |move f| std.sys.Net.close_quiet(move f))
+
+    let final_tip = final_core.ledger.tip
+    let canonical_blocks = final_core.canonical_chain.len()
+    let utxo_count = final_core.ledger.utxos.len()
+    let snap: MetricsSnapshot = root_metrics.with(|m| m.snapshot())
+    final_core.close()
+
+    if args.socket_path is .Some(sock_p) {
+        remove_stale_socket_if_present(sock_p)
+    }
+
+    NodeRunSummary {
+        final_tip,
+        metrics: snap,
+        canonical_blocks,
+        utxo_count,
+    }
+}

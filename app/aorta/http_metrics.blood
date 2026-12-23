@@ -1,0 +1,320 @@
+/// Lightweight non-blocking HTTP/1.1 Prometheus `/metrics`, `/healthz`, and `/readyz`
+/// server for the Aorta node.
+///
+/// Reads only lock-free `NodeMetrics` atomics and polls its listener with a short
+/// bounded timeout so graceful shutdown completes promptly without hanging sockets.
+namespace aorta
+
+priv const HTTP_MAX_REQUEST_BYTES: u64 = 4_096u64
+priv const HTTP_POLL_STEP_NS: u64 = 100_000_000u64
+priv const HTTP_READ_TIMEOUT_NS: u64 = 2_000_000_000u64
+priv const HTTP_LISTENER_TOKEN: std.sys.Token = std.sys.Token { raw: 91u64 }
+priv const HTTP_CONN_TOKEN: std.sys.Token = std.sys.Token { raw: 92u64 }
+
+/// Parsed minimal HTTP/1.1 request line (`METHOD TARGET`).
+@derive(Eq, Show)
+pub struct HttpRequestLine {
+    pub method: str,
+    pub path: str,
+}
+
+/// Parses the HTTP request line from raw request bytes (`METHOD /path HTTP/1.1\r\n`).
+pub fn parse_http_request_line(raw: [u8]) -> Option<HttpRequestLine> {
+    let line_end: u64 = 0u64
+    let found_end: bool = false
+    while line_end < raw.len() {
+        if raw[line_end] == 0x0au8 || raw[line_end] == 0x0du8 {
+            found_end = true
+            break
+        }
+        line_end += 1u64
+    }
+    if !found_end || line_end == 0u64 {
+        return .None
+    }
+    let first_sp: u64 = 0u64
+    while first_sp < line_end && raw[first_sp] != 0x20u8 {
+        first_sp += 1u64
+    }
+    if first_sp == 0u64 || first_sp + 1u64 >= line_end {
+        return .None
+    }
+    let second_sp: u64 = first_sp + 1u64
+    while second_sp < line_end && raw[second_sp] != 0x20u8 {
+        second_sp += 1u64
+    }
+    if second_sp <= first_sp + 1u64 {
+        return .None
+    }
+    // Strip optional query string from path.
+    let path_end: u64 = first_sp + 1u64
+    while path_end < second_sp && raw[path_end] != 0x3fu8 {
+        path_end += 1u64
+    }
+    let m_vec: Vec<u8> = Vec.with_capacity(first_sp)
+    for i in 0u64..first_sp { m_vec.push(raw[i]) }
+    let p_vec: Vec<u8> = Vec.with_capacity(path_end - (first_sp + 1u64))
+    for i in (first_sp + 1u64)..path_end { p_vec.push(raw[i]) }
+    let m_res: Result<str, std.Malformed> = try {
+        Result.Ok(std.text.from_utf8(m_vec)?)
+    } catch {
+        err => Result.Err(err),
+    }
+    let .Ok(method) = m_res else { return .None }
+    let p_res: Result<str, std.Malformed> = try {
+        Result.Ok(std.text.from_utf8(p_vec)?)
+    } catch {
+        err => Result.Err(err),
+    }
+    let .Ok(path) = p_res else { return .None }
+    .Some(HttpRequestLine { method, path })
+}
+
+/// Formats a complete HTTP/1.1 response with `Content-Length` and `Connection: close`.
+pub fn build_http_response(status: str, content_type: str, body: str) -> str {
+    let body_len: u64 = std.bytes.of_str(body).len()
+    "HTTP/1.1 ${status}\r\nContent-Type: ${content_type}\r\nContent-Length: ${body_len}\r\nConnection: close\r\n\r\n${body}"
+}
+
+/// Routes a parsed HTTP request against a lock-free `MetricsSnapshot`.
+pub fn route_metrics_http(req: Option<HttpRequestLine>, snap: MetricsSnapshot) -> str {
+    let .Some(r) = req else {
+        return build_http_response("400 Bad Request", "text/plain; charset=utf-8", "bad request\n")
+    }
+    if r.method != "GET" && r.method != "HEAD" {
+        return build_http_response("405 Method Not Allowed", "text/plain; charset=utf-8", "method not allowed\n")
+    }
+    if r.path == "/metrics" {
+        let body: str = snap.render_prometheus()
+        if r.method == "HEAD" {
+            let body_len: u64 = std.bytes.of_str(body).len()
+            return "HTTP/1.1 200 OK\r\nContent-Type: text/plain; version=0.0.4; charset=utf-8\r\nContent-Length: ${body_len}\r\nConnection: close\r\n\r\n"
+        }
+        return build_http_response("200 OK", "text/plain; version=0.0.4; charset=utf-8", body)
+    }
+    if r.path == "/healthz" {
+        return build_http_response("200 OK", "application/json", snap.render_health_json())
+    }
+    if r.path == "/readyz" {
+        let code: str = if snap.up == 1u64 && snap.syncing == 0u64 {
+            "200 OK"
+        } else {
+            "503 Service Unavailable"
+        }
+        return build_http_response(code, "application/json", snap.render_health_json())
+    }
+    build_http_response("404 Not Found", "text/plain; charset=utf-8", "not found\n")
+}
+
+priv fn has_http_header_end(buf: [u8]) -> bool {
+    if buf.len() < 4u64 {
+        return false
+    }
+    let i: u64 = 0u64
+    while i + 3u64 < buf.len() {
+        if buf[i] == 0x0du8
+            && buf[i + 1u64] == 0x0au8
+            && buf[i + 2u64] == 0x0du8
+            && buf[i + 3u64] == 0x0au8
+        {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn serve_one_http_conn(
+    move fd: std.os.Fd,
+    metrics: std.sync.Shared<NodeMetrics>,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    defer std.sys.Net.close_quiet(move fd)
+    let nb_res: Result<(), std.sys.IoError> = try {
+        std.sys.Net.set_nonblocking(fd, true)?
+        Result.Ok(())
+    } catch {
+        err => Result.Err(err),
+    }
+    if nb_res is .Err(_) {
+        return ()
+    }
+    let poller_res: Result<std.sys.Poller, std.sys.IoError> = try {
+        Result.Ok(std.sys.Poll.open()?)
+    } catch {
+        err => Result.Err(err),
+    }
+    let .Ok(poller) = poller_res else { return () }
+    defer {
+        let _c: Result<(), std.sys.IoError> = try {
+            std.sys.Poll.close(mut poller)?
+            Result.Ok(())
+        } catch {
+            err => Result.Err(err),
+        }
+        let _ = _c is .Ok(_)
+    }
+    let reg_res: Result<(), std.sys.IoError> = try {
+        std.sys.Poll.register_fd(mut poller, fd.borrow(), HTTP_CONN_TOKEN, std.sys.Interest.of(.Readable))?
+        Result.Ok(())
+    } catch {
+        err => Result.Err(err),
+    }
+    if reg_res is .Err(_) {
+        return ()
+    }
+
+    let deadline_ns: u64 = std.sys.Clock.now() + HTTP_READ_TIMEOUT_NS
+    let req_bytes: Vec<u8> = Vec.with_capacity(512u64)
+    let chunk: std.bytes.Bytes = std.bytes.Bytes.with_capacity(512u64)
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(4u64)
+
+    while req_bytes.len() < HTTP_MAX_REQUEST_BYTES && !has_http_header_end(req_bytes.view_of()) {
+        chunk.clear()
+        let rd: Result<u64, std.sys.IoError> = try {
+            Result.Ok(std.sys.Net.recv_upto(fd, mut chunk, 512u64)?)
+        } catch {
+            err => Result.Err(err),
+        }
+        match rd {
+            .Ok(0u64) => break,
+            .Ok(_) => {
+                for b in chunk.view_of() {
+                    if req_bytes.len() < HTTP_MAX_REQUEST_BYTES {
+                        req_bytes.push(b)
+                    }
+                }
+            }
+            .Err(err) => {
+                if err.is_interrupted() {
+                    continue
+                }
+                if err.kind is .WouldBlock {
+                    let now_ns: u64 = std.sys.Clock.now()
+                    if now_ns >= deadline_ns {
+                        break
+                    }
+                    let rem_ns: u64 = deadline_ns - now_ns
+                    let wait_ns: u64 = if rem_ns > HTTP_POLL_STEP_NS { HTTP_POLL_STEP_NS } else { rem_ns }
+                    events.clear()
+                    let wr: Result<u64, std.sys.IoError> = try {
+                        Result.Ok(std.sys.Poll.wait(mut poller, mut events, .Some(wait_ns))?)
+                    } catch {
+                        pe => Result.Err(pe),
+                    }
+                    if wr is .Err(_) {
+                        break
+                    }
+                } else {
+                    break
+                }
+            }
+        }
+    }
+
+    let req = parse_http_request_line(req_bytes.view_of())
+    let snap: MetricsSnapshot = metrics.with(|m| m.snapshot())
+    let resp: str = route_metrics_http(req, snap)
+    let resp_bytes: std.bytes.Bytes = std.bytes.Bytes.from_vec(std.bytes.of_str(resp))
+    let total: u64 = resp_bytes.len()
+    let off: u64 = 0u64
+    while off < total {
+        let wr: Result<u64, std.sys.IoError> = try {
+            Result.Ok(std.sys.Net.send_from(fd, resp_bytes, off)?)
+        } catch {
+            err => Result.Err(err),
+        }
+        match wr {
+            .Ok(0u64) => break,
+            .Ok(n) => off += n,
+            .Err(err) => {
+                if err.is_interrupted() {
+                    continue
+                }
+                if err.kind is .WouldBlock {
+                    if std.sys.Clock.now() >= deadline_ns {
+                        break
+                    }
+                    std.time.sleep(std.time.millis(2i64))
+                } else {
+                    break
+                }
+            }
+        }
+    }
+}
+
+/// Runs the non-blocking HTTP Prometheus/health loop on `listener` until
+/// `shutdown_flag` becomes non-zero. Closes `listener` before returning.
+pub fn run_metrics_http_server(
+    move listener: std.os.Fd,
+    metrics: std.sync.Shared<NodeMetrics>,
+    shutdown_flag: std.sync.Atomic<u64>,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    defer std.sys.Net.close_quiet(move listener)
+    let nb_res: Result<(), std.sys.IoError> = try {
+        std.sys.Net.set_nonblocking(listener, true)?
+        Result.Ok(())
+    } catch {
+        err => Result.Err(err),
+    }
+    if nb_res is .Err(_) {
+        return ()
+    }
+    let poller_res: Result<std.sys.Poller, std.sys.IoError> = try {
+        Result.Ok(std.sys.Poll.open()?)
+    } catch {
+        err => Result.Err(err),
+    }
+    let .Ok(poller) = poller_res else { return () }
+    defer {
+        let _c: Result<(), std.sys.IoError> = try {
+            std.sys.Poll.close(mut poller)?
+            Result.Ok(())
+        } catch {
+            err => Result.Err(err),
+        }
+        let _ = _c is .Ok(_)
+    }
+    let reg_res: Result<(), std.sys.IoError> = try {
+        std.sys.Poll.register_fd(mut poller, listener.borrow(), HTTP_LISTENER_TOKEN, std.sys.Interest.of(.Readable))?
+        Result.Ok(())
+    } catch {
+        err => Result.Err(err),
+    }
+    if reg_res is .Err(_) {
+        return ()
+    }
+
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(8u64)
+    while shutdown_flag.load(.Relaxed) == 0u64 {
+        events.clear()
+        let pr: Result<u64, std.sys.IoError> = try {
+            Result.Ok(std.sys.Poll.wait(mut poller, mut events, .Some(HTTP_POLL_STEP_NS))?)
+        } catch {
+            err => Result.Err(err),
+        }
+        if pr is .Err(_) {
+            continue
+        }
+        // Drain all ready incoming connections.
+        loop {
+            if shutdown_flag.load(.Relaxed) != 0u64 {
+                break
+            }
+            let acc: Result<std.os.Fd, std.sys.IoError> = try {
+                Result.Ok(std.sys.Net.accept_nonblocking(listener)?)
+            } catch {
+                err => Result.Err(err),
+            }
+            match move acc {
+                .Ok(conn_fd) => serve_one_http_conn(move conn_fd, metrics),
+                .Err(err) => {
+                    if err.is_interrupted() {
+                        continue
+                    }
+                    break
+                }
+            }
+        }
+    }
+}

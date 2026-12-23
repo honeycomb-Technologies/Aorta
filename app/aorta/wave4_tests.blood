@@ -1,0 +1,1013 @@
+/// Wave 4 end-to-end integration tests for the `aorta` Cardano block-producing node:
+/// 1. CLI boundary parser validation (all subcommands, flags, mutual exclusions, errors)
+/// 2. Official Cardano Preview v2 nested + v1 flat `config.json`, genesis Blake2b-256 hash
+///    verification, and zero-float `SlotClock` arithmetic
+/// 3. Live non-blocking HTTP `/metrics`, `/healthz`, `/readyz`, and 404 endpoints
+/// 4. Deterministic `Signals.Test` (`SIGHUP` hot reload + `SIGTERM` shutdown) and idempotent
+///    crash-restart `ChainDb` recovery (`--validate-db`)
+/// 5. Isolated remote `KesAgentServer` block production (`--kes-agent-socket`, zero KES secret in node)
+/// 6. Live 3-node (2 Producers + 1 Relay) Conway devnet over TCP NtN v14 + Unix NtC v20 across
+///    epoch & KES boundaries with signed Conway tx submission, `aorta query`, and `aorta probe-peer`
+namespace aorta
+
+priv fn str_contains(haystack: str, needle: str) -> bool {
+    let h: [u8] = std.bytes.of_str(haystack).view_of()
+    let n: [u8] = std.bytes.of_str(needle).view_of()
+    if n.is_empty() {
+        return true
+    }
+    if n.len() > h.len() {
+        return false
+    }
+    let limit: u64 = h.len() - n.len() + 1u64
+    for i in 0u64..limit {
+        let matched: bool = for j in 0u64..n.len() {
+            if h[i + j] != n[j] {
+                break false
+            }
+        } else {
+            true
+        }
+        if matched {
+            return true
+        }
+    }
+    false
+}
+
+priv fn http_get_once(port: u16, path: str) -> str needs { std.sys.Net } fails { NodeError } {
+    let addr = try {
+        std.sys.SocketAddr.parse_ip("127.0.0.1", port)?
+    } catch {
+        err => fail NodeError.Io { message: "bad ip: ${err}" },
+    }
+    let fd = try {
+        std.sys.Net.connect(addr, .None)?
+    } catch {
+        err => fail NodeError.Io { message: "connect failed: ${err}" },
+    }
+    defer std.sys.Net.close_quiet(move fd)
+    let req: str = "GET ${path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"
+    try {
+        std.sys.Net.send(fd, std.bytes.of_str(req).view_of())?
+    } catch {
+        err => fail NodeError.Io { message: "send failed: ${err}" },
+    }
+    let out = std.bytes.Bytes.with_capacity(4_096u64)
+    loop {
+        let before: u64 = out.len()
+        let n = try {
+            std.sys.Net.recv_upto(fd, mut out, 4_096u64)?
+        } catch {
+            err => fail NodeError.Io { message: "recv failed: ${err}" },
+        }
+        if n == 0u64 || out.len() == before {
+            break
+        }
+    }
+    try {
+        out.into_str()?
+    } catch {
+        err => fail NodeError.Io { message: "utf8 failed: ${err}" },
+    }
+}
+
+priv fn build_devnet_signed_tx(
+    input_tx_id: aorta_types.TxId,
+    input_idx: u64,
+    input_lovelace: u64,
+    send_lovelace: u64,
+    fee_lovelace: u64,
+    dest_addr: [u8],
+    change_addr: [u8],
+    ttl_slot: u64,
+    signer_seed: aorta_crypto.SecretSeed,
+    signer_pk: aorta_crypto.Ed25519PublicKey,
+) -> aorta_codec.ConwayTx needs { aorta_crypto.Sodium } fails { aorta_crypto.CryptoError } {
+    let change_lovelace: u64 = input_lovelace - send_lovelace - fee_lovelace
+    let dest_vec: Vec<u8> = Vec.with_capacity(dest_addr.len())
+    for b in dest_addr { dest_vec.push(b) }
+    let change_vec: Vec<u8> = Vec.with_capacity(change_addr.len())
+    for b in change_addr { change_vec.push(b) }
+
+    let body = aorta_codec.TxBody {
+        inputs: [aorta_codec.TxInput { tx_id: input_tx_id, index: input_idx }],
+        outputs: [
+            aorta_codec.TxOut {
+                address: dest_vec,
+                value: aorta_codec.Value.lovelace(send_lovelace),
+                datum: .None,
+                script_ref: .None,
+                format: .Babbage,
+            },
+            aorta_codec.TxOut {
+                address: change_vec,
+                value: aorta_codec.Value.lovelace(change_lovelace),
+                datum: .None,
+                script_ref: .None,
+                format: .Babbage,
+            },
+        ],
+        fee: aorta_types.Coin { lovelace: fee_lovelace },
+        ttl: .Some(aorta_types.SlotNo { raw: ttl_slot }),
+        certs: [],
+        withdrawals: [],
+        auxiliary_data_hash: .None,
+        validity_interval_start: .None,
+        mint: [],
+        script_data_hash: .None,
+        collateral_inputs: [],
+        required_signers: [],
+        network_id: .Some(0u8),
+        collateral_return: .None,
+        total_collateral: .None,
+        reference_inputs: [],
+        voting_procedures: [],
+        proposal_procedures: [],
+        current_treasury_value: .None,
+        treasury_donation: .None,
+    }
+    let body_raw: Vec<u8> = body.encode()
+    let tx_id = aorta_crypto.blake2b_256(body_raw.view_of())?
+    let sig = aorta_crypto.ed25519_sign(signer_seed, tx_id.bytes)?
+    let witness_set = aorta_codec.TxWitnessSet {
+        vkey_witnesses: [aorta_codec.VkeyWitness { vkey: signer_pk.bytes, signature: sig.bytes }],
+        native_scripts: [],
+        bootstrap_witnesses: [],
+        plutus_v1_scripts: [],
+        plutus_data: [],
+        redeemers: [],
+        plutus_v2_scripts: [],
+        plutus_v3_scripts: [],
+    }
+    aorta_codec.ConwayTx {
+        body,
+        witness_set,
+        is_valid: true,
+        auxiliary_data: .None,
+    }
+}
+
+priv fn test_pause_ms(ms: u64) {
+    let ch = std.sync.Channel.new<u8>(1u64)
+    let _ = ch.recv_timeout(ms * 1_000_000u64)
+    std.sync.Channel.close_drain(move ch, |move _x| {})
+}
+
+priv fn wait_for_socket_ready(sock_path: str, max_wait_ms: u64) -> bool needs { std.sys.Fs } {
+    let waited: u64 = 0u64
+    while waited < max_wait_ms {
+        let ex: Result<bool, std.sys.IoError> = try {
+            Result.Ok(std.sys.Fs.exists(sock_path)?)
+        } catch {
+            err => Result.Err(err),
+        }
+        if ex is .Ok(true) {
+            return true
+        }
+        test_pause_ms(25u64)
+        waited += 25u64
+    }
+    false
+}
+
+priv fn wait_for_http_contains(port: u16, path: str, needle: str, max_wait_ms: u64) -> bool needs { std.sys.Net } {
+    let waited: u64 = 0u64
+    while waited < max_wait_ms {
+        let r: Result<str, NodeError> = try {
+            Result.Ok(http_get_once(port, path)?)
+        } catch {
+            err => Result.Err(err),
+        }
+        if r is .Ok(body) && str_contains(body, needle) {
+            return true
+        }
+        test_pause_ms(30u64)
+        waited += 30u64
+    }
+    false
+}
+
+priv fn wait_for_query_contains(
+    args: QueryArgs,
+    needle: str,
+    max_wait_ms: u64,
+) -> Option<str> needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock } {
+    let waited: u64 = 0u64
+    while waited < max_wait_ms {
+        let r: Result<str, NodeError> = try {
+            Result.Ok(run_query(args)?)
+        } catch {
+            err => Result.Err(err),
+        }
+        if r is .Ok(out) && str_contains(out, needle) {
+            return .Some(out)
+        }
+        test_pause_ms(40u64)
+        waited += 40u64
+    }
+    .None
+}
+
+priv fn wait_for_query_not_contains(
+    args: QueryArgs,
+    forbidden: str,
+    max_wait_ms: u64,
+) -> Option<str> needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock } {
+    let waited: u64 = 0u64
+    while waited < max_wait_ms {
+        let r: Result<str, NodeError> = try {
+            Result.Ok(run_query(args)?)
+        } catch {
+            err => Result.Err(err),
+        }
+        if r is .Ok(out) && !str_contains(out, forbidden) {
+            return .Some(out)
+        }
+        test_pause_ms(40u64)
+        waited += 40u64
+    }
+    .None
+}
+
+test "Wave 4 CLI parser validates all subcommands and rejects invalid flag combinations" {
+    // Version and help defaults
+    assert parse_cli_args([])? is .Version
+    assert parse_cli_args(["--version"])? is .Version
+    assert parse_cli_args(["--help"])? is .Help
+
+    // Full block-producer `run` invocation
+    let run_cmd = parse_cli_args([
+        "run",
+        "--config", "/etc/aorta/config.json",
+        "--topology", "/etc/aorta/topology.json",
+        "--database-path", "/var/lib/aorta/db",
+        "--socket-path", "/run/aorta.sock",
+        "--host-addr", "0.0.0.0",
+        "--port", "3001",
+        "--shelley-vrf-key", "/keys/vrf.skey",
+        "--shelley-kes-key", "/keys/kes.skey",
+        "--shelley-operational-certificate", "/keys/node.cert",
+        "--metrics-addr", "127.0.0.1:12798",
+        "--log-level", "debug",
+        "--log-format", "text",
+        "--validate-db",
+        "--max-slots", "50",
+        "--slot-length-ms", "200",
+        "--system-start-now",
+    ])?
+    match run_cmd {
+        .Run { args } => {
+            assert args.config_path == "/etc/aorta/config.json"
+            assert args.port == 3001u16
+            assert args.validate_db
+            assert args.max_slots == .Some(50u64)
+            assert args.slot_length_ms == .Some(200u64)
+            assert args.system_start_now
+            assert args.log_level == .Debug
+            assert args.log_format == .Text
+            assert args.credentials is .LocalFiles { .. }
+        }
+        _ => assert false,
+    }
+
+    // Direct cardano-node style `--config ...` without `run` verb
+    let direct = parse_cli_args([
+        "--config", "c.json",
+        "--topology", "t.json",
+        "--database-path", "db",
+        "--kes-agent-socket", "/run/kes.sock",
+        "--shelley-vrf-key", "vrf.skey",
+        "--shelley-operational-certificate", "node.cert",
+        "--pool-cold-vkey", "cold.vkey",
+    ])?
+    match direct {
+        .Run { args } => assert args.credentials is .RemoteKesAgent { .. },
+        _ => assert false,
+    }
+
+    // Conflict: both local --shelley-kes-key and remote --kes-agent-socket must fail
+    let conflict: Result<CliCommand, CliError> = try {
+        Result.Ok(parse_cli_args([
+            "run",
+            "--config", "c.json",
+            "--topology", "t.json",
+            "--database-path", "db",
+            "--shelley-vrf-key", "vrf.skey",
+            "--shelley-kes-key", "kes.skey",
+            "--shelley-operational-certificate", "node.cert",
+            "--kes-agent-socket", "/run/kes.sock",
+            "--pool-cold-vkey", "cold.vkey",
+        ])?)
+    } catch {
+        err => Result.Err(err),
+    }
+    assert conflict is .Err(.ConflictingFlags { .. })
+
+    // Incomplete local credentials (VRF without KES/opcert) must fail
+    let incomplete: Result<CliCommand, CliError> = try {
+        Result.Ok(parse_cli_args([
+            "run",
+            "--config", "c.json",
+            "--topology", "t.json",
+            "--database-path", "db",
+            "--shelley-vrf-key", "vrf.skey",
+        ])?)
+    } catch {
+        err => Result.Err(err),
+    }
+    assert incomplete is .Err(.ConflictingFlags { .. })
+
+    // Missing required `--config` flag must fail with MissingRequired
+    let missing_cfg: Result<CliCommand, CliError> = try {
+        Result.Ok(parse_cli_args([
+            "run",
+            "--topology", "t.json",
+            "--database-path", "db",
+        ])?)
+    } catch {
+        err => Result.Err(err),
+    }
+    assert missing_cfg is .Err(.MissingRequired { .. })
+
+    // Port out of u16 range must fail
+    let bad_port: Result<CliCommand, CliError> = try {
+        Result.Ok(parse_cli_args([
+            "probe-peer", "--host", "127.0.0.1", "--port", "70000",
+        ])?)
+    } catch {
+        err => Result.Err(err),
+    }
+    assert bad_port is .Err(.InvalidValue { .. })
+
+    // Valid probe-peer, query, kes-agent, and devnet-init commands
+    let p_cmd = parse_cli_args([
+        "probe-peer", "--host", "preview-node.play.dev.cardano.org", "--port", "3001", "--magic", "2", "--headers", "3", "--fetch-tip",
+    ])?
+    match p_cmd {
+        .ProbePeer { args } => {
+            assert args.magic == aorta_types.PREVIEW_MAGIC
+            assert args.headers == 3u64
+            assert args.fetch_tip
+        }
+        _ => assert false,
+    }
+
+    let q_cmd = parse_cli_args(["query", "--socket-path", "/tmp/n.sock", "--magic", "42", "mempool"])?
+    match q_cmd {
+        .Query { args } => assert args.kind == .Mempool,
+        _ => assert false,
+    }
+
+    let ka_cmd = parse_cli_args([
+        "kes-agent", "--socket-path", "/tmp/k.sock", "--shelley-kes-key", "k.skey", "--shelley-operational-certificate", "n.cert", "--allowed-uid", "1000",
+    ])?
+    match ka_cmd {
+        .KesAgent { args } => assert args.allowed_uid == .Some(1000u32),
+        _ => assert false,
+    }
+
+    let dn_cmd = parse_cli_args(["devnet-init", "--out-dir", "/tmp/dn", "--pools", "2", "--slot-length-ms", "200"])?
+    match dn_cmd {
+        .DevnetInit { args } => {
+            assert args.pools == 2u64
+            assert args.slot_length_ms == 200u64
+        }
+        _ => assert false,
+    }
+}
+
+// ============================================================================
+// 2. Official Preview v2 & v1 Configs, Genesis Hashes, and Zero-Float SlotClock
+// ============================================================================
+
+test "Wave 4 config loader handles official Preview v2 nested and v1 flat JSON, rejects bad genesis hashes, and computes exact SlotClock" {
+    provide { std.sys.Host, aorta_crypto.Sodium, aorta_crypto.PraosVrf } {
+        let v2_preview = b"{\"Configuration\":{\"Protocol\":{\"Protocol\":\"Cardano\",\"RequiresNetworkMagic\":\"RequiresMagic\",\"ShelleyGenesisFile\":\"shelley-genesis.json\",\"ShelleyGenesisHash\":\"363498d1024f84bb39d3fa9593ce391483cb40d479b87233f868d6e57c3a400d\",\"AlonzoGenesisFile\":\"alonzo-genesis.json\",\"AlonzoGenesisHash\":\"7e94a15f55d1e82d10f09203fa1d40f8eede58fd8066542cf6566008068ed874\",\"ConwayGenesisFile\":\"conway-genesis.json\",\"ConwayGenesisHash\":\"9cc5084f02e27210eacba47af0872e3dba8946ad9460b6072d793a1d2f107466\"},\"Consensus\":{\"ConsensusMode\":\"GenesisMode\"}}}"
+        let cfg2 = NodeConfig.from_json_bytes(v2_preview, "/etc/cardano/preview")?
+        assert cfg2.consensus_mode == .GenesisMode
+        assert cfg2.requires_network_magic
+        assert cfg2.shelley_genesis_path == "/etc/cardano/preview/shelley-genesis.json"
+        assert cfg2.conway_genesis_hash is .Some(_)
+
+        let v1_flat = b"{\"ShelleyGenesisFile\":\"s.json\",\"AlonzoGenesisFile\":\"a.json\",\"ConwayGenesisFile\":\"c.json\",\"RequiresNetworkMagic\":\"RequiresNoMagic\",\"hasPrometheus\":[\"127.0.0.1\",12798]}"
+        let cfg1 = NodeConfig.from_json_bytes(v1_flat, "/srv/mainnet")?
+        assert cfg1.consensus_mode == .PraosMode
+        assert !cfg1.requires_network_magic
+        assert cfg1.prometheus_addr == .Some("127.0.0.1:12798")
+
+        // Generate real devnet files, verify load_geneses passes, then tamper a hash and confirm rejection.
+        let td = std.r#test.TempDir.with_prefix("aorta_w4_cfg")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.join(td, "devnet")?
+        let manifest = run_devnet_init(DevnetInitArgs {
+            out_dir: root,
+            pools: 1u64,
+            magic: aorta_types.NetworkMagic { raw: 42u32 },
+            slot_length_ms: 250u64,
+            epoch_length: 20u64,
+            slots_per_kes_period: 8u64,
+            base_port: 39300u16,
+        })?
+
+        let loaded_cfg = NodeConfig.load_file(manifest.pools[0].config_path)?
+        let geneses = load_geneses(loaded_cfg)?
+        assert geneses.shelley.network_magic == aorta_types.NetworkMagic { raw: 42u32 }
+        assert geneses.bootstrap is .Some(_)
+
+        // Exact integer SlotClock: 250ms slot length, 20-slot epoch, 8-slot KES period.
+        let base_ns: i64 = 1_700_000_000_000_000_000i64
+        let clk = SlotClock.from_genesis(geneses.shelley, .None, .Some(base_ns))?
+        assert clk.slot_length_ns == 250_000_000u64
+        assert clk.slot_at_wall_ns(base_ns - 1i64) is .None
+        assert clk.slot_at_wall_ns(base_ns) == .Some(aorta_types.SlotNo { raw: 0u64 })
+        assert clk.slot_at_wall_ns(base_ns + 499_999_999i64) == .Some(aorta_types.SlotNo { raw: 1u64 })
+        assert clk.slot_at_wall_ns(base_ns + 500_000_000i64) == .Some(aorta_types.SlotNo { raw: 2u64 })
+        assert clk.slot_in_epoch(aorta_types.SlotNo { raw: 23u64 }) == 3u64
+        assert clk.kes_period_of_slot(aorta_types.SlotNo { raw: 16u64 }) == aorta_types.KesPeriod { raw: 2u64 }
+
+        // Tamper the expected shelley genesis hash -> must reject with GenesisHashMismatch.
+        let bad_cfg = NodeConfig {
+            shelley_genesis_path: loaded_cfg.shelley_genesis_path,
+            shelley_genesis_hash: .Some(aorta_types.Hash32 { bytes: [0xFFu8; 32] }),
+            alonzo_genesis_path: loaded_cfg.alonzo_genesis_path,
+            alonzo_genesis_hash: loaded_cfg.alonzo_genesis_hash,
+            conway_genesis_path: loaded_cfg.conway_genesis_path,
+            conway_genesis_hash: loaded_cfg.conway_genesis_hash,
+            bootstrap_stake_path: loaded_cfg.bootstrap_stake_path,
+            consensus_mode: loaded_cfg.consensus_mode,
+            requires_network_magic: loaded_cfg.requires_network_magic,
+            prometheus_addr: loaded_cfg.prometheus_addr,
+        }
+        let mismatch: Result<LoadedGeneses, ConfigError> = try {
+            Result.Ok(load_geneses(bad_cfg)?)
+        } catch {
+            err => Result.Err(err),
+        }
+        assert mismatch is .Err(.GenesisHashMismatch { .. })
+    }
+}
+
+// ============================================================================
+// 3. Live HTTP `/metrics`, `/healthz`, `/readyz`, and 404 Server
+// ============================================================================
+
+test "Wave 4 HTTP server exposes Prometheus 0.0.4 metrics, healthz JSON, and 404 cleanly" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let metrics = std.sync.Shared.new(NodeMetrics.new(true))
+        defer metrics.release()
+        metrics.with(|m| {
+            m.block_num.store(7u64, .Relaxed)
+            m.slot_num.store(14u64, .Relaxed)
+            m.epoch_num.store(1u64, .Relaxed)
+            m.forge_forged.store(4u64, .Relaxed)
+            m.forge_adopted.store(4u64, .Relaxed)
+            m.opcert_start_kes_period.store(0u64, .Relaxed)
+            m.opcert_expiry_kes_period.store(62u64, .Relaxed)
+            m.opcert_issue_no.store(3u64, .Relaxed)
+            m.kes_remaining_periods.store(60u64, .Relaxed)
+        })
+
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.parse_ip("127.0.0.1", 0u16)?, std.sys.ListenOptions { backlog: 8 })?
+        let port_res: Result<u16, std.sys.IoError> = try {
+            Result.Ok(std.sys.Net.local_port(listener)?)
+        } catch {
+            err => Result.Err(err),
+        }
+        let port: u16 = match port_res {
+            .Ok(p) => p,
+            .Err(err) => {
+                std.sys.Net.close_quiet(move listener)
+                fail err
+            }
+        }
+        let fd_ch = std.sync.Channel.new<std.os.Fd>(1u64)
+        push_fd_quiet(fd_ch, move listener)
+        fd_ch.close()
+
+        let stop = std.sync.Atomic.new(0u64)
+        let http_res: Result<(str, str, str, str), NodeError> = scope {
+            let srv_task = fork {
+                let m = metrics.share()
+                defer m.release()
+                if fd_ch.try_recv() is .Ok(lfd) {
+                    run_metrics_http_server(move lfd, m, stop)
+                }
+            }
+
+            let fetched: Result<(str, str, str, str), NodeError> = try {
+                let m_resp = http_get_once(port, "/metrics")?
+                let h_resp = http_get_once(port, "/healthz")?
+                let r_resp = http_get_once(port, "/readyz")?
+                let nf_resp = http_get_once(port, "/nope")?
+                Result.Ok((m_resp, h_resp, r_resp, nf_resp))
+            } catch {
+                err => Result.Err(err),
+            }
+
+            stop.store(1u64, .Relaxed)
+            std.tasks.Task.join_ok(move srv_task)
+            fetched
+        }
+        std.sync.Channel.close_drain(move fd_ch, |move f| std.sys.Net.close_quiet(move f))
+
+        let .Ok((m_resp, h_resp, r_resp, nf_resp)) = http_res else { assert false; return }
+        assert str_contains(m_resp, "HTTP/1.1 200 OK")
+        assert str_contains(m_resp, "cardano_node_metrics_blockNum_int 7")
+        assert str_contains(m_resp, "cardano_node_metrics_Forge_forged_int 4")
+        assert str_contains(m_resp, "cardano_node_metrics_operationalCertificateExpiryKESPeriod_int 62")
+        assert str_contains(m_resp, "cardano_node_metrics_operationalCertificateIssueNumber_int 3")
+        assert str_contains(h_resp, "HTTP/1.1 200 OK")
+        assert str_contains(h_resp, "\"status\":\"ok\"")
+        assert str_contains(h_resp, "\"block_no\":7")
+        assert str_contains(r_resp, "HTTP/1.1 200 OK")
+        assert str_contains(nf_resp, "HTTP/1.1 404 Not Found")
+    }
+}
+
+// ============================================================================
+// 4. Deterministic Signals.Test (`SIGHUP` + `SIGTERM`) & Crash-Restart Recovery
+// ============================================================================
+
+test "Wave 4 node handles Signals.Test SIGHUP hot-reload, SIGTERM shutdown, and idempotent ChainDb restart recovery" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.Clock.Live,
+        std.sys.SystemProcess,
+        std.sys.Net.Live,
+        std.sys.Unix.Live,
+        std.sys.Dns.Live,
+        std.sys.Poll.Live,
+        std.sys.Signals.Test,
+        std.sys.SystemEnv,
+        std.sys.SystemStdio,
+        std.tasks.PoolTasks,
+        aorta_crypto.Sodium,
+        aorta_crypto.PraosVrf,
+        aorta_crypto.Secp256k1,
+        aorta_crypto.Bls12381,
+    } {
+        let td = std.r#test.TempDir.with_prefix("aorta_w4_sig")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.join(td, "devnet")?
+
+        let manifest = run_devnet_init(DevnetInitArgs {
+            out_dir: root,
+            pools: 1u64,
+            magic: aorta_types.NetworkMagic { raw: 42u32 },
+            slot_length_ms: 80u64,
+            epoch_length: 12u64,
+            slots_per_kes_period: 5u64,
+            base_port: 39320u16,
+        })?
+        let p0 = manifest.pools[0]
+
+        let metrics_port: u16 = 39329u16
+        let run_args = RunArgs {
+            config_path: p0.config_path.clone(),
+            topology_path: p0.topology_path.clone(),
+            database_path: p0.db_path.clone(),
+            socket_path: .None,
+            host_addr: "127.0.0.1",
+            port: 0u16,
+            credentials: .LocalFiles {
+                paths: aorta_keys.KeyPaths {
+                    vrf_skey_path: p0.vrf_skey_path.clone(),
+                    kes_skey_path: p0.kes_skey_path.clone(),
+                    opcert_path: p0.opcert_path.clone(),
+                },
+            },
+            metrics_addr: .Some("127.0.0.1:${metrics_port}"),
+            log_level: .Error,
+            log_format: .Json,
+            validate_db: true,
+            max_slots: .None,
+            slot_length_ms: .Some(80u64),
+            system_start_now: true,
+            disable_peer_sync: true,
+        }
+
+        let ext_stop = std.sync.Atomic.new(0u64)
+        let run_res: Result<NodeRunSummary, NodeError> = scope {
+            let injector = fork {
+                let _forged_ready = wait_for_http_contains(metrics_port, "/metrics", "cardano_node_metrics_Forge_adopted_int 2", 4_000u64)
+                std.sys.Signals.Test.inject(.Hup)
+                let _reload_ready = wait_for_http_contains(metrics_port, "/metrics", "cardano_node_metrics_hotReloads_total 1", 3_000u64)
+                std.sys.Signals.Test.inject(.Term)
+            }
+
+            let out: Result<NodeRunSummary, NodeError> = try {
+                Result.Ok(run_node_with_shutdown(run_args, ext_stop)?)
+            } catch {
+                err => Result.Err(err),
+            }
+            std.tasks.Task.join_ok(move injector)
+            out
+        }
+        let .Ok(summary) = run_res else { assert false; return }
+
+        assert summary.canonical_blocks >= 2u64
+        assert summary.metrics.forge_forged >= 2u64
+        assert summary.metrics.forge_adopted >= 2u64
+        assert summary.metrics.hot_reloads_total >= 1u64
+        assert summary.utxo_count == 2u64
+
+        // Reopen NodeCore on the EXACT same database path with `--validate-db` and assert exact recovery!
+        let rec_metrics = std.sync.Shared.new(NodeMetrics.new(true))
+        defer rec_metrics.release()
+        let recovered = NodeCore.open(run_args, rec_metrics.share(), NodeLogger.new(.Error, .Json))?
+        assert recovered.ledger.tip == summary.final_tip
+        assert recovered.canonical_chain.len() == summary.canonical_blocks
+        assert recovered.ledger.utxos.len() == summary.utxo_count
+        recovered.close()
+    }
+}
+
+// ============================================================================
+// 5. Remote KES Agent Block Production (Zero KES Secret Bytes in Node)
+// ============================================================================
+
+test "Wave 4 node forges valid Conway blocks via isolated remote KesAgentServer over Unix socket" {
+    provide {
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        aorta_crypto.Sodium,
+        aorta_crypto.PraosVrf,
+        aorta_crypto.Secp256k1,
+        aorta_crypto.Bls12381,
+    } {
+        let td = std.r#test.TempDir.with_prefix("aorta_w4_kes")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.join(td, "devnet")?
+        let kes_sock = std.r#test.TempDir.join(td, "kes-agent.sock")?
+
+        let manifest = run_devnet_init(DevnetInitArgs {
+            out_dir: root,
+            pools: 1u64,
+            magic: aorta_types.NetworkMagic { raw: 42u32 },
+            slot_length_ms: 80u64,
+            epoch_length: 16u64,
+            slots_per_kes_period: 4u64,
+            base_port: 39340u16,
+        })?
+        let p0 = manifest.pools[0]
+
+        let loaded_oc = aorta_keys.load_opcert_file(p0.opcert_path)?
+        let kes_sk = aorta_keys.load_kes_skey_file(p0.kes_skey_path, 0u64)?
+        let srv = aorta_keys.KesAgentServer.bind(
+            kes_sock,
+            move kes_sk,
+            loaded_oc.opcert,
+            loaded_oc.cold_vkey,
+            aorta_keys.PeerPolicy.current_process(),
+        )?
+        let srv_ch = std.sync.Channel.new<aorta_keys.KesAgentServer>(1u64)
+        match srv_ch.send(move srv) {
+            .Ok(()) => {},
+            .Err(.Full { item }) => item.close(),
+            .Err(.Closed { item }) => item.close(),
+        }
+        srv_ch.close()
+
+        let remote_args = RunArgs {
+            config_path: p0.config_path.clone(),
+            topology_path: p0.topology_path.clone(),
+            database_path: p0.db_path.clone(),
+            socket_path: .None,
+            host_addr: "127.0.0.1",
+            port: 0u16,
+            credentials: .RemoteKesAgent {
+                agent_socket: kes_sock.clone(),
+                vrf_skey_path: p0.vrf_skey_path.clone(),
+                opcert_path: p0.opcert_path.clone(),
+                cold_vkey_path: p0.cold_vkey_path.clone(),
+            },
+            metrics_addr: .None,
+            log_level: .Error,
+            log_format: .Json,
+            validate_db: true,
+            max_slots: .Some(10u64),
+            slot_length_ms: .Some(80u64),
+            system_start_now: true,
+            disable_peer_sync: true,
+        }
+
+        let run_res: Result<NodeRunSummary, NodeError> = scope {
+            let agent_task = fork {
+                if srv_ch.try_recv() is .Ok(agent_srv) {
+                    let s_res: Result<aorta_keys.KesAgentServer, aorta_keys.KeyError> = try {
+                        Result.Ok(agent_srv.serve_until_shutdown()?)
+                    } catch {
+                        err => Result.Err(err),
+                    }
+                    if move s_res is .Ok(done_srv) {
+                        done_srv.close()
+                    }
+                }
+            }
+
+            let ext_stop = std.sync.Atomic.new(0u64)
+            let out: Result<NodeRunSummary, NodeError> = try {
+                Result.Ok(run_node_with_shutdown(remote_args, ext_stop)?)
+            } catch {
+                err => Result.Err(err),
+            }
+
+            let cli = aorta_keys.KesAgentClient.new(kes_sock, aorta_keys.PeerPolicy.current_process())
+            let _sd: Result<(), aorta_keys.KeyError> = try {
+                cli.shutdown()?
+                Result.Ok(())
+            } catch {
+                err => Result.Err(err),
+            }
+            let _ = _sd is .Ok(_)
+            std.tasks.Task.join_ok(move agent_task)
+            out
+        }
+        std.sync.Channel.close_drain(move srv_ch, |move s| s.close())
+        let .Ok(summary) = run_res else { assert false; return }
+
+        assert summary.canonical_blocks >= 3u64
+        assert summary.metrics.forge_forged >= 3u64
+        assert summary.metrics.forge_adopted >= 3u64
+        assert summary.metrics.kes_current_period >= 2u64
+    }
+}
+
+// ============================================================================
+// 6. Live 3-Node (2 Producers + 1 Relay) Conway Devnet over TCP NtN + Unix NtC
+// ============================================================================
+
+test "Wave 4 live 3-node Conway devnet forges across epoch and KES boundaries, settles signed NtC tx, and answers query and probe-peer" {
+    provide {
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        aorta_crypto.Sodium,
+        aorta_crypto.PraosVrf,
+        aorta_crypto.Secp256k1,
+        aorta_crypto.Bls12381,
+    } {
+        let td = std.r#test.TempDir.with_prefix("aorta_w4_devnet")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.join(td, "devnet")?
+        let tx_file = std.r#test.TempDir.join(td, "transfer.hex")?
+
+        let base_port: u16 = 39510u16
+        let manifest = run_devnet_init(DevnetInitArgs {
+            out_dir: root,
+            pools: 2u64,
+            magic: aorta_types.NetworkMagic { raw: 42u32 },
+            slot_length_ms: 140u64,
+            epoch_length: 12u64,
+            slots_per_kes_period: 5u64,
+            base_port,
+        })?
+        let p0 = manifest.pools[0]
+        let p1 = manifest.pools[1]
+
+        // Build a real signed Conway transaction spending bootstrap UTxO 0 (owned by pool-0's cold.skey)
+        // and splitting it into two outputs (pool-1 address + change back to pool-0) so UTxO count grows 2 -> 3!
+        let cold0_seed = aorta_keys.load_cold_skey_file(p0.cold_skey_path)?
+        defer cold0_seed.wipe()
+        let cold0_pk = aorta_crypto.ed25519_public_key(cold0_seed)?
+        let p0_kh = aorta_types.KeyHash { hash: aorta_crypto.blake2b_224(cold0_pk.bytes)? }
+        let p0_addr = aorta_ledger.encode_enterprise_address(0u8, .Key(p0_kh))
+        let p1_kh = aorta_types.KeyHash { hash: parse_hash28_hex(p1.pool_id_hex, "pool1")? }
+        let p1_addr = aorta_ledger.encode_enterprise_address(0u8, .Key(p1_kh))
+
+        let tx_in_id = aorta_types.TxId { hash: aorta_types.Hash32 { bytes: [0x11u8; 32] } }
+        let signed_tx = build_devnet_signed_tx(
+            tx_in_id,
+            0u64,
+            100_000_000_000u64,
+            10_000_000_000u64,
+            500_000u64,
+            p1_addr.view_of(),
+            p0_addr.view_of(),
+            10_000u64,
+            cold0_seed,
+            cold0_pk,
+        )?
+        let tx_wire: Vec<u8> = signed_tx.encode()
+        let tx_hex: str = encode_hex_bytes(tx_wire.view_of())
+        std.sys.Fs.write(tx_file, std.bytes.of_str(tx_hex))?
+
+        let args0 = RunArgs {
+            config_path: p0.config_path.clone(),
+            topology_path: p0.topology_path.clone(),
+            database_path: p0.db_path.clone(),
+            socket_path: .Some(p0.socket_path.clone()),
+            host_addr: "127.0.0.1",
+            port: p0.port,
+            credentials: .LocalFiles {
+                paths: aorta_keys.KeyPaths {
+                    vrf_skey_path: p0.vrf_skey_path.clone(),
+                    kes_skey_path: p0.kes_skey_path.clone(),
+                    opcert_path: p0.opcert_path.clone(),
+                },
+            },
+            metrics_addr: .None,
+            log_level: .Error,
+            log_format: .Json,
+            validate_db: true,
+            max_slots: .None,
+            slot_length_ms: .None,
+            system_start_now: false,
+            disable_peer_sync: false,
+        }
+        let args1 = RunArgs {
+            config_path: p1.config_path.clone(),
+            topology_path: p1.topology_path.clone(),
+            database_path: p1.db_path.clone(),
+            socket_path: .Some(p1.socket_path.clone()),
+            host_addr: "127.0.0.1",
+            port: p1.port,
+            credentials: .LocalFiles {
+                paths: aorta_keys.KeyPaths {
+                    vrf_skey_path: p1.vrf_skey_path.clone(),
+                    kes_skey_path: p1.kes_skey_path.clone(),
+                    opcert_path: p1.opcert_path.clone(),
+                },
+            },
+            metrics_addr: .None,
+            log_level: .Error,
+            log_format: .Json,
+            validate_db: true,
+            max_slots: .None,
+            slot_length_ms: .None,
+            system_start_now: false,
+            disable_peer_sync: false,
+        }
+        let args_relay = RunArgs {
+            config_path: manifest.relay_config_path.clone(),
+            topology_path: manifest.relay_topology_path.clone(),
+            database_path: manifest.relay_db_path.clone(),
+            socket_path: .Some(manifest.relay_socket_path.clone()),
+            host_addr: "127.0.0.1",
+            port: manifest.relay_port,
+            credentials: .Relay,
+            metrics_addr: .None,
+            log_level: .Error,
+            log_format: .Json,
+            validate_db: true,
+            max_slots: .None,
+            slot_length_ms: .None,
+            system_start_now: false,
+            disable_peer_sync: false,
+        }
+
+        let stop_all = std.sync.Atomic.new(0u64)
+        let res0_ch = std.sync.Channel.new<Result<NodeRunSummary, NodeError>>(1u64)
+        let res1_ch = std.sync.Channel.new<Result<NodeRunSummary, NodeError>>(1u64)
+        let resr_ch = std.sync.Channel.new<Result<NodeRunSummary, NodeError>>(1u64)
+
+        let submit_out: str = ""
+        let era_out: str = ""
+        let epoch_out: str = ""
+        let utxo_out: str = ""
+        let mempool_out: str = ""
+        let probe_report_opt: Option<ProbePeerReport> = .None
+
+        let client_res: Result<(), NodeError> = scope {
+            let t0 = fork {
+                let r: Result<NodeRunSummary, NodeError> = try {
+                    Result.Ok(run_node_with_shutdown(args0, stop_all)?)
+                } catch {
+                    err => Result.Err(err),
+                }
+                let _ = res0_ch.send(move r)
+            }
+            let t1 = fork {
+                let r: Result<NodeRunSummary, NodeError> = try {
+                    Result.Ok(run_node_with_shutdown(args1, stop_all)?)
+                } catch {
+                    err => Result.Err(err),
+                }
+                let _ = res1_ch.send(move r)
+            }
+            let tr = fork {
+                let r: Result<NodeRunSummary, NodeError> = try {
+                    Result.Ok(run_node_with_shutdown(args_relay, stop_all)?)
+                } catch {
+                    err => Result.Err(err),
+                }
+                let _ = resr_ch.send(move r)
+            }
+
+            let step_res: Result<(), NodeError> = try {
+                if !wait_for_socket_ready(p0.socket_path, 3_000u64) {
+                    fail NodeError.Io { message: "pool-0 socket not ready" }
+                }
+                if !wait_for_socket_ready(manifest.relay_socket_path, 3_000u64) {
+                    fail NodeError.Io { message: "relay socket not ready" }
+                }
+
+                // Wait until pool-0 has forged at least one block, then submit our real signed Conway tx over NtC!
+                let _first_blk = wait_for_query_contains(QueryArgs {
+                    socket_path: p0.socket_path.clone(),
+                    magic: aorta_types.NetworkMagic { raw: 42u32 },
+                    kind: .Tip,
+                    timeout_ms: 3_000u64,
+                }, "\"hash\":", 4_000u64)
+
+                submit_out = run_query(QueryArgs {
+                    socket_path: p0.socket_path.clone(),
+                    magic: aorta_types.NetworkMagic { raw: 42u32 },
+                    kind: .SubmitTxHexFile { path: tx_file.clone() },
+                    timeout_ms: 3_000u64,
+                })?
+
+                // Wait for the relay to observe both our settled tx (`utxo_count: 3`) and epoch 1 crossing!
+                let .Some(u_out) = wait_for_query_contains(QueryArgs {
+                    socket_path: manifest.relay_socket_path.clone(),
+                    magic: aorta_types.NetworkMagic { raw: 42u32 },
+                    kind: .UtxoCount,
+                    timeout_ms: 3_000u64,
+                }, "\"utxo_count\":3", 6_000u64) else {
+                    fail NodeError.InvalidState { message: "relay did not settle signed Conway tx (submit=${submit_out})" }
+                }
+                utxo_out = u_out
+
+                let .Some(ep_out) = wait_for_query_not_contains(QueryArgs {
+                    socket_path: manifest.relay_socket_path.clone(),
+                    magic: aorta_types.NetworkMagic { raw: 42u32 },
+                    kind: .Epoch,
+                    timeout_ms: 3_000u64,
+                }, "\"epoch\":0", 8_000u64) else {
+                    fail NodeError.InvalidState { message: "relay did not reach epoch >= 1" }
+                }
+                epoch_out = ep_out
+
+                era_out = run_query(QueryArgs {
+                    socket_path: manifest.relay_socket_path.clone(),
+                    magic: aorta_types.NetworkMagic { raw: 42u32 },
+                    kind: .Era,
+                    timeout_ms: 3_000u64,
+                })?
+                mempool_out = run_query(QueryArgs {
+                    socket_path: manifest.relay_socket_path.clone(),
+                    magic: aorta_types.NetworkMagic { raw: 42u32 },
+                    kind: .Mempool,
+                    timeout_ms: 3_000u64,
+                })?
+
+                let pr = run_probe_peer(ProbePeerArgs {
+                    host: "127.0.0.1",
+                    port: p0.port,
+                    magic: aorta_types.NetworkMagic { raw: 42u32 },
+                    headers: 3u64,
+                    fetch_tip: true,
+                    timeout_ms: 3_000u64,
+                })?
+                probe_report_opt = .Some(pr)
+                Result.Ok(())
+            } catch {
+                err => Result.Err(err),
+            }
+
+            stop_all.store(1u64, .Relaxed)
+            std.tasks.Task.join_ok(move t0)
+            std.tasks.Task.join_ok(move t1)
+            std.tasks.Task.join_ok(move tr)
+            step_res
+        }
+
+        let r0 = res0_ch.try_recv()
+        let r1 = res1_ch.try_recv()
+        let rr = resr_ch.try_recv()
+        std.sync.Channel.close_drain(move res0_ch, |move _x| {})
+        std.sync.Channel.close_drain(move res1_ch, |move _x| {})
+        std.sync.Channel.close_drain(move resr_ch, |move _x| {})
+        let () = client_res?
+
+        let .Ok(.Ok(sum0)) = r0 else { assert false; return }
+        let .Ok(.Ok(sum1)) = r1 else { assert false; return }
+        let .Ok(.Ok(sumr)) = rr else { assert false; return }
+
+        assert str_contains(submit_out, "\"status\":\"accepted\"")
+        assert str_contains(era_out, "\"era\":\"Conway\"")
+        assert str_contains(epoch_out, "\"epoch\":1") || str_contains(epoch_out, "\"epoch\":2")
+        assert str_contains(utxo_out, "\"utxo_count\":3")
+        assert str_contains(mempool_out, "\"capacity_bytes\":")
+
+        assert sum0.canonical_blocks >= 8u64
+        assert sum1.canonical_blocks >= 8u64
+        assert sumr.canonical_blocks >= 8u64
+        assert sum0.metrics.forge_forged >= 2u64
+        assert sum1.metrics.forge_forged >= 2u64
+        assert sumr.metrics.forge_forged == 0u64
+        assert sumr.utxo_count == 3u64
+        assert sum0.utxo_count == 3u64
+        assert sum1.utxo_count == 3u64
+        assert sum0.metrics.epoch_num >= 1u64
+        assert sum0.metrics.kes_current_period >= 2u64
+
+        let .Some(probe) = probe_report_opt else { assert false; return }
+        assert probe.negotiated_version == 14u16
+        assert probe.keepalive_cookie_ok
+        assert probe.headers.len() == 3u64
+        assert probe.headers[0].era_id == 6u64
+        assert probe.fetched_tip_era == .Some("Era.Conway")
+        assert probe.fetched_tip_conway_decoded
+    }
+}

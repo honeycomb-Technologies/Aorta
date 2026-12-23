@@ -1,0 +1,1159 @@
+/// Operational subcommands for `aorta`:
+/// - `probe-peer`: live Ouroboros NtN handshake, KeepAlive, ChainSync & optional tip BlockFetch
+/// - `query`: live Ouroboros NtC LocalStateQuery / LocalTxMonitor / LocalTxSubmission client
+/// - `kes-agent`: isolated Unix-socket KES signing daemon with `SO_PEERCRED` enforcement
+/// - `devnet-init`: real-crypto Conway devnet generator (cold/VRF/KES keys, OpCerts, geneses, configs)
+namespace aorta
+
+// ============================================================================
+// 1. `aorta probe-peer`
+// ============================================================================
+
+/// Summary of one header observed during `aorta probe-peer`.
+@derive(Eq, Show)
+pub struct ProbedHeader {
+    pub era_id: u64,
+    pub cbor_bytes: u64,
+    pub slot: Option<u64>,
+    pub block_no: Option<u64>,
+    pub hash_hex: Option<str>,
+}
+
+/// Complete report produced by `run_probe_peer`.
+@derive(Eq, Show)
+pub struct ProbePeerReport {
+    pub host: str,
+    pub port: u16,
+    pub resolved_addr: str,
+    pub network_magic: u32,
+    pub negotiated_version: u16,
+    pub keepalive_cookie_ok: bool,
+    pub peer_tip_slot: Option<u64>,
+    pub peer_tip_block_no: u64,
+    pub peer_tip_hash_hex: Option<str>,
+    pub headers: Vec<ProbedHeader>,
+    pub fetched_tip_bytes: Option<u64>,
+    pub fetched_tip_era: Option<str>,
+    pub fetched_tip_conway_decoded: bool,
+}
+
+/// Formats `ProbePeerReport` as compact single-line JSON for machine and operator use.
+pub fn ProbePeerReport.to_json(r: ProbePeerReport) -> str {
+    let tip_slot_str: str = match r.peer_tip_slot {
+        .Some(s) => "${s}",
+        .None => "null",
+    }
+    let tip_hash_str: str = match r.peer_tip_hash_hex {
+        .Some(h) => "\"${h}\"",
+        .None => "null",
+    }
+    let fetched_bytes_str: str = match r.fetched_tip_bytes {
+        .Some(n) => "${n}",
+        .None => "null",
+    }
+    let fetched_era_str: str = match r.fetched_tip_era {
+        .Some(e) => "\"${e}\"",
+        .None => "null",
+    }
+
+    let buf = std.bytes.Bytes.with_capacity(512u64)
+    buf.push_str("{\"host\":\"")
+    buf.push_str(r.host)
+    buf.push_str("\",\"port\":")
+    buf.push_u64(r.port.to_u64())
+    buf.push_str(",\"resolved\":\"")
+    buf.push_str(r.resolved_addr)
+    buf.push_str("\",\"magic\":")
+    buf.push_u64(r.network_magic.to_u64())
+    buf.push_str(",\"ntn_version\":")
+    buf.push_u64(r.negotiated_version.to_u64())
+    buf.push_str(",\"keepalive_ok\":")
+    buf.push_str(if r.keepalive_cookie_ok { "true" } else { "false" })
+    buf.push_str(",\"tip\":{\"slot\":")
+    buf.push_str(tip_slot_str)
+    buf.push_str(",\"block_no\":")
+    buf.push_u64(r.peer_tip_block_no)
+    buf.push_str(",\"hash\":")
+    buf.push_str(tip_hash_str)
+    buf.push_str("},\"headers_received\":")
+    buf.push_u64(r.headers.len())
+    buf.push_str(",\"headers\":[")
+    for i in 0u64..r.headers.len() {
+        if i > 0u64 {
+            buf.push_byte(44u8)
+        }
+        let h = r.headers[i]
+        buf.push_str("{\"era\":")
+        buf.push_u64(h.era_id)
+        buf.push_str(",\"bytes\":")
+        buf.push_u64(h.cbor_bytes)
+        if h.slot is .Some(s) {
+            buf.push_str(",\"slot\":")
+            buf.push_u64(s)
+        }
+        if h.block_no is .Some(b) {
+            buf.push_str(",\"block_no\":")
+            buf.push_u64(b)
+        }
+        if h.hash_hex is .Some(hx) {
+            buf.push_str(",\"hash\":\"")
+            buf.push_str(hx)
+            buf.push_byte(34u8)
+        }
+        buf.push_byte(125u8)
+    }
+    buf.push_str("],\"fetched_tip_bytes\":")
+    buf.push_str(fetched_bytes_str)
+    buf.push_str(",\"fetched_tip_era\":")
+    buf.push_str(fetched_era_str)
+    buf.push_str(",\"fetched_tip_conway_decoded\":")
+    buf.push_str(if r.fetched_tip_conway_decoded { "true" } else { "false" })
+    buf.push_str("}\n")
+
+    let res: Result<str, std.Malformed> = try {
+        Result.Ok(buf.into_str()?)
+    } catch {
+        err => Result.Err(err),
+    }
+    match res {
+        .Ok(s) => s,
+        .Err(_) => "{\"error\":\"format\"}\n",
+    }
+}
+
+priv fn probe_parse_header(payload: [u8]) -> ProbedHeader needs { aorta_crypto.Sodium } {
+    let total_len: u64 = payload.len()
+    match unwrap_hfc_header(payload) {
+        .None => ProbedHeader {
+            era_id: 255u64,
+            cbor_bytes: total_len,
+            slot: .None,
+            block_no: .None,
+            hash_hex: .None,
+        },
+        .Some((era_id, raw_hdr)) => {
+            if era_id == 6u64 && !raw_hdr.is_empty() {
+                let hdr_res: Result<aorta_codec.Header, aorta_types.CodecError> = try {
+                    Result.Ok(aorta_codec.Header.decode(raw_hdr.view_of())?)
+                } catch {
+                    err => Result.Err(err),
+                }
+                let hash_res: Result<aorta_types.Hash32, aorta_crypto.CryptoError> = try {
+                    Result.Ok(aorta_crypto.blake2b_256(raw_hdr.view_of())?)
+                } catch {
+                    err => Result.Err(err),
+                }
+                match (hdr_res, hash_res) {
+                    (.Ok(hdr), .Ok(hh)) => ProbedHeader {
+                        era_id,
+                        cbor_bytes: total_len,
+                        slot: .Some(hdr.body.slot.raw),
+                        block_no: .Some(hdr.body.block_number.raw),
+                        hash_hex: .Some(hh.hex()),
+                    },
+                    _ => ProbedHeader {
+                        era_id,
+                        cbor_bytes: total_len,
+                        slot: .None,
+                        block_no: .None,
+                        hash_hex: .None,
+                    },
+                }
+            } else {
+                ProbedHeader {
+                    era_id,
+                    cbor_bytes: total_len,
+                    slot: .None,
+                    block_no: .None,
+                    hash_hex: .None,
+                }
+            }
+        }
+    }
+}
+
+/// Connects to an Ouroboros NtN peer, negotiates Handshake v13/v14, verifies KeepAlive,
+/// queries ChainSync tip/headers, and optionally fetches the tip block via BlockFetch.
+pub fn run_probe_peer(args: ProbePeerArgs) -> ProbePeerReport
+    needs {
+        std.sys.Net,
+        std.sys.Dns,
+        std.sys.Poll,
+        std.sys.Clock,
+        aorta_crypto.Sodium,
+    }
+    fails { NodeError }
+{
+    try {
+        aorta_crypto.init()?
+    } catch {
+        err => fail NodeError.Crypto { err },
+    }
+
+    let .Some(addr) = resolve_peer_socket_addr(args.host, args.port) else {
+        fail NodeError.Io { message: "unable to resolve host '${args.host}:${args.port}'" }
+    }
+    let timeout_ns: u64 = args.timeout_ms * 1_000_000u64
+
+    let bearer: aorta_net.MuxBearer = try {
+        aorta_net.MuxBearer.connect_tcp(addr, .Some(timeout_ns))?
+    } catch {
+        err => fail NodeError.Io { message: "TCP connect to ${args.host}:${args.port} failed: ${err}" },
+    }
+    defer aorta_net.MuxBearer.close_quiet(move bearer)
+
+    let ntn_data = aorta_ouroboros.NtnVersionData {
+        network_magic: args.magic,
+        initiator_only_diffusion_mode: true,
+        peer_sharing: .Disabled,
+        query: false,
+    }
+    let offers = aorta_ouroboros.default_ntn_offers(ntn_data)
+    let neg: aorta_net.NegotiatedNtn = try {
+        aorta_net.ntn_handshake_client(mut bearer, offers.view_of(), .Some(timeout_ns))?
+    } catch {
+        err => fail NodeError.Io { message: "NtN handshake failed: ${err}" },
+    }
+
+    // 1. Verify KeepAlive round-trip.
+    let ka_cli = aorta_net.KeepAliveClientSession.new().with_timeout(.Some(timeout_ns))
+    let ka_res: Result<(), aorta_net.NetError> = try {
+        ka_cli.ping(mut bearer, 0xA0B7u16)?
+        Result.Ok(())
+    } catch {
+        err => Result.Err(err),
+    }
+    let ka_ok: bool = ka_res is .Ok(_)
+
+    // 2. ChainSync FindIntersect([Origin]) to discover live peer tip.
+    let cs_cli = aorta_net.ChainSyncClientSession.new_ntn().with_timeout(.Some(timeout_ns))
+    let isect: aorta_net.IntersectOutcome = try {
+        cs_cli.find_intersect(mut bearer, [.Origin])?
+    } catch {
+        err => fail NodeError.Io { message: "ChainSync FindIntersect failed: ${err}" },
+    }
+    let peer_tip: aorta_types.Tip = match isect {
+        .Found { tip, .. } => tip,
+        .NotFound { tip } => tip,
+    }
+
+    // 3. Pull up to `args.headers` ChainSync headers.
+    let headers: Vec<ProbedHeader> = Vec.new()
+    let mut_fetched_count: u64 = 0u64
+    let max_iters: u64 = args.headers + 4u64
+    let iter: u64 = 0u64
+    while mut_fetched_count < args.headers && iter < max_iters {
+        iter += 1u64
+        let nxt_res: Result<aorta_net.ChainSyncNext, aorta_net.NetError> = try {
+            Result.Ok(cs_cli.request_next(mut bearer)?)
+        } catch {
+            err => Result.Err(err),
+        }
+        match move nxt_res {
+            .Ok(.RollBackward { .. }) => continue,
+            .Ok(.RollForward { payload_cbor, tip }) => {
+                peer_tip = tip
+                headers.push(probe_parse_header(payload_cbor.view_of()))
+                mut_fetched_count += 1u64
+            }
+            .Err(_) => break,
+        }
+    }
+
+    // 4. Optional BlockFetch of the live tip block.
+    let fetched_tip_bytes: Option<u64> = .None
+    let fetched_tip_era: Option<str> = .None
+    let fetched_tip_conway_decoded: bool = false
+    if args.fetch_tip {
+        if peer_tip.point is .Block { .. } {
+            let bf_cli = aorta_net.BlockFetchClientSession.new().with_timeout(.Some(timeout_ns))
+            let bf_res: Result<aorta_net.BlockFetchBatch, aorta_net.NetError> = try {
+                Result.Ok(bf_cli.request_range_collect(mut bearer, peer_tip.point, peer_tip.point)?)
+            } catch {
+                err => Result.Err(err),
+            }
+            if bf_res is .Ok(.Blocks { blocks }) && !blocks.is_empty() {
+                let raw = blocks[0]
+                fetched_tip_bytes = .Some(raw.len())
+                let env_res: Result<aorta_codec.EraBlockEnvelope, aorta_types.CodecError> = try {
+                    Result.Ok(aorta_codec.EraBlockEnvelope.decode(raw.view_of())?)
+                } catch {
+                    err => Result.Err(err),
+                }
+                if env_res is .Ok(env) {
+                    fetched_tip_era = .Some("${env.era}")
+                    if env.era == .Conway {
+                        let blk_res: Result<aorta_codec.ConwayBlock, aorta_types.CodecError> = try {
+                            Result.Ok(aorta_codec.ConwayBlock.decode(env.block_bytes.view_of())?)
+                        } catch {
+                            err => Result.Err(err),
+                        }
+                        fetched_tip_conway_decoded = blk_res is .Ok(_)
+                    }
+                }
+            }
+            let _bf_done: Result<(), aorta_net.NetError> = try {
+                bf_cli.done(mut bearer)?
+                Result.Ok(())
+            } catch {
+                err => Result.Err(err),
+            }
+            let _ = _bf_done is .Ok(_)
+        }
+    }
+
+    // Close mini-protocols cleanly before dropping TCP connection.
+    let _cs_done: Result<(), aorta_net.NetError> = try {
+        cs_cli.done(mut bearer)?
+        Result.Ok(())
+    } catch {
+        err => Result.Err(err),
+    }
+    let _ = _cs_done is .Ok(_)
+    let _ka_done: Result<(), aorta_net.NetError> = try {
+        ka_cli.done(mut bearer)?
+        Result.Ok(())
+    } catch {
+        err => Result.Err(err),
+    }
+    let _ = _ka_done is .Ok(_)
+
+    let (tip_slot, tip_hash_hex): (Option<u64>, Option<str>) = match peer_tip.point {
+        .Origin => (.None, .None),
+        .Block { slot, hash } => (.Some(slot.raw), .Some(hash.hex())),
+    }
+
+    ProbePeerReport {
+        host: args.host.clone(),
+        port: args.port,
+        resolved_addr: "${addr}",
+        network_magic: args.magic.raw,
+        negotiated_version: neg.version,
+        keepalive_cookie_ok: ka_ok,
+        peer_tip_slot: tip_slot,
+        peer_tip_block_no: peer_tip.block_no.raw,
+        peer_tip_hash_hex: tip_hash_hex,
+        headers,
+        fetched_tip_bytes,
+        fetched_tip_era,
+        fetched_tip_conway_decoded,
+    }
+}
+
+// ============================================================================
+// 2. `aorta query` (NtC Unix-socket client)
+// ============================================================================
+
+priv fn encode_local_query_text(name: str) -> Vec<u8> {
+    let enc = cbor.Encoder.new()
+    enc.text(name)
+    enc.finish()
+}
+
+priv fn format_tip_query_result(raw: [u8]) -> str {
+    let res: Result<str, cbor.Error> = try {
+        let dec = cbor.Decoder.new(raw, cbor.Options.standard())?
+        let len_opt = dec.array(raw)?
+        match len_opt {
+            .Some(1u64) => {
+                let _zero = dec.u64(raw)?
+                Result.Ok("{\"tip\":\"origin\",\"block_no\":0}\n")
+            }
+            .Some(3u64) => {
+                let block_no = dec.u64(raw)?
+                let slot = dec.u64(raw)?
+                let hash_bs = dec.bytes(raw)?
+                let hash_hex = encode_hex_bytes(hash_bs.view_of())
+                Result.Ok("{\"tip\":{\"block_no\":${block_no},\"slot\":${slot},\"hash\":\"${hash_hex}\"}}\n")
+            }
+            _ => Result.Ok("{\"tip_raw_hex\":\"${encode_hex_bytes(raw)}\"}\n"),
+        }
+    } catch {
+        err => Result.Err(err),
+    }
+    match res {
+        .Ok(s) => s,
+        .Err(_) => "{\"tip_raw_hex\":\"${encode_hex_bytes(raw)}\"}\n",
+    }
+}
+
+priv fn format_u64_query_result(key: str, raw: [u8]) -> str {
+    let res: Result<u64, cbor.Error> = try {
+        let dec = cbor.Decoder.new(raw, cbor.Options.standard())?
+        Result.Ok(dec.u64(raw)?)
+    } catch {
+        err => Result.Err(err),
+    }
+    match res {
+        .Ok(n) => "{\"${key}\":${n}}\n",
+        .Err(_) => "{\"${key}_raw_hex\":\"${encode_hex_bytes(raw)}\"}\n",
+    }
+}
+
+priv fn format_text_query_result(key: str, raw: [u8]) -> str {
+    let res: Result<str, cbor.Error> = try {
+        let dec = cbor.Decoder.new(raw, cbor.Options.standard())?
+        Result.Ok(dec.text(raw)?)
+    } catch {
+        err => Result.Err(err),
+    }
+    match res {
+        .Ok(s) => "{\"${key}\":\"${s}\"}\n",
+        .Err(_) => "{\"${key}_raw_hex\":\"${encode_hex_bytes(raw)}\"}\n",
+    }
+}
+
+priv fn strip_ascii_whitespace(raw: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    for b in raw {
+        if b != 0x20u8 && b != 0x09u8 && b != 0x0Au8 && b != 0x0Du8 {
+            out.push_byte(b)
+        }
+    }
+    let s_res: Result<str, std.Malformed> = try {
+        Result.Ok(out.into_str()?)
+    } catch {
+        err => Result.Err(err),
+    }
+    match s_res {
+        .Ok(s) => s,
+        .Err(_) => "",
+    }
+}
+
+/// Executes a single NtC Unix-socket query or transaction submission against a running node
+/// and returns its formatted JSON output line.
+pub fn run_query(args: QueryArgs) -> str
+    needs {
+        std.sys.Fs,
+        std.sys.Net,
+        std.sys.Unix,
+        std.sys.Poll,
+        std.sys.Clock,
+    }
+    fails { NodeError }
+{
+    let timeout_ns: u64 = args.timeout_ms * 1_000_000u64
+    let bearer: aorta_net.MuxBearer = try {
+        aorta_net.MuxBearer.connect_unix(args.socket_path)?
+    } catch {
+        err => fail NodeError.Io { message: "Unix connect to '${args.socket_path}' failed: ${err}" },
+    }
+    defer aorta_net.MuxBearer.close_quiet(move bearer)
+
+    let ntc_data = aorta_ouroboros.NtcVersionData {
+        network_magic: args.magic,
+        query: false,
+    }
+    let offers = aorta_ouroboros.default_ntc_offers(ntc_data)
+    let _neg: aorta_net.NegotiatedNtc = try {
+        aorta_net.ntc_handshake_client(mut bearer, offers.view_of(), .Some(timeout_ns))?
+    } catch {
+        err => fail NodeError.Io { message: "NtC handshake failed: ${err}" },
+    }
+
+    match args.kind {
+        .Tip | .Era | .Epoch | .UtxoCount => {
+            let lsq = aorta_net.LocalStateQueryClientSession.new().with_timeout(.Some(timeout_ns))
+            let acq: aorta_net.AcquireOutcome = try {
+                lsq.acquire_volatile_tip(mut bearer)?
+            } catch {
+                err => fail NodeError.Io { message: "LocalStateQuery Acquire failed: ${err}" },
+            }
+            if acq is .Failed { failure } {
+                fail NodeError.InvalidState { message: "LocalStateQuery Acquire rejected: ${failure}" }
+            }
+            let q_name: str = match args.kind {
+                .Tip => LOCAL_QUERY_TIP,
+                .Era => LOCAL_QUERY_ERA,
+                .Epoch => LOCAL_QUERY_EPOCH,
+                _ => LOCAL_QUERY_UTXO_COUNT,
+            }
+            let reply_cbor: Vec<u8> = try {
+                lsq.query(mut bearer, encode_local_query_text(q_name))?
+            } catch {
+                err => fail NodeError.Io { message: "LocalStateQuery Query failed: ${err}" },
+            }
+            let _rel: Result<(), aorta_net.NetError> = try {
+                lsq.release(mut bearer)?
+                lsq.done(mut bearer)?
+                Result.Ok(())
+            } catch {
+                err => Result.Err(err),
+            }
+            let _ = _rel is .Ok(_)
+
+            match args.kind {
+                .Tip => format_tip_query_result(reply_cbor.view_of()),
+                .Era => format_text_query_result("era", reply_cbor.view_of()),
+                .Epoch => format_u64_query_result("epoch", reply_cbor.view_of()),
+                _ => format_u64_query_result("utxo_count", reply_cbor.view_of()),
+            }
+        }
+        .Mempool => {
+            let ltm = aorta_net.LocalTxMonitorClientSession.new().with_timeout(.Some(timeout_ns))
+            let slot: aorta_types.SlotNo = try {
+                ltm.acquire(mut bearer)?
+            } catch {
+                err => fail NodeError.Io { message: "LocalTxMonitor Acquire failed: ${err}" },
+            }
+            let sizes: aorta_ouroboros.MempoolSizes = try {
+                ltm.get_sizes(mut bearer)?
+            } catch {
+                err => fail NodeError.Io { message: "LocalTxMonitor GetSizes failed: ${err}" },
+            }
+            let _done: Result<(), aorta_net.NetError> = try {
+                ltm.release(mut bearer)?
+                ltm.done(mut bearer)?
+                Result.Ok(())
+            } catch {
+                err => Result.Err(err),
+            }
+            let _ = _done is .Ok(_)
+            "{\"slot\":${slot.raw},\"capacity_bytes\":${sizes.capacity},\"size_bytes\":${sizes.size},\"tx_count\":${sizes.num_txs}}\n"
+        }
+        .SubmitTxHexFile { path } => {
+            let raw_file: std.bytes.Bytes = try {
+                std.sys.Fs.read_regular_bounded(path, 262_144u64)?
+            } catch {
+                err => fail NodeError.Io { message: "failed to read tx file '${path}': ${err}" },
+            }
+            let trimmed: str = strip_ascii_whitespace(raw_file.view_of())
+            let tx_bytes: Vec<u8> = match decode_hex_bytes(trimmed) {
+                .Some(bs) if !bs.is_empty() => bs,
+                _ => {
+                    // Fall back to raw CBOR bytes if file is not hex text.
+                    let copy: Vec<u8> = Vec.with_capacity(raw_file.len())
+                    for b in raw_file.view_of() {
+                        copy.push(b)
+                    }
+                    copy
+                }
+            }
+            let lts = aorta_net.LocalTxSubmissionClientSession.new().with_timeout(.Some(timeout_ns))
+            let outcome: aorta_net.LocalTxSubmitOutcome = try {
+                lts.submit_tx(mut bearer, 6u16, move tx_bytes)?
+            } catch {
+                err => fail NodeError.Io { message: "LocalTxSubmission failed: ${err}" },
+            }
+            let _done: Result<(), aorta_net.NetError> = try {
+                lts.done(mut bearer)?
+                Result.Ok(())
+            } catch {
+                err => Result.Err(err),
+            }
+            let _ = _done is .Ok(_)
+            match move outcome {
+                .Accepted => "{\"status\":\"accepted\"}\n",
+                .Rejected { reason_cbor } => "{\"status\":\"rejected\",\"reason_hex\":\"${encode_hex_bytes(reason_cbor.view_of())}\"}\n",
+            }
+        }
+    }
+}
+
+// ============================================================================
+// 3. `aorta kes-agent` (isolated Unix-socket KES signer)
+// ============================================================================
+
+/// Runs the isolated Unix-socket KES signing daemon until `SIGINT`/`SIGTERM` or a
+/// `Shutdown` control request arrives. Always wipes the KES secret key via `sodium_memzero`.
+pub fn run_kes_agent(args: KesAgentArgs)
+    needs {
+        std.sys.Fs,
+        std.sys.Net,
+        std.sys.Unix,
+        std.sys.Clock,
+        std.sys.Signals,
+        std.sys.Stdio,
+        std.tasks.Tasks,
+        aorta_crypto.Sodium,
+    }
+    fails { NodeError }
+{
+    try {
+        aorta_crypto.init()?
+    } catch {
+        err => fail NodeError.Crypto { err },
+    }
+
+    let logger = NodeLogger.new(args.log_level, args.log_format)
+    let loaded_oc: aorta_keys.LoadedOpCert = try {
+        aorta_keys.load_opcert_file(args.opcert_path)?
+    } catch {
+        err => fail NodeError.Key { err },
+    }
+    let kes_sk: aorta_crypto.Sum6KesSecretKey = try {
+        aorta_keys.load_kes_skey_file(args.kes_skey_path, 0u64)?
+    } catch {
+        err => fail NodeError.Key { err },
+    }
+
+    let policy: aorta_keys.PeerPolicy = match args.allowed_uid {
+        .Some(uid) => aorta_keys.PeerPolicy.uid_only(uid),
+        .None => aorta_keys.PeerPolicy.current_process(),
+    }
+
+    remove_stale_socket_if_present(args.socket_path)
+    let srv_res: Result<aorta_keys.KesAgentServer, aorta_keys.KeyError> = try {
+        Result.Ok(aorta_keys.KesAgentServer.bind(
+            args.socket_path,
+            move kes_sk,
+            loaded_oc.opcert,
+            loaded_oc.cold_vkey,
+            policy,
+        )?)
+    } catch {
+        err => Result.Err(err),
+    }
+    let srv: aorta_keys.KesAgentServer = match move srv_res {
+        .Ok(s) => move s,
+        .Err(err) => fail NodeError.Key { err },
+    }
+
+    logger.info("kes-agent", "isolated KES signing daemon listening", [
+        kv_str("socket", args.socket_path),
+        kv_u64("opcert_seq", loaded_oc.opcert.sequence_number),
+        kv_u64("opcert_kes_period", loaded_oc.opcert.kes_period.raw),
+    ])
+
+    // Block SIGINT/SIGTERM on the parent thread BEFORE `scope` spawns OS worker threads
+    // so every carrier thread inherits the blocked signal mask on Linux.
+    let main_sig_guard: Option<std.sys.SignalWatcher> = {
+        let g_res: Result<std.sys.SignalWatcher, std.sys.IoError> = try {
+            Result.Ok(std.sys.Signals.open([.Int, .Term])?)
+        } catch {
+            err => Result.Err(err),
+        }
+        match move g_res {
+            .Ok(w) => .Some(move w),
+            .Err(_) => .None,
+        }
+    }
+    defer {
+        if move main_sig_guard is .Some(w) {
+            let _c: Result<(), std.sys.IoError> = try {
+                std.sys.Signals.close(move w)?
+                Result.Ok(())
+            } catch {
+                err => Result.Err(err),
+            }
+            let _ = _c is .Ok(_)
+        }
+    }
+
+    let stop_flag = std.sync.Atomic.new(0u64)
+    let sock_for_sig = args.socket_path.clone()
+
+    let final_srv: aorta_keys.KesAgentServer = scope {
+        let sig_task = fork {
+            let sigs: Vec<std.sys.Signal> = [.Int, .Term]
+            let w_res: Result<std.sys.SignalWatcher, std.sys.IoError> = try {
+                Result.Ok(std.sys.Signals.open(sigs)?)
+            } catch {
+                err => Result.Err(err),
+            }
+            if move w_res is .Ok(watcher) {
+                let non_blocking: bool = std.sys.Signals.poll_fd(watcher) is .None
+                defer {
+                    let _c: Result<(), std.sys.IoError> = try {
+                        std.sys.SignalWatcher.close(move watcher)?
+                        Result.Ok(())
+                    } catch {
+                        err => Result.Err(err),
+                    }
+                    let _ = _c is .Ok(_)
+                }
+                while stop_flag.load(.Relaxed) == 0u64 {
+                    let sr: Result<Option<std.sys.Signal>, std.sys.IoError> = try {
+                        Result.Ok(std.sys.Signals.wait(watcher, .Some(50_000_000u64))?)
+                    } catch {
+                        err => Result.Err(err),
+                    }
+                    match sr {
+                        .Ok(.Some(.Int)) | .Ok(.Some(.Term)) => {
+                            stop_flag.store(1u64, .Relaxed)
+                            let cli = aorta_keys.KesAgentClient.new(sock_for_sig, aorta_keys.PeerPolicy.current_process())
+                            let _sd: Result<(), aorta_keys.KeyError> = try {
+                                cli.shutdown()?
+                                Result.Ok(())
+                            } catch {
+                                err => Result.Err(err),
+                            }
+                            let _ = _sd is .Ok(_)
+                            break
+                        }
+                        _ => {
+                            if non_blocking {
+                                let slp: Result<(), std.tasks.Cancelled> = try {
+                                    std.tasks.sleep(std.time.millis(10i64))?
+                                    Result.Ok(())
+                                } catch {
+                                    err => Result.Err(err),
+                                }
+                                if slp is .Err(_) {
+                                    break
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let s_res: Result<aorta_keys.KesAgentServer, aorta_keys.KeyError> = try {
+            Result.Ok(srv.serve_until_shutdown()?)
+        } catch {
+            err => Result.Err(err),
+        }
+        stop_flag.store(1u64, .Relaxed)
+        std.tasks.Task.join_ok(move sig_task)
+        match move s_res {
+            .Ok(s) => move s,
+            .Err(err) => {
+                // `serve_until_shutdown` consumes `srv` only on Ok; on Err it already wiped/failed.
+                // Note: serve_until_shutdown only fails inside serve_one on crypto failure after consuming srv.
+                remove_stale_socket_if_present(args.socket_path)
+                fail NodeError.Key { err }
+            }
+        }
+    }
+
+    final_srv.close()
+    remove_stale_socket_if_present(args.socket_path)
+    logger.info("kes-agent", "KES agent stopped and scrubbed secret material", [])
+}
+
+// ============================================================================
+// 4. `aorta devnet-init` (idempotent real-crypto Conway devnet generator)
+// ============================================================================
+
+/// Generated file paths and identity metadata for one devnet block-producing pool.
+@derive(Eq, Show)
+pub struct DevnetPoolManifest {
+    pub index: u64,
+    pub pool_id_hex: str,
+    pub vrf_key_hash_hex: str,
+    pub vrf_skey_path: str,
+    pub kes_skey_path: str,
+    pub opcert_path: str,
+    pub cold_vkey_path: str,
+    pub cold_skey_path: str,
+    pub config_path: str,
+    pub topology_path: str,
+    pub db_path: str,
+    pub socket_path: str,
+    pub port: u16,
+}
+
+/// Complete generated devnet directory layout returned by `run_devnet_init`.
+@derive(Eq, Show)
+pub struct DevnetManifest {
+    pub out_dir: str,
+    pub magic: u32,
+    pub shelley_genesis_path: str,
+    pub alonzo_genesis_path: str,
+    pub conway_genesis_path: str,
+    pub bootstrap_path: str,
+    pub shelley_genesis_hash_hex: str,
+    pub alonzo_genesis_hash_hex: str,
+    pub conway_genesis_hash_hex: str,
+    pub pools: Vec<DevnetPoolManifest>,
+    pub relay_config_path: str,
+    pub relay_topology_path: str,
+    pub relay_db_path: str,
+    pub relay_socket_path: str,
+    pub relay_port: u16,
+}
+
+/// Formats `DevnetManifest` as compact JSON printed to stdout by `aorta devnet-init`.
+pub fn DevnetManifest.to_json(m: DevnetManifest) -> str {
+    let buf = std.bytes.Bytes.with_capacity(512u64)
+    buf.push_str("{\"out_dir\":\"")
+    buf.push_str(m.out_dir)
+    buf.push_str("\",\"magic\":")
+    buf.push_u64(m.magic.to_u64())
+    buf.push_str(",\"shelley_genesis_hash\":\"")
+    buf.push_str(m.shelley_genesis_hash_hex)
+    buf.push_str("\",\"alonzo_genesis_hash\":\"")
+    buf.push_str(m.alonzo_genesis_hash_hex)
+    buf.push_str("\",\"conway_genesis_hash\":\"")
+    buf.push_str(m.conway_genesis_hash_hex)
+    buf.push_str("\",\"pools\":[")
+    for i in 0u64..m.pools.len() {
+        if i > 0u64 { buf.push_byte(44u8) }
+        let p = m.pools[i]
+        buf.push_str("{\"index\":")
+        buf.push_u64(p.index)
+        buf.push_str(",\"pool_id\":\"")
+        buf.push_str(p.pool_id_hex)
+        buf.push_str("\",\"port\":")
+        buf.push_u64(p.port.to_u64())
+        buf.push_str(",\"config\":\"")
+        buf.push_str(p.config_path)
+        buf.push_str("\",\"topology\":\"")
+        buf.push_str(p.topology_path)
+        buf.push_str("\"}")
+    }
+    buf.push_str("],\"relay\":{\"port\":")
+    buf.push_u64(m.relay_port.to_u64())
+    buf.push_str(",\"config\":\"")
+    buf.push_str(m.relay_config_path)
+    buf.push_str("\",\"topology\":\"")
+    buf.push_str(m.relay_topology_path)
+    buf.push_str("\"}}\n")
+
+    let res: Result<str, std.Malformed> = try {
+        Result.Ok(buf.into_str()?)
+    } catch {
+        err => Result.Err(err),
+    }
+    match res {
+        .Ok(s) => s,
+        .Err(_) => "{\"error\":\"format\"}\n",
+    }
+}
+
+priv fn devnet_mkdir(path: str) needs { std.sys.Fs } fails { NodeError } {
+    try {
+        std.sys.Fs.make_dir_all(path)?
+    } catch {
+        err => fail NodeError.Io { message: "mkdir '${path}' failed: ${err}" },
+    }
+}
+
+priv fn devnet_write_text(path: str, content: str) needs { std.sys.Fs } fails { NodeError } {
+    let raw: Vec<u8> = std.bytes.of_str(content)
+    try {
+        std.sys.Fs.write(path, raw)?
+    } catch {
+        err => fail NodeError.Io { message: "write '${path}' failed: ${err}" },
+    }
+}
+
+priv fn devnet_deterministic_seed(magic: u32, pool_idx: u64, role: u8) -> [u8; 32]
+    needs { aorta_crypto.Sodium }
+    fails { NodeError }
+{
+    let pre = std.bytes.Bytes.with_capacity(48u64)
+    pre.push_str("aorta-devnet-v1:")
+    pre.push_u64(magic.to_u64())
+    pre.push_byte(58u8)
+    pre.push_u64(pool_idx)
+    pre.push_byte(58u8)
+    pre.push_byte(role)
+    let h: aorta_types.Hash32 = try {
+        aorta_crypto.blake2b_256(pre.view_of())?
+    } catch {
+        err => fail NodeError.Crypto { err },
+    }
+    h.bytes
+}
+
+priv fn format_slot_length_json(slot_length_ms: u64) -> str {
+    let whole: u64 = slot_length_ms / 1_000u64
+    let frac: u64 = slot_length_ms % 1_000u64
+    if frac == 0u64 {
+        "${whole}"
+    } else if frac < 10u64 {
+        "${whole}.00${frac}"
+    } else if frac < 100u64 {
+        "${whole}.0${frac}"
+    } else {
+        "${whole}.${frac}"
+    }
+}
+
+priv fn build_p2p_topology_json(peer_ports: [u16]) -> str {
+    let buf = std.bytes.Bytes.with_capacity(256u64)
+    buf.push_str("{\"bootstrapPeers\":[],\"localRoots\":[{\"accessPoints\":[")
+    for i in 0u64..peer_ports.len() {
+        if i > 0u64 { buf.push_byte(44u8) }
+        buf.push_str("{\"address\":\"127.0.0.1\",\"port\":")
+        buf.push_u64(peer_ports[i].to_u64())
+        buf.push_byte(125u8)
+    }
+    buf.push_str("],\"advertise\":false,\"trustable\":true,\"valency\":")
+    buf.push_u64(peer_ports.len())
+    buf.push_str("}],\"publicRoots\":[],\"useLedgerAfterSlot\":-1}\n")
+
+    let res: Result<str, std.Malformed> = try {
+        Result.Ok(buf.into_str()?)
+    } catch {
+        err => Result.Err(err),
+    }
+    match res {
+        .Ok(s) => s,
+        .Err(_) => "{}\n",
+    }
+}
+
+/// Idempotently generates a complete multi-pool Conway devnet (Ed25519 cold keys, Praos VRF keys,
+/// Sum6KES keys, signed OpCerts with `0o600` permissions, Shelley/Alonzo/Conway geneses with
+/// verified Blake2b-256 hashes, bootstrap stake/UTxO JSON, v2 nested configs, and P2P topologies).
+pub fn run_devnet_init(args: DevnetInitArgs) -> DevnetManifest
+    needs {
+        std.sys.Fs,
+        std.sys.Clock,
+        aorta_crypto.Sodium,
+        aorta_crypto.PraosVrf,
+    }
+    fails { NodeError }
+{
+    try {
+        aorta_crypto.init()?
+    } catch {
+        err => fail NodeError.Crypto { err },
+    }
+
+    let genesis_dir: str = "${args.out_dir}/genesis"
+    let keys_dir: str = "${args.out_dir}/keys"
+    let configs_dir: str = "${args.out_dir}/configs"
+    let db_root: str = "${args.out_dir}/db"
+    let sock_root: str = "${args.out_dir}/sockets"
+    devnet_mkdir(genesis_dir)?
+    devnet_mkdir(keys_dir)?
+    devnet_mkdir(configs_dir)?
+    devnet_mkdir(db_root)?
+    devnet_mkdir(sock_root)?
+
+    let security_param: u64 = if args.epoch_length >= 20u64 { 3u64 } else { 2u64 }
+    let slot_len_str: str = format_slot_length_json(args.slot_length_ms)
+    let system_start_str: str = std.time.format_rfc3339(std.sys.Clock.wall())
+
+    // 1. Write Shelley, Alonzo, and Conway genesis files and hash each with Blake2b-256.
+    let shelley_json: str = "{\"activeSlotsCoeff\":0.75,\"epochLength\":${args.epoch_length},\"genDelegs\":{},\"initialFunds\":{},\"maxKESEvolutions\":62,\"maxLovelaceSupply\":45000000000000000,\"networkId\":\"Testnet\",\"networkMagic\":${args.magic.raw},\"protocolParams\":{\"protocolVersion\":{\"minor\":0,\"major\":10},\"decentralisationParam\":0,\"eMax\":18,\"extraEntropy\":{\"tag\":\"NeutralNonce\"},\"maxTxSize\":16384,\"maxBlockBodySize\":90112,\"maxBlockHeaderSize\":1100,\"minFeeA\":44,\"minFeeB\":155381,\"poolDeposit\":500000000,\"keyDeposit\":2000000,\"nOpt\":150,\"rho\":0.003,\"tau\":0.2,\"a0\":0.3},\"securityParam\":${security_param},\"slotLength\":${slot_len_str},\"slotsPerKESPeriod\":${args.slots_per_kes_period},\"systemStart\":\"${system_start_str}\",\"updateQuorum\":5}\n"
+    let alonzo_json: str = "{\"lovelacePerUTxOWord\":34482,\"executionPrices\":{\"prSteps\":0.0000721,\"prMem\":0.0577},\"maxTxExUnits\":{\"exUnitsMem\":14000000,\"exUnitsSteps\":10000000000},\"maxBlockExUnits\":{\"exUnitsMem\":62000000,\"exUnitsSteps\":20000000000},\"maxValueSize\":5000,\"collateralPercentage\":150,\"maxCollateralInputs\":3,\"costModels\":{\"PlutusV1\":[10,20],\"PlutusV2\":[30,40],\"PlutusV3\":[50,60,70]}}\n"
+    let conway_json: str = "{\"poolVotingThresholds\":{\"committeeNormal\":0.51,\"committeeNoConfidence\":0.51,\"hardForkInitiation\":0.51,\"motionNoConfidence\":0.51,\"ppSecurityGroup\":0.51},\"dRepVotingThresholds\":{\"motionNoConfidence\":0.67,\"committeeNormal\":0.67,\"committeeNoConfidence\":0.6,\"updateToConstitution\":0.75,\"hardForkInitiation\":0.6,\"ppNetworkGroup\":0.67,\"ppEconomicGroup\":0.67,\"ppTechnicalGroup\":0.67,\"ppGovGroup\":0.75,\"treasuryWithdrawal\":0.67},\"committeeMinSize\":0,\"committeeMaxTermLength\":200,\"govActionLifetime\":6,\"govActionDeposit\":100000000000,\"dRepDeposit\":500000000,\"dRepActivity\":20,\"minFeeRefScriptCostPerByte\":15,\"plutusV3CostModel\":[1,2,3],\"constitution\":{\"anchor\":{\"url\":\"https://aorta.local/constitution\",\"dataHash\":\"0000000000000000000000000000000000000000000000000000000000000000\"},\"script\":null},\"committee\":{\"members\":{},\"threshold\":0.67}}\n"
+
+    let shelley_path: str = "${genesis_dir}/shelley-genesis.json"
+    let alonzo_path: str = "${genesis_dir}/alonzo-genesis.json"
+    let conway_path: str = "${genesis_dir}/conway-genesis.json"
+    devnet_write_text(shelley_path, shelley_json)?
+    devnet_write_text(alonzo_path, alonzo_json)?
+    devnet_write_text(conway_path, conway_json)?
+
+    let shelley_hash: aorta_types.Hash32 = try {
+        aorta_crypto.blake2b_256(std.bytes.of_str(shelley_json).view_of())?
+    } catch {
+        err => fail NodeError.Crypto { err },
+    }
+    let alonzo_hash: aorta_types.Hash32 = try {
+        aorta_crypto.blake2b_256(std.bytes.of_str(alonzo_json).view_of())?
+    } catch {
+        err => fail NodeError.Crypto { err },
+    }
+    let conway_hash: aorta_types.Hash32 = try {
+        aorta_crypto.blake2b_256(std.bytes.of_str(conway_json).view_of())?
+    } catch {
+        err => fail NodeError.Crypto { err },
+    }
+
+    // 2. Generate real Ed25519 cold keys, Praos VRF keys, Sum6KES keys, and signed OpCerts per pool.
+    let pool_manifests: Vec<DevnetPoolManifest> = Vec.new()
+    let pool_ent_addrs: Vec<str> = Vec.new()
+    let boot_buf = std.bytes.Bytes.with_capacity(512u64)
+    boot_buf.push_str("{\"pools\":[")
+
+    for idx in 0u64..args.pools {
+        let p_key_dir: str = "${keys_dir}/pool-${idx}"
+        let p_cfg_dir: str = "${configs_dir}/pool-${idx}"
+        let p_db_dir: str = "${db_root}/pool-${idx}"
+        devnet_mkdir(p_key_dir)?
+        devnet_mkdir(p_cfg_dir)?
+        devnet_mkdir(p_db_dir)?
+
+        // Cold Ed25519 keypair
+        let cold_seed_arr: [u8; 32] = devnet_deterministic_seed(args.magic.raw, idx, 1u8)?
+        let cold_seed_for_env: [u8; 32] = cold_seed_arr
+        let cold_seed = aorta_crypto.SecretSeed.from_mut_bytes(mut cold_seed_arr)
+        defer cold_seed.wipe()
+        let cold_vkey: aorta_crypto.Ed25519PublicKey = try {
+            aorta_crypto.ed25519_public_key(cold_seed)?
+        } catch {
+            err => fail NodeError.Crypto { err },
+        }
+        let pool_id_h: aorta_types.Hash28 = try {
+            aorta_crypto.blake2b_224(cold_vkey.bytes)?
+        } catch {
+            err => fail NodeError.Crypto { err },
+        }
+
+        // Praos VRF keypair
+        let vrf_seed_arr: [u8; 32] = devnet_deterministic_seed(args.magic.raw, idx, 2u8)?
+        let vrf_seed_copy: [u8; 32] = vrf_seed_arr
+        let vrf_env: aorta_keys.TextEnvelope = try {
+            aorta_keys.encode_vrf_skey_envelope_from_seed(mut vrf_seed_arr, "Aorta Devnet Pool ${idx} VRF Signing Key")?
+        } catch {
+            err => fail NodeError.Key { err },
+        }
+        defer vrf_env.wipe()
+        let vrf_seed_lin = aorta_crypto.SecretSeed.from_mut_bytes(mut vrf_seed_copy)
+        let (vrf_pk, vrf_sk_tmp) = try {
+            aorta_crypto.vrf_keypair_from_seed(move vrf_seed_lin)?
+        } catch {
+            err => fail NodeError.Crypto { err },
+        }
+        vrf_sk_tmp.wipe()
+        let vrf_key_hash: aorta_types.Hash32 = try {
+            aorta_crypto.blake2b_256(vrf_pk.bytes)?
+        } catch {
+            err => fail NodeError.Crypto { err },
+        }
+
+        // Sum6KES keypair (period 0)
+        let kes_seed_arr: [u8; 32] = devnet_deterministic_seed(args.magic.raw, idx, 3u8)?
+        let (kes_env, kes_vk) = try {
+            aorta_keys.encode_kes_skey_envelope_from_seed(mut kes_seed_arr, "Aorta Devnet Pool ${idx} KES Signing Key")?
+        } catch {
+            err => fail NodeError.Key { err },
+        }
+        defer kes_env.wipe()
+
+        // Signed Operational Certificate (seq 0, start KES period 0)
+        let oc_signable: [u8; 48] = aorta_consensus.encode_ocert_signable(
+            kes_vk.bytes,
+            0u64,
+            aorta_types.KesPeriod { raw: 0u64 },
+        )
+        let cold_sig: aorta_crypto.Ed25519Signature = try {
+            aorta_crypto.ed25519_sign(cold_seed, oc_signable)?
+        } catch {
+            err => fail NodeError.Crypto { err },
+        }
+        let opcert = aorta_codec.OperationalCert {
+            hot_vkey: kes_vk.bytes,
+            sequence_number: 0u64,
+            kes_period: aorta_types.KesPeriod { raw: 0u64 },
+            cold_signature: cold_sig.bytes,
+        }
+        let opcert_env = aorta_keys.encode_opcert_envelope(opcert, cold_vkey, "Aorta Devnet Pool ${idx} OpCert")
+        let cold_vkey_env = aorta_keys.encode_cold_vkey_envelope(cold_vkey, "Aorta Devnet Pool ${idx} Cold VKey")
+        let cold_skey_env = aorta_keys.encode_cold_skey_envelope(mut cold_seed_for_env, "Aorta Devnet Pool ${idx} Cold SKey")
+        defer cold_skey_env.wipe()
+
+        // Write secret keys strictly with mode 0o600 and public keys normally.
+        let vrf_skey_path: str = "${p_key_dir}/vrf.skey"
+        let kes_skey_path: str = "${p_key_dir}/kes.skey"
+        let cold_skey_path: str = "${p_key_dir}/cold.skey"
+        let opcert_path: str = "${p_key_dir}/node.cert"
+        let cold_vkey_path: str = "${p_key_dir}/cold.vkey"
+        try {
+            aorta_keys.write_secret_file_strict(vrf_skey_path, std.bytes.of_str(vrf_env.to_json()).view_of())?
+            aorta_keys.write_secret_file_strict(kes_skey_path, std.bytes.of_str(kes_env.to_json()).view_of())?
+            aorta_keys.write_secret_file_strict(cold_skey_path, std.bytes.of_str(cold_skey_env.to_json()).view_of())?
+        } catch {
+            err => fail NodeError.Key { err },
+        }
+        devnet_write_text(opcert_path, opcert_env.to_json())?
+        devnet_write_text(cold_vkey_path, cold_vkey_env.to_json())?
+
+        let pool_id_hex: str = pool_id_h.hex()
+        let vrf_hash_hex: str = vrf_key_hash.hex()
+        if idx > 0u64 {
+            boot_buf.push_byte(44u8)
+        }
+        boot_buf.push_str("{\"poolId\":\"")
+        boot_buf.push_str(pool_id_hex)
+        boot_buf.push_str("\",\"vrfKeyHash\":\"")
+        boot_buf.push_str(vrf_hash_hex)
+        boot_buf.push_str("\",\"stake\":1000000000000}")
+
+        let ent_addr = aorta_ledger.encode_enterprise_address(0u8, .Key(aorta_types.KeyHash { hash: pool_id_h }))
+        pool_ent_addrs.push(encode_hex_bytes(ent_addr.view_of()))
+
+        let port: u16 = args.base_port + idx.to_u16()
+        pool_manifests.push(DevnetPoolManifest {
+            index: idx,
+            pool_id_hex,
+            vrf_key_hash_hex: vrf_hash_hex,
+            vrf_skey_path,
+            kes_skey_path,
+            opcert_path,
+            cold_vkey_path,
+            cold_skey_path,
+            config_path: "${p_cfg_dir}/config.json",
+            topology_path: "${p_cfg_dir}/topology.json",
+            db_path: p_db_dir,
+            socket_path: "${sock_root}/pool-${idx}.sock",
+            port,
+        })
+    }
+
+    // Seed two funded initial UTxOs owned by pool-0 / pool-1 cold keys so real signed Conway txs can spend them.
+    let gen_tx_hex: str = "1111111111111111111111111111111111111111111111111111111111111111"
+    let addr0_hex: str = if !pool_ent_addrs.is_empty() {
+        pool_ent_addrs[0].clone()
+    } else {
+        "6000000000000000000000000000000000000000000000000000000001"
+    }
+    let addr1_hex: str = if pool_ent_addrs.len() > 1u64 {
+        pool_ent_addrs[1].clone()
+    } else {
+        addr0_hex.clone()
+    }
+    boot_buf.push_str("],\"utxos\":[{\"txId\":\"")
+    boot_buf.push_str(gen_tx_hex)
+    boot_buf.push_str("\",\"outputIndex\":0,\"addressHex\":\"")
+    boot_buf.push_str(addr0_hex)
+    boot_buf.push_str("\",\"lovelace\":100000000000},{\"txId\":\"")
+    boot_buf.push_str(gen_tx_hex)
+    boot_buf.push_str("\",\"outputIndex\":1,\"addressHex\":\"")
+    boot_buf.push_str(addr1_hex)
+    boot_buf.push_str("\",\"lovelace\":100000000000}]}\n")
+
+    let boot_json: str = try {
+        boot_buf.into_str()?
+    } catch {
+        _ => fail NodeError.InvalidState { message: "failed to encode bootstrap JSON" },
+    }
+    let bootstrap_path: str = "${genesis_dir}/bootstrap.json"
+    devnet_write_text(bootstrap_path, boot_json)?
+
+    // 3. Write official v2 nested config.json + P2P topology.json for every pool and the relay.
+    let v2_config_json: str = "{\"Configuration\":{\"Protocol\":{\"Protocol\":\"Cardano\",\"RequiresNetworkMagic\":\"RequiresMagic\",\"ShelleyGenesisFile\":\"../../genesis/shelley-genesis.json\",\"ShelleyGenesisHash\":\"${shelley_hash.hex()}\",\"AlonzoGenesisFile\":\"../../genesis/alonzo-genesis.json\",\"AlonzoGenesisHash\":\"${alonzo_hash.hex()}\",\"ConwayGenesisFile\":\"../../genesis/conway-genesis.json\",\"ConwayGenesisHash\":\"${conway_hash.hex()}\",\"BootstrapStakeFile\":\"../../genesis/bootstrap.json\"},\"Consensus\":{\"ConsensusMode\":\"PraosMode\"}}}\n"
+
+    for i in 0u64..pool_manifests.len() {
+        let pm = pool_manifests[i]
+        devnet_write_text(pm.config_path, v2_config_json)?
+        let peer_ports: Vec<u16> = Vec.new()
+        for j in 0u64..pool_manifests.len() {
+            if i != j {
+                peer_ports.push(pool_manifests[j].port)
+            }
+        }
+        devnet_write_text(pm.topology_path, build_p2p_topology_json(peer_ports.view_of()))?
+    }
+
+    let relay_cfg_dir: str = "${configs_dir}/relay"
+    let relay_db_dir: str = "${db_root}/relay"
+    devnet_mkdir(relay_cfg_dir)?
+    devnet_mkdir(relay_db_dir)?
+    let relay_config_path: str = "${relay_cfg_dir}/config.json"
+    let relay_topology_path: str = "${relay_cfg_dir}/topology.json"
+    let relay_socket_path: str = "${sock_root}/relay.sock"
+    let relay_port: u16 = args.base_port + args.pools.to_u16()
+    devnet_write_text(relay_config_path, v2_config_json)?
+    let relay_peers: Vec<u16> = Vec.new()
+    for i in 0u64..pool_manifests.len() {
+        relay_peers.push(pool_manifests[i].port)
+    }
+    devnet_write_text(relay_topology_path, build_p2p_topology_json(relay_peers.view_of()))?
+
+    DevnetManifest {
+        out_dir: args.out_dir.clone(),
+        magic: args.magic.raw,
+        shelley_genesis_path: shelley_path,
+        alonzo_genesis_path: alonzo_path,
+        conway_genesis_path: conway_path,
+        bootstrap_path,
+        shelley_genesis_hash_hex: shelley_hash.hex(),
+        alonzo_genesis_hash_hex: alonzo_hash.hex(),
+        conway_genesis_hash_hex: conway_hash.hex(),
+        pools: pool_manifests,
+        relay_config_path,
+        relay_topology_path,
+        relay_db_path: relay_db_dir,
+        relay_socket_path,
+        relay_port,
+    }
+}
