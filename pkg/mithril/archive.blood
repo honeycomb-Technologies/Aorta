@@ -1,0 +1,390 @@
+/// Native Blood Zstandard + Tar extraction and `cardano-node` ImmutableDB `.secondary` /
+/// `.chunk` verification and Aorta `StoredBlock` conversion.
+///
+/// Zero external binaries: uses `std.compress.zstd` and first-party `tar` (`Options.extract()`
+/// with path traversal, symlink, and trailing-garbage rejection).
+namespace aorta_mithril
+
+/// Fixed width in bytes of one `cardano-node` ImmutableDB `.secondary` index entry.
+pub const CARDANO_SECONDARY_ENTRY_LEN: u64 = 56u64
+
+/// Extracted contents of one Cardano immutable trio archive (`{N:05}.tar.zst`).
+pub struct ExtractedImmutableTrio {
+    pub chunk_id: u64,
+    pub chunk_bytes: Vec<u8>,
+    pub primary_bytes: Vec<u8>,
+    pub secondary_bytes: Vec<u8>,
+}
+
+/// Decoded 56-byte big-endian `cardano-node` ImmutableDB `.secondary` entry.
+@derive(Copy, Eq)
+pub struct SecondaryIndexEntry {
+    pub block_offset: u64,
+    pub header_offset: u16,
+    pub header_size: u16,
+    pub crc32: u32,
+    pub header_hash: aorta_types.Hash32,
+    pub slot_or_ebb: u64,
+}
+
+/// Verified block extracted from a `cardano-node` immutable `.chunk` + `.secondary` pair.
+pub struct VerifiedChunkBlock {
+    pub entry: SecondaryIndexEntry,
+    pub era: aorta_types.Era,
+    pub is_ebb: bool,
+    pub block_no: Option<aorta_types.BlockNo>,
+    pub prev_hash: Option<aorta_types.Hash32>,
+    pub body_size: u64,
+    pub raw_envelope: Vec<u8>,
+}
+
+/// Converts a verified Conway `VerifiedChunkBlock` into an Aorta `StoredBlock`, returning `.None`
+/// for non-Conway blocks or blocks without a decoded `block_no`.
+pub fn VerifiedChunkBlock.to_stored_block(b: VerifiedChunkBlock) -> Option<aorta_storage.StoredBlock> {
+    if b.era != .Conway {
+        return .None
+    }
+    let .Some(bno) = b.block_no else { return .None }
+    let meta = aorta_storage.StoredBlockMeta {
+        point: aorta_types.Point.Block {
+            slot: aorta_types.SlotNo { raw: b.entry.slot_or_ebb },
+            hash: b.entry.header_hash,
+        },
+        prev_hash: b.prev_hash,
+        block_no: bno,
+        era: b.era,
+        is_ebb: b.is_ebb,
+        body_size: b.body_size,
+    }
+    .Some(aorta_storage.StoredBlock.new(meta, b.raw_envelope.clone()))
+}
+
+priv fn zstd_decompress_bounded(compressed: [u8], max_out: u64) -> Vec<u8> fails { MithrilError } {
+    try {
+        std.compress.zstd.decompress(compressed, max_out)?
+    } catch {
+        err => fail MithrilError.ArchiveError { message: "zstd decompression failed: ${err}" },
+    }
+}
+
+/// Extracts the single digests JSON file from a `.digests.tar.zst` archive and parses it into
+/// `immutable_file_name -> sha256_hex`.
+pub fn extract_digests_tar_zst(compressed: [u8]) -> std.Map<str, str> fails { MithrilError } {
+    let tar_bytes: Vec<u8> = zstd_decompress_bounded(compressed, MAX_DIGESTS_BYTES)?
+    let reader = tar.Reader.with_options(tar.Options.extract())
+    reader.push(tar_bytes.view_of())
+    reader.finish()
+
+    let file_data: Vec<u8> = Vec.new()
+    let found_regular: bool = false
+    let active_regular: bool = false
+
+    loop {
+        let step: tar.Step = try {
+            reader.next()?
+        } catch {
+            err => fail MithrilError.ArchiveError { message: "tar read error in digests archive: ${err}" },
+        }
+        match step {
+            .Entry { header } => {
+                if header.kind == .Regular {
+                    if found_regular {
+                        fail MithrilError.ArchiveError { message: "digests archive contains multiple files" }
+                    }
+                    found_regular = true
+                    active_regular = true
+                } else if header.kind == .Directory {
+                    active_regular = false
+                } else {
+                    fail MithrilError.ArchiveError { message: "unexpected non-regular entry '${header.path}' in digests archive" }
+                }
+            }
+            .Data { at, len } => {
+                if active_regular {
+                    let buf: [u8] = reader.buffer()
+                    let slice: [u8] = buf[at..(at + len)]
+                    for i in 0u64..slice.len() {
+                        file_data.push(slice[i])
+                    }
+                }
+            }
+            .EntryEnd => {
+                active_regular = false
+            }
+            .End => break,
+            .NeedMore => fail MithrilError.ArchiveError { message: "truncated tar stream in digests archive" },
+        }
+    }
+
+    if !found_regular {
+        fail MithrilError.ArchiveError { message: "digests archive contained no regular file" }
+    }
+    parse_digests_json_map(file_data.view_of())?
+}
+
+priv fn strip_leading_dotslash(p: str) -> str {
+    if p.starts_with("./") {
+        p[2u64..p.len()].clone()
+    } else {
+        p.clone()
+    }
+}
+
+priv fn match_immutable_trio_entry(path: str, chunk_num: u64) -> Option<u8> {
+    let clean: str = strip_leading_dotslash(path)
+    let base_chunk: str = immutable_file_name(chunk_num, "chunk")
+    let base_primary: str = immutable_file_name(chunk_num, "primary")
+    let base_secondary: str = immutable_file_name(chunk_num, "secondary")
+    if clean == base_chunk || clean == "immutable/${base_chunk}" {
+        return .Some(0u8)
+    }
+    if clean == base_primary || clean == "immutable/${base_primary}" {
+        return .Some(1u8)
+    }
+    if clean == base_secondary || clean == "immutable/${base_secondary}" {
+        return .Some(2u8)
+    }
+    .None
+}
+
+/// Decompresses and extracts one Cardano immutable trio (`{N:05}.{chunk,primary,secondary}`)
+/// from a `.tar.zst` archive, rejecting symlinks, traversal, unexpected files, or missing members.
+pub fn extract_immutable_trio_tar_zst(
+    chunk_id: u64,
+    compressed: [u8],
+) -> ExtractedImmutableTrio fails { MithrilError } {
+    let tar_bytes: Vec<u8> = zstd_decompress_bounded(compressed, MAX_IMMUTABLE_TAR_BYTES)?
+    let reader = tar.Reader.with_options(tar.Options.extract())
+    reader.push(tar_bytes.view_of())
+    reader.finish()
+
+    let chunk_bytes: Vec<u8> = Vec.new()
+    let primary_bytes: Vec<u8> = Vec.new()
+    let secondary_bytes: Vec<u8> = Vec.new()
+    let saw_chunk: bool = false
+    let saw_primary: bool = false
+    let saw_secondary: bool = false
+    let active_slot: Option<u8> = .None
+
+    loop {
+        let step: tar.Step = try {
+            reader.next()?
+        } catch {
+            err => fail MithrilError.ArchiveError { message: "tar read error in chunk ${chunk_id}: ${err}" },
+        }
+        match step {
+            .Entry { header } => {
+                if header.kind == .Directory {
+                    active_slot = .None
+                } else if header.kind == .Regular {
+                    let .Some(slot_id) = match_immutable_trio_entry(header.path, chunk_id) else {
+                        fail MithrilError.ArchiveError {
+                            message: "unexpected file '${header.path}' in immutable chunk ${chunk_id} archive",
+                        }
+                    }
+                    if slot_id == 0u8 {
+                        if saw_chunk {
+                            fail MithrilError.ArchiveError { message: "duplicate .chunk in archive ${chunk_id}" }
+                        }
+                        saw_chunk = true
+                    } else if slot_id == 1u8 {
+                        if saw_primary {
+                            fail MithrilError.ArchiveError { message: "duplicate .primary in archive ${chunk_id}" }
+                        }
+                        saw_primary = true
+                    } else {
+                        if saw_secondary {
+                            fail MithrilError.ArchiveError { message: "duplicate .secondary in archive ${chunk_id}" }
+                        }
+                        saw_secondary = true
+                    }
+                    active_slot = .Some(slot_id)
+                } else {
+                    fail MithrilError.ArchiveError {
+                        message: "forbidden non-regular tar entry '${header.path}' in chunk ${chunk_id}",
+                    }
+                }
+            }
+            .Data { at, len } => {
+                if active_slot is .Some(slot_id) {
+                    let buf: [u8] = reader.buffer()
+                    let slice: [u8] = buf[at..(at + len)]
+                    if slot_id == 0u8 {
+                        for i in 0u64..slice.len() {
+                            chunk_bytes.push(slice[i])
+                        }
+                    } else if slot_id == 1u8 {
+                        for i in 0u64..slice.len() {
+                            primary_bytes.push(slice[i])
+                        }
+                    } else {
+                        for i in 0u64..slice.len() {
+                            secondary_bytes.push(slice[i])
+                        }
+                    }
+                }
+            }
+            .EntryEnd => {
+                active_slot = .None
+            }
+            .End => break,
+            .NeedMore => fail MithrilError.ArchiveError { message: "truncated tar stream in chunk ${chunk_id}" },
+        }
+    }
+
+    if !saw_chunk || !saw_primary || !saw_secondary {
+        fail MithrilError.ArchiveError {
+            message: "incomplete immutable trio in archive ${chunk_id}",
+        }
+    }
+    ExtractedImmutableTrio {
+        chunk_id,
+        chunk_bytes,
+        primary_bytes,
+        secondary_bytes,
+    }
+}
+
+/// Parses every 56-byte big-endian entry from a `cardano-node` `.secondary` file.
+pub fn parse_secondary_entries(
+    chunk_id: u64,
+    secondary_bytes: [u8],
+) -> Vec<SecondaryIndexEntry> fails { MithrilError } {
+    if secondary_bytes.len() % CARDANO_SECONDARY_ENTRY_LEN != 0u64 {
+        fail MithrilError.SecondaryIndexCorrupt {
+            chunk_id,
+            reason: "secondary index length is not a multiple of 56 bytes",
+        }
+    }
+    let count: u64 = secondary_bytes.len() / CARDANO_SECONDARY_ENTRY_LEN
+    let out: Vec<SecondaryIndexEntry> = Vec.with_capacity(count)
+    for i in 0u64..count {
+        let base: u64 = i * CARDANO_SECONDARY_ENTRY_LEN
+        let block_offset: u64 = std.bytes.load_u64_be(secondary_bytes, base)
+        let header_offset: u16 = std.bytes.load_u16_be(secondary_bytes, base + 8u64)
+        let header_size: u16 = std.bytes.load_u16_be(secondary_bytes, base + 10u64)
+        let crc32: u32 = std.bytes.load_u32_be(secondary_bytes, base + 12u64)
+        let hbytes: [u8; 32] = [0u8; 32]
+        for j in 0u64..32u64 {
+            hbytes[j] = secondary_bytes[base + 16u64 + j]
+        }
+        let slot_or_ebb: u64 = std.bytes.load_u64_be(secondary_bytes, base + 48u64)
+        out.push(SecondaryIndexEntry {
+            block_offset,
+            header_offset,
+            header_size,
+            crc32,
+            header_hash: aorta_types.Hash32 { bytes: hbytes },
+            slot_or_ebb,
+        })
+    }
+    out
+}
+
+/// Parses and cryptographically verifies every block inside a `cardano-node` `.chunk` +
+/// `.secondary` file pair:
+/// 1. Monotonic non-overlapping block offsets within `chunk_bytes`.
+/// 2. IEEE CRC-32 checksum match for every raw block slice.
+/// 3. `Blake2b-256(header_slice) == entry.header_hash` for Shelley..Conway blocks.
+/// 4. Valid Ouroboros HFC `EraBlockEnvelope` framing; for Conway blocks (`era == .Conway`),
+///    decodes the `Header` to extract exact `block_no`, `prev_hash`, and `body_size`.
+pub fn parse_and_verify_chunk_blocks(
+    chunk_id: u64,
+    chunk_bytes: [u8],
+    secondary_bytes: [u8],
+) -> Vec<VerifiedChunkBlock> needs { aorta_crypto.Sodium } fails { MithrilError } {
+    let entries: Vec<SecondaryIndexEntry> = parse_secondary_entries(chunk_id, secondary_bytes)?
+    let out: Vec<VerifiedChunkBlock> = Vec.with_capacity(entries.len())
+    let n: u64 = entries.len()
+
+    for i in 0u64..n {
+        let entry: SecondaryIndexEntry = entries[i]
+        let start: u64 = entry.block_offset
+        let end: u64 = if i + 1u64 < n {
+            entries[i + 1u64].block_offset
+        } else {
+            chunk_bytes.len()
+        }
+        if start > end || end > chunk_bytes.len() {
+            fail MithrilError.SecondaryIndexCorrupt {
+                chunk_id,
+                reason: "block slice [${start}..${end}] out of chunk bounds (${chunk_bytes.len()})",
+            }
+        }
+        let blk_slice: [u8] = chunk_bytes[start..end]
+        let actual_crc: u32 = crc32_ieee(blk_slice)
+        if actual_crc != entry.crc32 {
+            fail MithrilError.SecondaryIndexCorrupt {
+                chunk_id,
+                reason: "CRC-32 mismatch at block index ${i}",
+            }
+        }
+
+        let hdr_off: u64 = entry.header_offset.to_u64()
+        let hdr_sz: u64 = entry.header_size.to_u64()
+        if hdr_off > blk_slice.len() || blk_slice.len() - hdr_off < hdr_sz {
+            fail MithrilError.SecondaryIndexCorrupt {
+                chunk_id,
+                reason: "header slice [${hdr_off}..+${hdr_sz}] out of block bounds",
+            }
+        }
+        let hdr_slice: [u8] = blk_slice[hdr_off..(hdr_off + hdr_sz)]
+
+        let env: aorta_codec.EraBlockEnvelope = try {
+            aorta_codec.EraBlockEnvelope.decode(blk_slice)?
+        } catch {
+            err => fail MithrilError.Codec { err },
+        }
+
+        // For all Shelley+ eras (tags 2..=8), `header_hash == Blake2b-256(header_cbor)`.
+        // Byron uses domain-tagged Blake2b-256 over its block/EBB header prefix.
+        if env.era != .Byron {
+            let computed_hash: aorta_types.Hash32 = try {
+                aorta_crypto.blake2b_256(hdr_slice)?
+            } catch {
+                err => fail MithrilError.Crypto { err },
+            }
+            if computed_hash != entry.header_hash {
+                fail MithrilError.SecondaryIndexCorrupt {
+                    chunk_id,
+                    reason: "Blake2b-256 header hash mismatch at block index ${i}",
+                }
+            }
+        }
+
+        let block_no: Option<aorta_types.BlockNo> = .None
+        let prev_hash: Option<aorta_types.Hash32> = .None
+        let body_size: u64 = blk_slice.len()
+        if env.era == .Conway {
+            let hdr: aorta_codec.Header = try {
+                aorta_codec.Header.decode(hdr_slice)?
+            } catch {
+                err => fail MithrilError.Codec { err },
+            }
+            if hdr.body.slot.raw != entry.slot_or_ebb {
+                fail MithrilError.SecondaryIndexCorrupt {
+                    chunk_id,
+                    reason: "Conway header slot ${hdr.body.slot.raw} != secondary index slot ${entry.slot_or_ebb}",
+                }
+            }
+            block_no = .Some(hdr.body.block_number)
+            prev_hash = hdr.body.prev_hash
+            body_size = hdr.body.block_body_size
+        }
+
+        let raw_copy: Vec<u8> = Vec.with_capacity(blk_slice.len())
+        for b in blk_slice {
+            raw_copy.push(b)
+        }
+        out.push(VerifiedChunkBlock {
+            entry,
+            era: env.era,
+            is_ebb: env.is_ebb,
+            block_no,
+            prev_hash,
+            body_size,
+            raw_envelope: raw_copy,
+        })
+    }
+    out
+}

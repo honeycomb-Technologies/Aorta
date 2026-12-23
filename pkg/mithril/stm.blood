@@ -1,0 +1,409 @@
+/// Mithril Stake-based Threshold Multisignatures (STM) Concatenation verifier.
+///
+/// Implements the complete cryptographic verification defined in `IntersectMBO/mithril`
+/// (`mithril-stm/src/proof_system/concatenation/{proof,eligibility,single_signature}.rs`,
+/// `signature_scheme/bls_multi_signature/signature.rs`, and
+/// `membership_commitment/merkle_tree/commitment.rs`):
+/// 1. Dense lottery evaluation `ev = Blake2b-512("map" || msgp || idx_le64 || sigma48)`
+///    where `msgp = msg || avk.merkle_root`.
+/// 2. Zero-float certified lottery threshold check `ev / 2^512 < 1 - (1 - phi_f)^(stake / total_stake)`
+///    reusing `aorta_consensus.{FixedE34, ln_e34, taylor_exp_cmp}`.
+/// 3. Index bounds (`idx < m`), global uniqueness across all signers, and quorum (`>= k`).
+/// 4. Batched Octopus Blake2b-256 Merkle membership proof against `avk.merkle_root` & `avk.nr_leaves`.
+/// 5. BLS12-381 `min_sig` aggregate signature verification over `aorta_crypto.Bls12381`
+///    (random-scalar Blake2b-128 aggregation for `n >= 2`, prime-order subgroup & non-infinity
+///    checks, `hash_to_g1(msgp, dst="")`, and pairing check `e(aggr_sig, g2_gen) == e(H, aggr_vk)`).
+namespace aorta_mithril
+
+priv fn two_pow_512() -> std.bigint.BigInt {
+    std.bigint.BigInt.one().shl(512u64)
+}
+
+/// Interprets a 64-byte slice as an unsigned 512-bit little-endian integer.
+priv fn bytes64_to_bigint_le(raw: [u8; 64]) -> std.bigint.BigInt {
+    let acc = std.bigint.BigInt.zero()
+    let i: u64 = 64u64
+    while i > 0u64 {
+        i -= 1u64
+        acc = acc.shl(8u64).add(std.bigint.BigInt.from_u64(raw[i].to_u64()))
+    }
+    acc
+}
+
+/// Interprets a 16-byte slice as an unsigned 128-bit little-endian integer (matching `blst`
+/// `p1_affines::mult(&scalars, 128)` scalar byte order).
+priv fn bytes16_to_bigint_le(raw: [u8; 16]) -> std.bigint.BigInt {
+    let acc = std.bigint.BigInt.zero()
+    let i: u64 = 16u64
+    while i > 0u64 {
+        i -= 1u64
+        acc = acc.shl(8u64).add(std.bigint.BigInt.from_u64(raw[i].to_u64()))
+    }
+    acc
+}
+
+/// Validates Mithril protocol parameters (`k > 0`, `m > 0`, `k <= m`, `0 < phi_f <= 1`).
+pub fn validate_protocol_parameters(params: ProtocolParameters) fails { MithrilError } {
+    if params.k == 0u64 {
+        fail MithrilError.StmInvalidParameters { reason: "k must be > 0" }
+    }
+    if params.m == 0u64 {
+        fail MithrilError.StmInvalidParameters { reason: "m must be > 0" }
+    }
+    if params.k > params.m {
+        fail MithrilError.StmInvalidParameters { reason: "k must be <= m" }
+    }
+    if !params.phi_f.is_pos() || params.phi_f.gt(rational.Rational.one()) {
+        fail MithrilError.StmInvalidParameters { reason: "phi_f must be in (0, 1]" }
+    }
+}
+
+/// Zero-float certified Mithril STM lottery eligibility check:
+/// returns `true` iff `ev / 2^512 < 1 - (1 - phi_f)^(stake / total_stake)`,
+/// rewritten identically to Cardano Praos / `mithril-stm` as:
+/// `2^512 / (2^512 - ev) < exp(-(stake / total_stake) * ln(1 - phi_f))`.
+pub fn is_stm_lottery_won(
+    phi_f: rational.Rational,
+    ev: [u8; 64],
+    stake: u64,
+    total_stake: u64,
+) -> bool fails { MithrilError } {
+    if total_stake == 0u64 {
+        fail MithrilError.StmInvalidParameters { reason: "total_stake must be > 0" }
+    }
+    if !phi_f.is_pos() || phi_f.gt(rational.Rational.one()) {
+        fail MithrilError.StmInvalidParameters { reason: "phi_f must be in (0, 1]" }
+    }
+    if stake == 0u64 {
+        return false
+    }
+    if phi_f.ge(rational.Rational.one()) {
+        return true
+    }
+
+    let one_minus_f = aorta_consensus.FixedE34.one().sub(aorta_consensus.FixedE34.from_rational(phi_f))
+    if !one_minus_f.raw.is_pos() {
+        return true
+    }
+    let c = aorta_consensus.ln_e34(one_minus_f)
+
+    let w_rat: rational.Rational = try {
+        rational.Rational.from_bigint_ratio(
+            std.bigint.BigInt.from_u64(stake),
+            std.bigint.BigInt.from_u64(total_stake),
+        )?
+    } catch {
+        std.DivByZero => fail MithrilError.StmInvalidParameters { reason: "zero total_stake" },
+    }
+    let x = aorta_consensus.FixedE34.from_rational(w_rat).mul(c).neg()
+
+    let ev_max = two_pow_512()
+    let ev_nat = bytes64_to_bigint_le(ev)
+    let denom = ev_max.sub(ev_nat)
+    let q_rat: rational.Rational = try {
+        rational.Rational.from_bigint_ratio(ev_max, denom)?
+    } catch {
+        std.DivByZero => return false,
+    }
+    let recip_q = aorta_consensus.FixedE34.from_rational(q_rat)
+
+    // Safe conservative bound M >= max(3, ceil(|ln(1 - phi_f)|) + 1)
+    let abs_c_ceil = c.abs().ceil_bigint().add(std.bigint.BigInt.one())
+    let min_m = std.bigint.BigInt.from_u64(3u64)
+    let bound_m = if abs_c_ceil > min_m { abs_c_ceil } else { min_m }
+    let bound_x = aorta_consensus.FixedE34.from_bigint(bound_m)
+
+    match aorta_consensus.taylor_exp_cmp(bound_x, recip_q, x) {
+        .Below { .. } => true,
+        .Above { .. } => false,
+        .MaxReached { .. } => false,
+    }
+}
+
+/// Evaluates `ev = Blake2b-512("map" || msgp || index_le64 || sigma48)`.
+pub fn evaluate_stm_dense_mapping(
+    msgp: [u8],
+    lottery_index: u64,
+    sigma: [u8; 48],
+) -> [u8; 64] needs { aorta_crypto.Sodium } fails { MithrilError } {
+    let buf = std.bytes.Bytes.with_capacity(3u64 + msgp.len() + 8u64 + 48u64)
+    buf.push_bytes(b"map")
+    buf.push_bytes(msgp)
+    buf.push_u64_le(lottery_index)
+    buf.push_bytes(sigma)
+    try {
+        aorta_crypto.blake2b_512(buf.view_of())?
+    } catch {
+        err => fail MithrilError.Crypto { err },
+    }
+}
+
+priv fn next_power_of_two_u64(n: u64) -> Option<u64> {
+    if n == 0u64 {
+        return .Some(1u64)
+    }
+    let p: u64 = 1u64
+    while p < n {
+        if p > 9_223_372_036_854_775_808u64 / 2u64 {
+            return .None
+        }
+        p = p << 1u64
+    }
+    .Some(p)
+}
+
+priv fn blake2b_256_or_err(data: [u8]) -> [u8; 32] needs { aorta_crypto.Sodium } fails { MithrilError } {
+    let h: aorta_types.Hash32 = try {
+        aorta_crypto.blake2b_256(data)?
+    } catch {
+        err => fail MithrilError.Crypto { err },
+    }
+    h.bytes
+}
+
+priv fn hash_stm_leaf(bls_vk: [u8; 96], stake: u64) -> [u8; 32] needs { aorta_crypto.Sodium } fails { MithrilError } {
+    let buf = std.bytes.Bytes.with_capacity(104u64)
+    buf.push_bytes(bls_vk)
+    buf.push_u64_be(stake)
+    blake2b_256_or_err(buf.view_of())?
+}
+
+priv fn hash_stm_pair(left: [u8; 32], right: [u8; 32]) -> [u8; 32] needs { aorta_crypto.Sodium } fails { MithrilError } {
+    let buf: [u8; 64] = [0u8; 64]
+    for i in 0u64..32u64 {
+        buf[i] = left[i]
+        buf[32u64 + i] = right[i]
+    }
+    blake2b_256_or_err(buf)?
+}
+
+/// Verifies a Mithril STM Octopus batched Blake2b-256 Merkle membership proof against `avk`.
+pub fn verify_stm_merkle_batch_proof(
+    avk: AvkPayload,
+    signatures: [StmSignatureWithParty],
+    proof: StmBatchProof,
+) needs { aorta_crypto.Sodium } fails { MithrilError } {
+    if avk.nr_leaves == 0u64 {
+        fail MithrilError.StmMerkleBatchProofInvalid { reason: "avk has zero leaves" }
+    }
+    if signatures.is_empty() {
+        fail MithrilError.StmMerkleBatchProofInvalid { reason: "empty signature list" }
+    }
+    if signatures.len() != proof.indices.len() {
+        fail MithrilError.StmMerkleBatchProofInvalid {
+            reason: "signature count does not match batch_proof indices count",
+        }
+    }
+    for i in 0u64..proof.indices.len() {
+        let leaf_idx: u64 = proof.indices[i]
+        if leaf_idx >= avk.nr_leaves {
+            fail MithrilError.StmMerkleBatchProofInvalid { reason: "batch proof leaf index out of bounds" }
+        }
+        if i > 0u64 && proof.indices[i - 1u64] >= leaf_idx {
+            fail MithrilError.StmMerkleBatchProofInvalid { reason: "batch proof indices are not strictly ordered" }
+        }
+    }
+
+    let .Some(p2) = next_power_of_two_u64(avk.nr_leaves) else {
+        fail MithrilError.StmMerkleBatchProofInvalid { reason: "nr_leaves overflow" }
+    }
+    let nr_nodes: u64 = p2 + avk.nr_leaves - 1u64
+
+    let ordered: Vec<u64> = Vec.with_capacity(proof.indices.len())
+    let hashes: Vec<[u8; 32]> = Vec.with_capacity(signatures.len())
+    for i in 0u64..signatures.len() {
+        ordered.push(p2 + proof.indices[i] - 1u64)
+        hashes.push(hash_stm_leaf(signatures[i].bls_vk, signatures[i].stake)?)
+    }
+
+    let zero_pad: [u8; 32] = blake2b_256_or_err([0u8])?
+    let val_pos: u64 = 0u64
+    let idx: u64 = ordered[0u64]
+
+    while idx > 0u64 {
+        let new_hashes: Vec<[u8; 32]> = Vec.with_capacity(ordered.len())
+        let new_indices: Vec<u64> = Vec.with_capacity(ordered.len())
+        let i: u64 = 0u64
+        idx = (idx - 1u64) / 2u64
+        while i < ordered.len() {
+            let cur: u64 = ordered[i]
+            new_indices.push((cur - 1u64) / 2u64)
+            if (cur & 1u64) == 0u64 {
+                if val_pos >= proof.values.len() {
+                    fail MithrilError.StmMerkleBatchProofInvalid { reason: "truncated batch_proof values (left sibling)" }
+                }
+                let left_sib: [u8; 32] = proof.values[val_pos]
+                val_pos += 1u64
+                new_hashes.push(hash_stm_pair(left_sib, hashes[i])?)
+            } else {
+                let sib: u64 = cur + 1u64
+                if i + 1u64 < ordered.len() && ordered[i + 1u64] == sib {
+                    new_hashes.push(hash_stm_pair(hashes[i], hashes[i + 1u64])?)
+                    i += 1u64
+                } else if sib < nr_nodes {
+                    if val_pos >= proof.values.len() {
+                        fail MithrilError.StmMerkleBatchProofInvalid { reason: "truncated batch_proof values (right sibling)" }
+                    }
+                    let right_sib: [u8; 32] = proof.values[val_pos]
+                    val_pos += 1u64
+                    new_hashes.push(hash_stm_pair(hashes[i], right_sib)?)
+                } else {
+                    new_hashes.push(hash_stm_pair(hashes[i], zero_pad)?)
+                }
+            }
+            i += 1u64
+        }
+        hashes = new_hashes
+        ordered = new_indices
+    }
+
+    if val_pos != proof.values.len() {
+        fail MithrilError.StmMerkleBatchProofInvalid { reason: "unconsumed trailing nodes in batch_proof" }
+    }
+    if hashes.len() != 1u64 || !std.bytes.eq(hashes[0u64], avk.merkle_root) {
+        fail MithrilError.StmMerkleBatchProofInvalid { reason: "computed Merkle root does not match AVK" }
+    }
+}
+
+/// Verifies a Mithril STM BLS12-381 `min_sig` aggregate signature over `msgp`.
+///
+/// Matches `BlsSignature::verify_aggregate`:
+/// - Validates every signature (G1) and verification key (G2) is on-curve, in the prime-order
+///   subgroup, and not the point at infinity.
+/// - For `n == 1`, checks `e(sig, g2_gen) == e(H(msgp), vk)`.
+/// - For `n >= 2`, computes `r_i = Blake2b-128(sig_0 || ... || sig_{n-1} || i_be64)` as a
+///   128-bit little-endian scalar, aggregates `aggr_sig = sum(r_i * sig_i)` and
+///   `aggr_vk = sum(r_i * vk_i)`, and verifies `e(aggr_sig, g2_gen) == e(H(msgp), aggr_vk)`.
+pub fn verify_stm_bls_aggregate(
+    msgp: [u8],
+    signatures: [StmSignatureWithParty],
+) needs { aorta_crypto.Sodium, aorta_crypto.Bls12381 } fails { MithrilError } {
+    let n: u64 = signatures.len()
+    if n == 0u64 {
+        fail MithrilError.StmBlsSignatureInvalid { reason: "empty signature list" }
+    }
+
+    let g1_zero = aorta_crypto.bls12_381_g1_zero()
+    let g2_zero = aorta_crypto.bls12_381_g2_zero()
+
+    let g1_points: Vec<aorta_crypto.Bls12381G1> = Vec.with_capacity(n)
+    let g2_points: Vec<aorta_crypto.Bls12381G2> = Vec.with_capacity(n)
+
+    for i in 0u64..n {
+        let s_p: aorta_crypto.Bls12381G1 = try {
+            aorta_crypto.bls12_381_g1_uncompress(signatures[i].sig.sigma)?
+        } catch {
+            err => fail MithrilError.StmBlsSignatureInvalid { reason: "invalid G1 signature point: ${err}" },
+        }
+        if aorta_crypto.bls12_381_g1_equal(s_p, g1_zero) {
+            fail MithrilError.StmBlsSignatureInvalid { reason: "G1 signature is point at infinity" }
+        }
+        let vk_p: aorta_crypto.Bls12381G2 = try {
+            aorta_crypto.bls12_381_g2_uncompress(signatures[i].bls_vk)?
+        } catch {
+            err => fail MithrilError.StmBlsSignatureInvalid { reason: "invalid G2 verification key: ${err}" },
+        }
+        if aorta_crypto.bls12_381_g2_equal(vk_p, g2_zero) {
+            fail MithrilError.StmBlsSignatureInvalid { reason: "G2 verification key is point at infinity" }
+        }
+        g1_points.push(s_p)
+        g2_points.push(vk_p)
+    }
+
+    let aggr_sig: aorta_crypto.Bls12381G1 = g1_points[0u64]
+    let aggr_vk: aorta_crypto.Bls12381G2 = g2_points[0u64]
+    if n >= 2u64 {
+        let acc_sig = aorta_crypto.bls12_381_g1_zero()
+        let acc_vk = aorta_crypto.bls12_381_g2_zero()
+        let sig_buf = std.bytes.Bytes.with_capacity(n * 48u64)
+        for i in 0u64..n {
+            sig_buf.push_bytes(signatures[i].sig.sigma)
+        }
+        let prefix_len: u64 = sig_buf.len()
+        for i in 0u64..n {
+            let hash_in = std.bytes.Bytes.with_capacity(prefix_len + 8u64)
+            hash_in.push_bytes(sig_buf.view_of())
+            hash_in.push_u64_be(i)
+            let sc_bytes: [u8; 16] = try {
+                aorta_crypto.blake2b_128(hash_in.view_of())?
+            } catch {
+                err => fail MithrilError.Crypto { err },
+            }
+            let scalar = bytes16_to_bigint_le(sc_bytes)
+            acc_sig = aorta_crypto.bls12_381_g1_add(
+                acc_sig,
+                aorta_crypto.bls12_381_g1_scalar_mul(scalar, g1_points[i]),
+            )
+            acc_vk = aorta_crypto.bls12_381_g2_add(
+                acc_vk,
+                aorta_crypto.bls12_381_g2_scalar_mul(scalar, g2_points[i]),
+            )
+        }
+        aggr_sig = acc_sig
+        aggr_vk = acc_vk
+    }
+
+    let h_msg: aorta_crypto.Bls12381G1 = try {
+        aorta_crypto.bls12_381_g1_hash_to_group(msgp, b"")?
+    } catch {
+        err => fail MithrilError.Crypto { err },
+    }
+    let g2_gen = aorta_crypto.bls12_381_g2_generator()
+    let ml_lhs = aorta_crypto.bls12_381_miller_loop(aggr_sig, g2_gen)
+    let ml_rhs = aorta_crypto.bls12_381_miller_loop(h_msg, aggr_vk)
+    if !aorta_crypto.bls12_381_final_verify(ml_lhs, ml_rhs) {
+        fail MithrilError.StmBlsSignatureInvalid { reason: "BLS12-381 pairing verification failed" }
+    }
+}
+
+/// Verifies a full Mithril STM Concatenation multi-signature against `msg`, `avk`, and `params`.
+pub fn verify_stm_concatenation_proof(
+    msg: [u8],
+    avk: AvkPayload,
+    params: ProtocolParameters,
+    msig: MultiSignaturePayload,
+) needs { aorta_crypto.Sodium, aorta_crypto.Bls12381 } fails { MithrilError } {
+    validate_protocol_parameters(params)?
+    if avk.total_stake == 0u64 {
+        fail MithrilError.StmInvalidParameters { reason: "avk.total_stake must be > 0" }
+    }
+
+    // `msgp = msg || avk.merkle_root`
+    let msgp = std.bytes.Bytes.with_capacity(msg.len() + 32u64)
+    msgp.push_bytes(msg)
+    msgp.push_bytes(avk.merkle_root)
+    let msgp_view: [u8] = msgp.view_of()
+
+    let seen_indices: std.Map<u64, bool> = std.Map.new()
+    let total_indices: u64 = 0u64
+
+    for entry in msig.signatures {
+        for lidx in entry.sig.indexes {
+            if lidx >= params.m {
+                fail MithrilError.StmLotteryIndexOutOfBounds { index: lidx, m: params.m }
+            }
+            let ev: [u8; 64] = evaluate_stm_dense_mapping(msgp_view, lidx, entry.sig.sigma)?
+            if !is_stm_lottery_won(params.phi_f, ev, entry.stake, avk.total_stake)? {
+                fail MithrilError.StmLotteryLost {
+                    signer_index: entry.sig.signer_index,
+                    lottery_index: lidx,
+                }
+            }
+            if seen_indices.contains(lidx) {
+                fail MithrilError.StmDuplicateLotteryIndex { index: lidx }
+            }
+            seen_indices.insert(lidx, true)
+            total_indices += 1u64
+        }
+    }
+
+    if total_indices < params.k {
+        fail MithrilError.StmInsufficientQuorum {
+            got: total_indices,
+            required: params.k,
+        }
+    }
+
+    verify_stm_merkle_batch_proof(avk, msig.signatures.view_of(), msig.batch_proof)?
+    verify_stm_bls_aggregate(msgp_view, msig.signatures.view_of())?
+}

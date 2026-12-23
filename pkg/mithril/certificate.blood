@@ -1,0 +1,325 @@
+/// Mithril certificate hashing, Ed25519 genesis verification, standard certificate
+/// chaining rules, full chain verification, and Cardano Database v2 MMR root verification.
+///
+/// Matches `IntersectMBO/mithril` (`mithril-common/src/entities/{certificate,certificate_metadata,
+/// protocol_message,protocol_parameters,signed_entity_type}.rs` and
+/// `mithril-common/src/certificate_chain/certificate_verifier.rs`).
+namespace aorta_mithril
+
+priv fn sha256_hex(data: [u8]) -> str needs { aorta_crypto.Sodium } fails { MithrilError } {
+    let h: aorta_types.Hash32 = try {
+        aorta_crypto.sha256(data)?
+    } catch {
+        err => fail MithrilError.Crypto { err },
+    }
+    h.hex()
+}
+
+/// Computes `ProtocolParameters::compute_hash()` (`SHA-256(k_be64 || m_be64 || phi_f_u8f24_be32)`).
+pub fn compute_protocol_parameters_hash(
+    params: ProtocolParameters,
+) -> str needs { aorta_crypto.Sodium } fails { MithrilError } {
+    let buf = std.bytes.Bytes.with_capacity(20u64)
+    buf.push_u64_be(params.k)
+    buf.push_u64_be(params.m)
+    buf.push_u32_be(params.phi_f_u8f24)
+    sha256_hex(buf.view_of())?
+}
+
+/// Computes `StakeDistributionParty::compute_hash()` (`SHA-256(party_id_utf8 || stake_be64)`).
+priv fn compute_party_hash(
+    party: StakeDistributionParty,
+) -> str needs { aorta_crypto.Sodium } fails { MithrilError } {
+    let buf = std.bytes.Bytes.with_capacity(party.party_id.len() + 8u64)
+    buf.push_str(party.party_id)
+    buf.push_u64_be(party.stake)
+    sha256_hex(buf.view_of())?
+}
+
+/// Computes `CertificateMetadata::compute_hash()`.
+pub fn compute_metadata_hash(
+    md: CertificateMetadata,
+) -> str needs { aorta_crypto.Sodium } fails { MithrilError } {
+    let params_hash: str = compute_protocol_parameters_hash(md.parameters)?
+    let buf = std.bytes.Bytes.with_capacity(256u64)
+    buf.push_str(md.network)
+    buf.push_str(md.version)
+    buf.push_str(params_hash)
+    buf.push_u64_be(md.initiated_at_ns.to_u64())
+    buf.push_u64_be(md.sealed_at_ns.to_u64())
+    for signer in md.signers {
+        buf.push_str(compute_party_hash(signer)?)
+    }
+    sha256_hex(buf.view_of())?
+}
+
+/// Computes `ProtocolMessage::compute_hash()` (legacy scheme: SHA-256 of `(key || value)` in
+/// exact upstream `ProtocolMessagePartKey` ordinal order).
+pub fn compute_protocol_message_hash(
+    pm: ProtocolMessage,
+) -> str needs { aorta_crypto.Sodium } fails { MithrilError } {
+    // Re-sort defensively if caller constructed `ProtocolMessage` directly without `json_codec`.
+    let sorted: Vec<ProtocolMessagePart> = pm.parts.clone()
+    sorted.sort_by(|a: ProtocolMessagePart, b: ProtocolMessagePart| -> std.Ordering {
+        let oa: u64 = a.key.ordinal()
+        let ob: u64 = b.key.ordinal()
+        if oa < ob {
+            std.Ordering.Less
+        } else if oa > ob {
+            std.Ordering.Greater
+        } else {
+            std.Ordering.Equal
+        }
+    })
+    let buf = std.bytes.Bytes.with_capacity(512u64)
+    for part in sorted {
+        buf.push_str(part.key.as_str())
+        buf.push_str(part.value)
+    }
+    sha256_hex(buf.view_of())?
+}
+
+priv fn feed_signed_entity_type(mut buf: std.bytes.Bytes, set_val: SignedEntityType) {
+    match set_val {
+        .MithrilStakeDistribution { epoch } => buf.push_u64_be(epoch),
+        .CardanoStakeDistribution { epoch } => buf.push_u64_be(epoch),
+        .CardanoDatabase { beacon } => {
+            buf.push_u64_be(beacon.epoch)
+            buf.push_u64_be(beacon.immutable_file_number)
+        }
+        .CardanoTransactions { epoch, block_number } => {
+            buf.push_u64_be(epoch)
+            buf.push_u64_be(block_number)
+        }
+        .CardanoBlocksTransactions { epoch, block_number, block_number_offset } => {
+            buf.push_u16_be(5u16)
+            buf.push_u64_be(epoch)
+            buf.push_u64_be(block_number)
+            buf.push_u64_be(block_number_offset)
+        }
+    }
+}
+
+/// Computes `Certificate::try_compute_hash()`.
+pub fn compute_certificate_hash(
+    cert: Certificate,
+) -> str needs { aorta_crypto.Sodium } fails { MithrilError } {
+    let md_hash: str = compute_metadata_hash(cert.metadata)?
+    let pm_hash: str = compute_protocol_message_hash(cert.protocol_message)?
+    let buf = std.bytes.Bytes.with_capacity(1024u64)
+    buf.push_str(cert.previous_hash)
+    buf.push_u64_be(cert.epoch)
+    buf.push_str(md_hash)
+    buf.push_str(pm_hash)
+    buf.push_str(cert.signed_message)
+    buf.push_str(cert.aggregate_verification_key_hex)
+    match cert.signature {
+        .Genesis { signature_hex, .. } => {
+            buf.push_str(signature_hex)
+        }
+        .MultiSignature { multi_signature_hex, .. } => {
+            feed_signed_entity_type(mut buf, cert.signed_entity_type)
+            buf.push_str(multi_signature_hex)
+        }
+    }
+    sha256_hex(buf.view_of())?
+}
+
+priv fn verify_common_certificate_fields(
+    cert: Certificate,
+) needs { aorta_crypto.Sodium } fails { MithrilError } {
+    let recomputed_hash: str = compute_certificate_hash(cert)?
+    if recomputed_hash != cert.hash {
+        fail MithrilError.CertificateHashMismatch { cert_hash: cert.hash.clone() }
+    }
+    let pm_hash: str = compute_protocol_message_hash(cert.protocol_message)?
+    if pm_hash != cert.signed_message {
+        fail MithrilError.ProtocolMessageHashMismatch { cert_hash: cert.hash.clone() }
+    }
+    let expected_epoch_str: str = "${cert.epoch}"
+    match cert.protocol_message.get_part(.CurrentEpoch) {
+        .Some(ep) => {
+            if ep != expected_epoch_str {
+                fail MithrilError.CertificateEpochMismatch { cert_hash: cert.hash.clone() }
+            }
+        }
+        .None => fail MithrilError.CertificateEpochMismatch { cert_hash: cert.hash.clone() },
+    }
+}
+
+/// Verifies a Mithril genesis certificate against `genesis_vkey`:
+/// 1. Certificate content hash matches `cert.hash`.
+/// 2. `protocol_message.compute_hash()` matches `cert.signed_message`.
+/// 3. Ed25519 signature over `cert.signed_message` ASCII bytes verifies under `genesis_vkey`.
+/// 4. `protocol_message.current_epoch == cert.epoch`.
+/// 5. `protocol_message.next_aggregate_verification_key` decodes to `cert.aggregate_verification_key`.
+/// 6. `protocol_message.next_protocol_parameters == cert.metadata.parameters.compute_hash()`.
+pub fn verify_genesis_certificate(
+    cert: Certificate,
+    genesis_vkey: GenesisVerificationKey,
+) needs { aorta_crypto.Sodium } fails { MithrilError } {
+    let sig: aorta_crypto.Ed25519Signature = match cert.signature {
+        .Genesis { signature, .. } => signature,
+        .MultiSignature { .. } => fail MithrilError.GenesisSignatureInvalid { cert_hash: cert.hash.clone() },
+    }
+    verify_common_certificate_fields(cert)?
+    let msg_bytes: Vec<u8> = std.bytes.of_str(cert.signed_message)
+    let status = aorta_crypto.ed25519_verify(genesis_vkey.ed25519, msg_bytes.view_of(), sig)
+    if status != .Valid {
+        fail MithrilError.GenesisSignatureInvalid { cert_hash: cert.hash.clone() }
+    }
+
+    let .Some(next_avk_hex) = cert.protocol_message.get_part(.NextAggregateVerificationKey) else {
+        fail MithrilError.GenesisAvkMismatch { cert_hash: cert.hash.clone() }
+    }
+    let decoded_next_avk: AvkPayload = parse_avk_hex_json(next_avk_hex)?
+    if decoded_next_avk != cert.aggregate_verification_key {
+        fail MithrilError.GenesisAvkMismatch { cert_hash: cert.hash.clone() }
+    }
+
+    let .Some(next_params_hash) = cert.protocol_message.get_part(.NextProtocolParameters) else {
+        fail MithrilError.GenesisParamsMismatch { cert_hash: cert.hash.clone() }
+    }
+    let actual_params_hash: str = compute_protocol_parameters_hash(cert.metadata.parameters)?
+    if next_params_hash != actual_params_hash {
+        fail MithrilError.GenesisParamsMismatch { cert_hash: cert.hash.clone() }
+    }
+}
+
+/// Verifies the self-contained cryptographic integrity of a standard (non-genesis) certificate:
+/// loop guard, content hash, protocol_message hash, epoch binding, and full STM Concatenation
+/// proof (lottery + Merkle batch proof + BLS12-381 aggregate pairing).
+pub fn verify_standard_certificate_integrity(
+    cert: Certificate,
+) needs { aorta_crypto.Sodium, aorta_crypto.Bls12381 } fails { MithrilError } {
+    if cert.hash == cert.previous_hash {
+        fail MithrilError.CertificateChainLoop { cert_hash: cert.hash.clone() }
+    }
+    let payload: MultiSignaturePayload = match cert.signature {
+        .MultiSignature { payload, .. } => payload,
+        .Genesis { .. } => fail MithrilError.StmBlsSignatureInvalid { reason: "expected MultiSignature certificate" },
+    }
+    verify_common_certificate_fields(cert)?
+    let msg_bytes: Vec<u8> = std.bytes.of_str(cert.signed_message)
+    verify_stm_concatenation_proof(
+        msg_bytes.view_of(),
+        cert.aggregate_verification_key,
+        cert.metadata.parameters,
+        payload,
+    )?
+}
+
+/// Verifies chaining invariants between a standard certificate `cert` and its predecessor `prev`:
+/// 1. `prev.hash == cert.previous_hash`.
+/// 2. No epoch gap (`cert.epoch == prev.epoch || cert.epoch == prev.epoch + 1`).
+/// 3. If `prev` is genesis, `cert.epoch == prev.epoch + 1`.
+/// 4. AVK chaining (same epoch: `cert.avk == prev.avk`; next epoch: `cert.avk == prev.next_avk`).
+/// 5. Protocol parameters chaining (same epoch: equal `k, m, phi_f_u8f24`; next epoch:
+///    `cert.params.compute_hash() == prev.next_protocol_parameters`).
+pub fn verify_standard_certificate_chaining(
+    cert: Certificate,
+    prev: Certificate,
+) needs { aorta_crypto.Sodium } fails { MithrilError } {
+    if prev.hash != cert.previous_hash {
+        fail MithrilError.CertificateChainPreviousHashMismatch { cert_hash: cert.hash.clone() }
+    }
+    let same_epoch: bool = cert.epoch == prev.epoch
+    let next_epoch: bool = prev.epoch + 1u64 == cert.epoch
+    if !same_epoch && !next_epoch {
+        fail MithrilError.CertificateChainEpochGap {
+            cert_hash: cert.hash.clone(),
+            prev_epoch: prev.epoch,
+            epoch: cert.epoch,
+        }
+    }
+    if prev.is_genesis() && !next_epoch {
+        fail MithrilError.CertificateChainEpochAfterGenesis {
+            cert_hash: cert.hash.clone(),
+            genesis_epoch: prev.epoch,
+            epoch: cert.epoch,
+        }
+    }
+
+    if same_epoch {
+        if prev.aggregate_verification_key != cert.aggregate_verification_key {
+            fail MithrilError.CertificateChainAvkMismatch { cert_hash: cert.hash.clone() }
+        }
+        let pp = prev.metadata.parameters
+        let cp = cert.metadata.parameters
+        if pp.k != cp.k || pp.m != cp.m || pp.phi_f_u8f24 != cp.phi_f_u8f24 {
+            fail MithrilError.CertificateChainParamsMismatch { cert_hash: cert.hash.clone() }
+        }
+    } else {
+        let .Some(prev_next_avk_hex) = prev.protocol_message.get_part(.NextAggregateVerificationKey) else {
+            fail MithrilError.CertificateChainAvkMismatch { cert_hash: cert.hash.clone() }
+        }
+        let decoded_next_avk: AvkPayload = parse_avk_hex_json(prev_next_avk_hex)?
+        if decoded_next_avk != cert.aggregate_verification_key {
+            fail MithrilError.CertificateChainAvkMismatch { cert_hash: cert.hash.clone() }
+        }
+
+        let .Some(prev_next_params) = prev.protocol_message.get_part(.NextProtocolParameters) else {
+            fail MithrilError.CertificateChainParamsMismatch { cert_hash: cert.hash.clone() }
+        }
+        let cur_params_hash: str = compute_protocol_parameters_hash(cert.metadata.parameters)?
+        if prev_next_params != cur_params_hash {
+            fail MithrilError.CertificateChainParamsMismatch { cert_hash: cert.hash.clone() }
+        }
+    }
+}
+
+/// Computes the Mithril Cardano Database v2 BLAKE2s-256 MMR root over every expected immutable
+/// file `00000.{chunk,primary,secondary} .. {last_immutable_file_number:05}.{chunk,primary,secondary}`
+/// in sorted filename order, rejecting any missing digest entry.
+pub fn compute_cardano_db_merkle_root(
+    digests: std.Map<str, str>,
+    last_immutable_file_number: u64,
+) -> (str, u64) fails { MithrilError } {
+    let mmr = MithrilMmr.new()
+    let count: u64 = 0u64
+    let exts: [str; 3] = ["chunk", "primary", "secondary"]
+    for n in 0u64..(last_immutable_file_number + 1u64) {
+        let prefix: str = format_zero_padded_u64(n, 5u64)
+        for ei in 0u64..3u64 {
+            let fname: str = "${prefix}.${exts[ei]}"
+            let .Some(digest_hex) = digests.get_view(fname) else {
+                fail MithrilError.MissingImmutableDigest { file_name: fname }
+            }
+            mmr.push_leaf(std.bytes.of_str(digest_hex).view_of())
+            count += 1u64
+        }
+    }
+    let .Some(root_bytes) = mmr.compute_root() else {
+        fail MithrilError.SnapshotMerkleRootMismatch { expected: "<non-empty>", actual: "<empty>" }
+    }
+    (std.enc.hex_str(root_bytes.view_of()), count)
+}
+
+/// Verifies that the computed MMR root of `digests` matches BOTH `snapshot.merkle_root` AND
+/// the `cardano_database_merkle_root` message part signed inside `tip_cert`.
+pub fn verify_snapshot_digests_against_certificate(
+    snapshot: CardanoDatabaseSnapshot,
+    tip_cert: Certificate,
+    digests: std.Map<str, str>,
+) -> u64 fails { MithrilError } {
+    let .Some(cert_root) = tip_cert.protocol_message.get_part(.CardanoDatabaseMerkleRoot) else {
+        fail MithrilError.SnapshotMerkleRootMismatch {
+            expected: snapshot.merkle_root.clone(),
+            actual: "<missing cardano_database_merkle_root in certificate>",
+        }
+    }
+    if cert_root != snapshot.merkle_root {
+        fail MithrilError.SnapshotMerkleRootMismatch {
+            expected: cert_root,
+            actual: snapshot.merkle_root.clone(),
+        }
+    }
+    let (computed_root, count) = compute_cardano_db_merkle_root(digests, snapshot.beacon.immutable_file_number)?
+    if computed_root != cert_root {
+        fail MithrilError.SnapshotMerkleRootMismatch {
+            expected: cert_root,
+            actual: computed_root,
+        }
+    }
+    count
+}

@@ -1,0 +1,1165 @@
+/// Comprehensive tests for `aorta_mithril`:
+/// - RFC 7693 BLAKE2s-256 & CKB MMR golden vectors (including right-to-left peak bagging)
+/// - Exact U8F24, ProtocolParameters, ProtocolMessage ordinal, and GenesisVerificationKey parsing
+/// - Synthetic Ed25519 + BLS12-381 STM Concatenation multi-signature verification (1-signer & multi-signer)
+///   and adversarial tamper rejection matrix
+/// - Native zstd+tar extraction, path traversal rejection, and `.secondary` CRC-32 + header hash checks
+/// - Offline end-to-end `bootstrap_cardano_db` + `ChainDb` import + crash-resume idempotency + tamper self-healing
+namespace aorta_mithril
+
+// ============================================================================
+// Test helpers: synthetic Ed25519 / BLS12-381 STM + Octopus Merkle + Tar/Zstd
+// ============================================================================
+
+priv fn test_hex_encode_bytes(raw: [u8]) -> str {
+    std.enc.hex_str(raw)
+}
+
+priv fn test_json_u8_array(raw: [u8]) -> str {
+    let out = std.text.with_capacity(raw.len() * 4u64 + 4u64)
+    out.push("[")
+    for i in 0u64..raw.len() {
+        if i > 0u64 {
+            out.push(",")
+        }
+        out.push("${raw[i]}")
+    }
+    out.push("]")
+    out
+}
+
+priv fn test_avk_hex_json(avk: AvkPayload) -> str {
+    let root_arr: str = test_json_u8_array(avk.merkle_root)
+    let json: str = "{\"mt_commitment\":{\"root\":${root_arr},\"nr_leaves\":${avk.nr_leaves}},\"total_stake\":${avk.total_stake}}"
+    test_hex_encode_bytes(std.bytes.of_str(json).view_of())
+}
+
+priv fn test_msig_hex_json(msig: MultiSignaturePayload) -> str {
+    let out = std.text.with_capacity(1024u64)
+    out.push("{\"signatures\":[")
+    for i in 0u64..msig.signatures.len() {
+        if i > 0u64 {
+            out.push(",")
+        }
+        let e = msig.signatures[i]
+        out.push("[{\"sigma\":")
+        out.push(test_json_u8_array(e.sig.sigma))
+        out.push(",\"indexes\":[")
+        for j in 0u64..e.sig.indexes.len() {
+            if j > 0u64 {
+                out.push(",")
+            }
+            out.push("${e.sig.indexes[j]}")
+        }
+        out.push("],\"signer_index\":${e.sig.signer_index}},[")
+        out.push(test_json_u8_array(e.bls_vk))
+        out.push(",${e.stake}]]")
+    }
+    out.push("],\"batch_proof\":{\"values\":[")
+    for i in 0u64..msig.batch_proof.values.len() {
+        if i > 0u64 {
+            out.push(",")
+        }
+        out.push(test_json_u8_array(msig.batch_proof.values[i]))
+    }
+    out.push("],\"indices\":[")
+    for i in 0u64..msig.batch_proof.indices.len() {
+        if i > 0u64 {
+            out.push(",")
+        }
+        out.push("${msig.batch_proof.indices[i]}")
+    }
+    out.push("]}}")
+    test_hex_encode_bytes(std.bytes.of_str(out).view_of())
+}
+
+priv struct TestBlsSigner {
+    pub sk: u64,
+    pub vk: [u8; 96],
+    pub stake: u64,
+    pub party_id: str,
+}
+
+priv fn test_make_bls_signer(
+    sk: u64,
+    stake: u64,
+    party_id: str,
+) -> TestBlsSigner needs { aorta_crypto.Bls12381 } {
+    let g2_gen = aorta_crypto.bls12_381_g2_generator()
+    let pk_pt = aorta_crypto.bls12_381_g2_scalar_mul(std.bigint.BigInt.from_u64(sk), g2_gen)
+    let vk_comp = aorta_crypto.bls12_381_g2_compress(pk_pt)
+    TestBlsSigner { sk, vk: vk_comp.bytes, stake, party_id: party_id.clone() }
+}
+
+priv fn test_bls_sign(
+    signer: TestBlsSigner,
+    msgp: [u8],
+) -> [u8; 48] needs { aorta_crypto.Bls12381 } fails { aorta_crypto.CryptoError } {
+    let h = aorta_crypto.bls12_381_g1_hash_to_group(msgp, b"")?
+    let sig_pt = aorta_crypto.bls12_381_g1_scalar_mul(std.bigint.BigInt.from_u64(signer.sk), h)
+    aorta_crypto.bls12_381_g1_compress(sig_pt).bytes
+}
+
+priv fn test_blake2b_256(data: [u8]) -> [u8; 32] needs { aorta_crypto.Sodium } fails { aorta_crypto.CryptoError } {
+    aorta_crypto.blake2b_256(data)?.bytes
+}
+
+priv fn test_hash_leaf(vk: [u8; 96], stake: u64) -> [u8; 32] needs { aorta_crypto.Sodium } fails { aorta_crypto.CryptoError } {
+    let buf = std.bytes.Bytes.with_capacity(104u64)
+    buf.push_bytes(vk)
+    buf.push_u64_be(stake)
+    test_blake2b_256(buf.view_of())?
+}
+
+priv fn test_hash_pair(left: [u8; 32], right: [u8; 32]) -> [u8; 32] needs { aorta_crypto.Sodium } fails { aorta_crypto.CryptoError } {
+    let buf: [u8; 64] = [0u8; 64]
+    for i in 0u64..32u64 {
+        buf[i] = left[i]
+        buf[32u64 + i] = right[i]
+    }
+    test_blake2b_256(buf)?
+}
+
+/// Builds a 3-leaf (non-power-of-two, exercising zero-padding leaf) Octopus Merkle tree
+/// matching `mithril-stm`'s exact heap-indexed layout:
+///   nodes[0] = root
+///   nodes[1] = H(leaf0, leaf1), nodes[2] = H(leaf2, H([0]))
+///   nodes[3] = leaf0, nodes[4] = leaf1, nodes[5] = leaf2
+priv struct TestTree3 {
+    pub avk: AvkPayload,
+    pub leaf0: [u8; 32],
+    pub leaf1: [u8; 32],
+    pub leaf2: [u8; 32],
+    pub node1: [u8; 32],
+    pub node2: [u8; 32],
+}
+
+priv fn test_build_tree3(
+    s0: TestBlsSigner,
+    s1: TestBlsSigner,
+    s2: TestBlsSigner,
+) -> TestTree3 needs { aorta_crypto.Sodium } fails { aorta_crypto.CryptoError } {
+    let leaf0 = test_hash_leaf(s0.vk, s0.stake)?
+    let leaf1 = test_hash_leaf(s1.vk, s1.stake)?
+    let leaf2 = test_hash_leaf(s2.vk, s2.stake)?
+    let zero_pad = test_blake2b_256([0u8])?
+    let node1 = test_hash_pair(leaf0, leaf1)?
+    let node2 = test_hash_pair(leaf2, zero_pad)?
+    let root = test_hash_pair(node1, node2)?
+    let avk = AvkPayload {
+        merkle_root: root,
+        nr_leaves: 3u64,
+        total_stake: s0.stake + s1.stake + s2.stake,
+    }
+    TestTree3 { avk, leaf0, leaf1, leaf2, node1, node2 }
+}
+
+priv fn test_find_winning_indices(
+    msgp: [u8],
+    sigma: [u8; 48],
+    params: ProtocolParameters,
+    stake: u64,
+    total_stake: u64,
+    needed: u64,
+    skip_set: std.Map<u64, bool>,
+) -> Vec<u64> needs { aorta_crypto.Sodium } fails { MithrilError } {
+    let won: Vec<u64> = Vec.new()
+    for idx in 0u64..params.m {
+        if skip_set.contains(idx) {
+            continue
+        }
+        let ev = evaluate_stm_dense_mapping(msgp, idx, sigma)?
+        if is_stm_lottery_won(params.phi_f, ev, stake, total_stake)? {
+            won.push(idx)
+            if won.len() >= needed {
+                break
+            }
+        }
+    }
+    won
+}
+
+priv fn test_params(k: u64, m: u64, num: i64, den: i64) -> ProtocolParameters fails { MithrilError } {
+    let phi = try {
+        rational.Rational.from_ratio(num, den)?
+    } catch {
+        std.DivByZero => fail MithrilError.StmInvalidParameters { reason: "zero den" },
+    }
+    let u8f24: u32 = rational_to_u8f24(phi)?
+    ProtocolParameters { k, m, phi_f: phi, phi_f_u8f24: u8f24 }
+}
+
+priv fn test_make_genesis_cert(
+    epoch: u64,
+    params: ProtocolParameters,
+    avk: AvkPayload,
+    gen_seed: aorta_crypto.SecretSeed,
+) -> Certificate needs { aorta_crypto.Sodium } fails { MithrilError, aorta_crypto.CryptoError } {
+    let avk_hex: str = test_avk_hex_json(avk)
+    let params_hash: str = compute_protocol_parameters_hash(params)?
+    let pm = ProtocolMessage {
+        parts: [
+            ProtocolMessagePart { key: .NextAggregateVerificationKey, value: avk_hex.clone() },
+            ProtocolMessagePart { key: .NextProtocolParameters, value: params_hash },
+            ProtocolMessagePart { key: .CurrentEpoch, value: "${epoch}" },
+        ],
+    }
+    let signed_msg: str = compute_protocol_message_hash(pm)?
+    let sig: aorta_crypto.Ed25519Signature = aorta_crypto.ed25519_sign(
+        gen_seed,
+        std.bytes.of_str(signed_msg).view_of(),
+    )?
+    let sig_hex: str = test_hex_encode_bytes(sig.bytes)
+    let md = CertificateMetadata {
+        network: "preview",
+        version: "0.1.0",
+        parameters: params.clone(),
+        initiated_at: "2026-01-01T00:00:00Z",
+        sealed_at: "2026-01-01T00:00:01Z",
+        initiated_at_ns: parse_rfc3339_to_unix_nanos("2026-01-01T00:00:00Z")?,
+        sealed_at_ns: parse_rfc3339_to_unix_nanos("2026-01-01T00:00:01Z")?,
+        signers: [],
+    }
+    let draft = Certificate {
+        hash: "",
+        previous_hash: "",
+        epoch,
+        signed_entity_type: .MithrilStakeDistribution { epoch },
+        metadata: md,
+        protocol_message: pm,
+        signed_message: signed_msg,
+        aggregate_verification_key_hex: avk_hex,
+        aggregate_verification_key: avk,
+        signature: .Genesis { signature_hex: sig_hex, signature: sig },
+    }
+    let final_hash: str = compute_certificate_hash(draft)?
+    Certificate {
+        hash: final_hash,
+        previous_hash: draft.previous_hash,
+        epoch: draft.epoch,
+        signed_entity_type: draft.signed_entity_type,
+        metadata: draft.metadata,
+        protocol_message: draft.protocol_message,
+        signed_message: draft.signed_message,
+        aggregate_verification_key_hex: draft.aggregate_verification_key_hex,
+        aggregate_verification_key: draft.aggregate_verification_key,
+        signature: draft.signature,
+    }
+}
+
+/// Builds a valid standard STM Concatenation certificate signed by selected signers from `tree3`.
+/// `selected_mask`: 1 = signer 0 only; 5 = signers 0 and 2; 7 = all 3 signers.
+priv fn test_make_standard_cert(
+    prev_hash: str,
+    epoch: u64,
+    signed_entity_type: SignedEntityType,
+    params: ProtocolParameters,
+    tree: TestTree3,
+    s0: TestBlsSigner,
+    s1: TestBlsSigner,
+    s2: TestBlsSigner,
+    selected_mask: u8,
+    pm_parts: Vec<ProtocolMessagePart>,
+) -> Certificate needs { aorta_crypto.Sodium, aorta_crypto.Bls12381 } fails { MithrilError, aorta_crypto.CryptoError } {
+    let pm = ProtocolMessage { parts: pm_parts.clone() }
+    let signed_msg: str = compute_protocol_message_hash(pm)?
+    let msgp = std.bytes.Bytes.with_capacity(signed_msg.len() + 32u64)
+    msgp.push_str(signed_msg)
+    msgp.push_bytes(tree.avk.merkle_root)
+    let msgp_v: [u8] = msgp.view_of()
+
+    let used: std.Map<u64, bool> = std.Map.new()
+    let sigs: Vec<StmSignatureWithParty> = Vec.new()
+    let md_signers: Vec<StakeDistributionParty> = Vec.new()
+    let proof_vals: Vec<[u8; 32]> = Vec.new()
+    let proof_idxs: Vec<u64> = Vec.new()
+
+    if selected_mask == 1u8 {
+        let sigma0 = test_bls_sign(s0, msgp_v)?
+        let w0 = test_find_winning_indices(msgp_v, sigma0, params, s0.stake, tree.avk.total_stake, params.k, used)?
+        assert w0.len() >= params.k
+        sigs.push(StmSignatureWithParty {
+            sig: StmSingleSignature { sigma: sigma0, indexes: w0, signer_index: 0u64 },
+            bls_vk: s0.vk,
+            stake: s0.stake,
+        })
+        md_signers.push(StakeDistributionParty { party_id: s0.party_id.clone(), stake: s0.stake })
+        proof_idxs.push(0u64)
+        // Level 0: sibling of leaf0 (3) is leaf1 (4); Level 1: sibling of node1 (1) is node2 (2)
+        proof_vals.push(tree.leaf1)
+        proof_vals.push(tree.node2)
+    } else if selected_mask == 5u8 {
+        // Signers 0 and 2: exercises non-power-of-two zero-pad AND multi-signer Blake2b-128 randomizer!
+        let sigma0 = test_bls_sign(s0, msgp_v)?
+        let need0: u64 = if params.k > 1u64 { params.k - 1u64 } else { 1u64 }
+        let w0 = test_find_winning_indices(msgp_v, sigma0, params, s0.stake, tree.avk.total_stake, need0, used)?
+        assert w0.len() >= need0
+        for idx in w0 {
+            used.insert(idx, true)
+        }
+        let sigma2 = test_bls_sign(s2, msgp_v)?
+        let w2 = test_find_winning_indices(msgp_v, sigma2, params, s2.stake, tree.avk.total_stake, 1u64, used)?
+        assert w2.len() >= 1u64
+        sigs.push(StmSignatureWithParty {
+            sig: StmSingleSignature { sigma: sigma0, indexes: w0, signer_index: 0u64 },
+            bls_vk: s0.vk,
+            stake: s0.stake,
+        })
+        sigs.push(StmSignatureWithParty {
+            sig: StmSingleSignature { sigma: sigma2, indexes: w2, signer_index: 2u64 },
+            bls_vk: s2.vk,
+            stake: s2.stake,
+        })
+        md_signers.push(StakeDistributionParty { party_id: s0.party_id.clone(), stake: s0.stake })
+        md_signers.push(StakeDistributionParty { party_id: s2.party_id.clone(), stake: s2.stake })
+        proof_idxs.push(0u64)
+        proof_idxs.push(2u64)
+        // Level 0: idx 3 (leaf0) needs right sib leaf1 (4); idx 5 (leaf2) has sib 6 >= nr_nodes(6) -> zero_pad!
+        // Level 1: idx 1 (node1) and idx 2 (node2) pair together -> zero siblings needed!
+        proof_vals.push(tree.leaf1)
+    } else {
+        // All 3 signers (0, 1, 2)
+        let sigma0 = test_bls_sign(s0, msgp_v)?
+        let w0 = test_find_winning_indices(msgp_v, sigma0, params, s0.stake, tree.avk.total_stake, 1u64, used)?
+        for idx in w0 { used.insert(idx, true) }
+        let sigma1 = test_bls_sign(s1, msgp_v)?
+        let w1 = test_find_winning_indices(msgp_v, sigma1, params, s1.stake, tree.avk.total_stake, 1u64, used)?
+        for idx in w1 { used.insert(idx, true) }
+        let sigma2 = test_bls_sign(s2, msgp_v)?
+        let need2: u64 = if params.k > 2u64 { params.k - 2u64 } else { 1u64 }
+        let w2 = test_find_winning_indices(msgp_v, sigma2, params, s2.stake, tree.avk.total_stake, need2, used)?
+        sigs.push(StmSignatureWithParty {
+            sig: StmSingleSignature { sigma: sigma0, indexes: w0, signer_index: 0u64 },
+            bls_vk: s0.vk,
+            stake: s0.stake,
+        })
+        sigs.push(StmSignatureWithParty {
+            sig: StmSingleSignature { sigma: sigma1, indexes: w1, signer_index: 1u64 },
+            bls_vk: s1.vk,
+            stake: s1.stake,
+        })
+        sigs.push(StmSignatureWithParty {
+            sig: StmSingleSignature { sigma: sigma2, indexes: w2, signer_index: 2u64 },
+            bls_vk: s2.vk,
+            stake: s2.stake,
+        })
+        md_signers.push(StakeDistributionParty { party_id: s0.party_id.clone(), stake: s0.stake })
+        md_signers.push(StakeDistributionParty { party_id: s1.party_id.clone(), stake: s1.stake })
+        md_signers.push(StakeDistributionParty { party_id: s2.party_id.clone(), stake: s2.stake })
+        proof_idxs.push(0u64)
+        proof_idxs.push(1u64)
+        proof_idxs.push(2u64)
+        // All leaves present: 0+1 pair, 2 pads with zero_pad, node1+node2 pair -> 0 proof values!
+    }
+
+    let msig = MultiSignaturePayload {
+        signatures: sigs,
+        batch_proof: StmBatchProof { values: proof_vals, indices: proof_idxs },
+    }
+    let msig_hex: str = test_msig_hex_json(msig)
+    let avk_hex: str = test_avk_hex_json(tree.avk)
+    let md = CertificateMetadata {
+        network: "preview",
+        version: "0.1.0",
+        parameters: params.clone(),
+        initiated_at: "2026-01-02T00:00:00Z",
+        sealed_at: "2026-01-02T00:00:05Z",
+        initiated_at_ns: parse_rfc3339_to_unix_nanos("2026-01-02T00:00:00Z")?,
+        sealed_at_ns: parse_rfc3339_to_unix_nanos("2026-01-02T00:00:05Z")?,
+        signers: md_signers,
+    }
+    let draft = Certificate {
+        hash: "",
+        previous_hash: prev_hash.clone(),
+        epoch,
+        signed_entity_type,
+        metadata: md,
+        protocol_message: pm,
+        signed_message: signed_msg,
+        aggregate_verification_key_hex: avk_hex,
+        aggregate_verification_key: tree.avk,
+        signature: .MultiSignature { multi_signature_hex: msig_hex, payload: msig },
+    }
+    let final_hash: str = compute_certificate_hash(draft)?
+    Certificate {
+        hash: final_hash,
+        previous_hash: draft.previous_hash,
+        epoch: draft.epoch,
+        signed_entity_type: draft.signed_entity_type,
+        metadata: draft.metadata,
+        protocol_message: draft.protocol_message,
+        signed_message: draft.signed_message,
+        aggregate_verification_key_hex: draft.aggregate_verification_key_hex,
+        aggregate_verification_key: draft.aggregate_verification_key,
+        signature: draft.signature,
+    }
+}
+
+priv fn test_cert_to_json(cert: Certificate) -> str {
+    let out = std.text.with_capacity(2048u64)
+    out.push("{\"hash\":\"${cert.hash}\",\"previous_hash\":\"${cert.previous_hash}\",\"epoch\":${cert.epoch},\"signed_entity_type\":")
+    match cert.signed_entity_type {
+        .MithrilStakeDistribution { epoch } => out.push("{\"MithrilStakeDistribution\":${epoch}}"),
+        .CardanoStakeDistribution { epoch } => out.push("{\"CardanoStakeDistribution\":${epoch}}"),
+        .CardanoDatabase { beacon } => {
+            out.push("{\"CardanoDatabase\":{\"epoch\":${beacon.epoch},\"immutable_file_number\":${beacon.immutable_file_number}}}")
+        }
+        .CardanoTransactions { epoch, block_number } => {
+            out.push("{\"CardanoTransactions\":[${epoch},${block_number}]}")
+        }
+        .CardanoBlocksTransactions { epoch, block_number, block_number_offset } => {
+            out.push("{\"CardanoBlocksTransactions\":[${epoch},${block_number},${block_number_offset}]}")
+        }
+    }
+    // Emit phi_f as decimal fraction string matching our test params (0.5 -> 0x800000 = 8_388_608)
+    let phi_dec: str = if cert.metadata.parameters.phi_f_u8f24 == 8_388_608u32 {
+        "0.5"
+    } else {
+        "0.25"
+    }
+    out.push(",\"metadata\":{\"network\":\"${cert.metadata.network}\",\"version\":\"${cert.metadata.version}\",\"parameters\":{\"k\":${cert.metadata.parameters.k},\"m\":${cert.metadata.parameters.m},\"phi_f\":${phi_dec}},\"initiated_at\":\"${cert.metadata.initiated_at}\",\"sealed_at\":\"${cert.metadata.sealed_at}\",\"signers\":[")
+    for i in 0u64..cert.metadata.signers.len() {
+        if i > 0u64 { out.push(",") }
+        let s = cert.metadata.signers[i]
+        out.push("{\"party_id\":\"${s.party_id}\",\"stake\":${s.stake}}")
+    }
+    out.push("]},\"protocol_message\":{\"message_parts\":{")
+    for i in 0u64..cert.protocol_message.parts.len() {
+        if i > 0u64 { out.push(",") }
+        let p = cert.protocol_message.parts[i]
+        out.push("\"${p.key.as_str()}\":\"${p.value}\"")
+    }
+    out.push("}},\"signed_message\":\"${cert.signed_message}\",\"aggregate_verification_key\":\"${cert.aggregate_verification_key_hex}\",")
+    match cert.signature {
+        .Genesis { signature_hex, .. } => {
+            out.push("\"genesis_signature\":\"${signature_hex}\"")
+        }
+        .MultiSignature { multi_signature_hex, .. } => {
+            out.push("\"multi_signature\":\"${multi_signature_hex}\"")
+        }
+    }
+    out.push("}")
+    out
+}
+
+// ============================================================================
+// Unit tests: BLAKE2s-256, CKB MMR, U8F24, ProtocolMessage order, Genesis key
+// ============================================================================
+
+test "BLAKE2s-256 RFC 7693 vectors and asymmetric right-to-left CKB MMR" {
+    assert blake2s_256(b"").hex() == "69217a3079908094e11121d042354a7c1f55b6482ca1a51e1b250dfd1ed0eef9"
+    assert blake2s_256(b"abc").hex() == "508c5e8c327c14e2e1a72ba34eeb452f37458b209ed63a294d999b4c86675982"
+
+    let a65: Vec<u8> = Vec.with_capacity(65u64)
+    for _ in 0u64..65u64 { a65.push(65u8) }
+    assert blake2s_256(a65.view_of()).hex() == "65bba861969fcb5f1d8ec69e1dbd3e891f546b02203ce73b27958b9589a6789d"
+
+    // 3-leaf asymmetric bagging test: Mithril CKB MMR leaves stay unhashed and peaks bag
+    // right-to-left (`BLAKE2s-256(right_bag || left_peak)`).
+    let mmr3 = MithrilMmr.new()
+    mmr3.push_leaf(b"a")
+    mmr3.push_leaf(b"b")
+    mmr3.push_leaf(b"c")
+    assert mmr3.len() == 3u64
+    let .Some(root3) = mmr3.compute_root() else { assert false; return }
+    assert std.enc.hex_str(root3.view_of()) == "672fc0c1d66ad17a42a89c28761cf5abe40c747d266168de041209187c6d40a0"
+
+    // 10-leaf golden vector verified against upstream CKB MMR / Mithril.
+    let mmr10 = MithrilMmr.new()
+    for i in 0u64..10u64 {
+        mmr10.push_leaf(std.bytes.of_str("leaf-${i}").view_of())
+    }
+    let .Some(root10) = mmr10.compute_root() else { assert false; return }
+    assert std.enc.hex_str(root10.view_of()) == "e74593ff4e184611641330f8da82b23c18ca1660cb8bc7a908eafa1e6332d57a"
+}
+
+test "U8F24 half-to-even rounding, ProtocolParameters hash, and non-alphabetical ProtocolMessage order" {
+    provide { aorta_crypto.Sodium } {
+        // Exact upstream vector for (k=1000, m=100, phi_f=0.123)
+        let phi_123 = parse_decimal_rational(b"0.123")?
+        let u8f24_123 = rational_to_u8f24(phi_123)?
+        assert u8f24_123 == 2_063_598u32
+        let params = ProtocolParameters { k: 1000u64, m: 100u64, phi_f: phi_123, phi_f_u8f24: u8f24_123 }
+        assert compute_protocol_parameters_hash(params)? == "ace019657cd995b0dfbb1ce8721a1092715972c4ae0171cc636ab4a44e6e4279"
+
+        // Tie-to-even check: 0.5 / 2^24 -> 0 (even), 1.5 / 2^24 -> 2 (even), 2.5 / 2^24 -> 2 (even)
+        assert rational_to_u8f24(rational.Rational.from_ratio(1i64, 33_554_432i64)?)? == 0u32
+        assert rational_to_u8f24(rational.Rational.from_ratio(3i64, 33_554_432i64)?)? == 2u32
+        assert rational_to_u8f24(rational.Rational.from_ratio(5i64, 33_554_432i64)?)? == 2u32
+
+        // ProtocolMessage key order: NextAggregateVerificationKey (ordinal 3) MUST precede
+        // CurrentEpoch (ordinal 5) even though "current_epoch" < "next_aggregate_verification_key" alphabetically!
+        let pm_reversed = ProtocolMessage {
+            parts: [
+                ProtocolMessagePart { key: .CardanoDatabaseMerkleRoot, value: "rootval" },
+                ProtocolMessagePart { key: .CurrentEpoch, value: "42" },
+                ProtocolMessagePart { key: .NextAggregateVerificationKey, value: "avkval" },
+            ],
+        }
+        let pm_hash = compute_protocol_message_hash(pm_reversed)?
+        let expected_in = std.bytes.of_str("next_aggregate_verification_keyavkvalcurrent_epoch42cardano_database_merkle_rootrootval")
+        let expected_hash = aorta_crypto.sha256(expected_in.view_of())?.hex()
+        let wrong_alpha_in = std.bytes.of_str("cardano_database_merkle_rootrootvalcurrent_epoch42next_aggregate_verification_keyavkval")
+        let wrong_alpha_hash = aorta_crypto.sha256(wrong_alpha_in.view_of())?.hex()
+        assert pm_hash == expected_hash
+        assert pm_hash != wrong_alpha_hash
+    }
+}
+
+test "GenesisVerificationKey parses legacy single-Ed25519 and v1 dual-bundle formats and rejects malformed keys" {
+    provide { aorta_crypto.Sodium } {
+        // Preview/Preprod/Mainnet built-in keys all parse cleanly
+        let pv = GenesisVerificationKey.parse_hex(MithrilNetwork.Preview.default_genesis_vkey_hex())?
+        let pp = GenesisVerificationKey.parse_hex(MithrilNetwork.Preprod.default_genesis_vkey_hex())?
+        let mn = GenesisVerificationKey.parse_hex(MithrilNetwork.Mainnet.default_genesis_vkey_hex())?
+        assert pv == pp
+        assert pv != mn
+        assert pv.fingerprint()?.len() == 64u64
+
+        // Dual v1 bundle: [0x01, 32, ed25519[32], 64, schnorr[64]] = 99 bytes
+        let bundle = std.bytes.Bytes.with_capacity(99u64)
+        bundle.push_byte(1u8)
+        bundle.push_byte(32u8)
+        bundle.push_bytes(pv.ed25519.bytes)
+        bundle.push_byte(64u8)
+        for i in 0u64..64u64 {
+            bundle.push_byte((i + 1u64).to_u8())
+        }
+        let dual = GenesisVerificationKey.parse_hex(test_hex_encode_bytes(bundle.view_of()))?
+        assert dual.ed25519 == pv.ed25519
+        assert dual.schnorr_bytes is .Some(_)
+        assert dual.fingerprint()? != pv.fingerprint()?
+
+        // Reject wrong version byte and truncated hex
+        let bad_ver = bundle.clone()
+        let bad_vec = bad_ver.into_vec()
+        bad_vec[0u64] = 2u8
+        let r1: Result<GenesisVerificationKey, MithrilError> = try {
+            Result.Ok(GenesisVerificationKey.parse_hex(test_hex_encode_bytes(bad_vec.view_of()))?)
+        } catch { err => Result.Err(err) }
+        assert r1 is .Err(.InvalidGenesisVkey { .. })
+
+        let r2: Result<GenesisVerificationKey, MithrilError> = try {
+            Result.Ok(GenesisVerificationKey.parse_hex("deadbeef")?)
+        } catch { err => Result.Err(err) }
+        assert r2 is .Err(.InvalidGenesisVkey { .. })
+    }
+}
+
+test "STM Concatenation verification passes for 1-signer and multi-signer certificates and rejects every tamper mode" {
+    provide { aorta_crypto.Sodium, aorta_crypto.Bls12381 } {
+        let gen_raw: [u8; 32] = [0x11u8; 32]
+        let gen_seed = aorta_crypto.SecretSeed.from_mut_bytes(mut gen_raw)
+        defer gen_seed.wipe()
+        let gen_pk = aorta_crypto.ed25519_public_key(gen_seed)?
+        let gen_vk = GenesisVerificationKey { ed25519: gen_pk, schnorr_bytes: .None }
+
+        let s0 = test_make_bls_signer(101u64, 500u64, "pool0")
+        let s1 = test_make_bls_signer(202u64, 300u64, "pool1")
+        let s2 = test_make_bls_signer(303u64, 200u64, "pool2")
+        let tree = test_build_tree3(s0, s1, s2)?
+        let params = test_params(3u64, 64u64, 1i64, 2i64)?
+
+        // Genesis cert (epoch 10)
+        let cert_gen = test_make_genesis_cert(10u64, params, tree.avk, gen_seed)?
+        verify_genesis_certificate(cert_gen, gen_vk)?
+
+        // Wrong genesis key must fail
+        let wrong_raw: [u8; 32] = [0x22u8; 32]
+        let wrong_seed = aorta_crypto.SecretSeed.from_mut_bytes(mut wrong_raw)
+        defer wrong_seed.wipe()
+        let wrong_vk = GenesisVerificationKey {
+            ed25519: aorta_crypto.ed25519_public_key(wrong_seed)?,
+            schnorr_bytes: .None,
+        }
+        let bad_gen_res: Result<(), MithrilError> = try {
+            verify_genesis_certificate(cert_gen, wrong_vk)?
+            Result.Ok(())
+        } catch { err => Result.Err(err) }
+        assert bad_gen_res is .Err(.GenesisSignatureInvalid { .. })
+
+        let avk_hex = test_avk_hex_json(tree.avk)
+        let params_hash = compute_protocol_parameters_hash(params)?
+
+        // Epoch 11 standard cert signed by 1 signer (s0)
+        let cert_ep11_one = test_make_standard_cert(
+            cert_gen.hash,
+            11u64,
+            .MithrilStakeDistribution { epoch: 11u64 },
+            params,
+            tree,
+            s0,
+            s1,
+            s2,
+            1u8,
+            [
+                ProtocolMessagePart { key: .NextAggregateVerificationKey, value: avk_hex.clone() },
+                ProtocolMessagePart { key: .NextProtocolParameters, value: params_hash.clone() },
+                ProtocolMessagePart { key: .CurrentEpoch, value: "11" },
+            ],
+        )?
+        verify_standard_certificate_integrity(cert_ep11_one)?
+        verify_standard_certificate_chaining(cert_ep11_one, cert_gen)?
+
+        // Epoch 11 same-epoch cert signed by 2 signers (s0 + s2 -> zero-pad + multi-signer scalar aggregation!)
+        let cert_ep11_two = test_make_standard_cert(
+            cert_ep11_one.hash,
+            11u64,
+            .CardanoDatabase { beacon: CardanoDbBeacon { epoch: 11u64, immutable_file_number: 1u64 } },
+            params,
+            tree,
+            s0,
+            s1,
+            s2,
+            5u8,
+            [
+                ProtocolMessagePart { key: .CurrentEpoch, value: "11" },
+                ProtocolMessagePart { key: .CardanoDatabaseMerkleRoot, value: "aa" },
+            ],
+        )?
+        verify_standard_certificate_integrity(cert_ep11_two)?
+        verify_standard_certificate_chaining(cert_ep11_two, cert_ep11_one)?
+
+        // Epoch 12 cert signed by all 3 signers (0 proof values!)
+        let cert_ep12_three = test_make_standard_cert(
+            cert_ep11_one.hash,
+            12u64,
+            .CardanoDatabase { beacon: CardanoDbBeacon { epoch: 12u64, immutable_file_number: 2u64 } },
+            params,
+            tree,
+            s0,
+            s1,
+            s2,
+            7u8,
+            [
+                ProtocolMessagePart { key: .CurrentEpoch, value: "12" },
+                ProtocolMessagePart { key: .CardanoDatabaseMerkleRoot, value: "bb" },
+            ],
+        )?
+        verify_standard_certificate_integrity(cert_ep12_three)?
+        verify_standard_certificate_chaining(cert_ep12_three, cert_ep11_one)?
+
+        // JSON round-trip of multi-signer certificate preserves exact hash & STM verification
+        let parsed_ep11_two = parse_certificate_json(std.bytes.of_str(test_cert_to_json(cert_ep11_two)).view_of())?
+        verify_standard_certificate_integrity(parsed_ep11_two)?
+        verify_standard_certificate_chaining(parsed_ep11_two, cert_ep11_one)?
+
+        // ---- Adversarial tamper tests on STM payload ----
+        let .MultiSignature { payload: base_msig, .. } = cert_ep11_two.signature else { assert false; return }
+        let msg_bytes = std.bytes.of_str(cert_ep11_two.signed_message)
+
+        // 1. Tampered BLS G1 signature -> StmBlsSignatureInvalid
+        let bad_sig_entries = base_msig.signatures.clone()
+        let wrong_g1 = aorta_crypto.bls12_381_g1_compress(aorta_crypto.bls12_381_g1_generator()).bytes
+        bad_sig_entries[0u64] = StmSignatureWithParty {
+            sig: StmSingleSignature {
+                sigma: wrong_g1,
+                indexes: bad_sig_entries[0u64].sig.indexes.clone(),
+                signer_index: bad_sig_entries[0u64].sig.signer_index,
+            },
+            bls_vk: bad_sig_entries[0u64].bls_vk,
+            stake: bad_sig_entries[0u64].stake,
+        }
+        // Directly test BLS verification failure (independent of lottery change)
+        let msgp = std.bytes.Bytes.with_capacity(msg_bytes.len() + 32u64)
+        msgp.push_bytes(msg_bytes.view_of())
+        msgp.push_bytes(tree.avk.merkle_root)
+        let r_bls: Result<(), MithrilError> = try {
+            verify_stm_bls_aggregate(msgp.view_of(), bad_sig_entries.view_of())?
+            Result.Ok(())
+        } catch { err => Result.Err(err) }
+        assert r_bls is .Err(.StmBlsSignatureInvalid { .. })
+
+        // 2. Point at infinity G1 signature -> StmBlsSignatureInvalid
+        let inf_g1 = aorta_crypto.bls12_381_g1_compress(aorta_crypto.bls12_381_g1_zero()).bytes
+        let inf_entries = base_msig.signatures.clone()
+        inf_entries[0u64] = StmSignatureWithParty {
+            sig: StmSingleSignature {
+                sigma: inf_g1,
+                indexes: inf_entries[0u64].sig.indexes.clone(),
+                signer_index: inf_entries[0u64].sig.signer_index,
+            },
+            bls_vk: inf_entries[0u64].bls_vk,
+            stake: inf_entries[0u64].stake,
+        }
+        let r_inf: Result<(), MithrilError> = try {
+            verify_stm_bls_aggregate(msgp.view_of(), inf_entries.view_of())?
+            Result.Ok(())
+        } catch { err => Result.Err(err) }
+        assert r_inf is .Err(.StmBlsSignatureInvalid { .. })
+
+        // 3. Corrupted Merkle batch proof sibling -> StmMerkleBatchProofInvalid
+        let bad_vals = base_msig.batch_proof.values.clone()
+        bad_vals[0u64][0u64] = bad_vals[0u64][0u64] ^ 0xffu8
+        let r_mp: Result<(), MithrilError> = try {
+            verify_stm_merkle_batch_proof(
+                tree.avk,
+                base_msig.signatures.view_of(),
+                StmBatchProof { values: bad_vals, indices: base_msig.batch_proof.indices.clone() },
+            )?
+            Result.Ok(())
+        } catch { err => Result.Err(err) }
+        assert r_mp is .Err(.StmMerkleBatchProofInvalid { .. })
+
+        // 4. Duplicate lottery index across signers -> StmDuplicateLotteryIndex
+        let dup_entries = base_msig.signatures.clone()
+        let shared_idx: u64 = dup_entries[0u64].sig.indexes[0u64]
+        let dup_idxs: Vec<u64> = [shared_idx, shared_idx]
+        dup_entries[0u64] = StmSignatureWithParty {
+            sig: StmSingleSignature {
+                sigma: dup_entries[0u64].sig.sigma,
+                indexes: dup_idxs,
+                signer_index: dup_entries[0u64].sig.signer_index,
+            },
+            bls_vk: dup_entries[0u64].bls_vk,
+            stake: dup_entries[0u64].stake,
+        }
+        let r_dup: Result<(), MithrilError> = try {
+            verify_stm_concatenation_proof(
+                msg_bytes.view_of(),
+                tree.avk,
+                params,
+                MultiSignaturePayload { signatures: dup_entries, batch_proof: base_msig.batch_proof.clone() },
+            )?
+            Result.Ok(())
+        } catch { err => Result.Err(err) }
+        assert r_dup is .Err(.StmDuplicateLotteryIndex { .. })
+
+        // 5. Out-of-bounds lottery index (>= m) -> StmLotteryIndexOutOfBounds
+        let oob_entries = base_msig.signatures.clone()
+        oob_entries[0u64] = StmSignatureWithParty {
+            sig: StmSingleSignature {
+                sigma: oob_entries[0u64].sig.sigma,
+                indexes: [params.m],
+                signer_index: oob_entries[0u64].sig.signer_index,
+            },
+            bls_vk: oob_entries[0u64].bls_vk,
+            stake: oob_entries[0u64].stake,
+        }
+        let r_oob: Result<(), MithrilError> = try {
+            verify_stm_concatenation_proof(
+                msg_bytes.view_of(),
+                tree.avk,
+                params,
+                MultiSignaturePayload { signatures: oob_entries, batch_proof: base_msig.batch_proof.clone() },
+            )?
+            Result.Ok(())
+        } catch { err => Result.Err(err) }
+        assert r_oob is .Err(.StmLotteryIndexOutOfBounds { .. })
+
+        // 6. Insufficient quorum (< k) -> StmInsufficientQuorum
+        let low_entries = base_msig.signatures.clone()
+        low_entries[0u64] = StmSignatureWithParty {
+            sig: StmSingleSignature {
+                sigma: low_entries[0u64].sig.sigma,
+                indexes: [low_entries[0u64].sig.indexes[0u64]],
+                signer_index: low_entries[0u64].sig.signer_index,
+            },
+            bls_vk: low_entries[0u64].bls_vk,
+            stake: low_entries[0u64].stake,
+        }
+        let r_quorum: Result<(), MithrilError> = try {
+            verify_stm_concatenation_proof(
+                msg_bytes.view_of(),
+                tree.avk,
+                params,
+                MultiSignaturePayload { signatures: low_entries, batch_proof: base_msig.batch_proof.clone() },
+            )?
+            Result.Ok(())
+        } catch { err => Result.Err(err) }
+        assert r_quorum is .Err(.StmInsufficientQuorum { .. })
+
+        // 7. Chaining rejections: epoch gap and same-epoch-after-genesis
+        let cert_gap = test_make_standard_cert(
+            cert_ep11_one.hash,
+            13u64,
+            .MithrilStakeDistribution { epoch: 13u64 },
+            params,
+            tree,
+            s0,
+            s1,
+            s2,
+            1u8,
+            [ProtocolMessagePart { key: .CurrentEpoch, value: "13" }],
+        )?
+        let r_gap: Result<(), MithrilError> = try {
+            verify_standard_certificate_chaining(cert_gap, cert_ep11_one)?
+            Result.Ok(())
+        } catch { err => Result.Err(err) }
+        assert r_gap is .Err(.CertificateChainEpochGap { .. })
+
+        let cert_same_as_gen = test_make_standard_cert(
+            cert_gen.hash,
+            10u64,
+            .MithrilStakeDistribution { epoch: 10u64 },
+            params,
+            tree,
+            s0,
+            s1,
+            s2,
+            1u8,
+            [ProtocolMessagePart { key: .CurrentEpoch, value: "10" }],
+        )?
+        let r_after_gen: Result<(), MithrilError> = try {
+            verify_standard_certificate_chaining(cert_same_as_gen, cert_gen)?
+            Result.Ok(())
+        } catch { err => Result.Err(err) }
+        assert r_after_gen is .Err(.CertificateChainEpochAfterGenesis { .. })
+    }
+}
+
+// ============================================================================
+// Archive, `.secondary` verification, & offline end-to-end bootstrap tests
+// ============================================================================
+
+priv fn test_make_conway_block_envelope(
+    block_no: u64,
+    slot: u64,
+    prev_hash: Option<aorta_types.Hash32>,
+) -> (Vec<u8>, u16, u16, aorta_types.Hash32) needs { aorta_crypto.Sodium } fails { aorta_crypto.CryptoError, aorta_types.CodecError } {
+    let hb = aorta_codec.HeaderBody {
+        block_number: aorta_types.BlockNo { raw: block_no },
+        slot: aorta_types.SlotNo { raw: slot },
+        prev_hash,
+        issuer_vkey: [0x33u8; 32],
+        vrf_vkey: [0x44u8; 32],
+        vrf_result: aorta_codec.VrfCert { output: [0x55u8; 64], proof: [0x66u8; 80] },
+        block_body_size: 4u64,
+        block_body_hash: aorta_types.Hash32 { bytes: [0x77u8; 32] },
+        operational_cert: aorta_codec.OperationalCert {
+            hot_vkey: [0x88u8; 32],
+            sequence_number: 1u64,
+            kes_period: aorta_types.KesPeriod { raw: 0u64 },
+            cold_signature: [0x99u8; 64],
+        },
+        protocol_version: aorta_types.ProtocolVersion { major: 10u64, minor: 0u64 },
+    }
+    let hdr = aorta_codec.Header.from_signed(move hb, [0xaau8; 448])
+    let hdr_hash = aorta_crypto.blake2b_256(hdr.raw_header.view_of())?
+    let hdr_size: u16 = hdr.raw_header.len().to_u16()
+
+    // Minimal valid Conway block CBOR: [header, [], [], {}, []]
+    let blk_cbor = std.bytes.Bytes.with_capacity(hdr.raw_header.len() + 8u64)
+    blk_cbor.push_byte(0x85u8)
+    blk_cbor.push_bytes(hdr.raw_header.view_of())
+    blk_cbor.push_byte(0x80u8)
+    blk_cbor.push_byte(0x80u8)
+    blk_cbor.push_byte(0xa0u8)
+    blk_cbor.push_byte(0x80u8)
+
+    let env = aorta_codec.EraBlockEnvelope {
+        era: .Conway,
+        is_ebb: false,
+        block_bytes: blk_cbor.into_vec(),
+    }
+    let env_wire = env.encode()?
+    // Envelope prefix is `[0x82, 0x07, 0x85]` -> header starts at byte offset 3!
+    (env_wire, 3u16, hdr_size, hdr_hash)
+}
+
+priv fn test_build_secondary_entry(
+    block_offset: u64,
+    header_offset: u16,
+    header_size: u16,
+    crc32: u32,
+    header_hash: aorta_types.Hash32,
+    slot_or_ebb: u64,
+) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(56u64)
+    b.push_u64_be(block_offset)
+    b.push_u16_be(header_offset)
+    b.push_u16_be(header_size)
+    b.push_u32_be(crc32)
+    b.push_bytes(header_hash.bytes)
+    b.push_u64_be(slot_or_ebb)
+    b.into_vec()
+}
+
+priv fn test_pack_tar_zst(files: [(str, Vec<u8>)]) -> Vec<u8> fails { tar.Error } {
+    let tar_out: Vec<u8> = Vec.new()
+    let w = tar.Writer.new()
+    for f in files {
+        let h = tar.Header.file(f.0, f.1.len())
+        w.write_entry(h, f.1.view_of(), mut tar_out)?
+    }
+    w.finish(mut tar_out)?
+    std.compress.zstd.compress(tar_out.view_of())
+}
+
+test "Immutable tar.zst extraction and secondary CRC-32 + Blake2b-256 verification detect tampering and path traversal" {
+    provide { aorta_crypto.Sodium } {
+        let (blk0, hoff0, hsz0, hhash0) = test_make_conway_block_envelope(1u64, 100u64, .None)?
+        let (blk1, hoff1, hsz1, hhash1) = test_make_conway_block_envelope(2u64, 120u64, .Some(hhash0))?
+
+        let chunk_buf = std.bytes.Bytes.with_capacity(blk0.len() + blk1.len())
+        chunk_buf.push_bytes(blk0.view_of())
+        chunk_buf.push_bytes(blk1.view_of())
+        let chunk_bytes = chunk_buf.into_vec()
+
+        let sec_buf = std.bytes.Bytes.with_capacity(112u64)
+        sec_buf.push_bytes(test_build_secondary_entry(0u64, hoff0, hsz0, crc32_ieee(blk0.view_of()), hhash0, 100u64).view_of())
+        sec_buf.push_bytes(test_build_secondary_entry(blk0.len(), hoff1, hsz1, crc32_ieee(blk1.view_of()), hhash1, 120u64).view_of())
+        let sec_bytes = sec_buf.into_vec()
+        let pri_bytes: Vec<u8> = [0x00u8, 0x01u8, 0x00u8, 0x00u8]
+
+        let zst = test_pack_tar_zst([
+            ("00000.chunk", chunk_bytes.clone()),
+            ("00000.primary", pri_bytes.clone()),
+            ("00000.secondary", sec_bytes.clone()),
+        ])?
+        let trio = extract_immutable_trio_tar_zst(0u64, zst.view_of())?
+        assert trio.chunk_bytes.len() == chunk_bytes.len()
+        assert trio.secondary_bytes.len() == 112u64
+
+        let blocks = parse_and_verify_chunk_blocks(0u64, trio.chunk_bytes.view_of(), trio.secondary_bytes.view_of())?
+        assert blocks.len() == 2u64
+        assert blocks[0u64].era == .Conway
+        assert blocks[0u64].entry.slot_or_ebb == 100u64
+        assert blocks[0u64].entry.header_hash == hhash0
+        assert blocks[1u64].entry.slot_or_ebb == 120u64
+        assert blocks[1u64].prev_hash == .Some(hhash0)
+
+        // 1-bit flip in chunk -> CRC-32 mismatch
+        let bad_chunk = chunk_bytes.clone()
+        bad_chunk[bad_chunk.len() - 1u64] = bad_chunk[bad_chunk.len() - 1u64] ^ 0x01u8
+        let r_crc: Result<Vec<VerifiedChunkBlock>, MithrilError> = try {
+            Result.Ok(parse_and_verify_chunk_blocks(0u64, bad_chunk.view_of(), sec_bytes.view_of())?)
+        } catch { err => Result.Err(err) }
+        assert r_crc is .Err(.SecondaryIndexCorrupt { .. })
+
+        // Tampered header hash in secondary -> Blake2b-256 mismatch
+        let bad_sec = sec_bytes.clone()
+        bad_sec[16u64] = bad_sec[16u64] ^ 0x80u8
+        let r_hdr: Result<Vec<VerifiedChunkBlock>, MithrilError> = try {
+            Result.Ok(parse_and_verify_chunk_blocks(0u64, chunk_bytes.view_of(), bad_sec.view_of())?)
+        } catch { err => Result.Err(err) }
+        assert r_hdr is .Err(.SecondaryIndexCorrupt { .. })
+
+        // Unexpected file name and symlink entries in tar archive must be rejected
+        let evil_zst = test_pack_tar_zst([
+            ("00001.chunk", chunk_bytes.clone()),
+            ("00000.primary", pri_bytes.clone()),
+            ("00000.secondary", sec_bytes.clone()),
+        ])?
+        let r_evil: Result<ExtractedImmutableTrio, MithrilError> = try {
+            Result.Ok(extract_immutable_trio_tar_zst(0u64, evil_zst.view_of())?)
+        } catch { err => Result.Err(err) }
+        assert r_evil is .Err(.ArchiveError { .. })
+
+        // Symlink entry in tar archive must be rejected by `extract_immutable_trio_tar_zst`
+        let sym_out: Vec<u8> = Vec.new()
+        let sym_w = tar.Writer.new()
+        sym_w.write_entry(tar.Header.symlink("00000.chunk", "other_file"), [], mut sym_out)?
+        sym_w.finish(mut sym_out)?
+        let sym_zst = std.compress.zstd.compress(sym_out.view_of())
+        let r_sym: Result<ExtractedImmutableTrio, MithrilError> = try {
+            Result.Ok(extract_immutable_trio_tar_zst(0u64, sym_zst.view_of())?)
+        } catch { err => Result.Err(err) }
+        assert r_sym is .Err(.ArchiveError { .. })
+    }
+}
+
+priv layer MockMithrilHttp(routes: std.Map<str, Vec<u8>>): MithrilHttp {
+    fn get(url: str, max_bytes: u64) -> Vec<u8> fails { MithrilError } {
+        match routes.get_cloned(url) {
+            .Some(body) => {
+                if body.len() > max_bytes {
+                    fail MithrilError.Transport { url: url.clone(), message: "exceeded max_bytes" }
+                }
+                body
+            }
+            .None => fail MithrilError.HttpStatus { url: url.clone(), status: 404u16 },
+        }
+    }
+}
+
+test "Offline end-to-end bootstrap verifies chain + MMR + chunks, hydrates ChainDb, is idempotent, and self-heals corruption" {
+    provide { std.sys.MemFs, aorta_crypto.Sodium, aorta_crypto.Bls12381 } {
+        let gen_raw: [u8; 32] = [0x51u8; 32]
+        let gen_seed = aorta_crypto.SecretSeed.from_mut_bytes(mut gen_raw)
+        defer gen_seed.wipe()
+        let gen_pk = aorta_crypto.ed25519_public_key(gen_seed)?
+        let gen_vk = GenesisVerificationKey { ed25519: gen_pk, schnorr_bytes: .None }
+
+        let s0 = test_make_bls_signer(701u64, 600u64, "pool-a")
+        let s1 = test_make_bls_signer(702u64, 250u64, "pool-b")
+        let s2 = test_make_bls_signer(703u64, 150u64, "pool-c")
+        let tree = test_build_tree3(s0, s1, s2)?
+        let params = test_params(3u64, 64u64, 1i64, 2i64)?
+        let avk_hex = test_avk_hex_json(tree.avk)
+        let params_hash = compute_protocol_parameters_hash(params)?
+
+        // Build 2 real Conway immutable chunks (00000 and 00001)
+        let (b0, ho0, hs0, hh0) = test_make_conway_block_envelope(1u64, 100u64, .None)?
+        let (b1, ho1, hs1, hh1) = test_make_conway_block_envelope(2u64, 22_000u64, .Some(hh0))?
+
+        let sec0 = test_build_secondary_entry(0u64, ho0, hs0, crc32_ieee(b0.view_of()), hh0, 100u64)
+        let sec1 = test_build_secondary_entry(0u64, ho1, hs1, crc32_ieee(b1.view_of()), hh1, 22_000u64)
+        let pri0: Vec<u8> = [0x01u8, 0x00u8]
+        let pri1: Vec<u8> = [0x02u8, 0x00u8]
+
+        let tar0 = test_pack_tar_zst([
+            ("00000.chunk", b0.clone()),
+            ("00000.primary", pri0.clone()),
+            ("00000.secondary", sec0.clone()),
+        ])?
+        let tar1 = test_pack_tar_zst([
+            ("00001.chunk", b1.clone()),
+            ("00001.primary", pri1.clone()),
+            ("00001.secondary", sec1.clone()),
+        ])?
+
+        // Compute exact SHA-256 digests and BLAKE2s-256 MMR root across all 6 immutable files
+        let d_0c = aorta_crypto.sha256(b0.view_of())?.hex()
+        let d_0p = aorta_crypto.sha256(pri0.view_of())?.hex()
+        let d_0s = aorta_crypto.sha256(sec0.view_of())?.hex()
+        let d_1c = aorta_crypto.sha256(b1.view_of())?.hex()
+        let d_1p = aorta_crypto.sha256(pri1.view_of())?.hex()
+        let d_1s = aorta_crypto.sha256(sec1.view_of())?.hex()
+
+        let dig_map: std.Map<str, str> = std.Map.new()
+        dig_map.insert("00000.chunk", d_0c.clone())
+        dig_map.insert("00000.primary", d_0p.clone())
+        dig_map.insert("00000.secondary", d_0s.clone())
+        dig_map.insert("00001.chunk", d_1c.clone())
+        dig_map.insert("00001.primary", d_1p.clone())
+        dig_map.insert("00001.secondary", d_1s.clone())
+        let (merkle_root, entry_cnt) = compute_cardano_db_merkle_root(dig_map, 1u64)?
+        assert entry_cnt == 6u64
+
+        let digests_json: str = "[{\"immutable_file_name\":\"00000.chunk\",\"digest\":\"${d_0c}\"},{\"immutable_file_name\":\"00000.primary\",\"digest\":\"${d_0p}\"},{\"immutable_file_name\":\"00000.secondary\",\"digest\":\"${d_0s}\"},{\"immutable_file_name\":\"00001.chunk\",\"digest\":\"${d_1c}\"},{\"immutable_file_name\":\"00001.primary\",\"digest\":\"${d_1p}\"},{\"immutable_file_name\":\"00001.secondary\",\"digest\":\"${d_1s}\"}]"
+        let digests_zst = test_pack_tar_zst([("digests.json", std.bytes.of_str(digests_json))])?
+
+        // Build 3-certificate chain: Genesis (ep 5) -> MSD (ep 6, 1 signer) -> CardanoDatabase (ep 7, 2 signers)
+        let cert_gen = test_make_genesis_cert(5u64, params, tree.avk, gen_seed)?
+        let cert_ep6 = test_make_standard_cert(
+            cert_gen.hash,
+            6u64,
+            .MithrilStakeDistribution { epoch: 6u64 },
+            params,
+            tree,
+            s0,
+            s1,
+            s2,
+            1u8,
+            [
+                ProtocolMessagePart { key: .NextAggregateVerificationKey, value: avk_hex.clone() },
+                ProtocolMessagePart { key: .NextProtocolParameters, value: params_hash.clone() },
+                ProtocolMessagePart { key: .CurrentEpoch, value: "6" },
+            ],
+        )?
+        let cert_tip = test_make_standard_cert(
+            cert_ep6.hash,
+            7u64,
+            .CardanoDatabase { beacon: CardanoDbBeacon { epoch: 7u64, immutable_file_number: 1u64 } },
+            params,
+            tree,
+            s0,
+            s1,
+            s2,
+            5u8,
+            [
+                ProtocolMessagePart { key: .CurrentEpoch, value: "7" },
+                ProtocolMessagePart { key: .CardanoDatabaseMerkleRoot, value: merkle_root.clone() },
+            ],
+        )?
+
+        let base = "https://mock.mithril.test/aggregator"
+        let snap_hash = "snap-mock-0001"
+        let snap_list_json: str = "[{\"hash\":\"${snap_hash}\",\"merkle_root\":\"${merkle_root}\",\"beacon\":{\"epoch\":7,\"immutable_file_number\":1},\"certificate_hash\":\"${cert_tip.hash}\",\"total_db_size_uncompressed\":1024,\"cardano_node_version\":\"10.5.3\",\"created_at\":\"2026-01-02T00:00:05Z\"}]"
+        let snap_detail_json: str = "{\"hash\":\"${snap_hash}\",\"merkle_root\":\"${merkle_root}\",\"beacon\":{\"epoch\":7,\"immutable_file_number\":1},\"certificate_hash\":\"${cert_tip.hash}\",\"total_db_size_uncompressed\":1024,\"digests\":{\"size_uncompressed\":512,\"locations\":[{\"type\":\"cloud_storage\",\"uri\":\"https://cdn.test/digests.tar.zst\",\"compression_algorithm\":\"zstandard\"}]},\"immutables\":{\"average_size_uncompressed\":512,\"locations\":[{\"type\":\"cloud_storage\",\"uri\":{\"Template\":\"https://cdn.test/{immutable_file_number}.tar.zst\"},\"compression_algorithm\":\"zstandard\"}]},\"cardano_node_version\":\"10.5.3\",\"created_at\":\"2026-01-02T00:00:05Z\"}"
+
+        let routes: std.Map<str, Vec<u8>> = std.Map.new()
+        routes.insert("${base}/artifact/cardano-database", std.bytes.of_str(snap_list_json))
+        routes.insert("${base}/artifact/cardano-database/${snap_hash}", std.bytes.of_str(snap_detail_json))
+        routes.insert("${base}/certificate/${cert_tip.hash}", std.bytes.of_str(test_cert_to_json(cert_tip)))
+        routes.insert("${base}/certificate/${cert_ep6.hash}", std.bytes.of_str(test_cert_to_json(cert_ep6)))
+        routes.insert("${base}/certificate/${cert_gen.hash}", std.bytes.of_str(test_cert_to_json(cert_gen)))
+        routes.insert("https://cdn.test/digests.tar.zst", digests_zst)
+        routes.insert("https://cdn.test/00000.tar.zst", tar0)
+        routes.insert("https://cdn.test/00001.tar.zst", tar1)
+
+        let cfg = MithrilClientConfig {
+            aggregator_url: base,
+            genesis_vkey: gen_vk,
+            snapshot_selector: "latest",
+            chunk_selection: .Full,
+            import_chaindb: true,
+            slots_per_chunk: aorta_storage.DEFAULT_SLOTS_PER_CHUNK,
+        }
+        let db_dir = "/mithril-e2e-db"
+
+        provide { MockMithrilHttp(routes) } {
+            // Run 1: fresh bootstrap downloads both chunks and hydrates ChainDb
+            let rep1 = bootstrap_cardano_db(db_dir, cfg)?
+            assert rep1.verify.chain_length == 3u64
+            assert rep1.verify.digests_verified
+            assert rep1.verify.digest_entries_count == 6u64
+            assert rep1.chunks_downloaded == 2u64
+            assert rep1.chunks_reused == 0u64
+            assert rep1.files_verified == 6u64
+            assert rep1.blocks_verified == 2u64
+            assert rep1.conway_blocks_imported == 2u64
+            assert rep1.last_verified_slot == .Some(22_000u64)
+
+            // Verify Aorta's ChainDb sees both imported blocks cleanly and passes verify_integrity!
+            let cdb = aorta_storage.ChainDb.open(db_dir, aorta_storage.ChainDbConfig.default_config())?
+            defer cdb.close_quiet()
+            cdb.verify_integrity()?
+            assert cdb.immutable_block_count() == 2u64
+            assert cdb.immutable_tip().point == aorta_types.Point.Block {
+                slot: aorta_types.SlotNo { raw: 22_000u64 },
+                hash: hh1,
+            }
+
+            // Verify state.json parses cleanly
+            let st_opt = load_bootstrap_state(db_dir)?
+            let .Some(st) = st_opt else { assert false; return }
+            assert st.snapshot_hash == snap_hash
+            assert st.chunks_verified == 2u64
+            assert st.conway_blocks_imported == 2u64
+
+            // Run 2: idempotent re-run reuses both verified chunks and imports 0 duplicates
+            let rep2 = bootstrap_cardano_db(db_dir, cfg)?
+            assert rep2.chunks_downloaded == 0u64
+            assert rep2.chunks_reused == 2u64
+            assert rep2.conway_blocks_imported == 0u64
+            assert rep2.blocks_verified == 2u64
+
+            // Run 3: corrupt cached 00001.chunk on disk -> bootstrap detects digest mismatch and self-heals!
+            let cached_c1 = std.path.join(std.path.join(std.path.join(db_dir, "mithril"), "immutable"), "00001.chunk")
+            std.sys.Fs.write(cached_c1, [0xdeu8, 0xadu8])?
+            let rep3 = bootstrap_cardano_db(db_dir, cfg)?
+            assert rep3.chunks_downloaded == 1u64
+            assert rep3.chunks_reused == 1u64
+            assert rep3.conway_blocks_imported == 0u64
+            let healed = std.sys.Fs.read(cached_c1)?
+            assert healed.len() == b1.len()
+        }
+
+        // Run 4: tampered CDN chunk MUST be rejected before writing to disk
+        let bad_routes = routes.clone()
+        let bad_b1 = b1.clone()
+        bad_b1[0u64] = bad_b1[0u64] ^ 0xffu8
+        let bad_tar1 = test_pack_tar_zst([
+            ("00001.chunk", bad_b1),
+            ("00001.primary", pri1),
+            ("00001.secondary", sec1),
+        ])?
+        bad_routes.insert("https://cdn.test/00001.tar.zst", bad_tar1)
+        provide { MockMithrilHttp(bad_routes) } {
+            let db_dir_bad = "/mithril-e2e-bad"
+            let res_bad: Result<BootstrapReport, MithrilError> = try {
+                Result.Ok(bootstrap_cardano_db(db_dir_bad, cfg)?)
+            } catch { err => Result.Err(err) }
+            assert res_bad is .Err(.DigestMismatch { .. })
+            // Tampered file must NOT have been committed to disk
+            let bad_path = std.path.join(std.path.join(std.path.join(db_dir_bad, "mithril"), "immutable"), "00001.chunk")
+            let read_bad: Result<Vec<u8>, std.sys.IoError> = try {
+                Result.Ok(std.sys.Fs.read(bad_path)?)
+            } catch { err => Result.Err(err) }
+            assert read_bad is .Err(_)
+        }
+    }
+}
+
