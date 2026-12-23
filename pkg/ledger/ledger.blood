@@ -1,0 +1,478 @@
+/// `aorta_ledger`: pure Cardano Conway ledger state transition engine.
+///
+/// Modules:
+/// - `ledger.blood`: shared pure cryptographic/rational/comparison helpers and
+///   CIP-19 Shelley/Conway binary address and reward account codecs.
+/// - `state.blood`: `LedgerError`, `LedgerUtxoKey`, `StakeAccount`, `PoolRecord`,
+///   `DRepRecord`, `CommitteeState`, `GovActionState`, `StakeSnapshot`/`StakeSnapshots`
+///   (Mark/Set/Go), `ProtocolParams`, `TreasuryState`, `LedgerUndo`, and `LedgerState`.
+/// - `tx_validate.blood`: Conway Phase-1 validation, native script evaluation,
+///   exact ADA + MultiAsset preservation, collateral rules, Plutus V1/V2/V3
+///   `ScriptContext` construction, and Phase-2 CEK execution.
+/// - `certs_gov.blood`: all 17 Conway certificates (`0..=4`, `7..=18`), withdrawals,
+///   voting procedures, and proposal procedures.
+/// - `epoch.blood`: epoch rollover (`tick_epoch`), exact `Rational` reward
+///   distribution, Conway ratification & enactment, `POOLREAP`, and `SNAP` Mark/Set/Go.
+/// - `apply.blood`: atomic serialized block application (`apply_block`),
+///   4-section body hashing, rollback (`rollback_to`), storage deltas, and
+///   exact lovelace supply conservation accounting (`total_lovelace_in_ledger`).
+///
+/// Zero OS capabilities (`caps: []`), zero `std.Unsafe`, and zero floating-point math.
+namespace aorta_ledger
+
+/// Maximum unsigned 64-bit integer value (`2^64 - 1`).
+priv const U64_MAX: u64 = 18_446_744_073_709_551_615u64
+
+/// Maximum signed 64-bit integer value (`2^63 - 1`), matching Cardano `ex_units` bound.
+priv const I64_MAX_U64: u64 = 9_223_372_036_854_775_807u64
+
+/// Exact Babbage/Conway UTxO base overhead constant (`160` bytes per UTxO entry).
+pub const UTXO_ENTRY_OVERHEAD_BYTES: u64 = 160u64
+
+/// Conway tiered reference script fee tier stride (`25,600` bytes).
+priv const REF_SCRIPT_TIER_SIZE: u64 = 25_600u64
+
+/// Pure RFC 7693 Blake2b-256 digest matching `aorta_crypto.blake2b_256` byte-for-byte.
+priv fn blake2b_256_pure(data: [u8]) -> aorta_types.Hash32 {
+    let out: [u8; 32] = [0u8; 32]
+    try {
+        std.crypto.blake2b_into(data, mut out)?
+        aorta_types.Hash32 { bytes: out }
+    } catch {
+        std.crypto.Blake2bError.InvalidOutputLength => aorta_types.Hash32 { bytes: out },
+        std.crypto.Blake2bError.InvalidKeyLength => aorta_types.Hash32 { bytes: out },
+    }
+}
+
+/// Pure RFC 7693 Blake2b-224 digest matching `aorta_crypto.blake2b_224` byte-for-byte.
+priv fn blake2b_224_pure(data: [u8]) -> aorta_types.Hash28 {
+    let out: [u8; 28] = [0u8; 28]
+    try {
+        std.crypto.blake2b_into(data, mut out)?
+        aorta_types.Hash28 { bytes: out }
+    } catch {
+        std.crypto.Blake2bError.InvalidOutputLength => aorta_types.Hash28 { bytes: out },
+        std.crypto.Blake2bError.InvalidKeyLength => aorta_types.Hash28 { bytes: out },
+    }
+}
+
+/// Copies a byte slice into an owned `Vec<u8>`.
+priv fn slice_to_vec(src: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(src.len())
+    if !src.is_empty() {
+        out.push_bytes(src)
+    }
+    out.into_vec()
+}
+
+/// Lexicographic ordering on two byte slices.
+priv fn compare_bytes(a: [u8], b: [u8]) -> std.Ordering {
+    let min_len = if a.len() < b.len() { a.len() } else { b.len() }
+    for i in 0u64..min_len {
+        if a[i] < b[i] {
+            return .Less
+        }
+        if a[i] > b[i] {
+            return .Greater
+        }
+    }
+    if a.len() < b.len() {
+        .Less
+    } else if a.len() > b.len() {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
+/// Lexicographic ordering on two 32-byte digests.
+priv fn compare_hash32(a: aorta_types.Hash32, b: aorta_types.Hash32) -> std.Ordering {
+    for i in 0u64..32u64 {
+        if a.bytes[i] < b.bytes[i] {
+            return .Less
+        }
+        if a.bytes[i] > b.bytes[i] {
+            return .Greater
+        }
+    }
+    .Equal
+}
+
+/// Lexicographic ordering on two 28-byte digests.
+priv fn compare_hash28(a: aorta_types.Hash28, b: aorta_types.Hash28) -> std.Ordering {
+    for i in 0u64..28u64 {
+        if a.bytes[i] < b.bytes[i] {
+            return .Less
+        }
+        if a.bytes[i] > b.bytes[i] {
+            return .Greater
+        }
+    }
+    .Equal
+}
+
+/// Lexicographic ordering on two credentials (`Key` before `Script`, then hash bytes).
+priv fn compare_credential(a: aorta_codec.Credential, b: aorta_codec.Credential) -> std.Ordering {
+    match (a, b) {
+        (.Key(ka), .Key(kb)) => compare_hash28(ka.hash, kb.hash),
+        (.Key(_), .Script(_)) => .Less,
+        (.Script(_), .Key(_)) => .Greater,
+        (.Script(sa), .Script(sb)) => compare_hash28(sa.hash, sb.hash),
+    }
+}
+
+/// Checked `u64` addition returning `.None` on overflow.
+priv fn checked_add_u64(a: u64, b: u64) -> Option<u64> {
+    if a > U64_MAX - b {
+        .None
+    } else {
+        .Some(a + b)
+    }
+}
+
+/// Checked `u64` multiplication returning `.None` on overflow.
+priv fn checked_mul_u64(a: u64, b: u64) -> Option<u64> {
+    if a == 0u64 || b == 0u64 {
+        return .Some(0u64)
+    }
+    if a > U64_MAX / b {
+        .None
+    } else {
+        .Some(a * b)
+    }
+}
+
+/// Exact non-negative `Rational` from `u64` numerator and denominator (zero if `den == 0`).
+priv fn rat_from_u64_ratio(num: u64, den: u64) -> rational.Rational {
+    if den == 0u64 {
+        return rational.Rational.zero()
+    }
+    try {
+        rational.Rational.from_signed_u64(false, num, den)?
+    } catch {
+        std.DivByZero => rational.Rational.zero(),
+    }
+}
+
+/// Exact non-negative `u64` floor of a `Rational` (clamped at `0` below and `U64_MAX` above).
+priv fn rat_floor_u64(r: rational.Rational) -> u64 {
+    if !r.is_pos() {
+        return 0u64
+    }
+    let bi = r.floor_bigint()
+    try {
+        bi.to_u64_checked()?
+    } catch {
+        std.Overflow => U64_MAX,
+    }
+}
+
+/// Exact non-negative `u64` ceiling of a `Rational` (clamped at `0` below and `U64_MAX` above).
+priv fn rat_ceil_u64(r: rational.Rational) -> u64 {
+    if !r.is_pos() {
+        return 0u64
+    }
+    let bi = r.ceil_bigint()
+    try {
+        bi.to_u64_checked()?
+    } catch {
+        std.Overflow => U64_MAX,
+    }
+}
+
+/// Exact Conway tiered reference-script fee calculation using `rational.Rational`:
+/// each `25,600`-byte tier multiplies the per-byte price by `6/5` (`1.2x`).
+pub fn compute_ref_script_fee(
+    total_ref_script_bytes: u64,
+    base_cost_per_byte: rational.Rational,
+) -> u64 {
+    if total_ref_script_bytes == 0u64 || !base_cost_per_byte.is_pos() {
+        return 0u64
+    }
+    let mult = rat_from_u64_ratio(6u64, 5u64)
+    let rem = total_ref_script_bytes
+    let price = base_cost_per_byte.clone()
+    let acc = rational.Rational.zero()
+    while rem > 0u64 {
+        let chunk = if rem > REF_SCRIPT_TIER_SIZE { REF_SCRIPT_TIER_SIZE } else { rem }
+        acc = acc.add(price.mul(rational.Rational.from_u64(chunk)))
+        rem = rem - chunk
+        if rem > 0u64 {
+            price = price.mul(mult)
+        }
+    }
+    rat_ceil_u64(acc)
+}
+
+/// Converts `aorta_codec.NetworkId` to its 4-bit Shelley/Conway address network tag (`0` or `1`).
+pub fn network_id_byte(net: aorta_codec.NetworkId) -> u8 {
+    match net {
+        .Testnet => 0u8,
+        .Mainnet => 1u8,
+    }
+}
+
+/// Computes the Blake2b-224 Cardano script hash for a domain-prefixed script:
+/// - `0x00` for Native scripts
+/// - `0x01` for Plutus V1
+/// - `0x02` for Plutus V2
+/// - `0x03` for Plutus V3
+pub fn compute_script_hash(lang_tag: u8, script_bytes: [u8]) -> aorta_types.ScriptHash {
+    let buf = std.bytes.Bytes.with_capacity(1u64 + script_bytes.len())
+    buf.push_byte(lang_tag)
+    buf.push_bytes(script_bytes)
+    let owned = buf.into_vec()
+    aorta_types.ScriptHash { hash: blake2b_224_pure(owned.view_of()) }
+}
+
+/// Computes the Blake2b-224 script hash of a Plutus script (`0x01=V1`, `0x02=V2`, `0x03=V3`).
+pub fn plutus_script_hash(version: aorta_plutus.PlutusVersion, script_bytes: [u8]) -> aorta_types.ScriptHash {
+    let tag: u8 = match version {
+        .V1 => 1u8,
+        .V2 => 2u8,
+        .V3 => 3u8,
+    }
+    compute_script_hash(tag, script_bytes)
+}
+
+/// Computes the Blake2b-224 script hash of a CBOR-encoded native script (`0x00 || cbor`).
+pub fn native_script_hash(script_cbor: [u8]) -> aorta_types.ScriptHash {
+    compute_script_hash(0u8, script_cbor)
+}
+
+// ============================================================================
+// CIP-19 Binary Address & Reward Account Helpers
+// ============================================================================
+
+/// Decoded header and credentials of a Cardano binary address (CIP-19).
+@derive(Eq, Hash)
+pub struct AddressInfo {
+    pub header: u8,
+    /// Upper nibble (`header >> 4`): `0..=3` base, `4..=5` pointer, `6..=7` enterprise,
+    /// `8` Byron, `14..=15` reward account.
+    pub addr_type: u8,
+    /// Lower nibble (`header & 0x0f`): `0` Testnet, `1` Mainnet.
+    pub network_id: u8,
+    pub payment: Option<aorta_codec.Credential>,
+    pub staking: Option<aorta_codec.Credential>,
+    pub is_byron: bool,
+    pub is_reward: bool,
+}
+
+priv fn read_hash28_at_opt(src: [u8], offset: u64) -> Option<aorta_types.Hash28> {
+    if offset > src.len() || src.len() - offset < 28u64 {
+        return .None
+    }
+    let out: [u8; 28] = [0u8; 28]
+    for i in 0u64..28u64 {
+        out[i] = src[offset + i]
+    }
+    .Some(aorta_types.Hash28 { bytes: out })
+}
+
+/// Non-failing CIP-19 binary address decoder returning `.None` on malformed bytes.
+priv fn parse_address_opt(bytes: [u8]) -> Option<AddressInfo> {
+    if bytes.is_empty() {
+        return .None
+    }
+    let header = bytes[0]
+    let addr_type = header >> 4u8
+    let network_id = header & 0x0fu8
+
+    // Types 0..=3: Base addresses (1 + 28 + 28 = 57 bytes).
+    if addr_type <= 3u8 {
+        if bytes.len() != 57u64 {
+            return .None
+        }
+        let .Some(pay_h) = read_hash28_at_opt(bytes, 1u64) else { return .None }
+        let .Some(stk_h) = read_hash28_at_opt(bytes, 29u64) else { return .None }
+        let payment: aorta_codec.Credential = if (addr_type & 1u8) == 0u8 {
+            .Key(aorta_types.KeyHash { hash: pay_h })
+        } else {
+            .Script(aorta_types.ScriptHash { hash: pay_h })
+        }
+        let staking: aorta_codec.Credential = if (addr_type & 2u8) == 0u8 {
+            .Key(aorta_types.KeyHash { hash: stk_h })
+        } else {
+            .Script(aorta_types.ScriptHash { hash: stk_h })
+        }
+        return .Some(AddressInfo {
+            header,
+            addr_type,
+            network_id,
+            payment: .Some(payment),
+            staking: .Some(staking),
+            is_byron: false,
+            is_reward: false,
+        })
+    }
+
+    // Types 4..=5: Pointer addresses (1 + 28 + 3 variable-length integers, >= 32 bytes).
+    if addr_type == 4u8 || addr_type == 5u8 {
+        if bytes.len() < 32u64 {
+            return .None
+        }
+        let .Some(pay_h) = read_hash28_at_opt(bytes, 1u64) else { return .None }
+        let payment: aorta_codec.Credential = if addr_type == 4u8 {
+            .Key(aorta_types.KeyHash { hash: pay_h })
+        } else {
+            .Script(aorta_types.ScriptHash { hash: pay_h })
+        }
+        return .Some(AddressInfo {
+            header,
+            addr_type,
+            network_id,
+            payment: .Some(payment),
+            staking: .None,
+            is_byron: false,
+            is_reward: false,
+        })
+    }
+
+    // Types 6..=7: Enterprise addresses (1 + 28 = 29 bytes).
+    if addr_type == 6u8 || addr_type == 7u8 {
+        if bytes.len() != 29u64 {
+            return .None
+        }
+        let .Some(pay_h) = read_hash28_at_opt(bytes, 1u64) else { return .None }
+        let payment: aorta_codec.Credential = if addr_type == 6u8 {
+            .Key(aorta_types.KeyHash { hash: pay_h })
+        } else {
+            .Script(aorta_types.ScriptHash { hash: pay_h })
+        }
+        return .Some(AddressInfo {
+            header,
+            addr_type,
+            network_id,
+            payment: .Some(payment),
+            staking: .None,
+            is_byron: false,
+            is_reward: false,
+        })
+    }
+
+    // Type 8: Byron bootstrap address.
+    if addr_type == 8u8 {
+        return .Some(AddressInfo {
+            header,
+            addr_type,
+            network_id,
+            payment: .None,
+            staking: .None,
+            is_byron: true,
+            is_reward: false,
+        })
+    }
+
+    // Types 14..=15: Reward account addresses (1 + 28 = 29 bytes).
+    if addr_type == 14u8 || addr_type == 15u8 {
+        if bytes.len() != 29u64 {
+            return .None
+        }
+        let .Some(stk_h) = read_hash28_at_opt(bytes, 1u64) else { return .None }
+        let staking: aorta_codec.Credential = if addr_type == 14u8 {
+            .Key(aorta_types.KeyHash { hash: stk_h })
+        } else {
+            .Script(aorta_types.ScriptHash { hash: stk_h })
+        }
+        return .Some(AddressInfo {
+            header,
+            addr_type,
+            network_id,
+            payment: .None,
+            staking: .Some(staking),
+            is_byron: false,
+            is_reward: true,
+        })
+    }
+
+    .None
+}
+
+/// Non-failing reward account decoder returning `.None` on malformed reward bytes.
+priv fn parse_reward_account_opt(bytes: [u8]) -> Option<(u8, aorta_codec.Credential)> {
+    let .Some(info) = parse_address_opt(bytes) else { return .None }
+    if !info.is_reward {
+        return .None
+    }
+    let .Some(cred) = info.staking else { return .None }
+    .Some((info.network_id, cred))
+}
+
+/// Decodes a standard Shelley/Conway/Byron binary address into its payment and staking credentials.
+pub fn parse_address(bytes: [u8]) -> AddressInfo fails { LedgerError } {
+    let .Some(info) = parse_address_opt(bytes) else {
+        fail .CodecFailure
+    }
+    info
+}
+
+/// Decodes a 29-byte Cardano reward account (`header` nibble `14` or `15`) into `(network_id, credential)`.
+pub fn parse_reward_account(bytes: [u8]) -> (u8, aorta_codec.Credential) fails { LedgerError } {
+    let .Some(pair) = parse_reward_account_opt(bytes) else {
+        fail .CodecFailure
+    }
+    pair
+}
+
+/// Encodes a 29-byte Cardano reward account address (`0xe0 | net` for Key, `0xf0 | net` for Script).
+pub fn encode_reward_account(network_id: u8, cred: aorta_codec.Credential) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(29u64)
+    let net = network_id & 0x0fu8
+    match cred {
+        .Key(kh) => {
+            out.push_byte(0xe0u8 | net)
+            out.push_bytes(kh.hash.bytes)
+        },
+        .Script(sh) => {
+            out.push_byte(0xf0u8 | net)
+            out.push_bytes(sh.hash.bytes)
+        },
+    }
+    out.into_vec()
+}
+
+/// Encodes a 57-byte Shelley/Conway base address from network id, payment credential, and staking credential.
+pub fn encode_base_address(
+    network_id: u8,
+    payment: aorta_codec.Credential,
+    staking: aorta_codec.Credential,
+) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(57u64)
+    let pay_bit: u8 = match payment {
+        .Key(_) => 0u8,
+        .Script(_) => 1u8,
+    }
+    let stk_bit: u8 = match staking {
+        .Key(_) => 0u8,
+        .Script(_) => 2u8,
+    }
+    let hdr = ((pay_bit | stk_bit) << 4u8) | (network_id & 0x0fu8)
+    out.push_byte(hdr)
+    match payment {
+        .Key(kh) => out.push_bytes(kh.hash.bytes),
+        .Script(sh) => out.push_bytes(sh.hash.bytes),
+    }
+    match staking {
+        .Key(kh) => out.push_bytes(kh.hash.bytes),
+        .Script(sh) => out.push_bytes(sh.hash.bytes),
+    }
+    out.into_vec()
+}
+
+/// Encodes a 29-byte Shelley/Conway enterprise address (payment credential only, no staking part).
+pub fn encode_enterprise_address(network_id: u8, payment: aorta_codec.Credential) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(29u64)
+    let net = network_id & 0x0fu8
+    match payment {
+        .Key(kh) => {
+            out.push_byte(0x60u8 | net)
+            out.push_bytes(kh.hash.bytes)
+        },
+        .Script(sh) => {
+            out.push_byte(0x70u8 | net)
+            out.push_bytes(sh.hash.bytes)
+        },
+    }
+    out.into_vec()
+}

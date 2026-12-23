@@ -1,0 +1,826 @@
+/// Slot-battle parent resolution, Conway transaction selection and block body
+/// assembly, local `PoolCredentials` and remote `KesAgentClient` header signing,
+/// and mandatory `aorta_ledger.apply_block(..., true)` self-validation.
+namespace aorta_forger
+
+/// Chain tip and parent ledger state supplied to `resolve_parent_for_slot`.
+///
+/// - Normal forging (`active_tip.slot < forge_slot`): `parent_ledger` is the
+///   ledger state at `active_tip`, and `rival_at_same_slot` is `.None`.
+/// - Slot battle (`active_tip.slot == forge_slot`): `parent_ledger` is the
+///   shared parent ledger state BEFORE the rival block (with `tip.slot < forge_slot`
+///   or `.Origin`), and `rival_at_same_slot` optionally carries the rival header summary.
+@derive(Eq)
+pub struct ParentContext {
+    pub active_tip: aorta_types.Tip,
+    pub parent_ledger: aorta_ledger.LedgerState,
+    pub rival_at_same_slot: Option<aorta_consensus.HeaderSummary>,
+}
+
+/// Resolved parent parameters for forging a block at `forge_slot`.
+@derive(Eq)
+pub struct ParentSelection {
+    pub parent_tip: aorta_types.Tip,
+    pub next_block_no: aorta_types.BlockNo,
+    pub prev_hash: Option<aorta_types.Hash32>,
+    pub is_slot_battle_rival: bool,
+    pub rival: Option<aorta_consensus.HeaderSummary>,
+}
+
+/// Resolves the forging parent at `forge_slot`, supporting both normal chain
+/// extension and Cardano slot-battle rival forging against a shared parent.
+///
+/// Rules:
+/// - `active_tip` is `.Origin`: forges block `0` (`prev_hash = .None`, `is_slot_battle_rival = false`).
+/// - `active_tip.slot < forge_slot`: forges on top of `active_tip` (`block_no = tip.block_no + 1`,
+///   `prev_hash = .Some(tip.hash)`, `is_slot_battle_rival = false`).
+/// - `active_tip.slot == forge_slot`: DOES NOT suppress forging; verifies that `parent_ledger.tip`
+///   is the valid shared parent strictly before `forge_slot` (height `active_tip.block_no - 1`, or
+///   `.Origin` when `active_tip.block_no == 0`) and returns `is_slot_battle_rival = true`.
+/// - `active_tip.slot > forge_slot`: fails `.SlotNotAfterParent`.
+pub fn resolve_parent_for_slot(
+    ctx: ParentContext,
+    forge_slot: aorta_types.SlotNo,
+) -> ParentSelection fails { ForgerError } {
+    match ctx.active_tip.point {
+        .Origin => {
+            if ctx.parent_ledger.tip != ctx.active_tip || !(ctx.rival_at_same_slot is .None) {
+                fail .InvalidRivalParent
+            }
+            ParentSelection {
+                parent_tip: ctx.active_tip,
+                next_block_no: aorta_types.BlockNo { raw: 0u64 },
+                prev_hash: .None,
+                is_slot_battle_rival: false,
+                rival: .None,
+            }
+        }
+        .Block { slot: tip_slot, hash: tip_hash } => {
+            if tip_slot.raw > forge_slot.raw {
+                fail .SlotNotAfterParent
+            }
+            if tip_slot.raw < forge_slot.raw {
+                if ctx.parent_ledger.tip != ctx.active_tip || !(ctx.rival_at_same_slot is .None) {
+                    fail .InvalidRivalParent
+                }
+                if ctx.active_tip.block_no.raw == U64_MAX {
+                    fail .ConsensusError(.InvalidBlockNumber)
+                }
+                return ParentSelection {
+                    parent_tip: ctx.active_tip,
+                    next_block_no: aorta_types.BlockNo { raw: ctx.active_tip.block_no.raw + 1u64 },
+                    prev_hash: .Some(tip_hash),
+                    is_slot_battle_rival: false,
+                    rival: .None,
+                }
+            }
+
+            // Same-slot battle (`tip_slot == forge_slot`): forge a rival on the shared parent!
+            let (expected_prev_hash, next_block_no): (Option<aorta_types.Hash32>, aorta_types.BlockNo) =
+                match ctx.parent_ledger.tip.point {
+                    .Origin => {
+                        if ctx.active_tip.block_no.raw != 0u64 {
+                            fail .InvalidRivalParent
+                        }
+                        (.None, aorta_types.BlockNo { raw: 0u64 })
+                    }
+                    .Block { slot: parent_slot, hash: parent_hash } => {
+                        if parent_slot.raw >= forge_slot.raw {
+                            fail .InvalidRivalParent
+                        }
+                        if ctx.parent_ledger.tip.block_no.raw == U64_MAX
+                            || ctx.parent_ledger.tip.block_no.raw + 1u64 != ctx.active_tip.block_no.raw
+                        {
+                            fail .InvalidRivalParent
+                        }
+                        (.Some(parent_hash), ctx.active_tip.block_no)
+                    }
+                }
+
+            if ctx.rival_at_same_slot is .Some(rv) {
+                if rv.slot != forge_slot
+                    || rv.hash != tip_hash
+                    || rv.block_no != ctx.active_tip.block_no
+                    || rv.prev_hash != expected_prev_hash
+                {
+                    fail .InvalidRivalParent
+                }
+            }
+
+            ParentSelection {
+                parent_tip: ctx.parent_ledger.tip,
+                next_block_no,
+                prev_hash: expected_prev_hash,
+                is_slot_battle_rival: true,
+                rival: ctx.rival_at_same_slot.clone(),
+            }
+        }
+    }
+}
+
+/// Reports whether a block forged from `our_win` with `ocert_seq` strictly beats
+/// `rival_header` under `aorta_consensus.compare_praos_tips`.
+pub fn would_win_slot_battle(
+    our_win: SlotLeaderWin,
+    rival_header: aorta_consensus.HeaderSummary,
+    ocert_seq: u64,
+) -> bool {
+    let our_summary = aorta_consensus.HeaderSummary {
+        hash: aorta_types.Hash32 { bytes: [0u8; 32] },
+        prev_hash: rival_header.prev_hash,
+        slot: our_win.slot,
+        block_no: rival_header.block_no,
+        issuer_pool: our_win.pool_id,
+        ocert_seq_no: ocert_seq,
+        vrf_leader_value: our_win.leader_value,
+    }
+    aorta_consensus.compare_praos_tips(our_summary, rival_header) is .PreferA
+}
+
+/// Result of assembling a Conway block body from ordered candidate transactions.
+@derive(Eq)
+pub struct AssembledBlockBody {
+    pub tx_bodies: Vec<aorta_codec.TxBody>,
+    pub tx_witnesses: Vec<aorta_codec.TxWitnessSet>,
+    pub aux_data: Vec<aorta_codec.AuxDataEntry>,
+    pub invalid_txs: Vec<u64>,
+    pub sections: aorta_codec.BlockBodySections,
+    pub block_body_hash: aorta_types.Hash32,
+    pub block_body_size: u64,
+    pub total_ex_units: aorta_codec.ExUnits,
+    pub included_tx_count: u64,
+    pub invalid_tx_count: u64,
+    pub skipped_tx_count: u64,
+}
+
+/// Returns the exact CBOR wire length of `body` as written by `TxBody.encode_wire_into`.
+priv fn tx_body_wire_len(body: aorta_codec.TxBody) -> u64 {
+    if !body.raw_bytes.is_empty() {
+        return body.raw_bytes.len()
+    }
+    let enc = cbor.Encoder.new()
+    body.encode_wire_into(mut enc)
+    enc.finish().len()
+}
+
+/// Returns the exact CBOR wire length of `wit` as written by `TxWitnessSet.encode_wire_into`.
+priv fn tx_witness_wire_len(wit: aorta_codec.TxWitnessSet) -> u64 {
+    if !wit.raw_bytes.is_empty() {
+        return wit.raw_bytes.len()
+    }
+    let enc = cbor.Encoder.new()
+    wit.encode_wire_into(mut enc)
+    enc.finish().len()
+}
+
+/// Sums the declared redeemer `(mem, steps)` in `tx`, returning `.None` on `u64` overflow.
+priv fn sum_declared_ex_units(tx: aorta_codec.ConwayTx) -> Option<aorta_codec.ExUnits> {
+    let mem: u64 = 0u64
+    let steps: u64 = 0u64
+    for r in tx.witness_set.redeemers {
+        let .Some(nm) = checked_add_u64(mem, r.ex_units.mem) else { return .None }
+        let .Some(ns) = checked_add_u64(steps, r.ex_units.steps) else { return .None }
+        mem = nm
+        steps = ns
+    }
+    .Some(aorta_codec.ExUnits { mem, steps })
+}
+
+/// Computes the exact 4-section serialized byte size after appending one more transaction.
+priv fn projected_body_size(
+    next_tx_count: u64,
+    next_aux_count: u64,
+    next_inv_count: u64,
+    next_bodies_payload: u64,
+    next_wits_payload: u64,
+    next_aux_payload: u64,
+    next_inv_payload: u64,
+) -> Option<u64> {
+    let .Some(s0) = checked_add_u64(cbor_uint_len(next_tx_count), next_bodies_payload) else {
+        return .None
+    }
+    let .Some(s1) = checked_add_u64(cbor_uint_len(next_tx_count), next_wits_payload) else {
+        return .None
+    }
+    let .Some(s2) = checked_add_u64(cbor_uint_len(next_aux_count), next_aux_payload) else {
+        return .None
+    }
+    let .Some(s3) = checked_add_u64(cbor_uint_len(next_inv_count), next_inv_payload) else {
+        return .None
+    }
+    let .Some(a) = checked_add_u64(s0, s1) else { return .None }
+    let .Some(b) = checked_add_u64(s2, s3) else { return .None }
+    checked_add_u64(a, b)
+}
+
+/// Stages a working ledger copy (ticked to `forge_slot`), validates candidate
+/// transactions in order via `aorta_ledger.validate_and_apply_tx`, skips invalid
+/// or over-budget transactions without aborting forging, enforces exact 4-section
+/// CBOR `max_block_body_size` (including container headers) and cumulative
+/// `max_block_ex_units`, records `invalid_txs` for Phase-2 collateral-only txs,
+/// and computes the exact 4-section `block_body_hash` and `block_body_size`.
+pub fn assemble_block_body(
+    parent_ledger: aorta_ledger.LedgerState,
+    forge_slot: aorta_types.SlotNo,
+    candidate_txs: [aorta_codec.ConwayTx],
+) -> AssembledBlockBody needs {
+    aorta_crypto.Sodium,
+    aorta_crypto.Secp256k1,
+    aorta_crypto.Bls12381,
+} fails { ForgerError } {
+    let working = ledger_for_slot(parent_ledger, forge_slot)
+    let max_body_size = min_u64(
+        working.pparams.max_block_body_size,
+        working.praos_params.max_block_body_size,
+    )
+    let max_block_mem = working.pparams.max_block_ex_units.mem
+    let max_block_steps = working.pparams.max_block_ex_units.steps
+
+    let tx_bodies: Vec<aorta_codec.TxBody> = Vec.new()
+    let tx_witnesses: Vec<aorta_codec.TxWitnessSet> = Vec.new()
+    let aux_data: Vec<aorta_codec.AuxDataEntry> = Vec.new()
+    let invalid_txs: Vec<u64> = Vec.new()
+
+    let bodies_payload: u64 = 0u64
+    let wits_payload: u64 = 0u64
+    let aux_payload: u64 = 0u64
+    let inv_payload: u64 = 0u64
+
+    let total_mem: u64 = 0u64
+    let total_steps: u64 = 0u64
+    let invalid_tx_count: u64 = 0u64
+    let skipped_tx_count: u64 = 0u64
+
+    for tx in candidate_txs {
+        let tx_idx = tx_bodies.len()
+        let next_tx_count = tx_idx + 1u64
+
+        let b_len = tx_body_wire_len(tx.body)
+        let w_len = tx_witness_wire_len(tx.witness_set)
+        let (aux_inc_count, aux_entry_len): (u64, u64) = match tx.auxiliary_data {
+            .Some(raw_aux) => (1u64, cbor_uint_len(tx_idx) + raw_aux.len()),
+            .None => (0u64, 0u64),
+        }
+        let (inv_inc_count, inv_entry_len): (u64, u64) = if !tx.is_valid {
+            (1u64, cbor_uint_len(tx_idx))
+        } else {
+            (0u64, 0u64)
+        }
+
+        let .Some(next_bodies) = checked_add_u64(bodies_payload, b_len) else {
+            skipped_tx_count += 1u64
+            continue
+        }
+        let .Some(next_wits) = checked_add_u64(wits_payload, w_len) else {
+            skipped_tx_count += 1u64
+            continue
+        }
+        let .Some(next_aux) = checked_add_u64(aux_payload, aux_entry_len) else {
+            skipped_tx_count += 1u64
+            continue
+        }
+        let .Some(next_inv) = checked_add_u64(inv_payload, inv_entry_len) else {
+            skipped_tx_count += 1u64
+            continue
+        }
+        let next_aux_count = aux_data.len() + aux_inc_count
+        let next_inv_count = invalid_txs.len() + inv_inc_count
+
+        // Enforce exact 4-section CBOR body size (including container headers) before running validation.
+        let .Some(proj_size) = projected_body_size(
+            next_tx_count,
+            next_aux_count,
+            next_inv_count,
+            next_bodies,
+            next_wits,
+            next_aux,
+            next_inv,
+        ) else {
+            skipped_tx_count += 1u64
+            continue
+        }
+        if proj_size > max_body_size {
+            skipped_tx_count += 1u64
+            continue
+        }
+
+        // Determine whether this tx could possibly exceed cumulative block ExUnits;
+        // if so, validate on a staged clone so `working` is never mutated if ExUnits overflow.
+        let needs_ex_units_stage: bool = if tx.witness_set.redeemers.is_empty() {
+            false
+        } else if !tx.is_valid {
+            true
+        } else {
+            match sum_declared_ex_units(tx) {
+                .None => true,
+                .Some(decl) => match (checked_add_u64(total_mem, decl.mem), checked_add_u64(total_steps, decl.steps)) {
+                    (.Some(dm), .Some(ds)) => dm > max_block_mem || ds > max_block_steps,
+                    _ => true,
+                },
+            }
+        }
+
+        let tx_wire_size = tx.encode_wire().len()
+        let tx_res: aorta_ledger.TxValidationResult = if needs_ex_units_stage {
+            let staged = working.clone()
+            let res: Result<aorta_ledger.TxValidationResult, aorta_ledger.LedgerError> = try {
+                .Ok(aorta_ledger.validate_and_apply_tx(
+                    mut staged,
+                    tx,
+                    tx_wire_size,
+                    forge_slot,
+                )?)
+            } catch {
+                e => .Err(e),
+            }
+            let .Ok(r) = res else {
+                skipped_tx_count += 1u64
+                continue
+            }
+            let .Some(nm) = checked_add_u64(total_mem, r.consumed_ex_units.mem) else {
+                skipped_tx_count += 1u64
+                continue
+            }
+            let .Some(ns) = checked_add_u64(total_steps, r.consumed_ex_units.steps) else {
+                skipped_tx_count += 1u64
+                continue
+            }
+            if nm > max_block_mem || ns > max_block_steps {
+                skipped_tx_count += 1u64
+                continue
+            }
+            working = move staged
+            total_mem = nm
+            total_steps = ns
+            r
+        } else {
+            let res: Result<aorta_ledger.TxValidationResult, aorta_ledger.LedgerError> = try {
+                .Ok(aorta_ledger.validate_and_apply_tx(
+                    mut working,
+                    tx,
+                    tx_wire_size,
+                    forge_slot,
+                )?)
+            } catch {
+                e => .Err(e),
+            }
+            let .Ok(r) = res else {
+                skipped_tx_count += 1u64
+                continue
+            }
+            let .Some(nm) = checked_add_u64(total_mem, r.consumed_ex_units.mem) else {
+                // Defensive: declared budget already fit for valid tx, so overflow is impossible.
+                skipped_tx_count += 1u64
+                continue
+            }
+            let .Some(ns) = checked_add_u64(total_steps, r.consumed_ex_units.steps) else {
+                skipped_tx_count += 1u64
+                continue
+            }
+            total_mem = nm
+            total_steps = ns
+            r
+        }
+
+        tx_bodies.push(tx.body.clone())
+        tx_witnesses.push(tx.witness_set.clone())
+        if tx.auxiliary_data is .Some(raw_aux) {
+            aux_data.push(aorta_codec.AuxDataEntry {
+                tx_index: tx_idx,
+                raw_bytes: raw_aux.clone(),
+            })
+        }
+        if tx_res.is_collateral_only {
+            invalid_txs.push(tx_idx)
+            invalid_tx_count += 1u64
+        }
+
+        bodies_payload = next_bodies
+        wits_payload = next_wits
+        aux_payload = next_aux
+        inv_payload = next_inv
+    }
+
+    let sections = aorta_codec.ConwayBlock.encode_body_sections(
+        tx_bodies.view_of(),
+        tx_witnesses.view_of(),
+        aux_data.view_of(),
+        invalid_txs.view_of(),
+    )
+    let block_body_size = sections.total_size()
+    if block_body_size > max_body_size {
+        fail .BodyTooLarge
+    }
+    let block_body_hash = compute_sections_body_hash(sections)
+    let included_tx_count = tx_bodies.len()
+
+    AssembledBlockBody {
+        tx_bodies,
+        tx_witnesses,
+        aux_data,
+        invalid_txs,
+        sections,
+        block_body_hash,
+        block_body_size,
+        total_ex_units: aorta_codec.ExUnits { mem: total_mem, steps: total_steps },
+        included_tx_count,
+        invalid_tx_count,
+        skipped_tx_count,
+    }
+}
+
+/// Prepared unsigned block components validated BEFORE KES evolution or signing.
+priv struct PreparedForging {
+    abs_kes_period: aorta_types.KesPeriod,
+    max_header_size: u64,
+    header_body: aorta_codec.HeaderBody,
+    raw_header_body: Vec<u8>,
+    body: AssembledBlockBody,
+    win: SlotLeaderWin,
+}
+
+/// Validates parent slot ordering, KES period bounds, OpCert counter monotonicity,
+/// block body assembly, and header size bounds BEFORE evolving KES or signing.
+priv fn prepare_forging(
+    ledger: aorta_ledger.LedgerState,
+    slot: aorta_types.SlotNo,
+    move win: SlotLeaderWin,
+    cold_vkey: aorta_crypto.Ed25519PublicKey,
+    vrf_pk: aorta_crypto.VrfPublicKey,
+    opcert: aorta_codec.OperationalCert,
+    candidate_txs: [aorta_codec.ConwayTx],
+) -> PreparedForging needs {
+    aorta_crypto.Sodium,
+    aorta_crypto.Secp256k1,
+    aorta_crypto.Bls12381,
+} fails { ForgerError } {
+    // 1. Verify slot strictly advances past parent tip and derive (block_no, prev_hash).
+    let (block_number, prev_hash): (aorta_types.BlockNo, Option<aorta_types.Hash32>) =
+        match ledger.tip.point {
+            .Origin => (aorta_types.BlockNo { raw: 0u64 }, .None),
+            .Block { slot: parent_slot, hash: parent_hash } => {
+                if slot.raw <= parent_slot.raw {
+                    fail .SlotNotAfterParent
+                }
+                if ledger.tip.block_no.raw == U64_MAX {
+                    fail .ConsensusError(.InvalidBlockNumber)
+                }
+                (aorta_types.BlockNo { raw: ledger.tip.block_no.raw + 1u64 }, .Some(parent_hash))
+            }
+        }
+
+    // 2. Tick read copy to `slot`'s epoch to check live Praos params, OpCert counter, and pparams.
+    let st = ledger_for_slot(ledger, slot)
+    if st.praos_params.slots_per_kes_period == 0u64 {
+        fail .ConsensusError(.CryptoFailure)
+    }
+    let abs_kes_raw = slot.raw / st.praos_params.slots_per_kes_period
+    if abs_kes_raw < opcert.kes_period.raw {
+        fail .KesPeriodBeforeStart
+    }
+    let rel_kes = abs_kes_raw - opcert.kes_period.raw
+    if rel_kes >= st.praos_params.max_kes_evolutions
+        || rel_kes >= aorta_crypto.SUM6_KES_TOTAL_PERIODS
+    {
+        fail .KesPeriodExpired
+    }
+
+    // 3. Check OpCert counter monotonicity early before assembling or evolving KES.
+    let .Some(pool_info) = aorta_ledger.pool_consensus_info(st, win.pool_id) else {
+        fail .PoolNotInGoSnapshot
+    }
+    try {
+        aorta_consensus.check_ocert_counter(pool_info.last_ocert_counter, opcert.sequence_number)?
+    } catch {
+        aorta_consensus.ConsensusError.OpCertCounterTooSmall => fail .OpCertCounterStale,
+        aorta_consensus.ConsensusError.OpCertCounterOverIncremented => fail .OpCertCounterStale,
+        e => fail .ConsensusError(e),
+    }
+
+    // 4. Assemble block body from valid candidate transactions.
+    let body = assemble_block_body(ledger, slot, candidate_txs)?
+
+    // 5. Build HeaderBody and verify projected signed Header wire size before evolving KES.
+    let header_body = aorta_codec.HeaderBody {
+        block_number,
+        slot,
+        prev_hash,
+        issuer_vkey: cold_vkey.bytes,
+        vrf_vkey: vrf_pk.bytes,
+        vrf_result: win.vrf_cert.clone(),
+        block_body_size: body.block_body_size,
+        block_body_hash: body.block_body_hash,
+        operational_cert: opcert.clone(),
+        protocol_version: st.pparams.protocol_version,
+    }
+    let raw_header_body = header_body.encode()
+    let max_header_size = min_u64(
+        st.pparams.max_block_header_size,
+        st.praos_params.max_header_size,
+    )
+    // Header wire = array(2) [1] + raw_header_body + bytes(448) [3 + 448].
+    if raw_header_body.len() + 452u64 > max_header_size {
+        fail .HeaderTooLarge
+    }
+
+    PreparedForging {
+        abs_kes_period: aorta_types.KesPeriod { raw: abs_kes_raw },
+        max_header_size,
+        header_body,
+        raw_header_body,
+        body,
+        win,
+    }
+}
+
+/// Finalizes a signed `HeaderBody` into a `ConwayBlock` + HFC `EraBlockEnvelope`
+/// and executes MANDATORY full self-validation via `aorta_ledger.apply_block(..., true)`.
+priv fn finalize_and_self_validate(
+    ledger: aorta_ledger.LedgerState,
+    move prepared: PreparedForging,
+    kes_sig: aorta_crypto.Sum6KesSignature,
+    is_slot_battle_rival: bool,
+) -> ForgedBlock needs {
+    aorta_crypto.Sodium,
+    aorta_crypto.PraosVrf,
+    aorta_crypto.Secp256k1,
+    aorta_crypto.Bls12381,
+} fails { ForgerError } {
+    let slot = prepared.header_body.slot
+    let block_no = prepared.header_body.block_number
+    let header = aorta_codec.Header.from_signed(move prepared.header_body, kes_sig.bytes)
+    if header.raw_header.len() > prepared.max_header_size {
+        fail .HeaderTooLarge
+    }
+
+    let block = aorta_codec.ConwayBlock {
+        header,
+        tx_bodies: move prepared.body.tx_bodies,
+        tx_witnesses: move prepared.body.tx_witnesses,
+        aux_data: move prepared.body.aux_data,
+        invalid_txs: move prepared.body.invalid_txs,
+        raw_tx_bodies: move prepared.body.sections.raw_tx_bodies,
+        raw_tx_witnesses: move prepared.body.sections.raw_tx_witnesses,
+        raw_aux_data: move prepared.body.sections.raw_aux_data,
+        raw_invalid_txs: move prepared.body.sections.raw_invalid_txs,
+    }
+
+    let envelope = aorta_codec.EraBlockEnvelope {
+        era: .Conway,
+        is_ebb: false,
+        block_bytes: block.encode_wire(),
+    }
+    let envelope_wire = try {
+        envelope.encode()?
+    } catch {
+        e => fail .CodecError(e),
+    }
+
+    // Mandatory self-validation on a cloned copy of the caller's exact parent ledger
+    // (validates BOTH Praos header consensus and full Conway ledger execution!).
+    let dry_ledger = ledger.clone()
+    let applied = try {
+        aorta_ledger.apply_block(mut dry_ledger, block, true)?
+    } catch {
+        e => fail .SelfValidationFailed(e),
+    }
+
+    ForgedBlock {
+        block,
+        envelope_wire,
+        header_hash: applied.header_hash,
+        slot,
+        block_no,
+        pool_id: prepared.win.pool_id,
+        leader_value: prepared.win.leader_value,
+        included_tx_count: prepared.body.included_tx_count,
+        invalid_tx_count: prepared.body.invalid_tx_count,
+        skipped_tx_count: prepared.body.skipped_tx_count,
+        is_slot_battle_rival,
+    }
+}
+
+/// Forges a Conway block at `slot` using local linear `PoolCredentials`.
+///
+/// Returns `(PoolCredentials, Result<ForgedBlock, ForgerError>)` so linear `creds`
+/// is NEVER dropped or lost on `.NotLeader`, `.OpCertCounterStale`, KES period errors,
+/// oversized headers/bodies, or self-validation failures. Only a fatal libsodium failure
+/// mid-KES-evolution (where `evolve_kes_to` has already wiped `creds`) raises
+/// `ForgerError.KeyError`.
+pub fn forge_block_local(
+    move creds: aorta_keys.PoolCredentials,
+    ledger: aorta_ledger.LedgerState,
+    slot: aorta_types.SlotNo,
+    candidate_txs: [aorta_codec.ConwayTx],
+    is_slot_battle_rival: bool,
+) -> (aorta_keys.PoolCredentials, Result<ForgedBlock, ForgerError>) needs {
+    aorta_crypto.Sodium,
+    aorta_crypto.PraosVrf,
+    aorta_crypto.Secp256k1,
+    aorta_crypto.Bls12381,
+} fails { ForgerError } {
+    // 1. Reject slots not strictly after parent tip immediately.
+    if ledger.tip.point is .Block { slot: parent_slot, .. } && slot.raw <= parent_slot.raw {
+        return (move creds, .Err(.SlotNotAfterParent))
+    }
+
+    // 2. Check Praos slot leadership from the exact ledger Go snapshot & epoch nonce.
+    let win_res: Result<Option<SlotLeaderWin>, ForgerError> = try {
+        .Ok(check_pool_leadership_for_slot(ledger, creds, slot)?)
+    } catch {
+        e => .Err(e),
+    }
+    let win = match move win_res {
+        .Ok(.Some(w)) => move w,
+        .Ok(.None) => return (move creds, .Err(.NotLeader)),
+        .Err(e) => return (move creds, .Err(e)),
+    }
+
+    // 3. Validate KES bounds, OpCert counter, body assembly, and header size BEFORE evolving KES.
+    let pub_info = creds.public_info()
+    let prep_res: Result<PreparedForging, ForgerError> = try {
+        .Ok(prepare_forging(
+            ledger,
+            slot,
+            move win,
+            pub_info.cold_vkey,
+            pub_info.vrf_pk,
+            pub_info.opcert,
+            candidate_txs,
+        )?)
+    } catch {
+        e => .Err(e),
+    }
+    let prepared = match move prep_res {
+        .Ok(p) => move p,
+        .Err(e) => return (move creds, .Err(e)),
+    }
+
+    // Reject backward KES periods before mutating/evolving creds.
+    let target_rel = prepared.abs_kes_period.raw - pub_info.opcert.kes_period.raw
+    if target_rel < pub_info.current_rel_kes_period {
+        return (move creds, .Err(.KeyError(.KesPeriodOutOfRange)))
+    }
+
+    // 4. Evolve KES forward to `prepared.abs_kes_period`.
+    let evolve_outcome = try {
+        creds.evolve_kes_to(prepared.abs_kes_period)?
+    } catch {
+        e => fail .KeyError(e),
+    }
+    let evolved_creds = match move evolve_outcome {
+        .Ok(next_c) => move next_c,
+        .Err((kept, key_err)) => {
+            let mapped: ForgerError = match key_err {
+                .KesExpired => .KesPeriodExpired,
+                other => .KeyError(other),
+            }
+            return (move kept, .Err(mapped))
+        }
+    }
+
+    // 5. Sign raw header body CBOR bytes at the current evolved KES period.
+    let sig_res: Result<aorta_crypto.Sum6KesSignature, ForgerError> = try {
+        .Ok(evolved_creds.sign_current_period(prepared.raw_header_body.view_of())?)
+    } catch {
+        e => .Err(.KeyError(e)),
+    }
+    let kes_sig = match sig_res {
+        .Ok(s) => s,
+        .Err(e) => return (move evolved_creds, .Err(e)),
+    }
+
+    // 6. Build ConwayBlock + HFC EraBlockEnvelope and run mandatory self-validation.
+    let forged_res: Result<ForgedBlock, ForgerError> = try {
+        .Ok(finalize_and_self_validate(ledger, move prepared, kes_sig, is_slot_battle_rival)?)
+    } catch {
+        e => .Err(e),
+    }
+    (move evolved_creds, move forged_res)
+}
+
+/// Forges a Conway block at `slot` using a remote Unix-socket `KesAgentClient`
+/// (`SO_PEERCRED`-verified, zero KES secret key bytes in the forger process!).
+pub fn forge_block_with_kes_agent(
+    vrf_sk: aorta_crypto.VrfSecretKey,
+    cold_vkey: aorta_crypto.Ed25519PublicKey,
+    opcert: aorta_codec.OperationalCert,
+    agent: aorta_keys.KesAgentClient,
+    ledger: aorta_ledger.LedgerState,
+    slot: aorta_types.SlotNo,
+    candidate_txs: [aorta_codec.ConwayTx],
+    is_slot_battle_rival: bool,
+) -> ForgedBlock needs {
+    std.sys.Unix,
+    std.sys.Net,
+    aorta_crypto.Sodium,
+    aorta_crypto.PraosVrf,
+    aorta_crypto.Secp256k1,
+    aorta_crypto.Bls12381,
+} fails { ForgerError } {
+    // 1. Reject slots not strictly after parent tip immediately.
+    if ledger.tip.point is .Block { slot: parent_slot, .. } && slot.raw <= parent_slot.raw {
+        fail .SlotNotAfterParent
+    }
+
+    // 2. Check Praos slot leadership from the exact ledger Go snapshot & epoch nonce.
+    let .Some(win) = check_vrf_leadership_for_slot(ledger, cold_vkey, vrf_sk, slot)? else {
+        fail .NotLeader
+    }
+
+    // 3. Verify OpCert cold signature before invoking the remote KES agent.
+    let ocert_msg = aorta_consensus.encode_ocert_signable(
+        opcert.hot_vkey,
+        opcert.sequence_number,
+        opcert.kes_period,
+    )
+    let cold_sig = aorta_crypto.Ed25519Signature { bytes: opcert.cold_signature }
+    if !(aorta_crypto.ed25519_verify(cold_vkey, ocert_msg, cold_sig) is .Valid) {
+        fail .KeyError(.InvalidOpCertSignature)
+    }
+
+    // 4. Validate KES bounds, OpCert counter, block body assembly, and header size.
+    let vrf_pk = aorta_crypto.vrf_public_key(vrf_sk)
+    let prepared = prepare_forging(
+        ledger,
+        slot,
+        move win,
+        cold_vkey,
+        vrf_pk,
+        opcert,
+        candidate_txs,
+    )?
+
+    // 5. Request Sum6KES signature over raw header body from the isolated remote KES Agent.
+    let kes_sig = try {
+        agent.sign_header_body(prepared.abs_kes_period, prepared.raw_header_body.view_of())?
+    } catch {
+        aorta_keys.KeyError.KesExpired => fail .KesPeriodExpired,
+        e => fail .KeyError(e),
+    }
+
+    // 6. Build ConwayBlock + HFC EraBlockEnvelope and run mandatory self-validation.
+    finalize_and_self_validate(ledger, move prepared, kes_sig, is_slot_battle_rival)?
+}
+
+/// Resolves `ctx` via `resolve_parent_for_slot` (handling both normal extension and
+/// same-slot rival forging against a shared parent) and forges via `forge_block_local`.
+pub fn forge_block_from_context_local(
+    move creds: aorta_keys.PoolCredentials,
+    ctx: ParentContext,
+    slot: aorta_types.SlotNo,
+    candidate_txs: [aorta_codec.ConwayTx],
+) -> (aorta_keys.PoolCredentials, Result<ForgedBlock, ForgerError>) needs {
+    aorta_crypto.Sodium,
+    aorta_crypto.PraosVrf,
+    aorta_crypto.Secp256k1,
+    aorta_crypto.Bls12381,
+} fails { ForgerError } {
+    let sel_res: Result<ParentSelection, ForgerError> = try {
+        .Ok(resolve_parent_for_slot(ctx, slot)?)
+    } catch {
+        e => .Err(e),
+    }
+    let sel = match move sel_res {
+        .Ok(s) => move s,
+        .Err(e) => return (move creds, .Err(e)),
+    }
+    forge_block_local(
+        move creds,
+        ctx.parent_ledger,
+        slot,
+        candidate_txs,
+        sel.is_slot_battle_rival,
+    )?
+}
+
+/// Resolves `ctx` via `resolve_parent_for_slot` (handling both normal extension and
+/// same-slot rival forging against a shared parent) and forges via `forge_block_with_kes_agent`.
+pub fn forge_block_from_context_with_kes_agent(
+    vrf_sk: aorta_crypto.VrfSecretKey,
+    cold_vkey: aorta_crypto.Ed25519PublicKey,
+    opcert: aorta_codec.OperationalCert,
+    agent: aorta_keys.KesAgentClient,
+    ctx: ParentContext,
+    slot: aorta_types.SlotNo,
+    candidate_txs: [aorta_codec.ConwayTx],
+) -> ForgedBlock needs {
+    std.sys.Unix,
+    std.sys.Net,
+    aorta_crypto.Sodium,
+    aorta_crypto.PraosVrf,
+    aorta_crypto.Secp256k1,
+    aorta_crypto.Bls12381,
+} fails { ForgerError } {
+    let sel = resolve_parent_for_slot(ctx, slot)?
+    forge_block_with_kes_agent(
+        vrf_sk,
+        cold_vkey,
+        opcert,
+        agent,
+        ctx.parent_ledger,
+        slot,
+        candidate_txs,
+        sel.is_slot_battle_rival,
+    )?
+}

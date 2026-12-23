@@ -1,0 +1,720 @@
+/// `aorta_mempool`: pure Cardano Conway transaction mempool backed by `aorta_ledger`.
+///
+/// Maintains a sequence-ordered pool of validated transactions over an accumulated
+/// intra-mempool `working_state: aorta_ledger.LedgerState` so chained transactions
+/// (`Tx A -> Tx B`) validate seamlessly before block inclusion. Enforces per-tx byte
+/// limits, aggregate mempool byte capacity, and aggregate Plutus `ExUnits` caps before
+/// mutating state; stages every admission and revalidation so rejected transactions
+/// never corrupt `working_state`; serves immutable snapshots for NtC `LocalTxMonitor`
+/// and arrival-ordered queries for NtN `TxSubmission2`; and selects valid ordered
+/// transaction prefixes for Conway block forging.
+///
+/// Zero OS capabilities (`caps: []`), zero `std.Unsafe`, and zero floating-point math.
+namespace aorta_mempool
+
+/// Maximum unsigned 64-bit integer value (`2^64 - 1`).
+priv const U64_MAX: u64 = 18_446_744_073_709_551_615u64
+
+/// Maximum unsigned 32-bit integer value (`2^32 - 1`) for wire size clamping.
+priv const U32_MAX_U64: u64 = 4_294_967_295u64
+
+/// Standard NtC v20 `LocalTxMonitor` `GetMeasures` keys matching `aorta_ouroboros`.
+pub const MEASURE_TRANSACTION_BYTES: str = "transaction_bytes"
+pub const MEASURE_EX_UNITS_MEMORY: str = "ex_units_memory"
+pub const MEASURE_EX_UNITS_STEPS: str = "ex_units_steps"
+
+// ============================================================================
+// Checked Integer & ExUnits Helpers
+// ============================================================================
+
+priv fn checked_add_u64(a: u64, b: u64) -> Option<u64> {
+    if a > U64_MAX - b {
+        .None
+    } else {
+        .Some(a + b)
+    }
+}
+
+priv fn saturating_mul_u64(a: u64, b: u64) -> u64 {
+    if a == 0u64 || b == 0u64 {
+        return 0u64
+    }
+    if a > U64_MAX / b {
+        U64_MAX
+    } else {
+        a * b
+    }
+}
+
+priv fn clamp_u64_to_u32(v: u64) -> u32 {
+    if v > U32_MAX_U64 {
+        U32_MAX_U64.to_u32()
+    } else {
+        v.to_u32()
+    }
+}
+
+priv fn zero_ex_units() -> aorta_codec.ExUnits {
+    aorta_codec.ExUnits { mem: 0u64, steps: 0u64 }
+}
+
+priv fn checked_add_ex_units(
+    a: aorta_codec.ExUnits,
+    b: aorta_codec.ExUnits,
+) -> Option<aorta_codec.ExUnits> {
+    let .Some(mem) = checked_add_u64(a.mem, b.mem) else { return .None }
+    let .Some(steps) = checked_add_u64(a.steps, b.steps) else { return .None }
+    .Some(aorta_codec.ExUnits { mem, steps })
+}
+
+priv fn ex_units_fits(eu: aorta_codec.ExUnits, limit: aorta_codec.ExUnits) -> bool {
+    eu.mem <= limit.mem && eu.steps <= limit.steps
+}
+
+priv fn max_ex_units_pair(
+    a: aorta_codec.ExUnits,
+    b: aorta_codec.ExUnits,
+) -> aorta_codec.ExUnits {
+    aorta_codec.ExUnits {
+        mem: if a.mem >= b.mem { a.mem } else { b.mem },
+        steps: if a.steps >= b.steps { a.steps } else { b.steps },
+    }
+}
+
+/// Sums the declared `ExUnits` across all redeemers in `tx.witness_set`.
+/// Returns `.None` on `u64` overflow.
+priv fn declared_tx_ex_units(tx: aorta_codec.ConwayTx) -> Option<aorta_codec.ExUnits> {
+    let acc = zero_ex_units()
+    for r in tx.witness_set.redeemers {
+        let .Some(next) = checked_add_ex_units(acc, r.ex_units) else {
+            return .None
+        }
+        acc = next
+    }
+    .Some(acc)
+}
+
+priv fn find_entry_index(entries: [MempoolEntry], tx_id: aorta_types.TxId) -> Option<u64> {
+    for i in 0u64..entries.len() {
+        if entries[i].tx_id == tx_id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn tx_ids_after_slice(
+    entries: [MempoolEntry],
+    after_seq: u64,
+    limit: u64,
+) -> Vec<(u64, aorta_types.TxId, u32)> {
+    let out: Vec<(u64, aorta_types.TxId, u32)> = Vec.new()
+    if limit == 0u64 {
+        return out
+    }
+    for i in 0u64..entries.len() {
+        if entries[i].seq > after_seq {
+            out.push((entries[i].seq, entries[i].tx_id, clamp_u64_to_u32(entries[i].wire_size)))
+            if out.len() >= limit {
+                break
+            }
+        }
+    }
+    out
+}
+
+priv fn get_tx_bodies_from_slice(
+    entries: [MempoolEntry],
+    ids: [aorta_types.TxId],
+) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = Vec.with_capacity(ids.len())
+    for tx_id in ids {
+        if find_entry_index(entries, tx_id) is .Some(idx) {
+            out.push(entries[idx].raw_bytes.clone())
+        }
+    }
+    out
+}
+
+// ============================================================================
+// Core Public Types
+// ============================================================================
+
+/// Typed errors raised by mempool admission and snapshot freshness checks.
+@derive(Copy, Eq, Hash, Show)
+pub enum MempoolError {
+    DuplicateTx,
+    CapacityExceeded,
+    ExUnitsExceeded,
+    TxTooLarge,
+    LedgerRejected(aorta_ledger.LedgerError),
+    SnapshotStale,
+}
+
+/// Mempool byte and Plutus execution-unit limits.
+@derive(Copy, Eq, Hash, Show)
+pub struct MempoolConfig {
+    pub capacity_bytes: u64,
+    pub max_tx_bytes: u64,
+    pub max_ex_units: aorta_codec.ExUnits,
+}
+
+/// Derives default mempool limits from live Conway `ProtocolParams`, matching
+/// `cardano-node`'s `2 * max_block_body_size` and `2 * max_block_ex_units` defaults.
+pub fn MempoolConfig.from_pparams(pp: aorta_ledger.ProtocolParams) -> MempoolConfig {
+    MempoolConfig {
+        capacity_bytes: saturating_mul_u64(pp.max_block_body_size, 2u64),
+        max_tx_bytes: pp.max_tx_size,
+        max_ex_units: aorta_codec.ExUnits {
+            mem: saturating_mul_u64(pp.max_block_ex_units.mem, 2u64),
+            steps: saturating_mul_u64(pp.max_block_ex_units.steps, 2u64),
+        },
+    }
+}
+
+/// One validated transaction currently admitted in the mempool.
+@derive(Eq)
+pub struct MempoolEntry {
+    pub seq: u64,
+    pub tx_id: aorta_types.TxId,
+    pub tx: aorta_codec.ConwayTx,
+    pub raw_bytes: Vec<u8>,
+    pub wire_size: u64,
+    pub ex_units: aorta_codec.ExUnits,
+    pub fee: aorta_types.Coin,
+}
+
+/// Immutable point-in-time view of the mempool for NtC `LocalTxMonitor`
+/// (`NextTx`, `HasTx`, `GetSizes`, `GetMeasures`) and NtN `TxSubmission2`.
+@derive(Eq)
+pub struct MempoolSnapshot {
+    pub tip: aorta_types.Tip,
+    pub slot: aorta_types.SlotNo,
+    pub capacity_bytes: u64,
+    pub total_bytes: u64,
+    pub total_ex_units: aorta_codec.ExUnits,
+    pub entries: Vec<MempoolEntry>,
+    pub max_ex_units: aorta_codec.ExUnits = aorta_codec.ExUnits { mem: 0u64, steps: 0u64 },
+    pub revision: u64 = 0u64,
+}
+
+/// Returns the number of transactions captured in `snap`.
+pub fn MempoolSnapshot.len(snap: MempoolSnapshot) -> u64 {
+    snap.entries.len()
+}
+
+/// Returns `true` if `snap` contains no transactions.
+pub fn MempoolSnapshot.is_empty(snap: MempoolSnapshot) -> bool {
+    snap.entries.is_empty()
+}
+
+/// Returns `true` if `tx_id` is present in `snap` (`LocalTxMonitor` `MsgHasTx`).
+pub fn MempoolSnapshot.has_tx(snap: MempoolSnapshot, tx_id: aorta_types.TxId) -> bool {
+    find_entry_index(snap.entries.view_of(), tx_id).is_some()
+}
+
+/// Returns the entry at zero-based index `idx` in `snap`, or `.None` past the end.
+pub fn MempoolSnapshot.next_tx_at(snap: MempoolSnapshot, idx: u64) -> Option<MempoolEntry> {
+    if idx >= snap.entries.len() {
+        return .None
+    }
+    .Some(snap.entries[idx].clone())
+}
+
+/// Advances a `LocalTxMonitor` iteration `cursor` over `snap`, returning the next entry if any.
+pub fn MempoolSnapshot.next_tx(snap: MempoolSnapshot, mut cursor: u64) -> Option<MempoolEntry> {
+    if cursor >= snap.entries.len() {
+        return .None
+    }
+    let entry = snap.entries[cursor].clone()
+    cursor = cursor + 1u64
+    .Some(entry)
+}
+
+/// Returns `(capacity_bytes, total_bytes, num_txs)` clamped to `u32` for `LocalTxMonitor` `MsgReplyGetSizes`.
+pub fn MempoolSnapshot.sizes_tuple(snap: MempoolSnapshot) -> (u32, u32, u32) {
+    (
+        clamp_u64_to_u32(snap.capacity_bytes),
+        clamp_u64_to_u32(snap.total_bytes),
+        clamp_u64_to_u32(snap.entries.len()),
+    )
+}
+
+/// Returns standard NtC v20 `GetMeasures` tuples `(measure_name, current_size, capacity)`.
+pub fn MempoolSnapshot.measures(snap: MempoolSnapshot) -> Vec<(str, u64, u64)> {
+    [
+        (MEASURE_TRANSACTION_BYTES, snap.total_bytes, snap.capacity_bytes),
+        (MEASURE_EX_UNITS_MEMORY, snap.total_ex_units.mem, snap.max_ex_units.mem),
+        (MEASURE_EX_UNITS_STEPS, snap.total_ex_units.steps, snap.max_ex_units.steps),
+    ]
+}
+
+/// Returns up to `limit` `(seq, tx_id, wire_size_u32)` entries from `snap` with `seq > after_seq`.
+pub fn MempoolSnapshot.tx_ids_after(
+    snap: MempoolSnapshot,
+    after_seq: u64,
+    limit: u64,
+) -> Vec<(u64, aorta_types.TxId, u32)> {
+    tx_ids_after_slice(snap.entries.view_of(), after_seq, limit)
+}
+
+/// Returns raw wire transaction bytes for each requested `TxId` present in `snap`.
+pub fn MempoolSnapshot.get_tx_bodies_by_ids(
+    snap: MempoolSnapshot,
+    ids: [aorta_types.TxId],
+) -> Vec<Vec<u8>> {
+    get_tx_bodies_from_slice(snap.entries.view_of(), ids)
+}
+
+/// Outcome returned by `Mempool.sync_with_ledger` after replaying entries against a new tip/slot.
+@derive(Eq)
+pub struct RevalidationSummary {
+    pub kept: u64,
+    pub evicted: u64,
+    pub evicted_tx_ids: Vec<aorta_types.TxId>,
+}
+
+// ============================================================================
+// Mempool State Machine
+// ============================================================================
+
+/// Pure Cardano Conway transaction mempool backed by `aorta_ledger.LedgerState`.
+///
+/// All fields are private so every mutation passes through `add_tx`, `sync_with_ledger`,
+/// or `remove_tx`, preserving capacity, ExUnits, uniqueness, `seq` monotonicity, and
+/// `working_state` consistency invariants by construction.
+@derive(Eq)
+pub struct Mempool {
+    priv config: MempoolConfig,
+    priv base_tip: aorta_types.Tip,
+    priv eval_slot: aorta_types.SlotNo,
+    priv working_state: aorta_ledger.LedgerState,
+    priv entries: Vec<MempoolEntry>,
+    priv next_seq: u64,
+    priv total_bytes: u64,
+    priv total_ex_units: aorta_codec.ExUnits,
+    priv revision: u64,
+}
+
+/// Constructs an empty `Mempool` anchored at `base_ledger` and evaluation `slot`.
+///
+/// Sequence numbers start at `1` so `tx_ids_after(0, limit)` fetches from the first
+/// admitted transaction (matching Ouroboros `TicketNo` semantics).
+pub fn Mempool.new(
+    base_ledger: aorta_ledger.LedgerState,
+    slot: aorta_types.SlotNo,
+    config: MempoolConfig,
+) -> Mempool {
+    let base_tip = base_ledger.tip
+    Mempool {
+        config,
+        base_tip,
+        eval_slot: slot,
+        working_state: base_ledger.clone(),
+        entries: Vec.new(),
+        next_seq: 1u64,
+        total_bytes: 0u64,
+        total_ex_units: zero_ex_units(),
+        revision: 0u64,
+    }
+}
+
+/// Validates and admits `tx` into `mp` atomically.
+///
+/// Enforces deduplication, `max_tx_bytes`, `capacity_bytes`, and declared `max_ex_units`
+/// BEFORE running ledger validation or touching `working_state`. Runs full Phase-1 + Phase-2
+/// validation via `aorta_ledger.validate_and_apply_tx` against a staged clone of
+/// `working_state`, committing ONLY if every check succeeds so failed transactions never
+/// corrupt `mp`.
+pub fn Mempool.add_tx(
+    mut mp: Mempool,
+    tx: aorta_codec.ConwayTx,
+    raw_bytes: Vec<u8>,
+) -> MempoolEntry needs {
+    aorta_crypto.Sodium,
+    aorta_crypto.Secp256k1,
+    aorta_crypto.Bls12381,
+} fails { MempoolError } {
+    let tx_id = aorta_ledger.compute_tx_id(tx.body)
+    if mp.contains(tx_id) {
+        fail .DuplicateTx
+    }
+
+    let effective_bytes = if raw_bytes.is_empty() {
+        tx.encode_wire()
+    } else {
+        raw_bytes.clone()
+    }
+    let wire_size = effective_bytes.len()
+
+    if wire_size > mp.config.max_tx_bytes {
+        fail .TxTooLarge
+    }
+    let .Some(next_total_bytes) = checked_add_u64(mp.total_bytes, wire_size) else {
+        fail .CapacityExceeded
+    }
+    if next_total_bytes > mp.config.capacity_bytes {
+        fail .CapacityExceeded
+    }
+
+    let .Some(decl_ex) = declared_tx_ex_units(tx) else {
+        fail .ExUnitsExceeded
+    }
+    let .Some(next_decl_ex) = checked_add_ex_units(mp.total_ex_units, decl_ex) else {
+        fail .ExUnitsExceeded
+    }
+    if !ex_units_fits(next_decl_ex, mp.config.max_ex_units) {
+        fail .ExUnitsExceeded
+    }
+
+    // Stage validation & application against a clone so any ledger error leaves `mp` untouched.
+    let staged = mp.working_state.clone()
+    let tx_res = try {
+        aorta_ledger.validate_and_apply_tx(mut staged, tx, wire_size, mp.eval_slot)?
+    } catch {
+        err => fail .LedgerRejected(err),
+    }
+
+    let tx_ex = max_ex_units_pair(decl_ex, tx_res.consumed_ex_units)
+    let .Some(next_total_ex) = checked_add_ex_units(mp.total_ex_units, tx_ex) else {
+        fail .ExUnitsExceeded
+    }
+    if !ex_units_fits(next_total_ex, mp.config.max_ex_units) {
+        fail .ExUnitsExceeded
+    }
+
+    let seq = mp.next_seq
+    mp.next_seq = mp.next_seq + 1u64
+    mp.working_state = move staged
+    mp.total_bytes = next_total_bytes
+    mp.total_ex_units = next_total_ex
+    mp.revision = mp.revision + 1u64
+
+    let entry = MempoolEntry {
+        seq,
+        tx_id,
+        tx: tx.clone(),
+        raw_bytes: move effective_bytes,
+        wire_size,
+        ex_units: tx_ex,
+        fee: tx_res.fee_collected,
+    }
+    mp.entries.push(entry.clone())
+    entry
+}
+
+/// Shared replay helper for `sync_with_ledger` and `remove_tx`.
+///
+/// Resets `working_state` to `new_base_ledger` at `new_slot` and replays surviving entries
+/// in original `seq` order, preserving original `seq` numbers for kept entries and cleanly
+/// evicting any transaction invalidated by block adoption, conflict, TTL expiry, rollback,
+/// protocol change, removed dependency, or capacity bounds.
+priv fn revalidate_entries(
+    mut mp: Mempool,
+    new_base_ledger: aorta_ledger.LedgerState,
+    new_slot: aorta_types.SlotNo,
+    exclude_tx_id: Option<aorta_types.TxId>,
+) -> RevalidationSummary needs {
+    aorta_crypto.Sodium,
+    aorta_crypto.Secp256k1,
+    aorta_crypto.Bls12381,
+} {
+    let new_working = new_base_ledger.clone()
+    let new_entries: Vec<MempoolEntry> = Vec.with_capacity(mp.entries.len())
+    let new_total_bytes: u64 = 0u64
+    let new_total_ex = zero_ex_units()
+    let kept: u64 = 0u64
+    let evicted: u64 = 0u64
+    let evicted_tx_ids: Vec<aorta_types.TxId> = Vec.new()
+
+    for i in 0u64..mp.entries.len() {
+        let entry = mp.entries[i].clone()
+        if exclude_tx_id is .Some(skip_id) && entry.tx_id == skip_id {
+            continue
+        }
+
+        if entry.wire_size > mp.config.max_tx_bytes {
+            evicted = evicted + 1u64
+            evicted_tx_ids.push(entry.tx_id)
+            continue
+        }
+        let .Some(next_bytes) = checked_add_u64(new_total_bytes, entry.wire_size) else {
+            evicted = evicted + 1u64
+            evicted_tx_ids.push(entry.tx_id)
+            continue
+        }
+        if next_bytes > mp.config.capacity_bytes {
+            evicted = evicted + 1u64
+            evicted_tx_ids.push(entry.tx_id)
+            continue
+        }
+        let .Some(decl_ex) = declared_tx_ex_units(entry.tx) else {
+            evicted = evicted + 1u64
+            evicted_tx_ids.push(entry.tx_id)
+            continue
+        }
+        let .Some(next_decl_ex) = checked_add_ex_units(new_total_ex, decl_ex) else {
+            evicted = evicted + 1u64
+            evicted_tx_ids.push(entry.tx_id)
+            continue
+        }
+        if !ex_units_fits(next_decl_ex, mp.config.max_ex_units) {
+            evicted = evicted + 1u64
+            evicted_tx_ids.push(entry.tx_id)
+            continue
+        }
+
+        let candidate_state = new_working.clone()
+        let replay_res: Result<aorta_ledger.TxValidationResult, aorta_ledger.LedgerError> = try {
+            .Ok(aorta_ledger.validate_and_apply_tx(
+                mut candidate_state,
+                entry.tx,
+                entry.wire_size,
+                new_slot,
+            )?)
+        } catch {
+            err => .Err(err),
+        }
+
+        match replay_res {
+            .Ok(tx_res) => {
+                let tx_ex = max_ex_units_pair(decl_ex, tx_res.consumed_ex_units)
+                let .Some(next_ex) = checked_add_ex_units(new_total_ex, tx_ex) else {
+                    evicted = evicted + 1u64
+                    evicted_tx_ids.push(entry.tx_id)
+                    continue
+                }
+                if !ex_units_fits(next_ex, mp.config.max_ex_units) {
+                    evicted = evicted + 1u64
+                    evicted_tx_ids.push(entry.tx_id)
+                    continue
+                }
+                new_working = move candidate_state
+                new_total_bytes = next_bytes
+                new_total_ex = next_ex
+                new_entries.push(MempoolEntry {
+                    seq: entry.seq,
+                    tx_id: entry.tx_id,
+                    tx: entry.tx,
+                    raw_bytes: entry.raw_bytes,
+                    wire_size: entry.wire_size,
+                    ex_units: tx_ex,
+                    fee: tx_res.fee_collected,
+                })
+                kept = kept + 1u64
+            },
+            .Err(_) => {
+                evicted = evicted + 1u64
+                evicted_tx_ids.push(entry.tx_id)
+            },
+        }
+    }
+
+    let changed = mp.base_tip != new_base_ledger.tip
+        || mp.eval_slot != new_slot
+        || evicted > 0u64
+        || exclude_tx_id.is_some()
+
+    mp.base_tip = new_base_ledger.tip
+    mp.eval_slot = new_slot
+    mp.working_state = move new_working
+    mp.entries = move new_entries
+    mp.total_bytes = new_total_bytes
+    mp.total_ex_units = new_total_ex
+    if changed {
+        mp.revision = mp.revision + 1u64
+    }
+
+    RevalidationSummary {
+        kept,
+        evicted,
+        evicted_tx_ids,
+    }
+}
+
+/// Resets the mempool base state to `new_base_ledger` at `new_slot` and replays all
+/// existing entries in arrival (`seq`) order, evicting adopted, conflicting, expired,
+/// or otherwise invalidated transactions while preserving still-valid chained txs.
+pub fn Mempool.sync_with_ledger(
+    mut mp: Mempool,
+    new_base_ledger: aorta_ledger.LedgerState,
+    new_slot: aorta_types.SlotNo,
+) -> RevalidationSummary needs {
+    aorta_crypto.Sodium,
+    aorta_crypto.Secp256k1,
+    aorta_crypto.Bls12381,
+} {
+    revalidate_entries(mut mp, new_base_ledger, new_slot, .None)
+}
+
+/// Removes `tx_id` from `mp` and revalidates all remaining entries against `base_ledger`
+/// so any dependent transactions (e.g. spending outputs created by `tx_id`) are cleanly
+/// evicted too. Returns `true` if `tx_id` was present and removed, `false` otherwise.
+pub fn Mempool.remove_tx(
+    mut mp: Mempool,
+    base_ledger: aorta_ledger.LedgerState,
+    tx_id: aorta_types.TxId,
+) -> bool needs {
+    aorta_crypto.Sodium,
+    aorta_crypto.Secp256k1,
+    aorta_crypto.Bls12381,
+} {
+    if !mp.contains(tx_id) {
+        return false
+    }
+    let slot = mp.eval_slot
+    let _ = revalidate_entries(mut mp, base_ledger, slot, .Some(tx_id))
+    true
+}
+
+/// Returns `true` if `tx_id` is currently admitted in `mp`.
+pub fn Mempool.contains(mp: Mempool, tx_id: aorta_types.TxId) -> bool {
+    find_entry_index(mp.entries.view_of(), tx_id).is_some()
+}
+
+/// Looks up a cloned `MempoolEntry` by `tx_id`, returning `.None` if absent.
+pub fn Mempool.get_tx(mp: Mempool, tx_id: aorta_types.TxId) -> Option<MempoolEntry> {
+    let .Some(idx) = find_entry_index(mp.entries.view_of(), tx_id) else {
+        return .None
+    }
+    .Some(mp.entries[idx].clone())
+}
+
+/// Returns the number of currently admitted transactions.
+pub fn Mempool.len(mp: Mempool) -> u64 {
+    mp.entries.len()
+}
+
+/// Returns `true` if the mempool holds zero transactions.
+pub fn Mempool.is_empty(mp: Mempool) -> bool {
+    mp.entries.is_empty()
+}
+
+/// Returns the cumulative serialized wire byte size of all admitted transactions.
+pub fn Mempool.total_bytes(mp: Mempool) -> u64 {
+    mp.total_bytes
+}
+
+/// Returns the cumulative `ExUnits` budget of all admitted transactions.
+pub fn Mempool.total_ex_units(mp: Mempool) -> aorta_codec.ExUnits {
+    mp.total_ex_units
+}
+
+/// Returns the configured byte capacity ceiling of `mp`.
+pub fn Mempool.capacity_bytes(mp: Mempool) -> u64 {
+    mp.config.capacity_bytes
+}
+
+/// Returns the current `MempoolConfig`.
+pub fn Mempool.config(mp: Mempool) -> MempoolConfig {
+    mp.config
+}
+
+/// Returns the base chain tip that `mp` is currently synced against.
+pub fn Mempool.base_tip(mp: Mempool) -> aorta_types.Tip {
+    mp.base_tip
+}
+
+/// Returns the slot at which `mp` evaluates incoming and replayed transactions.
+pub fn Mempool.eval_slot(mp: Mempool) -> aorta_types.SlotNo {
+    mp.eval_slot
+}
+
+/// Returns the next monotonic sequence number that will be assigned on admission.
+pub fn Mempool.next_seq(mp: Mempool) -> u64 {
+    mp.next_seq
+}
+
+/// Returns a cloned copy of the accumulated intra-mempool `working_state`.
+pub fn Mempool.working_state(mp: Mempool) -> aorta_ledger.LedgerState {
+    mp.working_state.clone()
+}
+
+// ============================================================================
+// TxSubmission2 & LocalTxMonitor Helpers
+// ============================================================================
+
+/// Returns up to `limit` `(seq, tx_id, wire_size_u32)` tuples in deterministic arrival
+/// order for entries with `seq > after_seq` (backing NtN `TxSubmission2` `MsgReplyTxIds`).
+pub fn Mempool.tx_ids_after(
+    mp: Mempool,
+    after_seq: u64,
+    limit: u64,
+) -> Vec<(u64, aorta_types.TxId, u32)> {
+    tx_ids_after_slice(mp.entries.view_of(), after_seq, limit)
+}
+
+/// Returns raw serialized transaction bytes for each requested `TxId` currently present
+/// in `mp` (backing NtN `TxSubmission2` `MsgReplyTxs`). Missing IDs are omitted.
+pub fn Mempool.get_tx_bodies_by_ids(mp: Mempool, ids: [aorta_types.TxId]) -> Vec<Vec<u8>> {
+    get_tx_bodies_from_slice(mp.entries.view_of(), ids)
+}
+
+/// Captures an immutable point-in-time `MempoolSnapshot` isolated from subsequent
+/// mutations on `mp` (backing NtC `LocalTxMonitor` `MsgAcquire`).
+pub fn Mempool.snapshot(mp: Mempool) -> MempoolSnapshot {
+    MempoolSnapshot {
+        tip: mp.base_tip,
+        slot: mp.eval_slot,
+        capacity_bytes: mp.config.capacity_bytes,
+        total_bytes: mp.total_bytes,
+        total_ex_units: mp.total_ex_units,
+        entries: mp.entries.clone(),
+        max_ex_units: mp.config.max_ex_units,
+        revision: mp.revision,
+    }
+}
+
+/// Returns `true` if `snap` still reflects the exact current state of `mp`.
+pub fn Mempool.is_snapshot_fresh(mp: Mempool, snap: MempoolSnapshot) -> bool {
+    snap.revision == mp.revision && snap.tip == mp.base_tip && snap.slot == mp.eval_slot
+}
+
+/// Succeeds iff `snap` is still current for `mp`, failing `MempoolError.SnapshotStale`
+/// after any admission, removal, or tip/slot change.
+pub fn Mempool.ensure_snapshot_fresh(mp: Mempool, snap: MempoolSnapshot) fails { MempoolError } {
+    if !mp.is_snapshot_fresh(snap) {
+        fail .SnapshotStale
+    }
+}
+
+// ============================================================================
+// Block-Forging Candidate Selector
+// ============================================================================
+
+/// Selects an ordered prefix of valid transactions from `mp` whose cumulative serialized
+/// size fits within `max_body_bytes` and cumulative `ExUnits` fit within `max_block_ex_units`.
+///
+/// Stopping at the first entry that exceeds either bound preserves exact parent-before-child
+/// dependency ordering across chained UTxOs, reference inputs, collateral, certificates,
+/// and governance proposals for `aorta_forger`.
+pub fn Mempool.select_txs_for_block(
+    mp: Mempool,
+    max_body_bytes: u64,
+    max_block_ex_units: aorta_codec.ExUnits,
+) -> Vec<aorta_codec.ConwayTx> {
+    let selected: Vec<aorta_codec.ConwayTx> = Vec.new()
+    let acc_bytes: u64 = 0u64
+    let acc_ex = zero_ex_units()
+
+    for i in 0u64..mp.entries.len() {
+        let entry = mp.entries[i]
+        let .Some(next_bytes) = checked_add_u64(acc_bytes, entry.wire_size) else {
+            break
+        }
+        if next_bytes > max_body_bytes {
+            break
+        }
+        let .Some(next_ex) = checked_add_ex_units(acc_ex, entry.ex_units) else {
+            break
+        }
+        if !ex_units_fits(next_ex, max_block_ex_units) {
+            break
+        }
+        acc_bytes = next_bytes
+        acc_ex = next_ex
+        selected.push(entry.tx.clone())
+    }
+
+    selected
+}

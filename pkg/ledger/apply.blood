@@ -1,0 +1,510 @@
+/// Atomic Conway block application, 4-section block body hashing, rollback
+/// (`rollback_to`), storage delta generation (`BlockStorageDelta`), and exact
+/// lovelace supply conservation accounting (`total_lovelace_in_ledger`).
+namespace aorta_ledger
+
+/// Pure storage delta produced by `apply_block` that `app/aorta` maps directly to
+/// `aorta_storage.LedgerBlockDelta` for atomic journaled persistence.
+@derive(Eq)
+pub struct BlockStorageDelta {
+    pub point: aorta_types.Point,
+    pub block_no: aorta_types.BlockNo,
+    pub spent: Vec<LedgerUtxoKey>,
+    pub created: Vec<(LedgerUtxoKey, Vec<u8>)>,
+    pub pool_updates: Vec<(aorta_types.PoolId, Option<Vec<u8>>)>,
+    pub epoch_changed: bool,
+}
+
+/// Summary of one successfully validated and applied Conway block.
+@derive(Eq)
+pub struct AppliedBlock {
+    pub header_hash: aorta_types.Hash32,
+    pub slot: aorta_types.SlotNo,
+    pub block_no: aorta_types.BlockNo,
+    pub tx_count: u64,
+    pub invalid_tx_count: u64,
+    pub total_ex_units: aorta_codec.ExUnits,
+    pub storage_delta: BlockStorageDelta,
+}
+
+/// Constructs an empty `LedgerUndo` anchored at `state`'s current tip, epoch, nonces, and treasury.
+priv fn empty_ledger_undo(state: LedgerState) -> LedgerUndo {
+    LedgerUndo {
+        point: state.tip.point,
+        prev_tip: state.tip,
+        prev_epoch: state.current_epoch,
+        prev_nonce_state: state.nonce_state.clone(),
+        prev_treasury: state.treasury,
+        tx_utxo_undos: Vec.new(),
+        prev_accounts: Vec.new(),
+        prev_pools: Vec.new(),
+        prev_dreps: Vec.new(),
+        prev_committee: .None,
+        prev_constitution: .None,
+        prev_proposals: .None,
+        pre_epoch_snapshot: .None,
+    }
+}
+
+/// Captures a `PreEpochSnapshot` of all non-UTxO ledger state prior to an epoch boundary tick.
+priv fn capture_pre_epoch_snapshot(state: LedgerState) -> PreEpochSnapshot {
+    PreEpochSnapshot {
+        accounts: state.accounts.clone(),
+        pools: state.pools.clone(),
+        dreps: state.dreps.clone(),
+        committee: state.committee.clone(),
+        constitution: state.constitution.clone(),
+        proposals: state.proposals.clone(),
+        snapshots: state.snapshots.clone(),
+        pparams: state.pparams.clone(),
+        praos_params: state.praos_params.clone(),
+        treasury: state.treasury,
+        nonce_state: state.nonce_state.clone(),
+        current_epoch: state.current_epoch,
+    }
+}
+
+/// Reverses every mutation recorded in `undo` onto `state`, restoring exact pre-block state
+/// (used by both atomic staging rollback on rejected blocks and `rollback_to`).
+priv fn restore_from_undo(mut state: LedgerState, move undo: LedgerUndo) {
+    // 1. Reverse per-transaction UTxO mutations in reverse tx order so chained intra-block
+    //    spends unwind cleanly.
+    let idx = undo.tx_utxo_undos.len()
+    while idx > 0u64 {
+        idx = idx - 1u64
+        let tu = undo.tx_utxo_undos[idx].clone()
+        for created_key in tu.created {
+            let _ = state.utxos.remove(created_key)
+        }
+        for spent_pair in tu.spent {
+            state.utxos.insert(spent_pair.0, spent_pair.1.clone())
+        }
+    }
+
+    // 2. If this block crossed an epoch boundary, restore the full pre-epoch snapshot directly;
+    //    otherwise rewind only the touched delta entries.
+    match move undo.pre_epoch_snapshot {
+        .Some(snap) => {
+            state.accounts = move snap.accounts
+            state.pools = move snap.pools
+            state.dreps = move snap.dreps
+            state.committee = move snap.committee
+            state.constitution = move snap.constitution
+            state.proposals = move snap.proposals
+            state.snapshots = move snap.snapshots
+            state.pparams = move snap.pparams
+            state.praos_params = move snap.praos_params
+            state.treasury = snap.treasury
+            state.nonce_state = move snap.nonce_state
+            state.current_epoch = snap.current_epoch
+        },
+        .None => {
+            for pair in move undo.prev_accounts {
+                match move pair.1 {
+                    .Some(acc) => state.accounts.insert(pair.0, move acc),
+                    .None => { let _ = state.accounts.remove(pair.0) },
+                }
+            }
+            for pair in move undo.prev_pools {
+                match move pair.1 {
+                    .Some(rec) => state.pools.insert(pair.0, move rec),
+                    .None => { let _ = state.pools.remove(pair.0) },
+                }
+            }
+            for pair in move undo.prev_dreps {
+                match move pair.1 {
+                    .Some(rec) => state.dreps.insert(pair.0, move rec),
+                    .None => { let _ = state.dreps.remove(pair.0) },
+                }
+            }
+            if move undo.prev_committee is .Some(comm) {
+                state.committee = move comm
+            }
+            if move undo.prev_constitution is .Some(c) {
+                state.constitution = move c
+            }
+            if move undo.prev_proposals is .Some(props) {
+                state.proposals = move props
+            }
+            state.treasury = undo.prev_treasury
+            state.nonce_state = move undo.prev_nonce_state
+            state.current_epoch = undo.prev_epoch
+        },
+    }
+
+    state.tip = undo.prev_tip
+}
+
+/// Encodes a `PoolRecord` canonically to CBOR bytes for `BlockStorageDelta.pool_updates`.
+pub fn encode_pool_record(rec: PoolRecord) -> Vec<u8> {
+    let enc = cbor.Encoder.new()
+    enc.array(5u64)
+    let cert = aorta_codec.Certificate.PoolRegistration { params: rec.params.clone() }
+    cert.encode_into(mut enc)
+    match rec.retiring_epoch {
+        .Some(ep) => enc.u64(ep.raw),
+        .None => enc.null(),
+    }
+    match rec.last_ocert_counter {
+        .Some(c) => enc.u64(c),
+        .None => enc.null(),
+    }
+    enc.u64(rec.blocks_minted_in_epoch)
+    enc.u64(rec.deposit.lovelace)
+    enc.finish()
+}
+
+/// Computes the canonical 4-section Conway `block_body_hash` and `block_body_size` from
+/// preserved raw wire sections (falling back to `ConwayBlock.encode_body_sections` if any
+/// raw section slice is empty).
+///
+/// Formula: `Blake2b-256(H(raw_tx_bodies) || H(raw_tx_witnesses) || H(raw_aux_data) || H(raw_invalid_txs))`.
+pub fn compute_block_body_hash_and_size(block: aorta_codec.ConwayBlock) -> (aorta_types.Hash32, u64) {
+    let has_all_raw = !block.raw_tx_bodies.is_empty()
+        && !block.raw_tx_witnesses.is_empty()
+        && !block.raw_aux_data.is_empty()
+        && !block.raw_invalid_txs.is_empty()
+
+    let sections: aorta_codec.BlockBodySections = if has_all_raw {
+        aorta_codec.BlockBodySections {
+            raw_tx_bodies: block.raw_tx_bodies.clone(),
+            raw_tx_witnesses: block.raw_tx_witnesses.clone(),
+            raw_aux_data: block.raw_aux_data.clone(),
+            raw_invalid_txs: block.raw_invalid_txs.clone(),
+        }
+    } else {
+        aorta_codec.ConwayBlock.encode_body_sections(
+            block.tx_bodies.view_of(),
+            block.tx_witnesses.view_of(),
+            block.aux_data.view_of(),
+            block.invalid_txs.view_of(),
+        )
+    }
+
+    let h0 = blake2b_256_pure(sections.raw_tx_bodies.view_of())
+    let h1 = blake2b_256_pure(sections.raw_tx_witnesses.view_of())
+    let h2 = blake2b_256_pure(sections.raw_aux_data.view_of())
+    let h3 = blake2b_256_pure(sections.raw_invalid_txs.view_of())
+
+    let combined: [u8; 128] = [0u8; 128]
+    for i in 0u64..32u64 {
+        combined[i] = h0.bytes[i]
+        combined[32u64 + i] = h1.bytes[i]
+        combined[64u64 + i] = h2.bytes[i]
+        combined[96u64 + i] = h3.bytes[i]
+    }
+    (blake2b_256_pure(combined), sections.total_size())
+}
+
+priv fn u64_in_slice(needle: u64, hay: [u64]) -> bool {
+    for x in hay {
+        if x == needle {
+            return true
+        }
+    }
+    false
+}
+
+priv fn find_aux_data(entries: [aorta_codec.AuxDataEntry], tx_idx: u64) -> Option<Vec<u8>> {
+    for e in entries {
+        if e.tx_index == tx_idx {
+            return .Some(e.raw_bytes.clone())
+        }
+    }
+    .None
+}
+
+/// Validates and atomically applies a complete `ConwayBlock` to `state`.
+///
+/// Atomic staging guarantees that if ANY check fails (header consensus, 4-section body hash
+/// or size mismatch, any transaction Phase-1/Phase-2 error, or cumulative block ExUnits),
+/// `state` is rolled back completely to its exact pre-block state.
+pub fn apply_block(
+    mut state: LedgerState,
+    block: aorta_codec.ConwayBlock,
+    validate_header_sig: bool,
+) -> AppliedBlock needs {
+    aorta_crypto.Sodium,
+    aorta_crypto.PraosVrf,
+    aorta_crypto.Secp256k1,
+    aorta_crypto.Bls12381,
+} fails { LedgerError } {
+    // 1. Structural block tx count & invalid_txs bounds check (before touching state).
+    let tx_count = block.tx_bodies.len()
+    if block.tx_witnesses.len() != tx_count {
+        fail .BlockTxCountMismatch
+    }
+    let seen_invalid: std.Set<u64> = std.Set.new()
+    for inv_idx in block.invalid_txs {
+        if inv_idx >= tx_count || !seen_invalid.insert(inv_idx) {
+            fail .BlockTxCountMismatch
+        }
+    }
+
+    // 2. Verify 4-section block_body_hash and block_body_size against header body.
+    let (computed_body_hash, computed_body_size) = compute_block_body_hash_and_size(block)
+    if computed_body_hash != block.header.body.block_body_hash {
+        fail .BlockBodyHashMismatch
+    }
+    if computed_body_size != block.header.body.block_body_size {
+        fail .BlockBodySizeMismatch
+    }
+
+    // 3. Stage undo checkpoint so any later error cleanly restores exact pre-block state.
+    let undo = empty_ledger_undo(state)
+    let touched_pools: Vec<aorta_types.PoolId> = Vec.new()
+
+    let res: Result<AppliedBlock, LedgerError> = try {
+        let block_slot = block.header.body.slot
+        let target_epoch = state.praos_params.slot_epoch(block_slot)
+        let epoch_changed = target_epoch.raw > state.current_epoch.raw
+
+        if epoch_changed {
+            // Capture pre-epoch snapshot and track live pools so POOLREAP deletions appear in delta.
+            undo.pre_epoch_snapshot = .Some(capture_pre_epoch_snapshot(state))
+            state.pools.for_each(|pid: aorta_types.PoolId, _rec: PoolRecord| {
+                push_unique_pool(mut touched_pools, pid)
+            })
+            tick_epoch(mut state, target_epoch)
+        }
+
+        // Enforce live max_block_body_size (after any enacted ParameterChange at epoch boundary).
+        if computed_body_size > state.pparams.max_block_body_size {
+            fail .BlockBodySizeMismatch
+        }
+
+        // 4. Validate header (full Praos consensus verification when `validate_header_sig == true`).
+        let issuer_pool_id = aorta_types.PoolId {
+            hash: blake2b_224_pure(block.header.body.issuer_vkey),
+        }
+        let header_hash: aorta_types.Hash32 = if validate_header_sig {
+            let ctx = aorta_consensus.HeaderValidationContext {
+                params: state.praos_params.clone(),
+                epoch_nonce: state.nonce_state.epoch_nonce,
+                total_active_stake: go_total_active_stake(state),
+                parent_tip: state.tip,
+                pool_info: pool_consensus_info(state, issuer_pool_id),
+            }
+            let validated = try {
+                aorta_consensus.validate_header(block.header, ctx)?
+            } catch {
+                _ => fail .ConsensusFailure,
+            }
+            validated.header_hash
+        } else {
+            // Minimal chain envelope linkage check when header crypto sig verification is skipped.
+            match state.tip.point {
+                .Origin => {
+                    if block.header.body.block_number.raw != 0u64
+                        || !(block.header.body.prev_hash is .None)
+                    {
+                        fail .ConsensusFailure
+                    }
+                },
+                .Block { slot: parent_slot, hash: parent_hash } => {
+                    if block_slot.raw <= parent_slot.raw
+                        || block.header.body.block_number.raw != state.tip.block_no.raw + 1u64
+                        || block.header.body.prev_hash != .Some(parent_hash)
+                    {
+                        fail .ConsensusFailure
+                    }
+                },
+            }
+            blake2b_256_pure(block.header.encode_wire().view_of())
+        }
+
+        // 5. Validate and apply every transaction sequentially, tracking net UTxO storage delta
+        //    and enforcing cumulative `max_block_ex_units`.
+        let total_mem: u64 = 0u64
+        let total_steps: u64 = 0u64
+        let invalid_tx_count: u64 = 0u64
+        let net_spent: Vec<LedgerUtxoKey> = Vec.new()
+        let net_created: std.Map<LedgerUtxoKey, aorta_codec.TxOut> = std.Map.new()
+
+        for i in 0u64..tx_count {
+            let is_valid = !u64_in_slice(i, block.invalid_txs.view_of())
+            let aux = find_aux_data(block.aux_data.view_of(), i)
+            let tx = aorta_codec.ConwayTx {
+                body: block.tx_bodies[i].clone(),
+                witness_set: block.tx_witnesses[i].clone(),
+                is_valid,
+                auxiliary_data: move aux,
+            }
+            let tx_wire_size = tx.encode_wire().len()
+            let tx_res = validate_and_apply_tx_inner(
+                mut state,
+                tx,
+                tx_wire_size,
+                block_slot,
+                true,
+                mut undo,
+                mut touched_pools,
+            )?
+
+            if tx_res.is_collateral_only {
+                invalid_tx_count += 1u64
+            }
+
+            let .Some(nm) = checked_add_u64(total_mem, tx_res.consumed_ex_units.mem) else {
+                fail .ExUnitsExceeded
+            }
+            let .Some(ns) = checked_add_u64(total_steps, tx_res.consumed_ex_units.steps) else {
+                fail .ExUnitsExceeded
+            }
+            if nm > state.pparams.max_block_ex_units.mem || ns > state.pparams.max_block_ex_units.steps {
+                fail .ExUnitsExceeded
+            }
+            total_mem = nm
+            total_steps = ns
+
+            for sp in tx_res.spent_utxos {
+                if net_created.contains(sp.0) {
+                    let _ = net_created.remove(sp.0)
+                } else {
+                    net_spent.push(sp.0)
+                }
+            }
+            for cr in tx_res.created_utxos {
+                net_created.insert(cr.0, cr.1.clone())
+            }
+        }
+
+        // 6. Update issuer pool's OpCert counter watermark and blocks_minted_in_epoch.
+        if state.pools.get_cloned(issuer_pool_id) is .Some(rec) {
+            record_undo_pool(mut undo, state.pools, issuer_pool_id)
+            state.pools.insert(
+                issuer_pool_id,
+                PoolRecord {
+                    params: rec.params,
+                    retiring_epoch: rec.retiring_epoch,
+                    last_ocert_counter: .Some(block.header.body.operational_cert.sequence_number),
+                    blocks_minted_in_epoch: rec.blocks_minted_in_epoch + 1u64,
+                    deposit: rec.deposit,
+                },
+            )
+            push_unique_pool(mut touched_pools, issuer_pool_id)
+        }
+
+        // 7. Roll Praos epoch nonce state and advance chain tip.
+        let vrf_out = aorta_crypto.VrfOutput { bytes: block.header.body.vrf_result.output }
+        state.nonce_state = state.nonce_state.roll_block(
+            block_slot,
+            block.header.body.prev_hash,
+            vrf_out,
+            state.praos_params,
+        )
+
+        let block_point = aorta_types.Point.Block { slot: block_slot, hash: header_hash }
+        state.tip = aorta_types.Tip {
+            point: block_point,
+            block_no: block.header.body.block_number,
+        }
+        undo.point = block_point
+
+        // 8. Build storage delta payload for `aorta_storage.LedgerBlockDelta`.
+        let created_encoded: Vec<(LedgerUtxoKey, Vec<u8>)> = Vec.with_capacity(net_created.len())
+        net_created.for_each(|k: LedgerUtxoKey, tx_out: aorta_codec.TxOut| {
+            created_encoded.push((k, tx_out.encode()))
+        })
+        let pool_updates: Vec<(aorta_types.PoolId, Option<Vec<u8>>)> = Vec.with_capacity(touched_pools.len())
+        for pid in touched_pools {
+            match state.pools.get_view(pid) {
+                .Some(rec) => pool_updates.push((pid, .Some(encode_pool_record(rec)))),
+                .None => pool_updates.push((pid, .None)),
+            }
+        }
+
+        let delta = BlockStorageDelta {
+            point: block_point,
+            block_no: block.header.body.block_number,
+            spent: move net_spent,
+            created: move created_encoded,
+            pool_updates: move pool_updates,
+            epoch_changed,
+        }
+
+        .Ok(AppliedBlock {
+            header_hash,
+            slot: block_slot,
+            block_no: block.header.body.block_number,
+            tx_count,
+            invalid_tx_count,
+            total_ex_units: aorta_codec.ExUnits { mem: total_mem, steps: total_steps },
+            storage_delta: move delta,
+        })
+    } catch {
+        err => .Err(err),
+    }
+
+    match move res {
+        .Ok(applied) => {
+            state.undo_stack.push(move undo)
+            applied
+        },
+        .Err(err) => {
+            restore_from_undo(mut state, move undo)
+            fail err
+        },
+    }
+}
+
+/// Rolls `state` back to `target`, returning the exact number of blocks unwound.
+///
+/// Atomic: if `target` is not present in `state.undo_stack` (and not equal to the current tip),
+/// fails `.NoUndoAvailable` without mutating `state`.
+pub fn rollback_to(mut state: LedgerState, target: aorta_types.Point) -> u64 fails { LedgerError } {
+    if state.tip.point == target {
+        return 0u64
+    }
+    let found_idx: Option<u64> = .None
+    let i = state.undo_stack.len()
+    while i > 0u64 {
+        i = i - 1u64
+        if state.undo_stack[i].prev_tip.point == target {
+            found_idx = .Some(i)
+            break
+        }
+    }
+    let .Some(stop_at) = found_idx else {
+        fail .NoUndoAvailable
+    }
+
+    let steps = state.undo_stack.len() - stop_at
+    for _ in 0u64..steps {
+        let entry = try { state.undo_stack.pop()? } catch {
+            _ => fail .NoUndoAvailable,
+        }
+        restore_from_undo(mut state, move entry)
+    }
+    steps
+}
+
+/// Computes the exact total lovelace across all live ledger accounts and pots:
+/// `sum(utxos) + sum(account rewards + account deposits) + sum(pool deposits)
+///  + sum(drep deposits) + sum(proposal deposits) + treasury + reserves + fee_pot`.
+///
+/// Conservation invariant: equals `state.treasury.max_lovelace_supply` after every valid
+/// transaction, block, epoch rollover, and rollback.
+pub fn total_lovelace_in_ledger(state: LedgerState) -> u64 {
+    let total: u64 = 0u64
+    state.utxos.for_each(|_k: LedgerUtxoKey, tx_out: aorta_codec.TxOut| {
+        total = total + tx_out.value.coin.lovelace
+    })
+    state.accounts.for_each(|_c: aorta_codec.Credential, acc: StakeAccount| {
+        total = total + acc.reward_balance.lovelace + acc.deposit.lovelace
+    })
+    state.pools.for_each(|_p: aorta_types.PoolId, rec: PoolRecord| {
+        total = total + rec.deposit.lovelace
+    })
+    state.dreps.for_each(|_c: aorta_codec.Credential, rec: DRepRecord| {
+        total = total + rec.deposit.lovelace
+    })
+    for prop in state.proposals {
+        total = total + prop.proposal.deposit.lovelace
+    }
+    total = total
+        + state.treasury.treasury.lovelace
+        + state.treasury.reserves.lovelace
+        + state.treasury.fee_pot.lovelace
+    total
+}

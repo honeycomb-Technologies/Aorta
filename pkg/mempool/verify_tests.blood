@@ -1,0 +1,1128 @@
+/// Exhaustive `verify` BFS model-checking proof + 100% state-and-edge concrete refinement
+/// proof for `aorta_mempool`.
+///
+/// 1. `MempoolInvariantModel` exhaustively explores (`is_exhausted() == true`, 0 violations)
+///    ALL reachable `(base_ledger_mode, arrival_order)` configurations of a 7-transaction
+///    Conway + Plutus V3 DAG under tight byte and `ExUnits` caps:
+///    - `Tx A` (idx 0): spends Alice's genesis UTxO, TTL = slot 50 (parent of `Tx B`)
+///    - `Tx B` (idx 1): chained child spending `(Tx A, 0)`, 2 outputs (parent of `Tx C`)
+///    - `Tx C` (idx 2): chained grandchild spending `(Tx B, 0)`
+///    - `Tx D` (idx 3): Plutus V3 script tx #1 (`600k` mem, `300M` steps)
+///    - `Tx E` (idx 4): Plutus V3 script tx #2 (`600k` mem, `300M` steps)
+///    - `Tx G` (idx 5): Plutus V3 script tx #3 (`600k` mem, `300M` steps) — 3rd script tx hits `ExUnitsExceeded`
+///    - `Tx F` (idx 6): double-spend conflicting with `Tx A` (no TTL)
+///    Across all interleavings of `AddTx`, `RemoveTx`, `SyncTo(GenesisSlot10 | AdoptedASlot20
+///    | AdoptedConflictSlot20 | GenesisExpiredSlot60)`, and `DoneStutter`, directly invoking
+///    real `aorta_mempool` APIs (`select_txs_for_block`, `snapshot`, `tx_ids_after`,
+///    `get_tx_bodies_by_ids`, `contains`, `len`, `total_bytes`, `total_ex_units`,
+///    `capacity_bytes`, `is_snapshot_fresh`) to prove:
+///    - `total_bytes <= capacity_bytes` and `total_ex_units <= max_ex_units` (and exact sums)
+///    - Strict `seq` monotonicity and zero duplicate `TxId`s (even across removals/evictions)
+///    - Removing or evicting a parent tx always leaves zero dangling parent references
+///    - `select_txs_for_block` never exceeds `max_body_bytes` or `max_block_ex_units` and
+///      never breaks parent-before-child ordering.
+/// 2. Concrete Refinement Proof: runs with `provide { Sodium, Secp256k1, Bls12381 }` and
+///    replays EVERY reachable state and EVERY transition (both accepted AND rejected!) from
+///    the exhausted model against real Ed25519-signed + Plutus V3 CEK-validated
+///    `Mempool.add_tx`, `Mempool.remove_tx`, `Mempool.sync_with_ledger`, and
+///    `Mempool.select_txs_for_block`.
+namespace aorta_mempool
+
+priv const MODEL_TX_A: u8 = 0u8
+priv const MODEL_TX_B: u8 = 1u8
+priv const MODEL_TX_C: u8 = 2u8
+priv const MODEL_TX_D: u8 = 3u8
+priv const MODEL_TX_E: u8 = 4u8
+priv const MODEL_TX_G: u8 = 5u8
+priv const MODEL_TX_F: u8 = 6u8
+priv const MODEL_TX_COUNT: u8 = 7u8
+
+priv const MODEL_SCRIPT_EX_MEM: u64 = 600_000u64
+priv const MODEL_SCRIPT_EX_STEPS: u64 = 300_000_000u64
+priv const MODEL_MAX_EX_MEM: u64 = 1_200_000u64
+priv const MODEL_MAX_EX_STEPS: u64 = 600_000_000u64
+
+priv fn mempool_inv_err(suite: str, op: str) -> verify.FailureId {
+    verify.FailureId.invariant(suite, verify.FailureKind.Custom(op.clone()))
+}
+
+@derive(Copy, Eq, Ord, Hash)
+priv enum BaseLedgerKind {
+    GenesisSlot10,
+    AdoptedASlot20,
+    AdoptedConflictSlot20,
+    GenesisExpiredSlot60,
+}
+
+@derive(Copy, Eq, Ord, Hash)
+priv enum MempoolAct {
+    AddTx(u8),
+    RemoveTx(u8),
+    SyncTo(BaseLedgerKind),
+    DoneStutter,
+}
+
+@derive(Eq, Hash)
+priv struct MempoolModelState {
+    pub base: BaseLedgerKind,
+    /// Arrival-ordered indices (`0..=6`) of transactions currently admitted in the mempool.
+    pub order: Vec<u8>,
+}
+
+priv struct ModelTxFixture {
+    pub tx_id: aorta_types.TxId,
+    pub tx: aorta_codec.ConwayTx,
+    pub raw_bytes: Vec<u8>,
+    pub ex_units: aorta_codec.ExUnits,
+    pub fee: aorta_types.Coin,
+}
+
+/// Pure fixture & model driving real `aorta_mempool` types and pure query/selection APIs
+/// exhaustively under `verify` BFS.
+priv struct MempoolInvariantModel {
+    pub cfg: MempoolConfig,
+    pub base_genesis: aorta_ledger.LedgerState,
+    pub base_adopted_a: aorta_ledger.LedgerState,
+    pub base_adopted_f: aorta_ledger.LedgerState,
+    pub txs: Vec<ModelTxFixture>,
+}
+
+priv fn model_base_slot(kind: BaseLedgerKind) -> aorta_types.SlotNo {
+    match kind {
+        .GenesisSlot10 => aorta_types.SlotNo { raw: 10u64 },
+        .AdoptedASlot20 | .AdoptedConflictSlot20 => aorta_types.SlotNo { raw: 20u64 },
+        .GenesisExpiredSlot60 => aorta_types.SlotNo { raw: 60u64 },
+    }
+}
+
+priv fn model_base_ledger(m: MempoolInvariantModel, kind: BaseLedgerKind) -> aorta_ledger.LedgerState {
+    match kind {
+        .GenesisSlot10 | .GenesisExpiredSlot60 => m.base_genesis.clone(),
+        .AdoptedASlot20 => m.base_adopted_a.clone(),
+        .AdoptedConflictSlot20 => m.base_adopted_f.clone(),
+    }
+}
+
+priv fn model_order_contains(order: [u8], idx: u8) -> bool {
+    for x in order {
+        if x == idx {
+            return true
+        }
+    }
+    false
+}
+
+/// Purely applies a transaction's UTxO transition (`inputs` spent, `outputs` created)
+/// onto `st` after verifying TTL and UTxO existence. Returns `false` if invalid.
+priv fn pure_apply_utxo_tx(
+    mut st: aorta_ledger.LedgerState,
+    tx: aorta_codec.ConwayTx,
+    slot: aorta_types.SlotNo,
+) -> bool {
+    if tx.body.validity_interval_start is .Some(start) && slot.raw < start.raw {
+        return false
+    }
+    if tx.body.ttl is .Some(ttl) && slot.raw >= ttl.raw {
+        return false
+    }
+    if tx.body.inputs.is_empty() {
+        return false
+    }
+    for inp in tx.body.inputs {
+        let key = aorta_ledger.LedgerUtxoKey.from_input(inp)
+        if !st.utxos.contains(key) {
+            return false
+        }
+    }
+    for inp in tx.body.inputs {
+        let key = aorta_ledger.LedgerUtxoKey.from_input(inp)
+        let _ = st.utxos.remove(key)
+    }
+    let tx_id = aorta_ledger.compute_tx_id(tx.body)
+    for i in 0u64..tx.body.outputs.len() {
+        let key = aorta_ledger.LedgerUtxoKey { tx_id, output_index: i }
+        st.utxos.insert(key, tx.body.outputs[i].clone())
+    }
+    st.treasury.fee_pot = aorta_types.Coin {
+        lovelace: st.treasury.fee_pot.lovelace + tx.body.fee.lovelace,
+    }
+    true
+}
+
+priv fn make_plutus_tx_with_wit(
+    script_in: aorta_codec.TxInput,
+    col_in: aorta_codec.TxInput,
+    alice_addr: Vec<u8>,
+    v3_ok: Vec<u8>,
+    wit: aorta_codec.VkeyWitness,
+) -> aorta_codec.ConwayTx {
+    let script_ex = aorta_codec.ExUnits { mem: MODEL_SCRIPT_EX_MEM, steps: MODEL_SCRIPT_EX_STEPS }
+    aorta_codec.ConwayTx {
+        body: aorta_codec.TxBody {
+            inputs: [script_in],
+            outputs: [aorta_codec.TxOut { address: alice_addr.clone(), value: aorta_codec.Value.lovelace(9_000_000u64) }],
+            fee: aorta_types.Coin { lovelace: 1_000_000u64 },
+            collateral_inputs: [col_in],
+            total_collateral: .Some(aorta_types.Coin { lovelace: 5_000_000u64 }),
+        },
+        witness_set: aorta_codec.TxWitnessSet {
+            vkey_witnesses: [wit.clone()],
+            plutus_v3_scripts: [v3_ok.clone()],
+            redeemers: [
+                aorta_codec.Redeemer {
+                    tag: .Spend,
+                    index: 0u64,
+                    data: t_cbor_uint(42u64),
+                    ex_units: script_ex,
+                },
+            ],
+        },
+        is_valid: true,
+    }
+}
+
+/// Builds the pure 7-transaction Conway + Plutus V3 DAG fixture (zero FFI required).
+priv fn build_pure_mempool_model() -> MempoolInvariantModel fails {
+    aorta_codec.GenesisError,
+    aorta_ledger.LedgerError,
+} {
+    let alice_kh = aorta_types.KeyHash { hash: aorta_types.Hash28 { bytes: [0x11u8; 28] } }
+    let alice_addr = aorta_ledger.encode_enterprise_address(0u8, .Key(alice_kh))
+    let v3_ok = t_plutus_v3_always_succeeds()
+    let ok_sh = aorta_ledger.compute_script_hash(3u8, v3_ok.view_of())
+    let script_addr = aorta_ledger.encode_enterprise_address(0u8, .Script(ok_sh))
+
+    let base_genesis = t_empty_ledger()?
+    let inline_d = Option<aorta_codec.DatumOption>.Some(.Inline(t_cbor_uint(7u64)))
+    let alice_in = t_seed_utxo(mut base_genesis, 0x91u8, 0u64, alice_addr, 50_000_000u64, .None)
+    let script_in_1 = t_seed_utxo(mut base_genesis, 0x92u8, 0u64, script_addr, 10_000_000u64, inline_d)
+    let script_in_2 = t_seed_utxo(mut base_genesis, 0x92u8, 1u64, script_addr, 10_000_000u64, inline_d)
+    let script_in_3 = t_seed_utxo(mut base_genesis, 0x92u8, 2u64, script_addr, 10_000_000u64, inline_d)
+    let col_in = t_seed_utxo(mut base_genesis, 0x93u8, 0u64, alice_addr, 5_000_000u64, .None)
+
+    // Deterministic 1-vkey placeholder witness matching signed Conway tx wire sizes exactly!
+    let dummy_wit = aorta_codec.VkeyWitness { vkey: [0x22u8; 32], signature: [0x33u8; 64] }
+
+    let tx_a = aorta_codec.ConwayTx {
+        body: aorta_codec.TxBody {
+            inputs: [alice_in],
+            outputs: [aorta_codec.TxOut { address: alice_addr.clone(), value: aorta_codec.Value.lovelace(49_700_000u64) }],
+            fee: aorta_types.Coin { lovelace: 300_000u64 },
+            ttl: .Some(aorta_types.SlotNo { raw: 50u64 }),
+        },
+        witness_set: aorta_codec.TxWitnessSet { vkey_witnesses: [dummy_wit.clone()] },
+        is_valid: true,
+    }
+    let raw_a = tx_a.encode_wire()
+    let id_a = aorta_ledger.compute_tx_id(tx_a.body)
+
+    let tx_b = aorta_codec.ConwayTx {
+        body: aorta_codec.TxBody {
+            inputs: [aorta_codec.TxInput { tx_id: id_a, index: 0u64 }],
+            outputs: [
+                aorta_codec.TxOut { address: alice_addr.clone(), value: aorta_codec.Value.lovelace(40_000_000u64) },
+                aorta_codec.TxOut { address: alice_addr.clone(), value: aorta_codec.Value.lovelace(9_400_000u64) },
+            ],
+            fee: aorta_types.Coin { lovelace: 300_000u64 },
+        },
+        witness_set: aorta_codec.TxWitnessSet { vkey_witnesses: [dummy_wit.clone()] },
+        is_valid: true,
+    }
+    let raw_b = tx_b.encode_wire()
+    let id_b = aorta_ledger.compute_tx_id(tx_b.body)
+
+    let tx_c = aorta_codec.ConwayTx {
+        body: aorta_codec.TxBody {
+            inputs: [aorta_codec.TxInput { tx_id: id_b, index: 0u64 }],
+            outputs: [aorta_codec.TxOut { address: alice_addr.clone(), value: aorta_codec.Value.lovelace(39_700_000u64) }],
+            fee: aorta_types.Coin { lovelace: 300_000u64 },
+        },
+        witness_set: aorta_codec.TxWitnessSet { vkey_witnesses: [dummy_wit.clone()] },
+        is_valid: true,
+    }
+    let raw_c = tx_c.encode_wire()
+    let id_c = aorta_ledger.compute_tx_id(tx_c.body)
+
+    let tx_d = make_plutus_tx_with_wit(script_in_1, col_in, alice_addr, v3_ok, dummy_wit)
+    let raw_d = tx_d.encode_wire()
+    let id_d = aorta_ledger.compute_tx_id(tx_d.body)
+
+    let tx_e = make_plutus_tx_with_wit(script_in_2, col_in, alice_addr, v3_ok, dummy_wit)
+    let raw_e = tx_e.encode_wire()
+    let id_e = aorta_ledger.compute_tx_id(tx_e.body)
+
+    let tx_g = make_plutus_tx_with_wit(script_in_3, col_in, alice_addr, v3_ok, dummy_wit)
+    let raw_g = tx_g.encode_wire()
+    let id_g = aorta_ledger.compute_tx_id(tx_g.body)
+
+    let tx_f = aorta_codec.ConwayTx {
+        body: aorta_codec.TxBody {
+            inputs: [alice_in],
+            outputs: [aorta_codec.TxOut { address: alice_addr.clone(), value: aorta_codec.Value.lovelace(49_600_000u64) }],
+            fee: aorta_types.Coin { lovelace: 400_000u64 },
+        },
+        witness_set: aorta_codec.TxWitnessSet { vkey_witnesses: [dummy_wit] },
+        is_valid: true,
+    }
+    let raw_f = tx_f.encode_wire()
+    let id_f = aorta_ledger.compute_tx_id(tx_f.body)
+
+    let base_adopted_a = base_genesis.clone()
+    let ok_a = pure_apply_utxo_tx(mut base_adopted_a, tx_a, aorta_types.SlotNo { raw: 20u64 })
+    if !ok_a {
+        fail aorta_ledger.LedgerError.InputNotFound
+    }
+    base_adopted_a.tip = aorta_types.Tip {
+        point: .Block {
+            slot: aorta_types.SlotNo { raw: 20u64 },
+            hash: aorta_types.Hash32 { bytes: [0x0au8; 32] },
+        },
+        block_no: aorta_types.BlockNo { raw: 1u64 },
+    }
+
+    let base_adopted_f = base_genesis.clone()
+    let ok_f = pure_apply_utxo_tx(mut base_adopted_f, tx_f, aorta_types.SlotNo { raw: 20u64 })
+    if !ok_f {
+        fail aorta_ledger.LedgerError.InputNotFound
+    }
+    base_adopted_f.tip = aorta_types.Tip {
+        point: .Block {
+            slot: aorta_types.SlotNo { raw: 20u64 },
+            hash: aorta_types.Hash32 { bytes: [0x0fu8; 32] },
+        },
+        block_no: aorta_types.BlockNo { raw: 1u64 },
+    }
+
+    // Tight byte cap (`A + B + C + D - 1`) and ExUnits cap (`1.2M mem, 600M steps`):
+    // - `A + B + C + D` hits CapacityExceeded (while ExUnits has room)
+    // - `D + E` fits simultaneously (2 Plutus V3 txs in mempool!)
+    // - `D + E + G` fits bytes-wise and specifically hits ExUnitsExceeded!
+    let cap_bytes = raw_a.len() + raw_b.len() + raw_c.len() + raw_d.len() - 1u64
+    let cfg = MempoolConfig {
+        capacity_bytes: cap_bytes,
+        max_tx_bytes: 16_384u64,
+        max_ex_units: aorta_codec.ExUnits { mem: MODEL_MAX_EX_MEM, steps: MODEL_MAX_EX_STEPS },
+    }
+
+    let zero_ex = zero_ex_units()
+    let script_ex = aorta_codec.ExUnits { mem: MODEL_SCRIPT_EX_MEM, steps: MODEL_SCRIPT_EX_STEPS }
+    let txs: Vec<ModelTxFixture> = [
+        ModelTxFixture { tx_id: id_a, tx: tx_a, raw_bytes: raw_a, ex_units: zero_ex, fee: aorta_types.Coin { lovelace: 300_000u64 } },
+        ModelTxFixture { tx_id: id_b, tx: tx_b, raw_bytes: raw_b, ex_units: zero_ex, fee: aorta_types.Coin { lovelace: 300_000u64 } },
+        ModelTxFixture { tx_id: id_c, tx: tx_c, raw_bytes: raw_c, ex_units: zero_ex, fee: aorta_types.Coin { lovelace: 300_000u64 } },
+        ModelTxFixture { tx_id: id_d, tx: tx_d, raw_bytes: raw_d, ex_units: script_ex, fee: aorta_types.Coin { lovelace: 1_000_000u64 } },
+        ModelTxFixture { tx_id: id_e, tx: tx_e, raw_bytes: raw_e, ex_units: script_ex, fee: aorta_types.Coin { lovelace: 1_000_000u64 } },
+        ModelTxFixture { tx_id: id_g, tx: tx_g, raw_bytes: raw_g, ex_units: script_ex, fee: aorta_types.Coin { lovelace: 1_000_000u64 } },
+        ModelTxFixture { tx_id: id_f, tx: tx_f, raw_bytes: raw_f, ex_units: zero_ex, fee: aorta_types.Coin { lovelace: 400_000u64 } },
+    ]
+
+    MempoolInvariantModel {
+        cfg,
+        base_genesis,
+        base_adopted_a,
+        base_adopted_f,
+        txs,
+    }
+}
+
+/// Builds the exact same 7-transaction DAG with REAL Ed25519 signatures and REAL Plutus V3
+/// scripts for the concrete refinement proof against crypto-backed `Mempool.add_tx` /
+/// `remove_tx` / `sync_with_ledger`.
+priv fn build_signed_mempool_model() -> MempoolInvariantModel needs {
+    aorta_crypto.Sodium,
+    aorta_crypto.Secp256k1,
+    aorta_crypto.Bls12381,
+} fails {
+    aorta_crypto.CryptoError,
+    aorta_codec.GenesisError,
+    aorta_ledger.LedgerError,
+} {
+    aorta_crypto.init()?
+
+    let alice_seed = t_make_seed(0x81u8)
+    defer alice_seed.wipe()
+    let (_, alice_kh) = t_key_hash_from_seed(alice_seed)?
+    let alice_addr = aorta_ledger.encode_enterprise_address(0u8, .Key(alice_kh))
+    let v3_ok = t_plutus_v3_always_succeeds()
+    let ok_sh = aorta_ledger.compute_script_hash(3u8, v3_ok.view_of())
+    let script_addr = aorta_ledger.encode_enterprise_address(0u8, .Script(ok_sh))
+
+    let base_genesis = t_empty_ledger()?
+    let inline_d = Option<aorta_codec.DatumOption>.Some(.Inline(t_cbor_uint(7u64)))
+    let alice_in = t_seed_utxo(mut base_genesis, 0x91u8, 0u64, alice_addr, 50_000_000u64, .None)
+    let script_in_1 = t_seed_utxo(mut base_genesis, 0x92u8, 0u64, script_addr, 10_000_000u64, inline_d)
+    let script_in_2 = t_seed_utxo(mut base_genesis, 0x92u8, 1u64, script_addr, 10_000_000u64, inline_d)
+    let script_in_3 = t_seed_utxo(mut base_genesis, 0x92u8, 2u64, script_addr, 10_000_000u64, inline_d)
+    let col_in = t_seed_utxo(mut base_genesis, 0x93u8, 0u64, alice_addr, 5_000_000u64, .None)
+
+    let tx_a = t_signed_tx(
+        aorta_codec.TxBody {
+            inputs: [alice_in],
+            outputs: [aorta_codec.TxOut { address: alice_addr.clone(), value: aorta_codec.Value.lovelace(49_700_000u64) }],
+            fee: aorta_types.Coin { lovelace: 300_000u64 },
+            ttl: .Some(aorta_types.SlotNo { raw: 50u64 }),
+        },
+        alice_seed,
+    )?
+    let raw_a = tx_a.encode_wire()
+    let id_a = aorta_ledger.compute_tx_id(tx_a.body)
+
+    let tx_b = t_signed_tx(
+        aorta_codec.TxBody {
+            inputs: [aorta_codec.TxInput { tx_id: id_a, index: 0u64 }],
+            outputs: [
+                aorta_codec.TxOut { address: alice_addr.clone(), value: aorta_codec.Value.lovelace(40_000_000u64) },
+                aorta_codec.TxOut { address: alice_addr.clone(), value: aorta_codec.Value.lovelace(9_400_000u64) },
+            ],
+            fee: aorta_types.Coin { lovelace: 300_000u64 },
+        },
+        alice_seed,
+    )?
+    let raw_b = tx_b.encode_wire()
+    let id_b = aorta_ledger.compute_tx_id(tx_b.body)
+
+    let tx_c = t_signed_tx(
+        aorta_codec.TxBody {
+            inputs: [aorta_codec.TxInput { tx_id: id_b, index: 0u64 }],
+            outputs: [aorta_codec.TxOut { address: alice_addr.clone(), value: aorta_codec.Value.lovelace(39_700_000u64) }],
+            fee: aorta_types.Coin { lovelace: 300_000u64 },
+        },
+        alice_seed,
+    )?
+    let raw_c = tx_c.encode_wire()
+    let id_c = aorta_ledger.compute_tx_id(tx_c.body)
+
+    let body_d = aorta_codec.TxBody {
+        inputs: [script_in_1],
+        outputs: [aorta_codec.TxOut { address: alice_addr.clone(), value: aorta_codec.Value.lovelace(9_000_000u64) }],
+        fee: aorta_types.Coin { lovelace: 1_000_000u64 },
+        collateral_inputs: [col_in],
+        total_collateral: .Some(aorta_types.Coin { lovelace: 5_000_000u64 }),
+    }
+    let tx_d = make_plutus_tx_with_wit(script_in_1, col_in, alice_addr, v3_ok, t_sign_body(body_d, alice_seed)?)
+    let raw_d = tx_d.encode_wire()
+    let id_d = aorta_ledger.compute_tx_id(tx_d.body)
+
+    let body_e = aorta_codec.TxBody {
+        inputs: [script_in_2],
+        outputs: [aorta_codec.TxOut { address: alice_addr.clone(), value: aorta_codec.Value.lovelace(9_000_000u64) }],
+        fee: aorta_types.Coin { lovelace: 1_000_000u64 },
+        collateral_inputs: [col_in],
+        total_collateral: .Some(aorta_types.Coin { lovelace: 5_000_000u64 }),
+    }
+    let tx_e = make_plutus_tx_with_wit(script_in_2, col_in, alice_addr, v3_ok, t_sign_body(body_e, alice_seed)?)
+    let raw_e = tx_e.encode_wire()
+    let id_e = aorta_ledger.compute_tx_id(tx_e.body)
+
+    let body_g = aorta_codec.TxBody {
+        inputs: [script_in_3],
+        outputs: [aorta_codec.TxOut { address: alice_addr.clone(), value: aorta_codec.Value.lovelace(9_000_000u64) }],
+        fee: aorta_types.Coin { lovelace: 1_000_000u64 },
+        collateral_inputs: [col_in],
+        total_collateral: .Some(aorta_types.Coin { lovelace: 5_000_000u64 }),
+    }
+    let tx_g = make_plutus_tx_with_wit(script_in_3, col_in, alice_addr, v3_ok, t_sign_body(body_g, alice_seed)?)
+    let raw_g = tx_g.encode_wire()
+    let id_g = aorta_ledger.compute_tx_id(tx_g.body)
+
+    let tx_f = t_signed_tx(
+        aorta_codec.TxBody {
+            inputs: [alice_in],
+            outputs: [aorta_codec.TxOut { address: alice_addr.clone(), value: aorta_codec.Value.lovelace(49_600_000u64) }],
+            fee: aorta_types.Coin { lovelace: 400_000u64 },
+        },
+        alice_seed,
+    )?
+    let raw_f = tx_f.encode_wire()
+    let id_f = aorta_ledger.compute_tx_id(tx_f.body)
+
+    let base_adopted_a = base_genesis.clone()
+    let _ = aorta_ledger.validate_and_apply_tx(mut base_adopted_a, tx_a, raw_a.len(), aorta_types.SlotNo { raw: 20u64 })?
+    base_adopted_a.tip = aorta_types.Tip {
+        point: .Block {
+            slot: aorta_types.SlotNo { raw: 20u64 },
+            hash: aorta_types.Hash32 { bytes: [0x0au8; 32] },
+        },
+        block_no: aorta_types.BlockNo { raw: 1u64 },
+    }
+
+    let base_adopted_f = base_genesis.clone()
+    let _ = aorta_ledger.validate_and_apply_tx(mut base_adopted_f, tx_f, raw_f.len(), aorta_types.SlotNo { raw: 20u64 })?
+    base_adopted_f.tip = aorta_types.Tip {
+        point: .Block {
+            slot: aorta_types.SlotNo { raw: 20u64 },
+            hash: aorta_types.Hash32 { bytes: [0x0fu8; 32] },
+        },
+        block_no: aorta_types.BlockNo { raw: 1u64 },
+    }
+
+    let cap_bytes = raw_a.len() + raw_b.len() + raw_c.len() + raw_d.len() - 1u64
+    let cfg = MempoolConfig {
+        capacity_bytes: cap_bytes,
+        max_tx_bytes: 16_384u64,
+        max_ex_units: aorta_codec.ExUnits { mem: MODEL_MAX_EX_MEM, steps: MODEL_MAX_EX_STEPS },
+    }
+
+    let zero_ex = zero_ex_units()
+    let script_ex = aorta_codec.ExUnits { mem: MODEL_SCRIPT_EX_MEM, steps: MODEL_SCRIPT_EX_STEPS }
+    let txs: Vec<ModelTxFixture> = [
+        ModelTxFixture { tx_id: id_a, tx: tx_a, raw_bytes: raw_a, ex_units: zero_ex, fee: aorta_types.Coin { lovelace: 300_000u64 } },
+        ModelTxFixture { tx_id: id_b, tx: tx_b, raw_bytes: raw_b, ex_units: zero_ex, fee: aorta_types.Coin { lovelace: 300_000u64 } },
+        ModelTxFixture { tx_id: id_c, tx: tx_c, raw_bytes: raw_c, ex_units: zero_ex, fee: aorta_types.Coin { lovelace: 300_000u64 } },
+        ModelTxFixture { tx_id: id_d, tx: tx_d, raw_bytes: raw_d, ex_units: script_ex, fee: aorta_types.Coin { lovelace: 1_000_000u64 } },
+        ModelTxFixture { tx_id: id_e, tx: tx_e, raw_bytes: raw_e, ex_units: script_ex, fee: aorta_types.Coin { lovelace: 1_000_000u64 } },
+        ModelTxFixture { tx_id: id_g, tx: tx_g, raw_bytes: raw_g, ex_units: script_ex, fee: aorta_types.Coin { lovelace: 1_000_000u64 } },
+        ModelTxFixture { tx_id: id_f, tx: tx_f, raw_bytes: raw_f, ex_units: zero_ex, fee: aorta_types.Coin { lovelace: 400_000u64 } },
+    ]
+
+    MempoolInvariantModel {
+        cfg,
+        base_genesis,
+        base_adopted_a,
+        base_adopted_f,
+        txs,
+    }
+}
+
+/// Pure mirror of `Mempool.add_tx` using the exact same cap/ExUnits/dedup helpers from
+/// `mempool.blood` plus pure UTxO+TTL validation (refinement-checked 1-to-1 against
+/// crypto-backed `Mempool.add_tx` below).
+priv fn pure_add_tx(mut mp: Mempool, f: ModelTxFixture) -> Result<MempoolEntry, MempoolError> {
+    let tx_id = aorta_ledger.compute_tx_id(f.tx.body)
+    if mp.contains(tx_id) {
+        return .Err(.DuplicateTx)
+    }
+    let wire_size = f.raw_bytes.len()
+    if wire_size > mp.config.max_tx_bytes {
+        return .Err(.TxTooLarge)
+    }
+    let .Some(next_bytes) = checked_add_u64(mp.total_bytes, wire_size) else {
+        return .Err(.CapacityExceeded)
+    }
+    if next_bytes > mp.config.capacity_bytes {
+        return .Err(.CapacityExceeded)
+    }
+    let .Some(decl_ex) = declared_tx_ex_units(f.tx) else {
+        return .Err(.ExUnitsExceeded)
+    }
+    let .Some(next_ex) = checked_add_ex_units(mp.total_ex_units, decl_ex) else {
+        return .Err(.ExUnitsExceeded)
+    }
+    if !ex_units_fits(next_ex, mp.config.max_ex_units) {
+        return .Err(.ExUnitsExceeded)
+    }
+
+    let staged = mp.working_state.clone()
+    if !pure_apply_utxo_tx(mut staged, f.tx, mp.eval_slot) {
+        return .Err(.LedgerRejected(.InputNotFound))
+    }
+
+    let seq = mp.next_seq
+    mp.next_seq = mp.next_seq + 1u64
+    mp.working_state = move staged
+    mp.total_bytes = next_bytes
+    mp.total_ex_units = next_ex
+    mp.revision = mp.revision + 1u64
+
+    let entry = MempoolEntry {
+        seq,
+        tx_id,
+        tx: f.tx.clone(),
+        raw_bytes: f.raw_bytes.clone(),
+        wire_size,
+        ex_units: decl_ex,
+        fee: f.fee,
+    }
+    mp.entries.push(entry.clone())
+    .Ok(entry)
+}
+
+/// Pure mirror of `revalidate_entries` (used by `sync_with_ledger` and `remove_tx`).
+priv fn pure_revalidate(
+    mut mp: Mempool,
+    new_base: aorta_ledger.LedgerState,
+    new_slot: aorta_types.SlotNo,
+    exclude_tx_id: Option<aorta_types.TxId>,
+) -> RevalidationSummary {
+    let new_working = new_base.clone()
+    let new_entries: Vec<MempoolEntry> = Vec.with_capacity(mp.entries.len())
+    let new_total_bytes: u64 = 0u64
+    let new_total_ex = zero_ex_units()
+    let kept: u64 = 0u64
+    let evicted: u64 = 0u64
+    let evicted_tx_ids: Vec<aorta_types.TxId> = Vec.new()
+
+    for i in 0u64..mp.entries.len() {
+        let entry = mp.entries[i].clone()
+        if exclude_tx_id is .Some(skip_id) && entry.tx_id == skip_id {
+            continue
+        }
+        if entry.wire_size > mp.config.max_tx_bytes {
+            evicted = evicted + 1u64
+            evicted_tx_ids.push(entry.tx_id)
+            continue
+        }
+        let .Some(next_bytes) = checked_add_u64(new_total_bytes, entry.wire_size) else {
+            evicted = evicted + 1u64
+            evicted_tx_ids.push(entry.tx_id)
+            continue
+        }
+        if next_bytes > mp.config.capacity_bytes {
+            evicted = evicted + 1u64
+            evicted_tx_ids.push(entry.tx_id)
+            continue
+        }
+        let .Some(decl_ex) = declared_tx_ex_units(entry.tx) else {
+            evicted = evicted + 1u64
+            evicted_tx_ids.push(entry.tx_id)
+            continue
+        }
+        let .Some(next_ex) = checked_add_ex_units(new_total_ex, decl_ex) else {
+            evicted = evicted + 1u64
+            evicted_tx_ids.push(entry.tx_id)
+            continue
+        }
+        if !ex_units_fits(next_ex, mp.config.max_ex_units) {
+            evicted = evicted + 1u64
+            evicted_tx_ids.push(entry.tx_id)
+            continue
+        }
+
+        let candidate = new_working.clone()
+        if pure_apply_utxo_tx(mut candidate, entry.tx, new_slot) {
+            new_working = move candidate
+            new_total_bytes = next_bytes
+            new_total_ex = next_ex
+            new_entries.push(entry)
+            kept = kept + 1u64
+        } else {
+            evicted = evicted + 1u64
+            evicted_tx_ids.push(entry.tx_id)
+        }
+    }
+
+    mp.base_tip = new_base.tip
+    mp.eval_slot = new_slot
+    mp.working_state = move new_working
+    mp.entries = move new_entries
+    mp.total_bytes = new_total_bytes
+    mp.total_ex_units = new_total_ex
+    mp.revision = mp.revision + 1u64
+
+    RevalidationSummary { kept, evicted, evicted_tx_ids }
+}
+
+priv fn model_find_tx_index(m: MempoolInvariantModel, tx_id: aorta_types.TxId) -> Option<u8> {
+    for i in 0u64..m.txs.len() {
+        if m.txs[i].tx_id == tx_id {
+            return .Some(i.to_u8())
+        }
+    }
+    .None
+}
+
+priv fn model_order_from_mempool(m: MempoolInvariantModel, mp: Mempool) -> Option<Vec<u8>> {
+    let out: Vec<u8> = Vec.with_capacity(mp.entries.len())
+    for e in mp.entries {
+        let .Some(idx) = model_find_tx_index(m, e.tx_id) else {
+            return .None
+        }
+        out.push(idx)
+    }
+    .Some(out)
+}
+
+priv fn materialize_pure_mempool(m: MempoolInvariantModel, s: MempoolModelState) -> Option<Mempool> {
+    let base = model_base_ledger(m, s.base)
+    let slot = model_base_slot(s.base)
+    let mp = Mempool.new(base, slot, m.cfg)
+    for idx in s.order {
+        let f = m.txs[idx.to_u64()]
+        if pure_add_tx(mut mp, f) is .Err(_) {
+            return .None
+        }
+    }
+    .Some(mp)
+}
+
+/// Checks UTxO dependency consistency (every input exists in `base_ledger` or was produced
+/// by a strictly earlier tx and not already spent — zero dangling parent references!).
+priv fn check_utxo_dependency_order(
+    base_ledger: aorta_ledger.LedgerState,
+    txs: [aorta_codec.ConwayTx],
+) -> bool {
+    let live: std.Set<aorta_ledger.LedgerUtxoKey> = std.Set.new()
+    base_ledger.utxos.for_each(|k: aorta_ledger.LedgerUtxoKey, _o: aorta_codec.TxOut| {
+        let _ = live.insert(k)
+    })
+
+    for tx in txs {
+        for inp in tx.body.inputs {
+            let k = aorta_ledger.LedgerUtxoKey.from_input(inp)
+            if !live.contains(k) {
+                return false
+            }
+        }
+        for inp in tx.body.inputs {
+            let k = aorta_ledger.LedgerUtxoKey.from_input(inp)
+            let _ = live.remove(k)
+        }
+        let tx_id = aorta_ledger.compute_tx_id(tx.body)
+        for out_i in 0u64..tx.body.outputs.len() {
+            let _ = live.insert(aorta_ledger.LedgerUtxoKey { tx_id, output_index: out_i })
+        }
+    }
+    true
+}
+
+priv fn check_mempool_invariants(
+    mp: Mempool,
+    base_ledger: aorta_ledger.LedgerState,
+    suite: str,
+    mut broken: Vec<verify.FailureId>,
+) {
+    // 1. Byte capacity & ExUnits limits + exact sums.
+    if mp.total_bytes() > mp.capacity_bytes() {
+        broken.push(mempool_inv_err(suite, "total-bytes-exceeded-capacity"))
+    }
+    let cfg = mp.config()
+    let tot_ex = mp.total_ex_units()
+    if tot_ex.mem > cfg.max_ex_units.mem || tot_ex.steps > cfg.max_ex_units.steps {
+        broken.push(mempool_inv_err(suite, "total-ex-units-exceeded-cap"))
+    }
+
+    let sum_bytes: u64 = 0u64
+    let sum_mem: u64 = 0u64
+    let sum_steps: u64 = 0u64
+    let prev_seq: u64 = 0u64
+    let seen_ids: std.Set<aorta_types.TxId> = std.Set.new()
+    let txs: Vec<aorta_codec.ConwayTx> = Vec.with_capacity(mp.entries.len())
+
+    for e in mp.entries {
+        // 2. Strict seq monotonicity and zero duplicate TxIds.
+        if e.seq <= prev_seq || e.seq >= mp.next_seq() {
+            broken.push(mempool_inv_err(suite, "seq-not-strictly-monotonic"))
+        }
+        prev_seq = e.seq
+        if !seen_ids.insert(e.tx_id) {
+            broken.push(mempool_inv_err(suite, "duplicate-tx-id-in-entries"))
+        }
+        if e.wire_size > cfg.max_tx_bytes {
+            broken.push(mempool_inv_err(suite, "entry-exceeds-max-tx-bytes"))
+        }
+        sum_bytes = sum_bytes + e.wire_size
+        sum_mem = sum_mem + e.ex_units.mem
+        sum_steps = sum_steps + e.ex_units.steps
+        txs.push(e.tx.clone())
+    }
+
+    if sum_bytes != mp.total_bytes() {
+        broken.push(mempool_inv_err(suite, "total-bytes-sum-drift"))
+    }
+    if sum_mem != tot_ex.mem || sum_steps != tot_ex.steps {
+        broken.push(mempool_inv_err(suite, "total-ex-units-sum-drift"))
+    }
+
+    // 3. Zero dangling parent references in the mempool.
+    if !check_utxo_dependency_order(base_ledger, txs.view_of()) {
+        broken.push(mempool_inv_err(suite, "dangling-parent-dependency"))
+    }
+}
+
+impl verify.Named<MempoolAct> for MempoolInvariantModel {
+    fn action_name(_m: Self, a: MempoolAct) -> str {
+        match a {
+            .AddTx(0u8) => "AddTxA",
+            .AddTx(1u8) => "AddTxB",
+            .AddTx(2u8) => "AddTxC",
+            .AddTx(3u8) => "AddTxD_PlutusV3",
+            .AddTx(4u8) => "AddTxE_PlutusV3",
+            .AddTx(5u8) => "AddTxG_PlutusV3",
+            .AddTx(6u8) => "AddTxF_Conflict",
+            .AddTx(_) => "AddTxOther",
+            .RemoveTx(0u8) => "RemoveTxA",
+            .RemoveTx(1u8) => "RemoveTxB",
+            .RemoveTx(2u8) => "RemoveTxC",
+            .RemoveTx(3u8) => "RemoveTxD",
+            .RemoveTx(4u8) => "RemoveTxE",
+            .RemoveTx(5u8) => "RemoveTxG",
+            .RemoveTx(6u8) => "RemoveTxF",
+            .RemoveTx(_) => "RemoveTxOther",
+            .SyncTo(.GenesisSlot10) => "SyncGenesisSlot10",
+            .SyncTo(.AdoptedASlot20) => "SyncAdoptA",
+            .SyncTo(.AdoptedConflictSlot20) => "SyncAdoptConflict",
+            .SyncTo(.GenesisExpiredSlot60) => "SyncExpireSlot60",
+            .DoneStutter => "DoneStutter",
+        }
+    }
+}
+
+impl verify.Model<MempoolModelState, MempoolAct> for MempoolInvariantModel {
+    fn init(_m: Self, mut out: Vec<MempoolModelState>) {
+        out.push(MempoolModelState {
+            base: .GenesisSlot10,
+            order: Vec.new(),
+        })
+    }
+
+    fn actions(_m: Self, s: MempoolModelState, mut out: Vec<MempoolAct>) {
+        for i in 0u8..MODEL_TX_COUNT {
+            if model_order_contains(s.order.view_of(), i) {
+                out.push(.RemoveTx(i))
+            } else {
+                out.push(.AddTx(i))
+            }
+        }
+        if !(s.base is .GenesisSlot10) {
+            out.push(.SyncTo(.GenesisSlot10))
+        }
+        if !(s.base is .AdoptedASlot20) {
+            out.push(.SyncTo(.AdoptedASlot20))
+        }
+        if !(s.base is .AdoptedConflictSlot20) {
+            out.push(.SyncTo(.AdoptedConflictSlot20))
+        }
+        if !(s.base is .GenesisExpiredSlot60) {
+            out.push(.SyncTo(.GenesisExpiredSlot60))
+        }
+        out.push(.DoneStutter)
+    }
+
+    fn step(m: Self, s: MempoolModelState, a: MempoolAct) -> Option<MempoolModelState> {
+        if a is .DoneStutter {
+            return .Some(s.clone())
+        }
+        let .Some(mp) = materialize_pure_mempool(m, s) else {
+            return .None
+        }
+
+        match a {
+            .AddTx(idx) => {
+                let f = m.txs[idx.to_u64()]
+                match pure_add_tx(mut mp, f) {
+                    .Ok(_) => {
+                        let .Some(next_order) = model_order_from_mempool(m, mp) else {
+                            return .None
+                        }
+                        .Some(MempoolModelState { base: s.base, order: next_order })
+                    },
+                    .Err(_) => .None,
+                }
+            },
+            .RemoveTx(idx) => {
+                let base = model_base_ledger(m, s.base)
+                let f = m.txs[idx.to_u64()]
+                if !mp.contains(f.tx_id) {
+                    return .None
+                }
+                let slot = mp.eval_slot()
+                let _ = pure_revalidate(mut mp, base, slot, .Some(f.tx_id))
+                let .Some(next_order) = model_order_from_mempool(m, mp) else {
+                    return .None
+                }
+                .Some(MempoolModelState { base: s.base, order: next_order })
+            },
+            .SyncTo(target) => {
+                let target_ledger = model_base_ledger(m, target)
+                let target_slot = model_base_slot(target)
+                let _ = pure_revalidate(mut mp, target_ledger, target_slot, .None)
+                let .Some(next_order) = model_order_from_mempool(m, mp) else {
+                    return .None
+                }
+                .Some(MempoolModelState { base: target, order: next_order })
+            },
+            .DoneStutter => .Some(s.clone()),
+        }
+    }
+
+    fn check(m: Self, s: MempoolModelState, mut broken: Vec<verify.FailureId>) {
+        let .Some(mp) = materialize_pure_mempool(m, s) else {
+            broken.push(mempool_inv_err("mempool", "materialize-failed"))
+            return
+        }
+        let base = model_base_ledger(m, s.base)
+
+        // 1-3. Capacity/ExUnits caps, strict seq monotonicity, unique TxIds, zero dangling parents.
+        check_mempool_invariants(mp, base, "mempool", mut broken)
+
+        // 4. Duplicate rejection atomicity & parent-removal dependency consistency + re-admission seq monotonicity.
+        for idx in s.order {
+            let f = m.txs[idx.to_u64()]
+            let dup_probe = mp.clone()
+            let dup_res = pure_add_tx(mut dup_probe, f)
+            if !(dup_res is .Err(.DuplicateTx)) || dup_probe != mp {
+                broken.push(mempool_inv_err("mempool", "duplicate-corrupted-state"))
+            }
+
+            let rm_mp = mp.clone()
+            let prev_next_seq = rm_mp.next_seq()
+            let slot = rm_mp.eval_slot()
+            let _ = pure_revalidate(mut rm_mp, base, slot, .Some(f.tx_id))
+            if rm_mp.contains(f.tx_id) || rm_mp.next_seq() != prev_next_seq {
+                broken.push(mempool_inv_err("mempool", "remove-broken"))
+            }
+            check_mempool_invariants(rm_mp, base, "mempool-after-remove", mut broken)
+        }
+
+        // 5. Revalidation onto every target base (adopt A, adopt conflict F, expire slot 60, rollback).
+        let targets: [BaseLedgerKind; 4] = [
+            .GenesisSlot10,
+            .AdoptedASlot20,
+            .AdoptedConflictSlot20,
+            .GenesisExpiredSlot60,
+        ]
+        for target in targets {
+            let sync_mp = mp.clone()
+            let t_ledger = model_base_ledger(m, target)
+            let t_slot = model_base_slot(target)
+            let summary = pure_revalidate(mut sync_mp, t_ledger, t_slot, .None)
+            if summary.kept + summary.evicted != mp.len()
+                || summary.evicted != summary.evicted_tx_ids.len()
+                || sync_mp.len() != summary.kept
+            {
+                broken.push(mempool_inv_err("mempool", "sync-summary-mismatch"))
+            }
+            check_mempool_invariants(sync_mp, t_ledger, "mempool-after-sync", mut broken)
+        }
+
+        // 6. Real `Mempool.select_txs_for_block` across tight, boundary, and full byte + ExUnits caps!
+        let ra = m.txs[MODEL_TX_A.to_u64()].raw_bytes.len()
+        let rb = m.txs[MODEL_TX_B.to_u64()].raw_bytes.len()
+        let rc = m.txs[MODEL_TX_C.to_u64()].raw_bytes.len()
+        let byte_caps: [u64; 6] = [
+            0u64,
+            ra - 1u64,
+            ra,
+            ra + rc,
+            ra + rb,
+            m.cfg.capacity_bytes,
+        ]
+        let ex_caps: [aorta_codec.ExUnits; 5] = [
+            aorta_codec.ExUnits { mem: 0u64, steps: 0u64 },
+            aorta_codec.ExUnits { mem: 500_000u64, steps: 500_000_000u64 },
+            aorta_codec.ExUnits { mem: 900_000u64, steps: 900_000_000u64 },
+            aorta_codec.ExUnits { mem: 1_200_000u64, steps: 450_000_000u64 },
+            aorta_codec.ExUnits { mem: 2_000_000u64, steps: 2_000_000_000u64 },
+        ]
+
+        for b_cap in byte_caps {
+            for e_cap in ex_caps {
+                let selected = mp.select_txs_for_block(b_cap, e_cap)
+                if selected.len() > mp.entries.len() {
+                    broken.push(mempool_inv_err("mempool", "select-exceeds-mempool-len"))
+                    continue
+                }
+                let sel_bytes: u64 = 0u64
+                let sel_mem: u64 = 0u64
+                let sel_steps: u64 = 0u64
+                for i in 0u64..selected.len() {
+                    if selected[i] != mp.entries[i].tx {
+                        broken.push(mempool_inv_err("mempool", "select-not-ordered-prefix"))
+                    }
+                    sel_bytes = sel_bytes + mp.entries[i].wire_size
+                    sel_mem = sel_mem + mp.entries[i].ex_units.mem
+                    sel_steps = sel_steps + mp.entries[i].ex_units.steps
+                }
+                if sel_bytes > b_cap {
+                    broken.push(mempool_inv_err("mempool", "select-exceeded-max-body-bytes"))
+                }
+                if sel_mem > e_cap.mem || sel_steps > e_cap.steps {
+                    broken.push(mempool_inv_err("mempool", "select-exceeded-max-block-ex-units"))
+                }
+                if !check_utxo_dependency_order(base, selected.view_of()) {
+                    broken.push(mempool_inv_err("mempool", "select-broke-parent-before-child"))
+                }
+            }
+        }
+
+        // 7. Real `Mempool.snapshot` and `Mempool.tx_ids_after` consistency.
+        let snap = mp.snapshot()
+        if snap.len() != mp.len()
+            || !mp.is_snapshot_fresh(snap)
+            || snap.total_bytes != mp.total_bytes()
+            || snap.total_ex_units != mp.total_ex_units()
+        {
+            broken.push(mempool_inv_err("mempool", "snapshot-mismatch"))
+        }
+        let advertised = mp.tx_ids_after(0u64, 100u64)
+        if advertised.len() != mp.len() {
+            broken.push(mempool_inv_err("mempool", "tx-ids-after-count-mismatch"))
+        }
+    }
+}
+
+priv fn mempool_explore_opts(name: str, max_states: u64) -> verify.ExploreOptions {
+    .{ name: name.clone(), max_states: .Some(max_states), deadlock: true }
+}
+
+priv fn same_mempool_err_class(a: MempoolError, b: MempoolError) -> bool {
+    match (a, b) {
+        (.DuplicateTx, .DuplicateTx) => true,
+        (.CapacityExceeded, .CapacityExceeded) => true,
+        (.ExUnitsExceeded, .ExUnitsExceeded) => true,
+        (.TxTooLarge, .TxTooLarge) => true,
+        (.LedgerRejected(_), .LedgerRejected(_)) => true,
+        (.SnapshotStale, .SnapshotStale) => true,
+        _ => false,
+    }
+}
+
+test "verify exhaustively proves MempoolInvariantModel (bounds, seq monotonicity, dependency eviction, block selection)" {
+    let model = build_pure_mempool_model()?
+    assert verify.Named.action_name(model, MempoolAct.AddTx(MODEL_TX_D)) == "AddTxD_PlutusV3"
+    assert verify.Named.action_name(model, MempoolAct.AddTx(MODEL_TX_G)) == "AddTxG_PlutusV3"
+    assert verify.Named.action_name(model, MempoolAct.SyncTo(.AdoptedASlot20)) == "SyncAdoptA"
+    let sp = verify.spec<MempoolInvariantModel, MempoolModelState, MempoolAct>(move model)
+    let res = sp.try_explore(mempool_explore_opts("mempool-invariants", 10_000u64))
+    assert res.space.is_exhausted()
+    assert res.verdict is .Proved { stats: .Graph { states: 161u64, edges: 1_190u64, depth: 5u32, .. } }
+    let space = sp.explore(mempool_explore_opts("mempool-invariants-assert", 10_000u64))
+    assert space.is_exhausted()
+        && space.states_len() == 161u64
+        && space.generated_edges() == 1_190u64
+}
+
+test "concrete crypto+Plutus V3 Mempool refines every reachable state and transition of MempoolInvariantModel" {
+    provide { aorta_crypto.Sodium, aorta_crypto.Secp256k1, aorta_crypto.Bls12381 } {
+        let pure_m = build_pure_mempool_model()?
+        let real_m = build_signed_mempool_model()?
+
+        // Confirm wire sizes match exactly between pure and signed fixtures so capacity cutoffs align 1-to-1!
+        assert pure_m.cfg == real_m.cfg
+        for i in 0u64..MODEL_TX_COUNT.to_u64() {
+            assert pure_m.txs[i].raw_bytes.len() == real_m.txs[i].raw_bytes.len()
+        }
+
+        // BFS over ALL reachable states of `MempoolInvariantModel`, verifying 1-to-1 refinement
+        // against the real Ed25519 + Plutus V3 `Mempool` on every state and every action!
+        let init_s = MempoolModelState { base: .GenesisSlot10, order: Vec.new() }
+        let visited: std.Set<MempoolModelState> = std.Set.new()
+        let queue: Vec<MempoolModelState> = Vec.new()
+        let _ = visited.insert(init_s.clone())
+        queue.push(move init_s)
+
+        let q_head: u64 = 0u64
+        let cap_rejections: u64 = 0u64
+        let ex_rejections: u64 = 0u64
+        let ledger_rejections: u64 = 0u64
+
+        while q_head < queue.len() {
+            let s = queue[q_head].clone()
+            q_head = q_head + 1u64
+
+            let base_real = model_base_ledger(real_m, s.base)
+            let slot = model_base_slot(s.base)
+            let real_mp = Mempool.new(base_real, slot, real_m.cfg)
+            for idx in s.order {
+                let f = real_m.txs[idx.to_u64()]
+                let _ = real_mp.add_tx(f.tx, f.raw_bytes)?
+            }
+            let .Some(pure_mp) = materialize_pure_mempool(pure_m, s) else {
+                assert false
+                return
+            }
+
+            // State-level refinement: exact len, total_bytes, total_ex_units, and lovelace conservation.
+            assert real_mp.len() == pure_mp.len()
+            assert real_mp.total_bytes() == pure_mp.total_bytes()
+            assert real_mp.total_ex_units() == pure_mp.total_ex_units()
+            assert aorta_ledger.total_lovelace_in_ledger(real_mp.working_state()) == TEST_MAX_SUPPLY
+
+            // Transition-level refinement for ALL 7 AddTx (both accepted & rejected!).
+            for idx in 0u8..MODEL_TX_COUNT {
+                let p_probe = pure_mp.clone()
+                let p_res = pure_add_tx(mut p_probe, pure_m.txs[idx.to_u64()])
+
+                let r_probe = real_mp.clone()
+                let rf = real_m.txs[idx.to_u64()]
+                let r_res: Result<MempoolEntry, MempoolError> = try {
+                    .Ok(r_probe.add_tx(rf.tx, rf.raw_bytes)?)
+                } catch {
+                    err => .Err(err),
+                }
+
+                match (p_res, r_res) {
+                    (.Ok(_), .Ok(_)) => {
+                        let .Some(p_ord) = model_order_from_mempool(pure_m, p_probe) else { assert false; return }
+                        let .Some(r_ord) = model_order_from_mempool(real_m, r_probe) else { assert false; return }
+                        assert p_ord == r_ord
+                        assert r_probe.total_bytes() == p_probe.total_bytes()
+                        assert r_probe.total_ex_units() == p_probe.total_ex_units()
+                        let next_s = MempoolModelState { base: s.base, order: move r_ord }
+                        if visited.insert(next_s.clone()) {
+                            queue.push(move next_s)
+                        }
+                    },
+                    (.Err(pe), .Err(re)) => {
+                        assert same_mempool_err_class(pe, re)
+                        assert r_probe == real_mp
+                        if re is .CapacityExceeded { cap_rejections = cap_rejections + 1u64 }
+                        if re is .ExUnitsExceeded { ex_rejections = ex_rejections + 1u64 }
+                        if re is .LedgerRejected(_) { ledger_rejections = ledger_rejections + 1u64 }
+                    },
+                    _ => assert false,
+                }
+            }
+
+            // Transition-level refinement for every RemoveTx(present).
+            for idx in s.order {
+                let p_probe = pure_mp.clone()
+                let _ = pure_revalidate(mut p_probe, model_base_ledger(pure_m, s.base), slot, .Some(pure_m.txs[idx.to_u64()].tx_id))
+
+                let r_probe = real_mp.clone()
+                assert r_probe.remove_tx(base_real, real_m.txs[idx.to_u64()].tx_id)
+
+                let .Some(p_ord) = model_order_from_mempool(pure_m, p_probe) else { assert false; return }
+                let .Some(r_ord) = model_order_from_mempool(real_m, r_probe) else { assert false; return }
+                assert p_ord == r_ord
+                assert r_probe.total_bytes() == p_probe.total_bytes()
+                assert r_probe.total_ex_units() == p_probe.total_ex_units()
+                let next_s = MempoolModelState { base: s.base, order: move r_ord }
+                if visited.insert(next_s.clone()) {
+                    queue.push(move next_s)
+                }
+            }
+
+            // Transition-level refinement for every SyncTo target.
+            let targets: [BaseLedgerKind; 4] = [
+                .GenesisSlot10,
+                .AdoptedASlot20,
+                .AdoptedConflictSlot20,
+                .GenesisExpiredSlot60,
+            ]
+            for target in targets {
+                if target == s.base {
+                    continue
+                }
+                let t_slot = model_base_slot(target)
+                let p_probe = pure_mp.clone()
+                let p_sum = pure_revalidate(mut p_probe, model_base_ledger(pure_m, target), t_slot, .None)
+
+                let r_probe = real_mp.clone()
+                let r_sum = r_probe.sync_with_ledger(model_base_ledger(real_m, target), t_slot)
+
+                assert r_sum.kept == p_sum.kept && r_sum.evicted == p_sum.evicted
+                let .Some(p_ord) = model_order_from_mempool(pure_m, p_probe) else { assert false; return }
+                let .Some(r_ord) = model_order_from_mempool(real_m, r_probe) else { assert false; return }
+                assert p_ord == r_ord
+                assert r_probe.total_bytes() == p_probe.total_bytes()
+                assert r_probe.total_ex_units() == p_probe.total_ex_units()
+                let next_s = MempoolModelState { base: target, order: move r_ord }
+                if visited.insert(next_s.clone()) {
+                    queue.push(move next_s)
+                }
+            }
+        }
+
+        // Confirm every rejection boundary was genuinely exercised during exhaustive refinement!
+        assert cap_rejections > 0u64
+        assert ex_rejections > 0u64
+        assert ledger_rejections > 0u64
+
+        // Confirm concrete BFS visited the EXACT same number of reachable states as `verify`!
+        let sp = verify.spec<MempoolInvariantModel, MempoolModelState, MempoolAct>(move pure_m)
+        let space = sp.explore(mempool_explore_opts("mempool-refinement-count", 10_000u64))
+        assert space.is_exhausted()
+        assert visited.len() == space.states_len()
+    }
+}

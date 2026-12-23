@@ -1,0 +1,990 @@
+/// Conway certificates (all 17 valid tags `0..=4`, `7..=18`), stake reward
+/// withdrawals, governance proposals, and voting procedures.
+///
+/// Matches `Cardano.Ledger.Conway.Rules.Certs`, `Cardano.Ledger.Conway.Rules.Gov`,
+/// and CIP-1694 deposit/refund accounting.
+namespace aorta_ledger
+
+/// Validated deposit, refund, and withdrawal totals produced by a transaction's
+/// certificates, withdrawals, and governance proposals.
+@derive(Copy, Eq, Hash, Show)
+pub struct CertGovSummary {
+    pub total_deposits: u64,
+    pub total_refunds: u64,
+    pub total_withdrawals: u64,
+}
+
+/// Overlay lookup for `StakeAccount` during dry-run validation.
+priv fn overlay_get_account(
+    state: LedgerState,
+    overlay: std.Map<aorta_codec.Credential, Option<StakeAccount>>,
+    cred: aorta_codec.Credential,
+) -> Option<StakeAccount> {
+    match overlay.get_view(cred) {
+        .Some(entry) => match entry {
+            .Some(acc) => .Some(acc.clone()),
+            .None => .None,
+        },
+        .None => state.accounts.get_cloned(cred),
+    }
+}
+
+/// Overlay lookup for `PoolRecord` during dry-run validation.
+priv fn overlay_get_pool(
+    state: LedgerState,
+    overlay: std.Map<aorta_types.PoolId, Option<PoolRecord>>,
+    pool_id: aorta_types.PoolId,
+) -> Option<PoolRecord> {
+    match overlay.get_view(pool_id) {
+        .Some(entry) => match entry {
+            .Some(rec) => .Some(rec.clone()),
+            .None => .None,
+        },
+        .None => state.pools.get_cloned(pool_id),
+    }
+}
+
+/// Overlay lookup for `DRepRecord` during dry-run validation.
+priv fn overlay_get_drep(
+    state: LedgerState,
+    overlay: std.Map<aorta_codec.Credential, Option<DRepRecord>>,
+    cred: aorta_codec.Credential,
+) -> Option<DRepRecord> {
+    match overlay.get_view(cred) {
+        .Some(entry) => match entry {
+            .Some(rec) => .Some(rec.clone()),
+            .None => .None,
+        },
+        .None => state.dreps.get_cloned(cred),
+    }
+}
+
+priv fn add_u64_checked(a: u64, b: u64) -> u64 fails { LedgerError } {
+    let .Some(s) = checked_add_u64(a, b) else {
+        fail .ValueNotPreserved
+    }
+    s
+}
+
+/// Records the pre-block value of `cred` in `undo.prev_accounts` if not yet recorded.
+priv fn record_undo_account(
+    mut undo: LedgerUndo,
+    accounts: std.Map<aorta_codec.Credential, StakeAccount>,
+    cred: aorta_codec.Credential,
+) {
+    for pair in undo.prev_accounts {
+        if pair.0 == cred {
+            return
+        }
+    }
+    undo.prev_accounts.push((cred, accounts.get_cloned(cred)))
+}
+
+/// Records the pre-block value of `pool_id` in `undo.prev_pools` if not yet recorded.
+priv fn record_undo_pool(
+    mut undo: LedgerUndo,
+    pools: std.Map<aorta_types.PoolId, PoolRecord>,
+    pool_id: aorta_types.PoolId,
+) {
+    for pair in undo.prev_pools {
+        if pair.0 == pool_id {
+            return
+        }
+    }
+    undo.prev_pools.push((pool_id, pools.get_cloned(pool_id)))
+}
+
+/// Records the pre-block value of `cred` in `undo.prev_dreps` if not yet recorded.
+priv fn record_undo_drep(
+    mut undo: LedgerUndo,
+    dreps: std.Map<aorta_codec.Credential, DRepRecord>,
+    cred: aorta_codec.Credential,
+) {
+    for pair in undo.prev_dreps {
+        if pair.0 == cred {
+            return
+        }
+    }
+    undo.prev_dreps.push((cred, dreps.get_cloned(cred)))
+}
+
+/// Pushes `pool_id` into `touched` if not already present.
+priv fn push_unique_pool(mut touched: Vec<aorta_types.PoolId>, pool_id: aorta_types.PoolId) {
+    for existing in touched {
+        if existing == pool_id {
+            return
+        }
+    }
+    touched.push(pool_id)
+}
+
+/// Updates or inserts a `(cold, hot)` binding in `committee.hot_keys`.
+priv fn committee_set_hot_key(
+    mut comm: CommitteeState,
+    cold: aorta_codec.Credential,
+    hot: aorta_codec.Credential,
+) {
+    for i in 0u64..comm.hot_keys.len() {
+        if comm.hot_keys[i].0 == cold {
+            comm.hot_keys[i] = (cold, hot)
+            return
+        }
+    }
+    comm.hot_keys.push((cold, hot))
+}
+
+/// Removes any hot-key entry for `cold` and marks `cold` as resigned in `committee`.
+priv fn committee_resign_member(mut comm: CommitteeState, cold: aorta_codec.Credential) {
+    if !comm.is_resigned(cold) {
+        comm.resigned.push(cold)
+    }
+    let kept: Vec<(aorta_codec.Credential, aorta_codec.Credential)> = Vec.new()
+    for pair in comm.hot_keys {
+        if pair.0 != cold {
+            kept.push(pair)
+        }
+    }
+    comm.hot_keys = move kept
+}
+
+/// Validates a reward account's binary encoding and network nibble, returning its stake credential.
+priv fn validate_reward_account_net(
+    raw: [u8],
+    expected_net: u8,
+) -> aorta_codec.Credential fails { LedgerError } {
+    let (net, cred) = parse_reward_account(raw)?
+    if net != expected_net {
+        fail .BadNetworkId
+    }
+    cred
+}
+
+/// Returns `true` if `action_id` exists in `state.proposals`.
+priv fn has_proposal(proposals: [GovActionState], action_id: aorta_codec.GovActionId) -> bool {
+    for p in proposals {
+        if p.id == action_id {
+            return true
+        }
+    }
+    false
+}
+
+/// Dry-run validates all withdrawals, certificates (`0..=4`, `7..=18`), proposal procedures,
+/// and voting procedures in `body` against `state` without mutating `state`.
+///
+/// Returns exact `CertGovSummary` deposit, refund, and withdrawal totals for value preservation.
+pub fn validate_certs_withdrawals_gov(
+    state: LedgerState,
+    body: aorta_codec.TxBody,
+) -> CertGovSummary fails { LedgerError } {
+    let expected_net = network_id_byte(state.network_id)
+    let acct_ov: std.Map<aorta_codec.Credential, Option<StakeAccount>> = std.Map.new()
+    let pool_ov: std.Map<aorta_types.PoolId, Option<PoolRecord>> = std.Map.new()
+    let drep_ov: std.Map<aorta_codec.Credential, Option<DRepRecord>> = std.Map.new()
+    let comm_ov = state.committee.clone()
+
+    let total_deposits: u64 = 0u64
+    let total_refunds: u64 = 0u64
+    let total_withdrawals: u64 = 0u64
+
+    // 1. Validate withdrawals first (Conway requires exact full withdrawal of reward_balance
+    //    and allows subsequent AccountUnregistration in the same transaction).
+    let seen_withdrawals: std.Set<aorta_codec.Credential> = std.Set.new()
+    for w in body.withdrawals {
+        let cred = validate_reward_account_net(w.reward_account.view_of(), expected_net)?
+        if !seen_withdrawals.insert(cred) {
+            fail .DuplicatePoolOrAccount
+        }
+        let .Some(acc) = overlay_get_account(state, acct_ov, cred) else {
+            fail .StakeAccountNotRegistered
+        }
+        if !acc.registered {
+            fail .StakeAccountNotRegistered
+        }
+        if w.coin.lovelace != acc.reward_balance.lovelace {
+            fail .WithdrawalMismatch
+        }
+        total_withdrawals = add_u64_checked(total_withdrawals, w.coin.lovelace)?
+        let updated = StakeAccount {
+            registered: acc.registered,
+            deposit: acc.deposit,
+            reward_balance: aorta_types.Coin { lovelace: 0u64 },
+            delegated_pool: acc.delegated_pool,
+            delegated_drep: acc.delegated_drep,
+        }
+        acct_ov.insert(cred, .Some(move updated))
+    }
+
+    // 2. Validate all 17 Conway certificates sequentially against overlays.
+    for cert in body.certs {
+        match cert {
+            .AccountRegistration { credential } => {
+                if overlay_get_account(state, acct_ov, credential) is .Some(a) && a.registered {
+                    fail .StakeAccountAlreadyRegistered
+                }
+                let dep = state.pparams.key_deposit
+                total_deposits = add_u64_checked(total_deposits, dep.lovelace)?
+                acct_ov.insert(
+                    credential,
+                    .Some(StakeAccount {
+                        registered: true,
+                        deposit: dep,
+                        reward_balance: aorta_types.Coin { lovelace: 0u64 },
+                        delegated_pool: .None,
+                        delegated_drep: .None,
+                    }),
+                )
+            },
+            .AccountUnregistration { credential } => {
+                let .Some(acc) = overlay_get_account(state, acct_ov, credential) else {
+                    fail .StakeAccountNotRegistered
+                }
+                if !acc.registered {
+                    fail .StakeAccountNotRegistered
+                }
+                if acc.reward_balance.lovelace != 0u64 {
+                    fail .WithdrawalMismatch
+                }
+                total_refunds = add_u64_checked(total_refunds, acc.deposit.lovelace)?
+                acct_ov.insert(credential, .None)
+            },
+            .StakeDelegation { credential, pool_id } => {
+                let .Some(acc) = overlay_get_account(state, acct_ov, credential) else {
+                    fail .StakeAccountNotRegistered
+                }
+                if !acc.registered {
+                    fail .StakeAccountNotRegistered
+                }
+                if overlay_get_pool(state, pool_ov, pool_id) is .None {
+                    fail .PoolNotRegistered
+                }
+                acct_ov.insert(
+                    credential,
+                    .Some(StakeAccount {
+                        registered: acc.registered,
+                        deposit: acc.deposit,
+                        reward_balance: acc.reward_balance,
+                        delegated_pool: .Some(pool_id),
+                        delegated_drep: acc.delegated_drep,
+                    }),
+                )
+            },
+            .PoolRegistration { params } => {
+                let _ = validate_reward_account_net(params.reward_account.view_of(), expected_net)?
+                match overlay_get_pool(state, pool_ov, params.operator) {
+                    .None => {
+                        let dep = state.pparams.pool_deposit
+                        total_deposits = add_u64_checked(total_deposits, dep.lovelace)?
+                        pool_ov.insert(
+                            params.operator,
+                            .Some(PoolRecord {
+                                params: params.clone(),
+                                retiring_epoch: .None,
+                                last_ocert_counter: .None,
+                                blocks_minted_in_epoch: 0u64,
+                                deposit: dep,
+                            }),
+                        )
+                    },
+                    .Some(existing) => {
+                        pool_ov.insert(
+                            params.operator,
+                            .Some(PoolRecord {
+                                params: params.clone(),
+                                retiring_epoch: .None,
+                                last_ocert_counter: existing.last_ocert_counter,
+                                blocks_minted_in_epoch: existing.blocks_minted_in_epoch,
+                                deposit: existing.deposit,
+                            }),
+                        )
+                    },
+                }
+            },
+            .PoolRetirement { pool_id, epoch } => {
+                let .Some(existing) = overlay_get_pool(state, pool_ov, pool_id) else {
+                    fail .PoolNotRegistered
+                }
+                let max_ret = add_u64_checked(state.current_epoch.raw, state.pparams.e_max.raw)?
+                if epoch.raw <= state.current_epoch.raw || epoch.raw > max_ret {
+                    fail .PoolNotRegistered
+                }
+                pool_ov.insert(
+                    pool_id,
+                    .Some(PoolRecord {
+                        params: existing.params,
+                        retiring_epoch: .Some(epoch),
+                        last_ocert_counter: existing.last_ocert_counter,
+                        blocks_minted_in_epoch: existing.blocks_minted_in_epoch,
+                        deposit: existing.deposit,
+                    }),
+                )
+            },
+            .AccountRegistrationDeposit { credential, deposit } => {
+                if overlay_get_account(state, acct_ov, credential) is .Some(a) && a.registered {
+                    fail .StakeAccountAlreadyRegistered
+                }
+                if deposit != state.pparams.key_deposit {
+                    fail .ValueNotPreserved
+                }
+                total_deposits = add_u64_checked(total_deposits, deposit.lovelace)?
+                acct_ov.insert(
+                    credential,
+                    .Some(StakeAccount {
+                        registered: true,
+                        deposit,
+                        reward_balance: aorta_types.Coin { lovelace: 0u64 },
+                        delegated_pool: .None,
+                        delegated_drep: .None,
+                    }),
+                )
+            },
+            .AccountUnregistrationDeposit { credential, refund } => {
+                let .Some(acc) = overlay_get_account(state, acct_ov, credential) else {
+                    fail .StakeAccountNotRegistered
+                }
+                if !acc.registered {
+                    fail .StakeAccountNotRegistered
+                }
+                if acc.reward_balance.lovelace != 0u64 {
+                    fail .WithdrawalMismatch
+                }
+                if refund != acc.deposit {
+                    fail .ValueNotPreserved
+                }
+                total_refunds = add_u64_checked(total_refunds, refund.lovelace)?
+                acct_ov.insert(credential, .None)
+            },
+            .VoteDelegation { credential, drep } => {
+                let .Some(acc) = overlay_get_account(state, acct_ov, credential) else {
+                    fail .StakeAccountNotRegistered
+                }
+                if !acc.registered {
+                    fail .StakeAccountNotRegistered
+                }
+                acct_ov.insert(
+                    credential,
+                    .Some(StakeAccount {
+                        registered: acc.registered,
+                        deposit: acc.deposit,
+                        reward_balance: acc.reward_balance,
+                        delegated_pool: acc.delegated_pool,
+                        delegated_drep: .Some(drep),
+                    }),
+                )
+            },
+            .StakeVoteDelegation { credential, pool_id, drep } => {
+                let .Some(acc) = overlay_get_account(state, acct_ov, credential) else {
+                    fail .StakeAccountNotRegistered
+                }
+                if !acc.registered {
+                    fail .StakeAccountNotRegistered
+                }
+                if overlay_get_pool(state, pool_ov, pool_id) is .None {
+                    fail .PoolNotRegistered
+                }
+                acct_ov.insert(
+                    credential,
+                    .Some(StakeAccount {
+                        registered: acc.registered,
+                        deposit: acc.deposit,
+                        reward_balance: acc.reward_balance,
+                        delegated_pool: .Some(pool_id),
+                        delegated_drep: .Some(drep),
+                    }),
+                )
+            },
+            .AccountRegStakeDelegation { credential, pool_id, deposit } => {
+                if overlay_get_account(state, acct_ov, credential) is .Some(a) && a.registered {
+                    fail .StakeAccountAlreadyRegistered
+                }
+                if deposit != state.pparams.key_deposit {
+                    fail .ValueNotPreserved
+                }
+                if overlay_get_pool(state, pool_ov, pool_id) is .None {
+                    fail .PoolNotRegistered
+                }
+                total_deposits = add_u64_checked(total_deposits, deposit.lovelace)?
+                acct_ov.insert(
+                    credential,
+                    .Some(StakeAccount {
+                        registered: true,
+                        deposit,
+                        reward_balance: aorta_types.Coin { lovelace: 0u64 },
+                        delegated_pool: .Some(pool_id),
+                        delegated_drep: .None,
+                    }),
+                )
+            },
+            .AccountRegVoteDelegation { credential, drep, deposit } => {
+                if overlay_get_account(state, acct_ov, credential) is .Some(a) && a.registered {
+                    fail .StakeAccountAlreadyRegistered
+                }
+                if deposit != state.pparams.key_deposit {
+                    fail .ValueNotPreserved
+                }
+                total_deposits = add_u64_checked(total_deposits, deposit.lovelace)?
+                acct_ov.insert(
+                    credential,
+                    .Some(StakeAccount {
+                        registered: true,
+                        deposit,
+                        reward_balance: aorta_types.Coin { lovelace: 0u64 },
+                        delegated_pool: .None,
+                        delegated_drep: .Some(drep),
+                    }),
+                )
+            },
+            .AccountRegStakeVoteDelegation { credential, pool_id, drep, deposit } => {
+                if overlay_get_account(state, acct_ov, credential) is .Some(a) && a.registered {
+                    fail .StakeAccountAlreadyRegistered
+                }
+                if deposit != state.pparams.key_deposit {
+                    fail .ValueNotPreserved
+                }
+                if overlay_get_pool(state, pool_ov, pool_id) is .None {
+                    fail .PoolNotRegistered
+                }
+                total_deposits = add_u64_checked(total_deposits, deposit.lovelace)?
+                acct_ov.insert(
+                    credential,
+                    .Some(StakeAccount {
+                        registered: true,
+                        deposit,
+                        reward_balance: aorta_types.Coin { lovelace: 0u64 },
+                        delegated_pool: .Some(pool_id),
+                        delegated_drep: .Some(drep),
+                    }),
+                )
+            },
+            .CommitteeAuthorization { cold_credential, hot_credential } => {
+                if !comm_ov.has_member(cold_credential) || comm_ov.is_resigned(cold_credential) {
+                    fail .GovActionNotFound
+                }
+                committee_set_hot_key(mut comm_ov, cold_credential, hot_credential)
+            },
+            .CommitteeResignation { cold_credential, .. } => {
+                if !comm_ov.has_member(cold_credential) || comm_ov.is_resigned(cold_credential) {
+                    fail .GovActionNotFound
+                }
+                committee_resign_member(mut comm_ov, cold_credential)
+            },
+            .DRepRegistration { credential, deposit, anchor } => {
+                if overlay_get_drep(state, drep_ov, credential) is .Some(_) {
+                    fail .DuplicatePoolOrAccount
+                }
+                if deposit != state.pparams.drep_deposit {
+                    fail .ValueNotPreserved
+                }
+                total_deposits = add_u64_checked(total_deposits, deposit.lovelace)?
+                let expiry_raw = add_u64_checked(state.current_epoch.raw, state.pparams.drep_activity.raw)?
+                drep_ov.insert(
+                    credential,
+                    .Some(DRepRecord {
+                        deposit,
+                        expiry_epoch: aorta_types.EpochNo { raw: expiry_raw },
+                        anchor: anchor.clone(),
+                    }),
+                )
+            },
+            .DRepUnregistration { credential, refund } => {
+                let .Some(rec) = overlay_get_drep(state, drep_ov, credential) else {
+                    fail .DRepNotRegistered
+                }
+                if refund != rec.deposit {
+                    fail .ValueNotPreserved
+                }
+                total_refunds = add_u64_checked(total_refunds, refund.lovelace)?
+                drep_ov.insert(credential, .None)
+            },
+            .DRepUpdate { credential, anchor } => {
+                let .Some(rec) = overlay_get_drep(state, drep_ov, credential) else {
+                    fail .DRepNotRegistered
+                }
+                let expiry_raw = add_u64_checked(state.current_epoch.raw, state.pparams.drep_activity.raw)?
+                drep_ov.insert(
+                    credential,
+                    .Some(DRepRecord {
+                        deposit: rec.deposit,
+                        expiry_epoch: aorta_types.EpochNo { raw: expiry_raw },
+                        anchor: anchor.clone(),
+                    }),
+                )
+            },
+        }
+    }
+
+    // 3. Validate governance proposals.
+    for prop in body.proposal_procedures {
+        if prop.deposit != state.pparams.gov_action_deposit {
+            fail .ValueNotPreserved
+        }
+        let _ = validate_reward_account_net(prop.reward_account.view_of(), expected_net)?
+        match prop.gov_action {
+            .TreasuryWithdrawals { withdrawals, .. } => {
+                for tw in withdrawals {
+                    let _ = validate_reward_account_net(tw.reward_account.view_of(), expected_net)?
+                }
+            },
+            .UpdateCommittee { members_to_add, .. } => {
+                let max_term = add_u64_checked(
+                    state.current_epoch.raw,
+                    state.pparams.committee_max_term_length.raw,
+                )?
+                for m in members_to_add {
+                    if m.expiry_epoch.raw > max_term {
+                        fail .GovActionNotFound
+                    }
+                }
+            },
+            _ => {},
+        }
+        total_deposits = add_u64_checked(total_deposits, prop.deposit.lovelace)?
+    }
+
+    // 4. Validate governance voting procedures.
+    for vv in body.voting_procedures {
+        match vv.voter {
+            .CommitteeKeyHash(kh) => {
+                if comm_ov.active_cold_for_hot(.Key(kh), state.current_epoch) is .None {
+                    fail .GovActionNotFound
+                }
+            },
+            .CommitteeScriptHash(sh) => {
+                if comm_ov.active_cold_for_hot(.Script(sh), state.current_epoch) is .None {
+                    fail .GovActionNotFound
+                }
+            },
+            .DRepKeyHash(kh) => {
+                if overlay_get_drep(state, drep_ov, .Key(kh)) is .None {
+                    fail .DRepNotRegistered
+                }
+            },
+            .DRepScriptHash(sh) => {
+                if overlay_get_drep(state, drep_ov, .Script(sh)) is .None {
+                    fail .DRepNotRegistered
+                }
+            },
+            .StakePool(pid) => {
+                if overlay_get_pool(state, pool_ov, pid) is .None {
+                    fail .PoolNotRegistered
+                }
+            },
+        }
+        for gv in vv.votes {
+            if !has_proposal(state.proposals.view_of(), gv.action_id) {
+                fail .GovActionNotFound
+            }
+        }
+    }
+
+    // 5. Optional current_treasury_value check (Conway CDDL key 21).
+    if body.current_treasury_value is .Some(ctv) && ctv != state.treasury.treasury {
+        fail .ValueNotPreserved
+    }
+
+    CertGovSummary {
+        total_deposits,
+        total_refunds,
+        total_withdrawals,
+    }
+}
+
+/// Inserts or overwrites a vote in a `(K, Vote)` list.
+priv fn upsert_cred_vote(
+    mut votes: Vec<(aorta_codec.Credential, aorta_codec.Vote)>,
+    cred: aorta_codec.Credential,
+    vote: aorta_codec.Vote,
+) {
+    for i in 0u64..votes.len() {
+        if votes[i].0 == cred {
+            votes[i] = (cred, vote)
+            return
+        }
+    }
+    votes.push((cred, vote))
+}
+
+/// Inserts or overwrites an SPO vote in a `(PoolId, Vote)` list.
+priv fn upsert_pool_vote(
+    mut votes: Vec<(aorta_types.PoolId, aorta_codec.Vote)>,
+    pid: aorta_types.PoolId,
+    vote: aorta_codec.Vote,
+) {
+    for i in 0u64..votes.len() {
+        if votes[i].0 == pid {
+            votes[i] = (pid, vote)
+            return
+        }
+    }
+    votes.push((pid, vote))
+}
+
+/// Applies already-validated withdrawals, certificates, proposals, and votes in `body` to `state`,
+/// optionally recording undo entries into `undo` (when `record_undo == true`) and touched pools.
+priv fn apply_certs_withdrawals_gov_inner(
+    mut state: LedgerState,
+    tx_id: aorta_types.TxId,
+    body: aorta_codec.TxBody,
+    record_undo: bool,
+    mut undo: LedgerUndo,
+    mut touched_pools: Vec<aorta_types.PoolId>,
+) fails { LedgerError } {
+    let expected_net = network_id_byte(state.network_id)
+
+    // 1. Apply withdrawals (draining reward_balance to 0).
+    for w in body.withdrawals {
+        let cred = validate_reward_account_net(w.reward_account.view_of(), expected_net)?
+        let .Some(acc) = state.accounts.get_cloned(cred) else {
+            fail .StakeAccountNotRegistered
+        }
+        if record_undo {
+            record_undo_account(mut undo, state.accounts, cred)
+        }
+        state.accounts.insert(
+            cred,
+            StakeAccount {
+                registered: acc.registered,
+                deposit: acc.deposit,
+                reward_balance: aorta_types.Coin { lovelace: 0u64 },
+                delegated_pool: acc.delegated_pool,
+                delegated_drep: acc.delegated_drep,
+            },
+        )
+    }
+
+    // 2. Apply certificates.
+    for cert in body.certs {
+        match cert {
+            .AccountRegistration { credential } => {
+                if record_undo {
+                    record_undo_account(mut undo, state.accounts, credential)
+                }
+                state.accounts.insert(
+                    credential,
+                    StakeAccount {
+                        registered: true,
+                        deposit: state.pparams.key_deposit,
+                        reward_balance: aorta_types.Coin { lovelace: 0u64 },
+                        delegated_pool: .None,
+                        delegated_drep: .None,
+                    },
+                )
+            },
+            .AccountUnregistration { credential } => {
+                if record_undo {
+                    record_undo_account(mut undo, state.accounts, credential)
+                }
+                let _ = state.accounts.remove(credential)
+            },
+            .StakeDelegation { credential, pool_id } => {
+                let .Some(acc) = state.accounts.get_cloned(credential) else {
+                    fail .StakeAccountNotRegistered
+                }
+                if record_undo {
+                    record_undo_account(mut undo, state.accounts, credential)
+                }
+                state.accounts.insert(
+                    credential,
+                    StakeAccount {
+                        registered: acc.registered,
+                        deposit: acc.deposit,
+                        reward_balance: acc.reward_balance,
+                        delegated_pool: .Some(pool_id),
+                        delegated_drep: acc.delegated_drep,
+                    },
+                )
+            },
+            .PoolRegistration { params } => {
+                let prev_pool = state.pools.get_cloned(params.operator)
+                if record_undo {
+                    record_undo_pool(mut undo, state.pools, params.operator)
+                }
+                let rec = match prev_pool {
+                    .None => PoolRecord {
+                        params: params.clone(),
+                        retiring_epoch: .None,
+                        last_ocert_counter: .None,
+                        blocks_minted_in_epoch: 0u64,
+                        deposit: state.pparams.pool_deposit,
+                    },
+                    .Some(existing) => PoolRecord {
+                        params: params.clone(),
+                        retiring_epoch: .None,
+                        last_ocert_counter: existing.last_ocert_counter,
+                        blocks_minted_in_epoch: existing.blocks_minted_in_epoch,
+                        deposit: existing.deposit,
+                    },
+                }
+                state.pools.insert(params.operator, move rec)
+                push_unique_pool(mut touched_pools, params.operator)
+            },
+            .PoolRetirement { pool_id, epoch } => {
+                let .Some(existing) = state.pools.get_cloned(pool_id) else {
+                    fail .PoolNotRegistered
+                }
+                if record_undo {
+                    record_undo_pool(mut undo, state.pools, pool_id)
+                }
+                state.pools.insert(
+                    pool_id,
+                    PoolRecord {
+                        params: existing.params,
+                        retiring_epoch: .Some(epoch),
+                        last_ocert_counter: existing.last_ocert_counter,
+                        blocks_minted_in_epoch: existing.blocks_minted_in_epoch,
+                        deposit: existing.deposit,
+                    },
+                )
+                push_unique_pool(mut touched_pools, pool_id)
+            },
+            .AccountRegistrationDeposit { credential, deposit } => {
+                if record_undo {
+                    record_undo_account(mut undo, state.accounts, credential)
+                }
+                state.accounts.insert(
+                    credential,
+                    StakeAccount {
+                        registered: true,
+                        deposit,
+                        reward_balance: aorta_types.Coin { lovelace: 0u64 },
+                        delegated_pool: .None,
+                        delegated_drep: .None,
+                    },
+                )
+            },
+            .AccountUnregistrationDeposit { credential, .. } => {
+                if record_undo {
+                    record_undo_account(mut undo, state.accounts, credential)
+                }
+                let _ = state.accounts.remove(credential)
+            },
+            .VoteDelegation { credential, drep } => {
+                let .Some(acc) = state.accounts.get_cloned(credential) else {
+                    fail .StakeAccountNotRegistered
+                }
+                if record_undo {
+                    record_undo_account(mut undo, state.accounts, credential)
+                }
+                state.accounts.insert(
+                    credential,
+                    StakeAccount {
+                        registered: acc.registered,
+                        deposit: acc.deposit,
+                        reward_balance: acc.reward_balance,
+                        delegated_pool: acc.delegated_pool,
+                        delegated_drep: .Some(drep),
+                    },
+                )
+            },
+            .StakeVoteDelegation { credential, pool_id, drep } => {
+                let .Some(acc) = state.accounts.get_cloned(credential) else {
+                    fail .StakeAccountNotRegistered
+                }
+                if record_undo {
+                    record_undo_account(mut undo, state.accounts, credential)
+                }
+                state.accounts.insert(
+                    credential,
+                    StakeAccount {
+                        registered: acc.registered,
+                        deposit: acc.deposit,
+                        reward_balance: acc.reward_balance,
+                        delegated_pool: .Some(pool_id),
+                        delegated_drep: .Some(drep),
+                    },
+                )
+            },
+            .AccountRegStakeDelegation { credential, pool_id, deposit } => {
+                if record_undo {
+                    record_undo_account(mut undo, state.accounts, credential)
+                }
+                state.accounts.insert(
+                    credential,
+                    StakeAccount {
+                        registered: true,
+                        deposit,
+                        reward_balance: aorta_types.Coin { lovelace: 0u64 },
+                        delegated_pool: .Some(pool_id),
+                        delegated_drep: .None,
+                    },
+                )
+            },
+            .AccountRegVoteDelegation { credential, drep, deposit } => {
+                if record_undo {
+                    record_undo_account(mut undo, state.accounts, credential)
+                }
+                state.accounts.insert(
+                    credential,
+                    StakeAccount {
+                        registered: true,
+                        deposit,
+                        reward_balance: aorta_types.Coin { lovelace: 0u64 },
+                        delegated_pool: .None,
+                        delegated_drep: .Some(drep),
+                    },
+                )
+            },
+            .AccountRegStakeVoteDelegation { credential, pool_id, drep, deposit } => {
+                if record_undo {
+                    record_undo_account(mut undo, state.accounts, credential)
+                }
+                state.accounts.insert(
+                    credential,
+                    StakeAccount {
+                        registered: true,
+                        deposit,
+                        reward_balance: aorta_types.Coin { lovelace: 0u64 },
+                        delegated_pool: .Some(pool_id),
+                        delegated_drep: .Some(drep),
+                    },
+                )
+            },
+            .CommitteeAuthorization { cold_credential, hot_credential } => {
+                if record_undo && undo.prev_committee is .None {
+                    undo.prev_committee = .Some(state.committee.clone())
+                }
+                committee_set_hot_key(mut state.committee, cold_credential, hot_credential)
+            },
+            .CommitteeResignation { cold_credential, .. } => {
+                if record_undo && undo.prev_committee is .None {
+                    undo.prev_committee = .Some(state.committee.clone())
+                }
+                committee_resign_member(mut state.committee, cold_credential)
+            },
+            .DRepRegistration { credential, deposit, anchor } => {
+                if record_undo {
+                    record_undo_drep(mut undo, state.dreps, credential)
+                }
+                let expiry = aorta_types.EpochNo {
+                    raw: state.current_epoch.raw + state.pparams.drep_activity.raw,
+                }
+                state.dreps.insert(
+                    credential,
+                    DRepRecord {
+                        deposit,
+                        expiry_epoch: expiry,
+                        anchor: anchor.clone(),
+                    },
+                )
+            },
+            .DRepUnregistration { credential, .. } => {
+                if record_undo {
+                    record_undo_drep(mut undo, state.dreps, credential)
+                }
+                let _ = state.dreps.remove(credential)
+            },
+            .DRepUpdate { credential, anchor } => {
+                let .Some(rec) = state.dreps.get_cloned(credential) else {
+                    fail .DRepNotRegistered
+                }
+                if record_undo {
+                    record_undo_drep(mut undo, state.dreps, credential)
+                }
+                let expiry = aorta_types.EpochNo {
+                    raw: state.current_epoch.raw + state.pparams.drep_activity.raw,
+                }
+                state.dreps.insert(
+                    credential,
+                    DRepRecord {
+                        deposit: rec.deposit,
+                        expiry_epoch: expiry,
+                        anchor: anchor.clone(),
+                    },
+                )
+            },
+        }
+    }
+
+    // 3. Apply governance proposals.
+    if !body.proposal_procedures.is_empty() {
+        if record_undo && undo.prev_proposals is .None {
+            undo.prev_proposals = .Some(state.proposals.clone())
+        }
+        let exp = aorta_types.EpochNo {
+            raw: state.current_epoch.raw + state.pparams.gov_action_lifetime.raw,
+        }
+        for i in 0u64..body.proposal_procedures.len() {
+            let prop = body.proposal_procedures[i].clone()
+            state.proposals.push(GovActionState {
+                id: aorta_codec.GovActionId { tx_id, index: i },
+                proposal: move prop,
+                proposed_in: state.current_epoch,
+                expires_after: exp,
+                drep_votes: Vec.new(),
+                spo_votes: Vec.new(),
+                cc_votes: Vec.new(),
+            })
+        }
+    }
+
+    // 4. Apply governance votes (and refresh voting DRep expiry).
+    if !body.voting_procedures.is_empty() {
+        if record_undo && undo.prev_proposals is .None {
+            undo.prev_proposals = .Some(state.proposals.clone())
+        }
+        for vv in body.voting_procedures {
+            // Refresh DRep activity window upon voting.
+            let drep_voter_cred: Option<aorta_codec.Credential> = match vv.voter {
+                .DRepKeyHash(kh) => .Some(.Key(kh)),
+                .DRepScriptHash(sh) => .Some(.Script(sh)),
+                _ => .None,
+            }
+            if drep_voter_cred is .Some(dc) {
+                if state.dreps.get_cloned(dc) is .Some(rec) {
+                    if record_undo {
+                        record_undo_drep(mut undo, state.dreps, dc)
+                    }
+                    state.dreps.insert(
+                        dc,
+                        DRepRecord {
+                            deposit: rec.deposit,
+                            expiry_epoch: aorta_types.EpochNo {
+                                raw: state.current_epoch.raw + state.pparams.drep_activity.raw,
+                            },
+                            anchor: rec.anchor,
+                        },
+                    )
+                }
+            }
+            for gv in vv.votes {
+                for pi in 0u64..state.proposals.len() {
+                    if state.proposals[pi].id == gv.action_id {
+                        match vv.voter {
+                            .CommitteeKeyHash(kh) => {
+                                if state.committee.active_cold_for_hot(.Key(kh), state.current_epoch)
+                                    is .Some(cold)
+                                {
+                                    upsert_cred_vote(mut state.proposals[pi].cc_votes, cold, gv.procedure.vote)
+                                }
+                            },
+                            .CommitteeScriptHash(sh) => {
+                                if state.committee.active_cold_for_hot(.Script(sh), state.current_epoch)
+                                    is .Some(cold)
+                                {
+                                    upsert_cred_vote(mut state.proposals[pi].cc_votes, cold, gv.procedure.vote)
+                                }
+                            },
+                            .DRepKeyHash(kh) => {
+                                upsert_cred_vote(mut state.proposals[pi].drep_votes, .Key(kh), gv.procedure.vote)
+                            },
+                            .DRepScriptHash(sh) => {
+                                upsert_cred_vote(mut state.proposals[pi].drep_votes, .Script(sh), gv.procedure.vote)
+                            },
+                            .StakePool(pid) => {
+                                upsert_pool_vote(mut state.proposals[pi].spo_votes, pid, gv.procedure.vote)
+                            },
+                        }
+                        break
+                    }
+                }
+            }
+        }
+    }
+
+    // 5. Apply optional treasury donation.
+    if body.treasury_donation is .Some(don) {
+        state.treasury.treasury = aorta_types.Coin {
+            lovelace: state.treasury.treasury.lovelace + don.lovelace,
+        }
+    }
+}

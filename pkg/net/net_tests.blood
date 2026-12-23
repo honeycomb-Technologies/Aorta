@@ -1,0 +1,1028 @@
+/// Unit and live end-to-end tests for `aorta_net`:
+/// 1. Cardano P2P & legacy `Producers` topology JSON parsing and bounded file loading
+/// 2. Live multiplexed TCP loopback (NtN v14 Handshake + KeepAlive + ChainSync + BlockFetch
+///    including >65KB multi-segment block + TxSubmission2 + PeerSharing over ONE `MuxBearer`)
+/// 3. Live multiplexed Unix domain socket (NtC v20 Handshake + LocalStateQuery + LocalTxSubmission
+///    + LocalTxMonitor + LocalChainSync over ONE `MuxBearer`)
+/// 4. Non-blocking `MuxBearer` timeout, clean EOF, coalesced multi-protocol frames,
+///    handshake refusal/mismatch, and protocol violation rejection (KeepAlive cookie mismatch)
+/// 5. `ConnManager` and `PeerGovernor` unit tests
+namespace aorta_net
+
+priv fn sample_hash32(seed: u8) -> aorta_types.Hash32 {
+    let bytes: [u8; 32] = [seed; 32]
+    bytes[0] = seed
+    bytes[31] = seed ^ 0x5au8
+    aorta_types.Hash32 { bytes }
+}
+
+priv fn sample_point(slot: u64, seed: u8) -> aorta_types.Point {
+    .Block {
+        slot: aorta_types.SlotNo { raw: slot },
+        hash: sample_hash32(seed),
+    }
+}
+
+priv fn sample_tip(slot: u64, block_no: u64, seed: u8) -> aorta_types.Tip {
+    aorta_types.Tip {
+        point: sample_point(slot, seed),
+        block_no: aorta_types.BlockNo { raw: block_no },
+    }
+}
+
+priv fn cbor_uint(v: u64) -> Vec<u8> {
+    let enc = cbor.Encoder.new()
+    enc.u64(v)
+    enc.finish()
+}
+
+priv fn cbor_text(s: str) -> Vec<u8> {
+    let enc = cbor.Encoder.new()
+    enc.text(s)
+    enc.finish()
+}
+
+priv fn test_accept_tcp_bearer(listener: std.os.Fd) -> MuxBearer
+    needs { std.sys.Net, std.sys.Poll }
+    fails { NetError }
+{
+    let accepted: std.os.Fd = try {
+        std.sys.Net.accept(listener)?
+    } catch {
+        err => fail NetError.IoError { err },
+    }
+    MuxBearer.from_tcp_accepted(move accepted)?
+}
+
+priv fn join_two_net_tasks(
+    move a: std.tasks.Task<(), NetError>,
+    move b: std.tasks.Task<(), NetError>,
+) needs { std.tasks.Tasks } fails { NetError } {
+    let ra: Result<(), NetError> = std.tasks.Task.join(move a)
+    let rb: Result<(), NetError> = std.tasks.Task.join(move b)
+    if ra is .Err(err) {
+        fail err
+    }
+    if rb is .Err(err) {
+        fail err
+    }
+}
+
+priv fn test_accept_unix_bearer(listener: std.os.Fd) -> MuxBearer
+    needs { std.sys.Net, std.sys.Unix, std.sys.Poll }
+    fails { NetError }
+{
+    let accepted: std.os.Fd = try {
+        std.sys.Unix.accept(listener)?
+    } catch {
+        err => fail NetError.IoError { err },
+    }
+    MuxBearer.from_unix_accepted(move accepted)?
+}
+
+// ============================================================================
+// 1. Topology JSON Loader Tests
+// ============================================================================
+
+test "TopologyConfig parses modern Cardano Preview P2P topology JSON with valency and hotValency/warmValency" {
+    let preview_json: str = "{
+      \"bootstrapPeers\": [
+        { \"address\": \"preview-node.play.dev.cardano.org\", \"port\": 3001 },
+        { \"address\": \"backbone.cardano.iog.io\", \"port\": 3001 }
+      ],
+      \"localRoots\": [
+        {
+          \"accessPoints\": [
+            { \"address\": \"10.0.0.10\", \"port\": 3001 },
+            { \"address\": \"10.0.0.11\", \"port\": 3002 }
+          ],
+          \"advertise\": false,
+          \"trustable\": true,
+          \"valency\": 2
+        },
+        {
+          \"accessPoints\": [
+            { \"address\": \"relay-eu.example.org\", \"port\": 6000 }
+          ],
+          \"advertise\": true,
+          \"trustable\": false,
+          \"hotValency\": 1,
+          \"warmValency\": 2
+        }
+      ],
+      \"publicRoots\": [
+        {
+          \"accessPoints\": [
+            { \"address\": \"preview-node.world.dev.cardano.org\", \"port\": 30002 }
+          ],
+          \"advertise\": false
+        }
+      ],
+      \"useLedgerAfterSlot\": 128908821
+    }"
+
+    let cfg: TopologyConfig = TopologyConfig.from_json(std.bytes.of_str(preview_json).view_of())?
+    assert cfg.bootstrap_peers.len() == 2u64
+    assert cfg.bootstrap_peers[0] == AccessPoint { address: "preview-node.play.dev.cardano.org", port: 3001u16 }
+    assert cfg.bootstrap_peers[1] == AccessPoint { address: "backbone.cardano.iog.io", port: 3001u16 }
+
+    assert cfg.local_roots.len() == 2u64
+    assert cfg.local_roots[0].access_points.len() == 2u64
+    assert !cfg.local_roots[0].advertise
+    assert cfg.local_roots[0].trustable
+    assert cfg.local_roots[0].valency == 2u32
+    assert cfg.local_roots[1].advertise
+    assert !cfg.local_roots[1].trustable
+    assert cfg.local_roots[1].valency == 1u32
+
+    assert cfg.public_roots.len() == 1u64
+    assert cfg.public_roots[0].access_points.len() == 1u64
+    assert cfg.public_roots[0].access_points[0].port == 30002u16
+    assert !cfg.public_roots[0].advertise
+    assert cfg.use_ledger_after_slot == .Some(128_908_821i64)
+
+    // Block producer style: null bootstrapPeers + negative useLedgerAfterSlot (-1)
+    let bp_json: str = "{
+      \"bootstrapPeers\": null,
+      \"localRoots\": [
+        { \"accessPoints\": [{ \"address\": \"127.0.0.1\", \"port\": 3001 }], \"advertise\": false, \"trustable\": true, \"valency\": 1 }
+      ],
+      \"publicRoots\": [],
+      \"useLedgerAfterSlot\": -1
+    }"
+    let bp_cfg: TopologyConfig = TopologyConfig.from_json(std.bytes.of_str(bp_json).view_of())?
+    assert bp_cfg.bootstrap_peers.len() == 0u64
+    assert bp_cfg.local_roots.len() == 1u64
+    assert bp_cfg.local_roots[0].trustable
+    assert bp_cfg.use_ledger_after_slot == .Some(-1i64)
+}
+
+test "TopologyConfig parses legacy Producers JSON format and loads via MemFs and Host Fs" {
+    let legacy_json: str = "{
+      \"Producers\": [
+        { \"addr\": \"relays-new.cardano-mainnet.iohk.io\", \"port\": 3001, \"valency\": 2 },
+        { \"addr\": \"192.168.1.50\", \"port\": 6001 }
+      ]
+    }"
+
+    let cfg: TopologyConfig = TopologyConfig.from_json(std.bytes.of_str(legacy_json).view_of())?
+    assert cfg.bootstrap_peers.len() == 0u64
+    assert cfg.public_roots.len() == 0u64
+    assert cfg.use_ledger_after_slot is .None
+    assert cfg.local_roots.len() == 2u64
+    assert cfg.local_roots[0].access_points[0] == AccessPoint {
+        address: "relays-new.cardano-mainnet.iohk.io",
+        port: 3001u16,
+    }
+    assert cfg.local_roots[0].valency == 2u32
+    assert cfg.local_roots[1].access_points[0] == AccessPoint {
+        address: "192.168.1.50",
+        port: 6001u16,
+    }
+    assert cfg.local_roots[1].valency == 1u32
+
+    // Load via virtual MemFs
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write_atomic("/topology.json", std.bytes.of_str(legacy_json).view_of())?
+        let loaded: TopologyConfig = TopologyConfig.load_file("/topology.json")?
+        assert loaded == cfg
+    }
+
+    // Load via real disk TempDir
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("aorta_net_topo")?
+        defer dir.close_quiet()
+        let path: str = std.path.join(dir.path(), "topology.json")
+        std.sys.Fs.write_atomic(path, std.bytes.of_str(legacy_json).view_of())?
+        let loaded_disk: TopologyConfig = TopologyConfig.load_file(path)?
+        assert loaded_disk == cfg
+    }
+}
+
+test "TopologyConfig rejects malformed JSON, invalid ports, hot>warm, and mixed formats" {
+    let bad_inputs: Vec<str> = [
+        "",
+        "{invalid json",
+        "[]",
+        "{}",
+        "{\"unknown\": 1}",
+        "{\"Producers\": [{\"addr\": \"\", \"port\": 3001}]}",
+        "{\"Producers\": [{\"addr\": \"127.0.0.1\", \"port\": 0}]}",
+        "{\"Producers\": [{\"addr\": \"127.0.0.1\", \"port\": 70000}]}",
+        "{\"Producers\": [], \"localRoots\": []}",
+        "{\"localRoots\": [{\"accessPoints\": [], \"hotValency\": 3, \"warmValency\": 2}]}",
+        "{\"publicRoots\": \"not-an-array\"}",
+        "{\"useLedgerAfterSlot\": \"soon\"}",
+    ]
+    for i in 0u64..bad_inputs.len() {
+        let res: Result<TopologyConfig, NetError> = try {
+            Result.Ok(TopologyConfig.from_json(std.bytes.of_str(bad_inputs[i]).view_of())?)
+        } catch {
+            err => Result.Err(err),
+        }
+        assert res is .Err(NetError.MalformedTopology { .. })
+    }
+}
+
+test "PeerEndpoint converts SocketAddr and Ouroboros PeerAddress IPv4 and IPv6" {
+    let v4_peer: aorta_ouroboros.PeerAddress = .IPv4 { addr: [127u8, 0u8, 0u8, 1u8], port: 3001u16 }
+    let ep4: PeerEndpoint = PeerEndpoint.from_peer_address(v4_peer)
+    assert ep4 == PeerEndpoint.new("127.0.0.1", 3001u16)
+    let sa4: std.sys.SocketAddr = ep4.to_socket_addr()?
+    assert PeerEndpoint.from_socket_addr(sa4) == ep4
+
+    let v6_peer: aorta_ouroboros.PeerAddress = .IPv6 { words: [0u32, 0u32, 0u32, 1u32], port: 6000u16 }
+    let ep6: PeerEndpoint = PeerEndpoint.from_peer_address(v6_peer)
+    assert ep6 == PeerEndpoint.new("::1", 6000u16)
+    let sa6: std.sys.SocketAddr = ep6.to_socket_addr()?
+    assert PeerEndpoint.from_socket_addr(sa6) == ep6
+
+    let dns_ep: PeerEndpoint = PeerEndpoint.new("preview-node.play.dev.cardano.org", 3001u16)
+    let bad_sa: Result<std.sys.SocketAddr, NetError> = try {
+        Result.Ok(dns_ep.to_socket_addr()?)
+    } catch {
+        err => Result.Err(err),
+    }
+    assert bad_sa is .Err(NetError.InvalidAddress { .. })
+}
+
+// ============================================================================
+// 2. Live TCP Loopback End-to-End Test (NtN v14 + ALL 5 NtN Mini-Protocols)
+// ============================================================================
+
+test "Live TCP loopback MuxBearer runs NtN v14 Handshake and all 5 NtN mini-protocols over one bearer" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let listener: std.os.Fd = std.sys.Net.listen(
+            std.sys.SocketAddr.localhost(0u16),
+            std.sys.ListenOptions { backlog: 8 },
+        )?
+        defer std.sys.Net.close_quiet(move listener)
+        let port: u16 = std.sys.Net.local_port(listener)?
+        assert port > 0u16
+
+        let timeout: Option<u64> = .Some(5_000_000_000u64)
+        let ntn_data = aorta_ouroboros.NtnVersionData {
+            network_magic: aorta_types.PREVIEW_MAGIC,
+            initiator_only_diffusion_mode: false,
+            peer_sharing: .Enabled,
+            query: false,
+        }
+        let pt1: aorta_types.Point = sample_point(100u64, 0x11u8)
+        let pt2: aorta_types.Point = sample_point(120u64, 0x22u8)
+        let tip1: aorta_types.Tip = sample_tip(100u64, 10u64, 0x11u8)
+        let tip2: aorta_types.Tip = sample_tip(120u64, 11u64, 0x22u8)
+
+        let tx1_id = aorta_ouroboros.EraTxId {
+            era_id: 6u16,
+            tx_id: aorta_types.TxId { hash: sample_hash32(0x41u8) },
+        }
+        let tx2_id = aorta_ouroboros.EraTxId {
+            era_id: 6u16,
+            tx_id: aorta_types.TxId { hash: sample_hash32(0x42u8) },
+        }
+
+        // Build a 72 KiB block payload to prove >65,535-byte multi-segment mux framing over live TCP.
+        let large_block: Vec<u8> = Vec.with_capacity(72_000u64)
+        for i in 0u64..72_000u64 {
+            large_block.push(((i * 31u64 + 7u64) & 0xffu64).to_u8())
+        }
+        let small_block: Vec<u8> = [0x82u8, 0x06u8, 0x44u8, 0xdeu8, 0xadu8, 0xbeu8, 0xefu8]
+
+        let peer_a: aorta_ouroboros.PeerAddress = .IPv4 { addr: [10u8, 0u8, 0u8, 5u8], port: 3001u16 }
+        let peer_b: aorta_ouroboros.PeerAddress = .IPv6 { words: [0x20010db8u32, 0u32, 0u32, 1u32], port: 3002u16 }
+
+        // Accept and dial concurrently using PoolTasks scope/fork.
+        let server_done = Atomic.new<u64>(0u64)
+        scope {
+            let srv = fork {
+                let sb: MuxBearer = test_accept_tcp_bearer(listener)?
+                defer MuxBearer.close_quiet(move sb)
+
+                // 0. NtN Handshake (v14)
+                let neg: NegotiatedNtn = ntn_handshake_server(
+                    mut sb,
+                    aorta_ouroboros.default_ntn_offers(ntn_data).view_of(),
+                    timeout,
+                )?
+                assert neg.version == aorta_ouroboros.NTN_V14
+                assert neg.data.network_magic == aorta_types.PREVIEW_MAGIC
+                assert neg.data.peer_sharing == .Enabled
+
+                // 1. KeepAlive (2 pings + Done)
+                let ka_s: KeepAliveServerSession = KeepAliveServerSession.new().with_timeout(timeout)
+                assert ka_s.serve_next(mut sb)? == .Ping { cookie: 0x1234u16 }
+                assert ka_s.serve_next(mut sb)? == .Ping { cookie: 0xbeefu16 }
+                assert ka_s.serve_next(mut sb)? == .Done
+                assert ka_s.state == .Done
+
+                // 2. ChainSync (FindIntersect -> Found, RequestNext -> AwaitReply + RollForward,
+                //    RequestNext -> RollBackward, Done)
+                let cs_s: ChainSyncServerSession = ChainSyncServerSession.new_ntn().with_timeout(timeout)
+                let req1: ChainSyncRequest = cs_s.recv_request(mut sb)?
+                match req1 {
+                    .FindIntersect { points } => assert points.len() == 2u64,
+                    _ => assert false,
+                }
+                cs_s.send_intersect_found(mut sb, pt1, tip1)?
+
+                assert cs_s.recv_request(mut sb)? is .RequestNext
+                cs_s.send_await_reply(mut sb)?
+                assert cs_s.state == .MustReply
+                cs_s.send_roll_forward(mut sb, cbor_text("conway-hdr-1"), tip2)?
+
+                assert cs_s.recv_request(mut sb)? is .RequestNext
+                cs_s.send_roll_backward(mut sb, pt1, tip1)?
+
+                assert cs_s.recv_request(mut sb)? is .Done
+                assert cs_s.state == .Done
+
+                // 3. BlockFetch (multi-block batch including >65KB block, then NoBlocks, then Done)
+                let bf_s: BlockFetchServerSession = BlockFetchServerSession.new().with_timeout(timeout)
+                let bf_r1: BlockFetchRequest = bf_s.recv_request(mut sb)?
+                assert bf_r1 == .RequestRange { lower: pt1, upper: pt2 }
+                let batch_blocks: Vec<Vec<u8>> = [small_block.clone(), large_block.clone()]
+                bf_s.send_batch(mut sb, move batch_blocks)?
+
+                let bf_r2: BlockFetchRequest = bf_s.recv_request(mut sb)?
+                assert bf_r2 == .RequestRange { lower: .Origin, upper: .Origin }
+                bf_s.send_no_blocks(mut sb)?
+
+                assert bf_s.recv_request(mut sb)? == .ClientDone
+                assert bf_s.state == .Done
+
+                // 4. TxSubmission2 (Init -> blocking RequestTxIds -> RequestTxs -> non-blocking -> Done)
+                let tx_s: TxSubmissionServerSession = TxSubmissionServerSession.new().with_timeout(timeout)
+                tx_s.recv_init(mut sb)?
+                let r_ids: TxIdsReply = tx_s.request_tx_ids(mut sb, true, 0u16, 4u16)?
+                match r_ids {
+                    .TxIds { tx_ids: advertised } => {
+                        assert advertised.len() == 2u64
+                        assert advertised[0].era_tx_id == tx1_id && advertised[1].era_tx_id == tx2_id
+                    }
+                    .Done => assert false,
+                }
+
+                let bodies: Vec<aorta_ouroboros.EraTxBody> = tx_s.request_txs(mut sb, [tx1_id, tx2_id])?
+                assert bodies.len() == 2u64
+                assert bodies[0].body.view_of().eq(b"tx-body-one")
+                assert bodies[1].body.view_of().eq(b"tx-body-two")
+
+                let r_nb: TxIdsReply = tx_s.request_tx_ids(mut sb, false, 1u16, 2u16)?
+                match r_nb {
+                    .TxIds { tx_ids: more } => assert more.len() == 0u64,
+                    .Done => assert false,
+                }
+
+                let r_done: TxIdsReply = tx_s.request_tx_ids(mut sb, true, 1u16, 2u16)?
+                assert r_done is .Done
+                assert tx_s.state == .Done
+
+                // 5. PeerSharing (ShareRequest -> SharePeers -> Done)
+                let ps_s: PeerSharingServerSession = PeerSharingServerSession.new().with_timeout(timeout)
+                let available: Vec<aorta_ouroboros.PeerAddress> = [peer_a, peer_b]
+                let served: PeerSharingServed = ps_s.serve_next(mut sb, available.view_of())?
+                assert served == .Shared { requested: 5u8, sent: 2u64 }
+                assert ps_s.serve_next(mut sb, available.view_of())? == .Done
+                assert ps_s.state == .Done
+
+                let _ = server_done.fetch_add(1u64, std.sync.Ordering.SeqCst)
+            }
+
+            let cli = fork {
+                let cb: MuxBearer = MuxBearer.connect_tcp(
+                    std.sys.SocketAddr.localhost(port),
+                    timeout,
+                )?
+                defer MuxBearer.close_quiet(move cb)
+                assert cb.profile() == .NodeToNode
+                assert cb.tx_mode() == .Initiator
+                assert cb.rx_mode() == .Responder
+
+                // 0. NtN Handshake (v14)
+                let neg: NegotiatedNtn = ntn_handshake_client(
+                    mut cb,
+                    aorta_ouroboros.default_ntn_offers(ntn_data).view_of(),
+                    timeout,
+                )?
+                assert neg.version == aorta_ouroboros.NTN_V14
+                assert neg.data.network_magic == aorta_types.PREVIEW_MAGIC
+
+                // 1. KeepAlive
+                let ka_c: KeepAliveClientSession = KeepAliveClientSession.new().with_timeout(timeout)
+                assert ka_c.ping(mut cb, 0x1234u16)? == 0x1234u16
+                assert ka_c.ping(mut cb, 0xbeefu16)? == 0xbeefu16
+                ka_c.done(mut cb)?
+                assert ka_c.state == .Done
+
+                // 2. ChainSync
+                let cs_c: ChainSyncClientSession = ChainSyncClientSession.new_ntn().with_timeout(timeout)
+                let isect: IntersectOutcome = cs_c.find_intersect(mut cb, [pt1, .Origin])?
+                assert isect == .Found { point: pt1, tip: tip1 }
+
+                let nxt1: ChainSyncNext = cs_c.request_next(mut cb)?
+                match nxt1 {
+                    .RollForward { payload_cbor, tip: rf_tip } => {
+                        assert payload_cbor.view_of().eq(cbor_text("conway-hdr-1").view_of())
+                        assert rf_tip == tip2
+                    }
+                    .RollBackward { .. } => assert false,
+                }
+
+                let nxt2: ChainSyncNext = cs_c.request_next(mut cb)?
+                match nxt2 {
+                    .RollBackward { point: rb_pt, tip: rb_tip } => {
+                        assert rb_pt == pt1 && rb_tip == tip1
+                    }
+                    .RollForward { .. } => assert false,
+                }
+                cs_c.done(mut cb)?
+                assert cs_c.state == .Done
+
+                // 3. BlockFetch
+                let bf_c: BlockFetchClientSession = BlockFetchClientSession.new().with_timeout(timeout)
+                let batch1: BlockFetchBatch = bf_c.request_range_collect(mut cb, pt1, pt2)?
+                match batch1 {
+                    .Blocks { blocks } => {
+                        assert blocks.len() == 2u64
+                        assert blocks[0].view_of().eq(small_block.view_of())
+                        assert blocks[1].len() == 72_000u64
+                        assert blocks[1].view_of().eq(large_block.view_of())
+                    }
+                    .NoBlocks => assert false,
+                }
+
+                let batch2: BlockFetchBatch = bf_c.request_range_collect(mut cb, .Origin, .Origin)?
+                assert batch2 is .NoBlocks
+                bf_c.done(mut cb)?
+                assert bf_c.state == .Done
+
+                // 4. TxSubmission2
+                let tx_c: TxSubmissionClientSession = TxSubmissionClientSession.new().with_timeout(timeout)
+                tx_c.init(mut cb)?
+                match tx_c.recv_request(mut cb)? {
+                    .RequestTxIds { blocking: b1, ack: a1, req: q1 } => {
+                        assert b1 && a1 == 0u16 && q1 == 4u16
+                    }
+                    .RequestTxs { .. } => assert false,
+                }
+                tx_c.reply_tx_ids(mut cb, [
+                    aorta_ouroboros.TxIdAndSize { era_tx_id: tx1_id, size: 11u32 },
+                    aorta_ouroboros.TxIdAndSize { era_tx_id: tx2_id, size: 11u32 },
+                ])?
+
+                match tx_c.recv_request(mut cb)? {
+                    .RequestTxs { tx_ids: req_ids } => assert req_ids.len() == 2u64,
+                    .RequestTxIds { .. } => assert false,
+                }
+                tx_c.reply_txs(mut cb, [
+                    aorta_ouroboros.EraTxBody { era_id: 6u16, body: copy_slice_to_vec(b"tx-body-one") },
+                    aorta_ouroboros.EraTxBody { era_id: 6u16, body: copy_slice_to_vec(b"tx-body-two") },
+                ])?
+
+                match tx_c.recv_request(mut cb)? {
+                    .RequestTxIds { blocking: b3, ack: a3, req: q3 } => {
+                        assert !b3 && a3 == 1u16 && q3 == 2u16
+                    }
+                    .RequestTxs { .. } => assert false,
+                }
+                tx_c.reply_tx_ids(mut cb, [])?
+
+                match tx_c.recv_request(mut cb)? {
+                    .RequestTxIds { blocking: b4, ack: a4, req: q4 } => {
+                        assert b4 && a4 == 1u16 && q4 == 2u16
+                    }
+                    .RequestTxs { .. } => assert false,
+                }
+                tx_c.done(mut cb)?
+                assert tx_c.state == .Done
+
+                // 5. PeerSharing
+                let ps_c: PeerSharingClientSession = PeerSharingClientSession.new().with_timeout(timeout)
+                let shared: Vec<aorta_ouroboros.PeerAddress> = ps_c.request_peers(mut cb, 5u8)?
+                assert shared.len() == 2u64
+                assert shared[0] == peer_a && shared[1] == peer_b
+                assert PeerEndpoint.from_peer_address(shared[0]) == PeerEndpoint.new("10.0.0.5", 3001u16)
+                ps_c.done(mut cb)?
+                assert ps_c.state == .Done
+            }
+
+            join_two_net_tasks(move cli, move srv)?
+        }
+        assert server_done.load(std.sync.Ordering.SeqCst) == 1u64
+    }
+}
+
+// ============================================================================
+// 3. Live Unix Domain Socket End-to-End Test (NtC v20 + ALL NtC Mini-Protocols)
+// ============================================================================
+
+test "Live Unix domain socket MuxBearer runs NtC v20 Handshake and all NtC mini-protocols" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("aorta_net_ntc")?
+        defer dir.close_quiet()
+        let sock_path: str = std.path.join(dir.path(), "node.socket")
+        let listener: std.os.Fd = std.sys.Unix.listen(sock_path, 4i32)?
+        defer std.sys.Net.close_quiet(move listener)
+
+        let timeout: Option<u64> = .Some(5_000_000_000u64)
+        let ntc_data = aorta_ouroboros.NtcVersionData {
+            network_magic: aorta_types.PREVIEW_MAGIC,
+            query: false,
+        }
+        let tx_id_a = aorta_types.TxId { hash: sample_hash32(0x77u8) }
+        let tx_id_b = aorta_types.TxId { hash: sample_hash32(0x88u8) }
+        let pt_tip: aorta_types.Point = sample_point(500u64, 0x99u8)
+        let tip_now: aorta_types.Tip = sample_tip(500u64, 50u64, 0x99u8)
+        let server_done = Atomic.new<u64>(0u64)
+
+        scope {
+            let srv = fork {
+                let sb: MuxBearer = test_accept_unix_bearer(listener)?
+                defer MuxBearer.close_quiet(move sb)
+                assert sb.profile() == .NodeToClient
+
+                // 0. NtC Handshake (v20)
+                let neg: NegotiatedNtc = ntc_handshake_server(
+                    mut sb,
+                    aorta_ouroboros.default_ntc_offers(ntc_data).view_of(),
+                    timeout,
+                )?
+                assert neg.version == aorta_ouroboros.NTC_V20
+                assert neg.data.network_magic == aorta_types.PREVIEW_MAGIC
+
+                // 1. LocalStateQuery (AcquireVolatileTip -> Query -> ReAcquireImmutableTip ->
+                //    Query -> Release -> Acquire(point -> PointTooOld) -> Done)
+                let lsq_s: LocalStateQueryServerSession = LocalStateQueryServerSession.new().with_timeout(timeout)
+                assert lsq_s.recv_request(mut sb)? is .AcquireVolatileTip
+                lsq_s.send_acquired(mut sb)?
+                match lsq_s.recv_request(mut sb)? {
+                    .Query { query_cbor: q1_wire } => {
+                        assert q1_wire.view_of().eq(cbor_text("get-current-era").view_of())
+                    }
+                    _ => assert false,
+                }
+                lsq_s.send_result(mut sb, cbor_uint(6u64))?
+
+                assert lsq_s.recv_request(mut sb)? is .ReAcquireImmutableTip
+                lsq_s.send_acquired(mut sb)?
+                assert lsq_s.recv_request(mut sb)? is .Query { .. }
+                lsq_s.send_result(mut sb, cbor_uint(42u64))?
+
+                assert lsq_s.recv_request(mut sb)? is .Release
+                let q_old: LocalStateQueryRequest = lsq_s.recv_request(mut sb)?
+                assert q_old is .Acquire { .. }
+                lsq_s.send_failure(mut sb, .PointTooOld)?
+                assert lsq_s.recv_request(mut sb)? is .Done
+                assert lsq_s.state == .Done
+
+                // 2. LocalTxSubmission (AcceptTx, then RejectTx, then Done)
+                let lts_s: LocalTxSubmissionServerSession = LocalTxSubmissionServerSession.new().with_timeout(timeout)
+                match lts_s.recv_submit(mut sb)? {
+                    .SubmitTx { era_id: e1, tx_cbor: raw1 } => {
+                        assert e1 == 6u16 && raw1.view_of().eq(b"valid-conway-tx")
+                    }
+                    .Done => assert false,
+                }
+                lts_s.accept(mut sb)?
+
+                let sub2: LocalTxSubmitRequest = lts_s.recv_submit(mut sb)?
+                assert sub2 is .SubmitTx { .. }
+                lts_s.reject(mut sb, cbor_text("bad-inputs"))?
+                assert lts_s.recv_submit(mut sb)? is .Done
+                assert lts_s.state == .Done
+
+                // 3. LocalTxMonitor (Acquire -> GetSizes -> GetMeasures -> NextTx*2 -> HasTx*2 -> Release -> Done)
+                let ltm_s: LocalTxMonitorServerSession = LocalTxMonitorServerSession.new().with_timeout(timeout)
+                assert ltm_s.recv_request(mut sb)? == .Acquire
+                ltm_s.send_acquired(mut sb, aorta_types.SlotNo { raw: 500u64 })?
+
+                assert ltm_s.recv_request(mut sb)? == .GetSizes
+                ltm_s.send_sizes(mut sb, aorta_ouroboros.MempoolSizes {
+                    capacity: 180_224u32,
+                    size: 1_024u32,
+                    num_txs: 1u32,
+                })?
+
+                assert ltm_s.recv_request(mut sb)? == .GetMeasures
+                ltm_s.send_measures(mut sb, 1u32, [
+                    aorta_ouroboros.MempoolMeasure {
+                        name: aorta_ouroboros.MEASURE_TRANSACTION_BYTES,
+                        size: 1_024u64,
+                        capacity: 180_224u64,
+                    },
+                ])?
+
+                assert ltm_s.recv_request(mut sb)? == .NextTx
+                ltm_s.send_next_tx(mut sb, .Some(aorta_ouroboros.MonitoredTx {
+                    era_id: 6u8,
+                    tx_cbor: copy_slice_to_vec(b"mempool-tx-1"),
+                }))?
+                assert ltm_s.recv_request(mut sb)? == .NextTx
+                ltm_s.send_next_tx(mut sb, .None)?
+
+                assert ltm_s.recv_request(mut sb)? == .HasTx { era_id: 6u8, tx_id: tx_id_a }
+                ltm_s.send_has_tx(mut sb, true)?
+                assert ltm_s.recv_request(mut sb)? == .HasTx { era_id: 6u8, tx_id: tx_id_b }
+                ltm_s.send_has_tx(mut sb, false)?
+
+                assert ltm_s.recv_request(mut sb)? == .Release
+                assert ltm_s.recv_request(mut sb)? == .Done
+                assert ltm_s.state == .Done
+
+                // 4. LocalChainSync (ID 5)
+                let lcs_s: ChainSyncServerSession = ChainSyncServerSession.new_ntc().with_timeout(timeout)
+                assert lcs_s.recv_request(mut sb)? is .FindIntersect { .. }
+                lcs_s.send_intersect_found(mut sb, pt_tip, tip_now)?
+                assert lcs_s.recv_request(mut sb)? is .RequestNext
+                lcs_s.send_roll_forward(mut sb, cbor_text("local-block-500"), tip_now)?
+                assert lcs_s.recv_request(mut sb)? is .Done
+                assert lcs_s.state == .Done
+
+                let _ = server_done.fetch_add(1u64, std.sync.Ordering.SeqCst)
+            }
+
+            let cli = fork {
+                let cb: MuxBearer = MuxBearer.connect_unix(sock_path)?
+                defer MuxBearer.close_quiet(move cb)
+                assert cb.profile() == .NodeToClient
+                assert cb.tx_mode() == .Initiator
+                assert cb.rx_mode() == .Responder
+
+                // 0. NtC Handshake (v20)
+                let neg: NegotiatedNtc = ntc_handshake_client(
+                    mut cb,
+                    aorta_ouroboros.default_ntc_offers(ntc_data).view_of(),
+                    timeout,
+                )?
+                assert neg.version == aorta_ouroboros.NTC_V20
+
+                // 1. LocalStateQuery
+                let lsq_c: LocalStateQueryClientSession = LocalStateQueryClientSession.new().with_timeout(timeout)
+                assert lsq_c.acquire_volatile_tip(mut cb)? == .Acquired
+                let r1: Vec<u8> = lsq_c.query(mut cb, cbor_text("get-current-era"))?
+                assert r1.view_of().eq(cbor_uint(6u64).view_of())
+
+                assert lsq_c.reacquire_immutable_tip(mut cb)? == .Acquired
+                let r2: Vec<u8> = lsq_c.query(mut cb, cbor_text("get-epoch"))?
+                assert r2.view_of().eq(cbor_uint(42u64).view_of())
+
+                lsq_c.release(mut cb)?
+                assert lsq_c.acquire_point(mut cb, sample_point(1u64, 0x01u8))? == .Failed { failure: .PointTooOld }
+                lsq_c.done(mut cb)?
+                assert lsq_c.state == .Done
+
+                // 2. LocalTxSubmission
+                let lts_c: LocalTxSubmissionClientSession = LocalTxSubmissionClientSession.new().with_timeout(timeout)
+                let out1: LocalTxSubmitOutcome = lts_c.submit_tx(mut cb, 6u16, copy_slice_to_vec(b"valid-conway-tx"))?
+                assert out1 is .Accepted
+                let out2: LocalTxSubmitOutcome = lts_c.submit_tx(mut cb, 6u16, copy_slice_to_vec(b"bad-tx"))?
+                match out2 {
+                    .Rejected { reason_cbor } => {
+                        assert reason_cbor.view_of().eq(cbor_text("bad-inputs").view_of())
+                    }
+                    .Accepted => assert false,
+                }
+                lts_c.done(mut cb)?
+                assert lts_c.state == .Done
+
+                // 3. LocalTxMonitor
+                let ltm_c: LocalTxMonitorClientSession = LocalTxMonitorClientSession.new().with_timeout(timeout)
+                assert ltm_c.acquire(mut cb)? == aorta_types.SlotNo { raw: 500u64 }
+
+                let sizes: aorta_ouroboros.MempoolSizes = ltm_c.get_sizes(mut cb)?
+                assert sizes.capacity == 180_224u32 && sizes.size == 1_024u32 && sizes.num_txs == 1u32
+
+                let meas: MempoolMeasuresReply = ltm_c.get_measures(mut cb)?
+                assert meas.tx_count == 1u32 && meas.measures.len() == 1u64
+                assert meas.measures[0].name == aorta_ouroboros.MEASURE_TRANSACTION_BYTES
+
+                match ltm_c.next_tx(mut cb)? {
+                    .Some(mt) => assert mt.era_id == 6u8 && mt.tx_cbor.view_of().eq(b"mempool-tx-1"),
+                    .None => assert false,
+                }
+                assert ltm_c.next_tx(mut cb)? is .None
+
+                assert ltm_c.has_tx(mut cb, 6u8, tx_id_a)?
+                assert !ltm_c.has_tx(mut cb, 6u8, tx_id_b)?
+
+                ltm_c.release(mut cb)?
+                ltm_c.done(mut cb)?
+                assert ltm_c.state == .Done
+
+                // 4. LocalChainSync (ID 5)
+                let lcs_c: ChainSyncClientSession = ChainSyncClientSession.new_ntc().with_timeout(timeout)
+                assert lcs_c.find_intersect(mut cb, [pt_tip])? == .Found { point: pt_tip, tip: tip_now }
+                match lcs_c.request_next(mut cb)? {
+                    .RollForward { payload_cbor, .. } => {
+                        assert payload_cbor.view_of().eq(cbor_text("local-block-500").view_of())
+                    }
+                    .RollBackward { .. } => assert false,
+                }
+                lcs_c.done(mut cb)?
+                assert lcs_c.state == .Done
+            }
+
+            join_two_net_tasks(move cli, move srv)?
+        }
+        assert server_done.load(std.sync.Ordering.SeqCst) == 1u64
+    }
+}
+
+// ============================================================================
+// 4. Timeout, EOF, Coalesced Demux, Handshake Refusal & Cookie Mismatch Tests
+// ============================================================================
+
+test "MuxBearer recv_cbor returns Timeout cleanly on silent peer and ConnectionClosed on EOF" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live } {
+        let listener: std.os.Fd = std.sys.Net.listen(
+            std.sys.SocketAddr.localhost(0u16),
+            std.sys.ListenOptions { backlog: 4 },
+        )?
+        defer std.sys.Net.close_quiet(move listener)
+        let port: u16 = std.sys.Net.local_port(listener)?
+
+        let client: MuxBearer = MuxBearer.connect_tcp(
+            std.sys.SocketAddr.localhost(port),
+            .Some(2_000_000_000u64),
+        )?
+        defer MuxBearer.close_quiet(move client)
+        {
+            let server: MuxBearer = test_accept_tcp_bearer(listener)?
+            defer MuxBearer.close_quiet(move server)
+
+            // Silent peer: short 25ms timeout must fail cleanly with NetError.Timeout
+            let timeout_res: Result<Vec<u8>, NetError> = try {
+                Result.Ok(client.recv_cbor(.KeepAlive, .Some(25_000_000u64))?)
+            } catch {
+                err => Result.Err(err),
+            }
+            assert timeout_res is .Err(NetError.Timeout)
+
+            // Coalesced multi-protocol frames: server sends KeepAlive + ChainSync before client reads
+            let ka_wire: Vec<u8> = aorta_ouroboros.KeepAliveMsg.KeepAliveResponse { cookie: 99u16 }.encode_cbor()
+            let cs_wire: Vec<u8> = aorta_ouroboros.ChainSyncMsg.AwaitReply.encode_cbor()
+            server.send_cbor(.KeepAlive, ka_wire.view_of())?
+            server.send_cbor(.ChainSync, cs_wire.view_of())?
+
+            // Client pops ChainSync first, leaving KeepAlive buffered inside demuxer!
+            let got_cs: Vec<u8> = client.recv_cbor(.ChainSync, .Some(2_000_000_000u64))?
+            assert got_cs.view_of().eq(cs_wire.view_of())
+            assert client.buffered_len(.KeepAlive) == ka_wire.len()
+
+            // Client now drains buffered KeepAlive with 0ns timeout (zero Poll needed!)
+            let got_ka: Vec<u8> = client.recv_cbor(.KeepAlive, .Some(0u64))?
+            assert got_ka.view_of().eq(ka_wire.view_of())
+        }
+
+        // Server closed at inner block exit -> client observes NetError.ConnectionClosed cleanly
+        let eof_res: Result<Vec<u8>, NetError> = try {
+            Result.Ok(client.recv_cbor(.KeepAlive, .Some(2_000_000_000u64))?)
+        } catch {
+            err => Result.Err(err),
+        }
+        assert eof_res is .Err(NetError.ConnectionClosed)
+    }
+}
+
+test "Live TCP Handshake rejects network magic mismatch and version mismatch; KeepAlive rejects wrong cookie" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let listener: std.os.Fd = std.sys.Net.listen(
+            std.sys.SocketAddr.localhost(0u16),
+            std.sys.ListenOptions { backlog: 8 },
+        )?
+        defer std.sys.Net.close_quiet(move listener)
+        let port: u16 = std.sys.Net.local_port(listener)?
+        let timeout: Option<u64> = .Some(3_000_000_000u64)
+
+        let preview_data = aorta_ouroboros.NtnVersionData {
+            network_magic: aorta_types.PREVIEW_MAGIC,
+            initiator_only_diffusion_mode: false,
+            peer_sharing: .Disabled,
+            query: false,
+        }
+        let mainnet_data = aorta_ouroboros.NtnVersionData {
+            network_magic: aorta_types.MAINNET_MAGIC,
+            initiator_only_diffusion_mode: false,
+            peer_sharing: .Disabled,
+            query: false,
+        }
+
+        // Case A: Network magic mismatch -> HandshakeRefused on both sides
+        scope {
+            let s = fork {
+                let sb: MuxBearer = test_accept_tcp_bearer(listener)?
+                defer MuxBearer.close_quiet(move sb)
+                let res: Result<NegotiatedNtn, NetError> = try {
+                    Result.Ok(ntn_handshake_server(mut sb, aorta_ouroboros.default_ntn_offers(mainnet_data).view_of(), timeout)?)
+                } catch {
+                    err => Result.Err(err),
+                }
+                assert res is .Err(NetError.HandshakeRefused { .. })
+            }
+            let c = fork {
+                let cb: MuxBearer = MuxBearer.connect_tcp(std.sys.SocketAddr.localhost(port), timeout)?
+                defer MuxBearer.close_quiet(move cb)
+                let res: Result<NegotiatedNtn, NetError> = try {
+                    Result.Ok(ntn_handshake_client(mut cb, aorta_ouroboros.default_ntn_offers(preview_data).view_of(), timeout)?)
+                } catch {
+                    err => Result.Err(err),
+                }
+                assert res is .Err(NetError.HandshakeRefused { .. })
+            }
+            join_two_net_tasks(move c, move s)?
+        }
+
+        // Case B: Disjoint versions -> HandshakeVersionMismatch
+        scope {
+            let s = fork {
+                let sb: MuxBearer = test_accept_tcp_bearer(listener)?
+                defer MuxBearer.close_quiet(move sb)
+                let only_v14: Vec<aorta_ouroboros.NtnOfferedVersion> = [
+                    aorta_ouroboros.NtnOfferedVersion { version: aorta_ouroboros.NTN_V14, data: preview_data },
+                ]
+                let res: Result<NegotiatedNtn, NetError> = try {
+                    Result.Ok(ntn_handshake_server(mut sb, only_v14.view_of(), timeout)?)
+                } catch {
+                    err => Result.Err(err),
+                }
+                assert res is .Err(NetError.HandshakeVersionMismatch { .. })
+            }
+            let c = fork {
+                let cb: MuxBearer = MuxBearer.connect_tcp(std.sys.SocketAddr.localhost(port), timeout)?
+                defer MuxBearer.close_quiet(move cb)
+                let only_v13: Vec<aorta_ouroboros.NtnOfferedVersion> = [
+                    aorta_ouroboros.NtnOfferedVersion { version: aorta_ouroboros.NTN_V13, data: preview_data },
+                ]
+                let res: Result<NegotiatedNtn, NetError> = try {
+                    Result.Ok(ntn_handshake_client(mut cb, only_v13.view_of(), timeout)?)
+                } catch {
+                    err => Result.Err(err),
+                }
+                assert res is .Err(NetError.HandshakeVersionMismatch { .. })
+            }
+            join_two_net_tasks(move c, move s)?
+        }
+
+        // Case C: KeepAlive rogue server echoes wrong cookie -> ProtocolError.CookieMismatch
+        scope {
+            let s = fork {
+                let sb: MuxBearer = test_accept_tcp_bearer(listener)?
+                defer MuxBearer.close_quiet(move sb)
+                let _req: Vec<u8> = sb.recv_cbor(.KeepAlive, timeout)?
+                let bad_resp: Vec<u8> = aorta_ouroboros.KeepAliveMsg.KeepAliveResponse { cookie: 9999u16 }.encode_cbor()
+                sb.send_cbor(.KeepAlive, bad_resp.view_of())?
+            }
+            let c = fork {
+                let cb: MuxBearer = MuxBearer.connect_tcp(std.sys.SocketAddr.localhost(port), timeout)?
+                defer MuxBearer.close_quiet(move cb)
+                let ka_c: KeepAliveClientSession = KeepAliveClientSession.new().with_timeout(timeout)
+                let res: Result<u16, NetError> = try {
+                    Result.Ok(ka_c.ping(mut cb, 1234u16)?)
+                } catch {
+                    err => Result.Err(err),
+                }
+                assert res == .Err(NetError.ProtocolError {
+                    err: aorta_ouroboros.ProtocolError.CookieMismatch {
+                        expected: 1234u16,
+                        actual: 9999u16,
+                    },
+                })
+            }
+            join_two_net_tasks(move c, move s)?
+        }
+    }
+}
+
+// ============================================================================
+// 5. ConnManager & PeerGovernor Unit Tests
+// ============================================================================
+
+test "ConnManager enforces limits, duplex upgrades, duplicate prevention, and clean reaping" {
+    let cm: ConnManager = ConnManager.new(2u64, 2u64)
+    let p1: PeerEndpoint = PeerEndpoint.new("10.0.0.1", 3001u16)
+    let p2: PeerEndpoint = PeerEndpoint.new("10.0.0.2", 3001u16)
+    let p3: PeerEndpoint = PeerEndpoint.new("10.0.0.3", 3001u16)
+
+    cm.reserve_outbound(p1)?
+    assert cm.state_of(p1) == .OutboundReserved
+    assert cm.outbound_count() == 1u64 && cm.inbound_count() == 0u64
+
+    // Duplicate outbound reservation rejected
+    let dup: Result<u8, NetError> = try { cm.reserve_outbound(p1)?; Result.Ok(1u8) } catch { e => Result.Err(e) }
+    assert dup == .Err(NetError.DuplicateConnection)
+
+    // Simultaneous inbound on OutboundReserved upgrades directly to Duplex
+    cm.accept_inbound(p1)?
+    assert cm.state_of(p1) == .Duplex
+    assert cm.outbound_count() == 1u64 && cm.inbound_count() == 1u64 && cm.duplex_count() == 1u64
+
+    // Fill remaining slots with p2
+    cm.accept_inbound(p2)?
+    assert cm.state_of(p2) == .InboundEstablished
+    cm.reserve_outbound(p2)?
+    assert cm.state_of(p2) == .Duplex
+    assert cm.outbound_count() == 2u64 && cm.inbound_count() == 2u64
+
+    // p3 hits connection limit on both directions
+    let lim_out: Result<u8, NetError> = try { cm.reserve_outbound(p3)?; Result.Ok(1u8) } catch { e => Result.Err(e) }
+    assert lim_out == .Err(NetError.ConnectionLimitReached)
+    let lim_in: Result<u8, NetError> = try { cm.accept_inbound(p3)?; Result.Ok(1u8) } catch { e => Result.Err(e) }
+    assert lim_in == .Err(NetError.ConnectionLimitReached)
+
+    // Demote, terminate, reap cleanly
+    cm.demote_duplex_inbound(p1)?
+    assert cm.state_of(p1) == .OutboundEstablished && cm.inbound_count() == 1u64
+    cm.begin_terminating(p1)?
+    assert cm.state_of(p1) == .Terminating && cm.outbound_count() == 1u64
+    cm.finish_terminating(p1)?
+    assert cm.state_of(p1) == .Terminated && cm.terminated_count() == 1u64
+    assert cm.prune_terminated() == 1u64
+    assert cm.state_of(p1) == .Unconnected && cm.tracked_count() == 1u64
+}
+
+test "PeerGovernor prioritizes trustable local roots, caps peer sharing, and enforces exponential backoff" {
+    let cfg = TopologyConfig {
+        bootstrap_peers: [AccessPoint { address: "10.0.0.3", port: 3001u16 }],
+        local_roots: [
+            LocalRootGroup {
+                access_points: [AccessPoint { address: "10.0.0.1", port: 3001u16 }],
+                advertise: false,
+                valency: 1u32,
+                trustable: true,
+            },
+        ],
+        public_roots: [
+            PublicRootGroup {
+                access_points: [AccessPoint { address: "10.0.0.2", port: 3001u16 }],
+                advertise: false,
+            },
+        ],
+        use_ledger_after_slot: .Some(-1i64),
+    }
+    let targets = GovernorTargets {
+        target_known: 4u64,
+        target_established: 2u64,
+        target_active: 1u64,
+        max_backoff_ns: 40u64,
+        base_backoff_ns: 10u64,
+    }
+    let gov: PeerGovernor = PeerGovernor.from_topology(cfg, targets)
+    let lr: PeerEndpoint = PeerEndpoint.new("10.0.0.1", 3001u16)
+    let pr: PeerEndpoint = PeerEndpoint.new("10.0.0.2", 3001u16)
+    let ps1: PeerEndpoint = PeerEndpoint.new("10.0.0.4", 3001u16)
+    let ps2: PeerEndpoint = PeerEndpoint.new("10.0.0.5", 3001u16)
+
+    // Step 1: promotes lr (trustable LocalRoot) and pr (PublicRoot) to Warm first
+    let a1: Vec<GovernorAction> = gov.step(0u64)
+    assert a1.len() == 2u64
+    assert a1[0] == .PromoteColdToWarm(lr.clone())
+    assert a1[1] == .PromoteColdToWarm(pr.clone())
+    gov.record_promoted_warm(lr)?
+    gov.record_promoted_warm(pr)?
+
+    // Step 2: promotes trustable LocalRoot lr to Hot (NOT pr!) and requests peer share
+    let a2: Vec<GovernorAction> = gov.step(0u64)
+    assert a2[0] == .PromoteWarmToHot(lr.clone())
+    gov.record_promoted_hot(lr)?
+
+    // Record peer share respects target_known = 4 (adds ps1, ignores ps2, never evicts roots)
+    gov.record_peer_share([ps1.clone(), ps2.clone()])
+    assert gov.known_count() == 4u64
+    assert gov.peer_record(ps1) is .Some(_)
+    assert gov.peer_record(ps2) is .None
+
+    // Exponential backoff on lr: 10 -> 20 -> 40 -> 40 (capped!)
+    gov.record_connect_failure(lr, 100u64)?
+    let .Some(r1) = gov.peer_record(lr) else { assert false; return () }
+    assert r1.status == .Cold && r1.failures == 1u32 && r1.backoff_until_ns == 110u64
+
+    // While in backoff at t=105, lr MUST NOT be promoted; pr gets promoted to Hot instead
+    let a_wait: Vec<GovernorAction> = gov.step(105u64)
+    for i in 0u64..a_wait.len() {
+        assert a_wait[i] != .PromoteColdToWarm(lr.clone())
+    }
+    gov.record_promoted_hot(pr)?
+
+    // Second and third failures double and cap at max_backoff_ns = 40
+    gov.record_connect_failure(lr, 110u64)?
+    let .Some(r2) = gov.peer_record(lr) else { assert false; return () }
+    assert r2.failures == 2u32 && r2.backoff_until_ns == 130u64
+
+    gov.record_connect_failure(lr, 130u64)?
+    let .Some(r3) = gov.peer_record(lr) else { assert false; return () }
+    assert r3.failures == 3u32 && r3.backoff_until_ns == 170u64
+
+    gov.record_connect_failure(lr, 170u64)?
+    let .Some(r4) = gov.peer_record(lr) else { assert false; return () }
+    assert r4.failures == 4u32 && r4.backoff_until_ns == 210u64
+
+    // Once backoff expires at t=210, lr re-enters Warm, then forces non-root pr to yield Hot slot
+    let a_rec: Vec<GovernorAction> = gov.step(210u64)
+    assert a_rec[0] == .PromoteColdToWarm(lr.clone())
+    gov.record_promoted_warm(lr)?
+    let a_reclaim: Vec<GovernorAction> = gov.step(210u64)
+    assert a_reclaim[0] == .DemoteHotToWarm(pr.clone())
+    gov.record_demoted_warm(pr)?
+    let a_hot: Vec<GovernorAction> = gov.step(210u64)
+    assert a_hot[0] == .PromoteWarmToHot(lr.clone())
+}

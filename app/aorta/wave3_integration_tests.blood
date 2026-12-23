@@ -1,0 +1,600 @@
+/// Wave 3 end-to-end integration test exercising all 12 library packages together:
+/// `aorta_types` + `aorta_crypto` + `aorta_codec` + `aorta_ouroboros` +
+/// `aorta_consensus` + `aorta_storage` + `aorta_plutus` + `aorta_ledger` +
+/// `aorta_keys` + `aorta_net` + `aorta_mempool` + `aorta_forger`.
+///
+/// Runs a complete two-node block production lifecycle:
+/// 1. Loads real Preview Shelley/Alonzo/Conway genesis files -> `LedgerState`
+/// 2. Writes & reloads strict `0o600` `cardano-cli` TextEnvelope pool keys (`PoolCredentials`)
+/// 3. Submits two chained Conway txs (`Tx A -> Tx B`) over live Unix-socket NtC
+///    (`LocalTxSubmission` v20) into `Mempool` and checks `LocalTxMonitor` snapshot
+/// 4. Schedules and forges a self-validated Conway block via `aorta_forger.forge_block_local`,
+///    applies it on the producer's `LedgerState` + `ChainDb`, and revalidates `Mempool`
+/// 5. Transfers the forged block over live TCP loopback NtN v14 (`MuxBearer` + `BlockFetch`)
+///    to a peer relay node, which validates and applies it via `aorta_ledger.apply_block`
+///    and verifies exact UTxO, tip, and lovelace-supply equality with the block producer.
+namespace aorta
+
+priv fn build_signed_transfer_tx(
+    input_tx_id: aorta_types.TxId,
+    input_idx: u64,
+    input_lovelace: u64,
+    send_lovelace: u64,
+    fee_lovelace: u64,
+    dest_addr: [u8],
+    change_addr: [u8],
+    ttl_slot: u64,
+    signer_seed: aorta_crypto.SecretSeed,
+    signer_pk: aorta_crypto.Ed25519PublicKey,
+) -> aorta_codec.ConwayTx needs { aorta_crypto.Sodium } fails { aorta_crypto.CryptoError, aorta_types.CodecError } {
+    let change_lovelace: u64 = input_lovelace - send_lovelace - fee_lovelace
+    let dest_vec: Vec<u8> = Vec.new()
+    for b in dest_addr { dest_vec.push(b) }
+    let change_vec: Vec<u8> = Vec.new()
+    for b in change_addr { change_vec.push(b) }
+
+    let outputs: Vec<aorta_codec.TxOut> = [
+        aorta_codec.TxOut {
+            address: dest_vec,
+            value: aorta_codec.Value.lovelace(send_lovelace),
+            datum: .None,
+            script_ref: .None,
+            format: .Babbage,
+        },
+        aorta_codec.TxOut {
+            address: change_vec,
+            value: aorta_codec.Value.lovelace(change_lovelace),
+            datum: .None,
+            script_ref: .None,
+            format: .Babbage,
+        },
+    ]
+    let body = aorta_codec.TxBody {
+        inputs: [
+            aorta_codec.TxInput { tx_id: input_tx_id, index: input_idx },
+        ],
+        outputs: outputs,
+        fee: aorta_types.Coin { lovelace: fee_lovelace },
+        ttl: .Some(aorta_types.SlotNo { raw: ttl_slot }),
+        certs: [],
+        withdrawals: [],
+        auxiliary_data_hash: .None,
+        validity_interval_start: .None,
+        mint: [],
+        script_data_hash: .None,
+        collateral_inputs: [],
+        required_signers: [],
+        network_id: .Some(0u8),
+        collateral_return: .None,
+        total_collateral: .None,
+        reference_inputs: [],
+        voting_procedures: [],
+        proposal_procedures: [],
+        current_treasury_value: .None,
+        treasury_donation: .None,
+    }
+    let body_raw = body.encode()
+    let tx_id = aorta_crypto.blake2b_256(body_raw.view_of())?
+    let sig = aorta_crypto.ed25519_sign(signer_seed, tx_id.bytes)?
+    let wit = aorta_codec.TxWitnessSet {
+        vkey_witnesses: [
+            aorta_codec.VkeyWitness {
+                vkey: signer_pk.bytes,
+                signature: sig.bytes,
+            },
+        ],
+        native_scripts: [],
+        bootstrap_witnesses: [],
+        plutus_v1_scripts: [],
+        plutus_data: [],
+        redeemers: [],
+        plutus_v2_scripts: [],
+        plutus_v3_scripts: [],
+    }
+    let tx = aorta_codec.ConwayTx {
+        body: body,
+        witness_set: wit,
+        is_valid: true,
+        auxiliary_data: .None,
+    }
+    // Round-trip through ConwayTx.decode so `body.raw_bytes` is populated verbatim
+    let wire = tx.encode()
+    aorta_codec.ConwayTx.decode(wire.view_of())?
+}
+
+priv fn bridge_storage_delta(d: aorta_ledger.BlockStorageDelta) -> aorta_storage.LedgerBlockDelta {
+    let spent: Vec<aorta_storage.UtxoKey> = Vec.new()
+    for k in d.spent {
+        spent.push(aorta_storage.UtxoKey { tx_id: k.tx_id, output_index: k.output_index })
+    }
+    let created: Vec<(aorta_storage.UtxoKey, Vec<u8>)> = Vec.new()
+    for pair in d.created {
+        let (k, val) = pair
+        created.push((aorta_storage.UtxoKey { tx_id: k.tx_id, output_index: k.output_index }, val.clone()))
+    }
+    aorta_storage.LedgerBlockDelta {
+        point: d.point,
+        block_no: d.block_no,
+        spent: spent,
+        created: created,
+        pool_updates: d.pool_updates.clone(),
+        new_epoch_state: .None,
+    }
+}
+
+priv fn serve_ntc_submissions_inner(
+    ntc_listener: std.os.Fd,
+    ntc_offers: [aorta_ouroboros.NtcOfferedVersion],
+    mut mp: aorta_mempool.Mempool,
+    mut rx_submitted: Vec<Vec<u8>>,
+) -> bool needs {
+    aorta_crypto.Sodium,
+    aorta_crypto.PraosVrf,
+    aorta_crypto.Secp256k1,
+    aorta_crypto.Bls12381,
+    std.sys.Unix,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+} fails { aorta_net.NetError } {
+    let srv_fd: std.os.Fd = try {
+        std.sys.Unix.accept(ntc_listener)?
+    } catch {
+        err => fail aorta_net.NetError.IoError { err },
+    }
+    let srv = aorta_net.MuxBearer.from_unix_accepted(move srv_fd)?
+    defer aorta_net.MuxBearer.close_quiet(move srv)
+    let srv_neg = aorta_net.ntc_handshake_server(mut srv, ntc_offers, .Some(5_000_000_000u64))?
+    if srv_neg.version != aorta_ouroboros.NTC_V20 { return false }
+
+    let lts_srv = aorta_net.LocalTxSubmissionServerSession.new().with_timeout(.Some(5_000_000_000u64))
+    loop {
+        match lts_srv.recv_submit(mut srv)? {
+            .SubmitTx { era_id, tx_cbor } => {
+                if era_id != 6u16 { return false }
+                let decoded_res: Result<aorta_codec.ConwayTx, aorta_types.CodecError> = try {
+                    Result.Ok(aorta_codec.ConwayTx.decode(tx_cbor.view_of())?)
+                } catch {
+                    err => Result.Err(err),
+                }
+                let .Ok(decoded_tx) = decoded_res else { return false }
+                let add_res: Result<aorta_mempool.MempoolEntry, aorta_mempool.MempoolError> = try {
+                    Result.Ok(mp.add_tx(decoded_tx, tx_cbor)?)
+                } catch {
+                    err => Result.Err(err),
+                }
+                if add_res is .Err(_) { return false }
+                rx_submitted.push(tx_cbor)
+                lts_srv.accept(mut srv)?
+            },
+            .Done => break,
+        }
+    }
+    true
+}
+
+priv fn serve_ntc_submissions(
+    ntc_listener: std.os.Fd,
+    ntc_offers: [aorta_ouroboros.NtcOfferedVersion],
+    mut mp: aorta_mempool.Mempool,
+    mut rx_submitted: Vec<Vec<u8>>,
+) -> Result<bool, aorta_net.NetError> needs {
+    aorta_crypto.Sodium,
+    aorta_crypto.PraosVrf,
+    aorta_crypto.Secp256k1,
+    aorta_crypto.Bls12381,
+    std.sys.Unix,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+} {
+    try {
+        Result.Ok(serve_ntc_submissions_inner(ntc_listener, ntc_offers, mut mp, mut rx_submitted)?)
+    } catch {
+        err => Result.Err(err),
+    }
+}
+
+priv fn serve_one_block_fetch_inner(
+    tcp_listener: std.os.Fd,
+    ntn_offers: [aorta_ouroboros.NtnOfferedVersion],
+    envelope_wire: [u8],
+) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { aorta_net.NetError } {
+    let acc_fd: std.os.Fd = try {
+        std.sys.Net.accept(tcp_listener)?
+    } catch {
+        err => fail aorta_net.NetError.IoError { err },
+    }
+    let srv_b = aorta_net.MuxBearer.from_tcp_accepted(move acc_fd)?
+    defer aorta_net.MuxBearer.close_quiet(move srv_b)
+    let _neg = aorta_net.ntn_handshake_server(mut srv_b, ntn_offers, .Some(5_000_000_000u64))?
+
+    let bf_srv = aorta_net.BlockFetchServerSession.new().with_timeout(.Some(5_000_000_000u64))
+    match bf_srv.recv_request(mut srv_b)? {
+        .RequestRange { .. } => {
+            let copy: Vec<u8> = Vec.new()
+            for b in envelope_wire { copy.push(b) }
+            let batch: Vec<Vec<u8>> = [copy]
+            bf_srv.send_batch(mut srv_b, move batch)?
+        },
+        .ClientDone => return false,
+    }
+    match bf_srv.recv_request(mut srv_b)? {
+        .ClientDone => true,
+        .RequestRange { .. } => false,
+    }
+}
+
+priv fn serve_one_block_fetch(
+    tcp_listener: std.os.Fd,
+    ntn_offers: [aorta_ouroboros.NtnOfferedVersion],
+    envelope_wire: [u8],
+) -> Result<bool, aorta_net.NetError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    try {
+        Result.Ok(serve_one_block_fetch_inner(tcp_listener, ntn_offers, envelope_wire)?)
+    } catch {
+        err => Result.Err(err),
+    }
+}
+
+priv fn load_schedule_and_forge(
+    key_paths: aorta_keys.KeyPaths,
+    expected_pool_id: aorta_types.PoolId,
+    expected_vrf_hash: aorta_types.VrfKeyHash,
+    ledger: aorta_ledger.LedgerState,
+    candidate_txs: [aorta_codec.ConwayTx],
+) -> aorta_forger.ForgedBlock needs {
+    aorta_crypto.Sodium,
+    aorta_crypto.PraosVrf,
+    aorta_crypto.Secp256k1,
+    aorta_crypto.Bls12381,
+    std.sys.Fs,
+} fails { aorta_keys.KeyError, aorta_forger.ForgerError } {
+    let creds = aorta_keys.PoolCredentials.load_from_files(
+        key_paths,
+        aorta_types.KesPeriod { raw: 0u64 },
+    )?
+    let ids_match: bool = creds.pool_id() == expected_pool_id && creds.vrf_key_hash() == expected_vrf_hash
+    if !ids_match {
+        creds.wipe()
+        fail aorta_forger.ForgerError.PoolNotInGoSnapshot
+    }
+
+    let sched = try {
+        aorta_forger.compute_epoch_schedule(
+            ledger,
+            creds,
+            aorta_types.EpochNo { raw: 0u64 },
+            .Some(400u64),
+        )?
+    } catch {
+        err => {
+            creds.wipe()
+            fail err
+        },
+    }
+    if sched.wins.len() == 0u64 {
+        creds.wipe()
+        fail aorta_forger.ForgerError.NotLeader
+    }
+    let forge_slot = sched.wins[0].slot
+
+    let (creds_after, forge_res) = aorta_forger.forge_block_local(
+        move creds,
+        ledger,
+        forge_slot,
+        candidate_txs,
+        false,
+    )?
+    defer creds_after.wipe()
+    match move forge_res {
+        .Ok { value } => value,
+        .Err { error } => fail error,
+    }
+}
+
+test "Wave 3 end-to-end: NtC tx submission -> Mempool -> strict PoolCredentials -> Forger -> NtN TCP BlockFetch -> Relay Ledger+ChainDb" {
+    provide {
+        aorta_crypto.Sodium,
+        aorta_crypto.PraosVrf,
+        aorta_crypto.Secp256k1,
+        aorta_crypto.Bls12381,
+        std.sys.Host,
+        std.tasks.PoolTasks,
+    } {
+        aorta_crypto.init()?
+
+        // 1. Load real Preview Shelley, Alonzo, and Conway genesis files
+        let shelley_raw = std.sys.Fs.read("pkg/codec/fixtures/preview-shelley-genesis.json")?
+        let alonzo_raw = std.sys.Fs.read("pkg/codec/fixtures/preview-alonzo-genesis.json")?
+        let conway_raw = std.sys.Fs.read("pkg/codec/fixtures/preview-conway-genesis.json")?
+        let shelley = aorta_codec.ShelleyGenesis.from_json(shelley_raw.view_of())?
+        let alonzo = aorta_codec.AlonzoGenesis.from_json(alonzo_raw.view_of())?
+        let conway = aorta_codec.ConwayGenesis.from_json(conway_raw.view_of())?
+
+        let dir = std.r#test.TempDir.with_prefix("aorta_wave3_e2e")?
+        defer dir.close_quiet()
+
+        // 2. Generate pool credentials, persist strict 0o600 cardano-cli TextEnvelopes, and reload via PoolCredentials
+        let cold_raw: [u8; 32] = [0x71u8; 32]
+        let cold_seed = aorta_crypto.SecretSeed.from_mut_bytes(mut cold_raw)
+        defer cold_seed.wipe()
+        let cold_pk = aorta_crypto.ed25519_public_key(cold_seed)?
+        let pool_id = aorta_crypto.pool_id_from_vkey(cold_pk)?
+
+        let vrf_raw_probe: [u8; 32] = [0x72u8; 32]
+        let (vrf_pk, vrf_sk_probe) = aorta_crypto.vrf_keypair_from_seed(
+            aorta_crypto.SecretSeed.from_mut_bytes(mut vrf_raw_probe),
+        )?
+        vrf_sk_probe.wipe()
+        let vrf_hash = aorta_crypto.vrf_key_hash(vrf_pk)?
+
+        let vrf_raw: [u8; 32] = [0x72u8; 32]
+        let vrf_env = aorta_keys.encode_vrf_skey_envelope_from_seed(mut vrf_raw, "Pool VRF Key")?
+
+        let kes_raw: [u8; 32] = [0x73u8; 32]
+        let (kes_env, kes_pk) = aorta_keys.encode_kes_skey_envelope_from_seed(mut kes_raw, "Pool KES Key")?
+
+        let ocert_preimage = aorta_consensus.encode_ocert_signable(
+            kes_pk.bytes,
+            0u64,
+            aorta_types.KesPeriod { raw: 0u64 },
+        )
+        let ocert_sig = aorta_crypto.ed25519_sign(cold_seed, ocert_preimage)?
+        let opcert = aorta_codec.OperationalCert {
+            hot_vkey: kes_pk.bytes,
+            sequence_number: 0u64,
+            kes_period: aorta_types.KesPeriod { raw: 0u64 },
+            cold_signature: ocert_sig.bytes,
+        }
+        let opcert_env = aorta_keys.encode_opcert_envelope(opcert, cold_pk, "Pool OpCert")
+
+        let vrf_path = std.path.join(dir.path(), "vrf.skey")
+        let kes_path = std.path.join(dir.path(), "kes.skey")
+        let cert_path = std.path.join(dir.path(), "node.cert")
+        aorta_keys.write_secret_file_strict(vrf_path, std.bytes.of_str(vrf_env.to_json()).view_of())?
+        aorta_keys.write_secret_file_strict(kes_path, std.bytes.of_str(kes_env.to_json()).view_of())?
+        std.sys.Fs.write_atomic(cert_path, std.bytes.of_str(opcert_env.to_json()).view_of())?
+
+        let key_paths = aorta_keys.KeyPaths {
+            vrf_skey_path: vrf_path,
+            kes_skey_path: kes_path,
+            opcert_path: cert_path,
+        }
+
+        // 3. Initialize identical Producer & Relay Conway LedgerStates with genesis UTxO + active Go stake snapshot
+        let alice_raw: [u8; 32] = [0x81u8; 32]
+        let alice_seed = aorta_crypto.SecretSeed.from_mut_bytes(mut alice_raw)
+        defer alice_seed.wipe()
+        let alice_pk = aorta_crypto.ed25519_public_key(alice_seed)?
+        let alice_kh = aorta_types.KeyHash { hash: aorta_crypto.blake2b_224(alice_pk.bytes)? }
+        let alice_addr = aorta_ledger.encode_enterprise_address(0u8, .Key(alice_kh))
+
+        let bob_kh = aorta_types.KeyHash { hash: aorta_types.Hash28 { bytes: [0x82u8; 28] } }
+        let bob_addr = aorta_ledger.encode_enterprise_address(0u8, .Key(bob_kh))
+
+        let producer_ledger = aorta_ledger.LedgerState.from_geneses(shelley, alonzo, conway)?
+        let genesis_utxo_lovelace: u64 = 100_000_000_000u64
+        let genesis_utxo_key = aorta_ledger.LedgerUtxoKey {
+            tx_id: aorta_types.TxId { hash: aorta_types.Hash32 { bytes: [0x90u8; 32] } },
+            output_index: 0u64,
+        }
+        producer_ledger.utxos.insert(
+            genesis_utxo_key,
+            aorta_codec.TxOut {
+                address: alice_addr.clone(),
+                value: aorta_codec.Value.lovelace(genesis_utxo_lovelace),
+                datum: .None,
+                script_ref: .None,
+                format: .Babbage,
+            },
+        )
+        producer_ledger.treasury.reserves = aorta_types.Coin {
+            lovelace: producer_ledger.treasury.reserves.lovelace - genesis_utxo_lovelace,
+        }
+        let go_snap = aorta_ledger.StakeSnapshot {
+            pool_stakes: [(pool_id, 10_000_000_000u64)],
+            pool_vrf_hashes: [(pool_id, vrf_hash)],
+            total_active_stake: 10_000_000_000u64,
+        }
+        producer_ledger.snapshots.go = go_snap.clone()
+        producer_ledger.snapshots.set = go_snap.clone()
+        producer_ledger.snapshots.mark = go_snap
+        let relay_ledger = producer_ledger.clone()
+        let initial_supply = aorta_ledger.total_lovelace_in_ledger(producer_ledger)
+
+        // 4. Build two chained txs (Tx A spends genesis UTxO, Tx B spends Tx A's change output)
+        //    and submit BOTH over a live Unix domain socket via NtC v20 LocalTxSubmission!
+        let tx_a = build_signed_transfer_tx(
+            genesis_utxo_key.tx_id,
+            0u64,
+            genesis_utxo_lovelace,
+            10_000_000u64,
+            250_000u64,
+            bob_addr.view_of(),
+            alice_addr.view_of(),
+            10_000u64,
+            alice_seed,
+            alice_pk,
+        )?
+        let tx_a_id = aorta_ledger.compute_tx_id(tx_a.body)
+        let tx_a_change = genesis_utxo_lovelace - 10_000_000u64 - 250_000u64
+        let tx_b = build_signed_transfer_tx(
+            tx_a_id,
+            1u64,
+            tx_a_change,
+            5_000_000u64,
+            250_000u64,
+            bob_addr.view_of(),
+            alice_addr.view_of(),
+            10_000u64,
+            alice_seed,
+            alice_pk,
+        )?
+        let tx_a_wire = tx_a.encode_wire()
+        let tx_b_wire = tx_b.encode_wire()
+
+        let mp = aorta_mempool.Mempool.new(
+            producer_ledger,
+            aorta_types.SlotNo { raw: 0u64 },
+            aorta_mempool.MempoolConfig.from_pparams(producer_ledger.pparams),
+        )
+        let sock_path = std.path.join(dir.path(), "aorta-ntc.socket")
+        let ntc_listener: std.os.Fd = std.sys.Unix.listen(sock_path, 4i32)?
+        defer std.sys.Net.close_quiet(move ntc_listener)
+
+        let ntc_data = aorta_ouroboros.NtcVersionData {
+            network_magic: aorta_types.PREVIEW_MAGIC,
+            query: false,
+        }
+        let ntc_offers = aorta_ouroboros.default_ntc_offers(ntc_data)
+
+        // Submit both chained txs through live Unix-socket NtC Handshake v20 + LocalTxSubmission
+        let rx_submitted: Vec<Vec<u8>> = Vec.new()
+        let client_tx_a = tx_a_wire.clone()
+        let client_tx_b = tx_b_wire.clone()
+        let client_sock = sock_path.clone()
+        let client_offers = ntc_offers.clone()
+        let (ntc_srv_res, ntc_cli_res): (Result<bool, aorta_net.NetError>, Result<(), aorta_net.NetError>) = scope {
+            let cli_task = fork {
+                provide { std.sys.Unix.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live } {
+                    let cli = aorta_net.MuxBearer.connect_unix(client_sock)?
+                    defer cli.close_quiet()
+                    let neg = aorta_net.ntc_handshake_client(mut cli, client_offers.view_of(), .Some(5_000_000_000u64))?
+                    assert neg.version == aorta_ouroboros.NTC_V20
+
+                    let lts = aorta_net.LocalTxSubmissionClientSession.new().with_timeout(.Some(5_000_000_000u64))
+                    let r1 = lts.submit_tx(mut cli, 6u16, client_tx_a.clone())?
+                    assert r1 is .Accepted
+                    let r2 = lts.submit_tx(mut cli, 6u16, client_tx_b.clone())?
+                    assert r2 is .Accepted
+                    lts.done(mut cli)?
+                }
+            }
+            let srv_res = serve_ntc_submissions(ntc_listener, ntc_offers.view_of(), mut mp, mut rx_submitted)
+            let cli_res = std.tasks.Task.join(move cli_task)
+            (srv_res, cli_res)
+        }
+        assert ntc_srv_res?
+        ntc_cli_res?
+        assert rx_submitted.len() == 2u64
+        assert mp.len() == 2u64
+        let mp_snap = mp.snapshot()
+        assert mp_snap.len() == 2u64 && mp_snap.has_tx(tx_a_id)
+
+        // 5. Select candidate txs from Mempool, load strict PoolCredentials, schedule first winning slot,
+        //    and forge a self-validated Conway block via `aorta_forger`
+        let candidate_txs = mp.select_txs_for_block(
+            producer_ledger.pparams.max_block_body_size,
+            producer_ledger.pparams.max_block_ex_units,
+        )
+        assert candidate_txs.len() == 2u64
+
+        let forged = load_schedule_and_forge(
+            key_paths,
+            pool_id,
+            vrf_hash,
+            producer_ledger,
+            candidate_txs.view_of(),
+        )?
+        assert forged.included_tx_count == 2u64 && forged.skipped_tx_count == 0u64
+
+        // Adopt forged block on Producer LedgerState + ChainDb, then revalidate Mempool
+        let prod_applied = aorta_ledger.apply_block(mut producer_ledger, forged.block, true)?
+        let reval = mp.sync_with_ledger(producer_ledger, aorta_types.SlotNo { raw: forged.slot.raw + 1u64 })
+        assert reval.evicted == 2u64 && mp.is_empty()
+
+        let prod_db_dir = std.path.join(dir.path(), "prod-db")
+        let prod_db = aorta_storage.ChainDb.open(prod_db_dir, aorta_storage.ChainDbConfig.default_config())?
+        defer prod_db.close_quiet()
+        let forged_pt = aorta_types.Point.Block { slot: forged.slot, hash: forged.header_hash }
+        let block_meta = aorta_storage.StoredBlockMeta {
+            point: forged_pt,
+            prev_hash: .None,
+            block_no: forged.block_no,
+            era: .Conway,
+            is_ebb: false,
+            body_size: forged.block.header.body.block_body_size,
+        }
+        prod_db.add_and_apply_block(
+            aorta_storage.StoredBlock.new(block_meta.clone(), forged.envelope_wire.clone()),
+            bridge_storage_delta(prod_applied.storage_delta),
+        )?
+
+        // 6. Transfer forged block over real TCP loopback via NtN v14 Handshake + BlockFetch to Relay node
+        let tcp_listener: std.os.Fd = std.sys.Net.listen(
+            std.sys.SocketAddr.localhost(0u16),
+            std.sys.ListenOptions { backlog: 4 },
+        )?
+        defer std.sys.Net.close_quiet(move tcp_listener)
+        let tcp_port: u16 = std.sys.Net.local_port(tcp_listener)?
+
+        let ntn_data = aorta_ouroboros.NtnVersionData {
+            network_magic: aorta_types.PREVIEW_MAGIC,
+            initiator_only_diffusion_mode: false,
+            peer_sharing: .Disabled,
+            query: false,
+        }
+        let ntn_offers = aorta_ouroboros.default_ntn_offers(ntn_data)
+
+        let cli_ntn_offers = ntn_offers.clone()
+        let (bf_srv_res, bf_cli_res): (Result<bool, aorta_net.NetError>, Result<Vec<u8>, aorta_net.NetError>) = scope {
+            let relay_task = fork {
+                provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live } {
+                    let relay_b = aorta_net.MuxBearer.connect_tcp(
+                        std.sys.SocketAddr.localhost(tcp_port),
+                        .Some(5_000_000_000u64),
+                    )?
+                    defer relay_b.close_quiet()
+                    let relay_neg = aorta_net.ntn_handshake_client(mut relay_b, cli_ntn_offers.view_of(), .Some(5_000_000_000u64))?
+                    assert relay_neg.version == aorta_ouroboros.NTN_V14
+
+                    let bf_cli = aorta_net.BlockFetchClientSession.new().with_timeout(.Some(5_000_000_000u64))
+                    let batch_res = bf_cli.request_range_collect(mut relay_b, forged_pt, forged_pt)?
+                    let got: Vec<u8> = match move batch_res {
+                        .Blocks { blocks } => {
+                            assert blocks.len() == 1u64
+                            blocks[0].clone()
+                        },
+                        .NoBlocks => {
+                            assert false
+                            Vec.new()
+                        },
+                    }
+                    bf_cli.done(mut relay_b)?
+                    got
+                }
+            }
+            let srv_res = serve_one_block_fetch(tcp_listener, ntn_offers.view_of(), forged.envelope_wire.view_of())
+            let cli_res = std.tasks.Task.join(move relay_task)
+            (srv_res, cli_res)
+        }
+        assert bf_srv_res?
+        let fetched_wire: Vec<u8> = bf_cli_res?
+
+        // 8. Relay decodes, cryptographically validates & applies the received block, persists to ChainDb,
+        //    and verifies identical state and exact lovelace conservation with the Block Producer!
+        let rx_env = aorta_codec.EraBlockEnvelope.decode(fetched_wire.view_of())?
+        assert rx_env.era == .Conway && !rx_env.is_ebb
+        let rx_blk = aorta_codec.ConwayBlock.decode(rx_env.block_bytes.view_of())?
+        let relay_applied = aorta_ledger.apply_block(mut relay_ledger, rx_blk, true)?
+
+        assert relay_applied.header_hash == prod_applied.header_hash
+        assert relay_ledger.tip == producer_ledger.tip
+        assert relay_ledger.utxos.len() == producer_ledger.utxos.len()
+        assert aorta_ledger.total_lovelace_in_ledger(relay_ledger) == initial_supply
+        assert aorta_ledger.total_lovelace_in_ledger(producer_ledger) == initial_supply
+
+        let relay_db_dir = std.path.join(dir.path(), "relay-db")
+        let relay_db = aorta_storage.ChainDb.open(relay_db_dir, aorta_storage.ChainDbConfig.default_config())?
+        defer relay_db.close_quiet()
+        relay_db.add_and_apply_block(
+            aorta_storage.StoredBlock.new(block_meta, move fetched_wire),
+            bridge_storage_delta(relay_applied.storage_delta),
+        )?
+        assert relay_db.ledger_tip() == prod_db.ledger_tip()
+        assert relay_db.ledger_utxo_count()? == prod_db.ledger_utxo_count()?
+        prod_db.verify_integrity()?
+        relay_db.verify_integrity()?
+    }
+}

@@ -1,0 +1,1895 @@
+/// Conway Phase-1 transaction validation, native script evaluation, exact ADA +
+/// MultiAsset value preservation, collateral validation, Plutus V1/V2/V3
+/// `ScriptContext` construction, and Phase-2 CEK script execution.
+///
+/// Reused directly by both `apply_block` and Wave 3B `aorta_mempool`.
+namespace aorta_ledger
+
+/// Maximum recursion depth allowed while decoding/evaluating nested CBOR native scripts.
+priv const NATIVE_SCRIPT_MAX_DEPTH: u64 = 64u64
+
+/// Result returned by `validate_tx_readonly` and `validate_and_apply_tx`.
+@derive(Eq)
+pub struct TxValidationResult {
+    pub tx_id: aorta_types.TxId,
+    pub consumed_ex_units: aorta_codec.ExUnits,
+    pub fee_collected: aorta_types.Coin,
+    pub is_collateral_only: bool,
+    pub spent_utxos: Vec<(LedgerUtxoKey, aorta_codec.TxOut)>,
+    pub created_utxos: Vec<(LedgerUtxoKey, aorta_codec.TxOut)>,
+}
+
+/// Script artifact resolved from a transaction witness set or a reference script UTxO.
+@derive(Eq)
+pub enum ResolvedScript {
+    Native(Vec<u8>),
+    Plutus {
+        version: aorta_plutus.PlutusVersion,
+        cbor_bytes: Vec<u8>,
+    },
+}
+
+/// One required Plutus script execution queued during Phase-1 for Phase-2 CEK evaluation.
+@derive(Eq)
+pub struct PlutusInvocation {
+    pub script_hash: aorta_types.ScriptHash,
+    pub version: aorta_plutus.PlutusVersion,
+    pub cbor_bytes: Vec<u8>,
+    pub tag: aorta_codec.RedeemerTag,
+    pub index: u64,
+    pub spending_input: Option<LedgerUtxoKey>,
+    pub spending_output: Option<aorta_codec.TxOut>,
+    pub policy_id: Option<aorta_types.ScriptHash>,
+    pub reward_cred: Option<aorta_codec.Credential>,
+    pub cert_index: Option<u64>,
+    pub voter: Option<aorta_codec.Voter>,
+    pub proposal_index: Option<u64>,
+}
+
+/// Validated Phase-1 transaction plan handed to Phase-2 script evaluation and state commit.
+@derive(Eq)
+pub struct Phase1Outcome {
+    pub tx_id: aorta_types.TxId,
+    pub sorted_inputs: Vec<(LedgerUtxoKey, aorta_codec.TxOut)>,
+    pub sorted_ref_inputs: Vec<(LedgerUtxoKey, aorta_codec.TxOut)>,
+    pub collateral_spent: Vec<(LedgerUtxoKey, aorta_codec.TxOut)>,
+    pub net_collateral: aorta_types.Coin,
+    pub plutus_invocations: Vec<PlutusInvocation>,
+    pub cert_gov: CertGovSummary,
+}
+
+/// Result of Phase-2 Plutus script execution.
+@derive(Copy, Eq, Hash, Show)
+pub struct Phase2Outcome {
+    pub consumed_ex_units: aorta_codec.ExUnits,
+    pub is_collateral_only: bool,
+}
+
+/// Composite key `(policy_id, asset_name)` for exact `BigInt` MultiAsset conservation checks.
+@derive(Eq, Hash)
+priv struct AssetKey {
+    pub policy_id: aorta_types.ScriptHash,
+    pub name: Vec<u8>,
+}
+
+/// Computes `TxId = Blake2b-256(tx.body.raw_bytes)` (falling back to canonical encoding if empty).
+pub fn compute_tx_id(body: aorta_codec.TxBody) -> aorta_types.TxId {
+    if !body.raw_bytes.is_empty() {
+        aorta_types.TxId { hash: blake2b_256_pure(body.raw_bytes.view_of()) }
+    } else {
+        let enc = body.encode()
+        aorta_types.TxId { hash: blake2b_256_pure(enc.view_of()) }
+    }
+}
+
+/// Decodes a `TxOut.script_ref` payload (`[0, native_cbor // 1..3, plutus_bytes]`) into its
+/// `(ScriptHash, ResolvedScript)`.
+pub fn decode_ref_script(raw_cbor: [u8]) -> (aorta_types.ScriptHash, ResolvedScript) fails { LedgerError } {
+    if raw_cbor.is_empty() {
+        fail .CodecFailure
+    }
+    let dec = try { cbor.Decoder.new(raw_cbor, cbor.Options.standard())? } catch {
+        _ => fail .CodecFailure,
+    }
+    let arr_opt = try { dec.array(raw_cbor)? } catch { _ => fail .CodecFailure }
+    let is_indef: bool = match arr_opt {
+        .Some(n) => {
+            if n != 2u64 { fail .CodecFailure }
+            false
+        },
+        .None => true,
+    }
+    let tag = try { dec.u64(raw_cbor)? } catch { _ => fail .CodecFailure }
+    let res: (aorta_types.ScriptHash, ResolvedScript) = match tag {
+        0u64 => {
+            let start = dec.at()
+            try { dec.skip(raw_cbor)? } catch { _ => fail .CodecFailure }
+            let end = dec.at()
+            let ns_bytes = slice_to_vec(raw_cbor[start..end])
+            let sh = native_script_hash(ns_bytes.view_of())
+            (sh, .Native(move ns_bytes))
+        },
+        1u64 => {
+            let bs = try { dec.bytes(raw_cbor)? } catch { _ => fail .CodecFailure }
+            let sh = plutus_script_hash(.V1, bs.view_of())
+            (sh, .Plutus { version: .V1, cbor_bytes: move bs })
+        },
+        2u64 => {
+            let bs = try { dec.bytes(raw_cbor)? } catch { _ => fail .CodecFailure }
+            let sh = plutus_script_hash(.V2, bs.view_of())
+            (sh, .Plutus { version: .V2, cbor_bytes: move bs })
+        },
+        3u64 => {
+            let bs = try { dec.bytes(raw_cbor)? } catch { _ => fail .CodecFailure }
+            let sh = plutus_script_hash(.V3, bs.view_of())
+            (sh, .Plutus { version: .V3, cbor_bytes: move bs })
+        },
+        _ => fail .CodecFailure,
+    }
+    if is_indef {
+        try { dec.break_code(raw_cbor)? } catch { _ => fail .CodecFailure }
+    }
+    try { dec.expect_end()? } catch { _ => fail .CodecFailure }
+    res
+}
+
+// ============================================================================
+// Native Script Evaluator (`0..=5`)
+// ============================================================================
+
+priv fn key_hash_in_list(target: aorta_types.KeyHash, list: [aorta_types.KeyHash]) -> bool {
+    for kh in list {
+        if kh == target {
+            return true
+        }
+    }
+    false
+}
+
+priv fn eval_native_script_at(
+    mut dec: cbor.Decoder,
+    wire: [u8],
+    verified_vkeys: [aorta_types.KeyHash],
+    validity_start: Option<aorta_types.SlotNo>,
+    ttl: Option<aorta_types.SlotNo>,
+    depth: u64,
+) -> bool fails { LedgerError } {
+    if depth > NATIVE_SCRIPT_MAX_DEPTH {
+        fail .CodecFailure
+    }
+    let arr_opt = try { dec.array(wire)? } catch { _ => fail .CodecFailure }
+    let tag = try { dec.u64(wire)? } catch { _ => fail .CodecFailure }
+    let passed: bool = match tag {
+        0u64 => {
+            if arr_opt is .Some(n) && n != 2u64 { fail .CodecFailure }
+            let bs = try { dec.bytes(wire)? } catch { _ => fail .CodecFailure }
+            let h28 = try { aorta_types.Hash28.from_slice(bs.view_of())? } catch {
+                _ => fail .CodecFailure,
+            }
+            key_hash_in_list(aorta_types.KeyHash { hash: h28 }, verified_vkeys)
+        },
+        1u64 => {
+            if arr_opt is .Some(n) && n != 2u64 { fail .CodecFailure }
+            let sub_opt = try { dec.array(wire)? } catch { _ => fail .CodecFailure }
+            let all_ok: bool = true
+            match sub_opt {
+                .Some(m) => {
+                    for _ in 0u64..m {
+                        let ok = eval_native_script_at(
+                            mut dec,
+                            wire,
+                            verified_vkeys,
+                            validity_start,
+                            ttl,
+                            depth + 1u64,
+                        )?
+                        if !ok { all_ok = false }
+                    }
+                },
+                .None => {
+                    loop {
+                        let k = try { dec.peek_kind(wire)? } catch { _ => fail .CodecFailure }
+                        if k is .Break {
+                            try { dec.break_code(wire)? } catch { _ => fail .CodecFailure }
+                            break
+                        }
+                        let ok = eval_native_script_at(
+                            mut dec,
+                            wire,
+                            verified_vkeys,
+                            validity_start,
+                            ttl,
+                            depth + 1u64,
+                        )?
+                        if !ok { all_ok = false }
+                    }
+                },
+            }
+            all_ok
+        },
+        2u64 => {
+            if arr_opt is .Some(n) && n != 2u64 { fail .CodecFailure }
+            let sub_opt = try { dec.array(wire)? } catch { _ => fail .CodecFailure }
+            let any_ok: bool = false
+            match sub_opt {
+                .Some(m) => {
+                    for _ in 0u64..m {
+                        let ok = eval_native_script_at(
+                            mut dec,
+                            wire,
+                            verified_vkeys,
+                            validity_start,
+                            ttl,
+                            depth + 1u64,
+                        )?
+                        if ok { any_ok = true }
+                    }
+                },
+                .None => {
+                    loop {
+                        let k = try { dec.peek_kind(wire)? } catch { _ => fail .CodecFailure }
+                        if k is .Break {
+                            try { dec.break_code(wire)? } catch { _ => fail .CodecFailure }
+                            break
+                        }
+                        let ok = eval_native_script_at(
+                            mut dec,
+                            wire,
+                            verified_vkeys,
+                            validity_start,
+                            ttl,
+                            depth + 1u64,
+                        )?
+                        if ok { any_ok = true }
+                    }
+                },
+            }
+            any_ok
+        },
+        3u64 => {
+            if arr_opt is .Some(n) && n != 3u64 { fail .CodecFailure }
+            let req_n = try { dec.i64(wire)? } catch { _ => fail .CodecFailure }
+            let sub_opt = try { dec.array(wire)? } catch { _ => fail .CodecFailure }
+            let count_ok: i64 = 0i64
+            match sub_opt {
+                .Some(m) => {
+                    for _ in 0u64..m {
+                        let ok = eval_native_script_at(
+                            mut dec,
+                            wire,
+                            verified_vkeys,
+                            validity_start,
+                            ttl,
+                            depth + 1u64,
+                        )?
+                        if ok { count_ok = count_ok + 1i64 }
+                    }
+                },
+                .None => {
+                    loop {
+                        let k = try { dec.peek_kind(wire)? } catch { _ => fail .CodecFailure }
+                        if k is .Break {
+                            try { dec.break_code(wire)? } catch { _ => fail .CodecFailure }
+                            break
+                        }
+                        let ok = eval_native_script_at(
+                            mut dec,
+                            wire,
+                            verified_vkeys,
+                            validity_start,
+                            ttl,
+                            depth + 1u64,
+                        )?
+                        if ok { count_ok = count_ok + 1i64 }
+                    }
+                },
+            }
+            count_ok >= req_n
+        },
+        4u64 => {
+            if arr_opt is .Some(n) && n != 2u64 { fail .CodecFailure }
+            let req_slot = try { dec.u64(wire)? } catch { _ => fail .CodecFailure }
+            match validity_start {
+                .Some(vs) => vs.raw >= req_slot,
+                .None => false,
+            }
+        },
+        5u64 => {
+            if arr_opt is .Some(n) && n != 2u64 { fail .CodecFailure }
+            let req_slot = try { dec.u64(wire)? } catch { _ => fail .CodecFailure }
+            match ttl {
+                .Some(t) => t.raw <= req_slot,
+                .None => false,
+            }
+        },
+        _ => fail .CodecFailure,
+    }
+    if arr_opt is .None {
+        try { dec.break_code(wire)? } catch { _ => fail .CodecFailure }
+    }
+    passed
+}
+
+/// Evaluates a CBOR-encoded Cardano native script (`0=PubKeyHash`, `1=All`, `2=Any`,
+/// `3=NOfK`, `4=InvalidBefore`, `5=InvalidHereafter`) against verified Ed25519 key hashes
+/// and the transaction's validity interval.
+pub fn eval_native_script(
+    script_cbor: [u8],
+    verified_vkeys: [aorta_types.KeyHash],
+    validity_start: Option<aorta_types.SlotNo>,
+    ttl: Option<aorta_types.SlotNo>,
+) -> bool fails { LedgerError } {
+    if script_cbor.is_empty() {
+        fail .CodecFailure
+    }
+    let dec = try { cbor.Decoder.new(script_cbor, cbor.Options.standard())? } catch {
+        _ => fail .CodecFailure,
+    }
+    let ok = eval_native_script_at(mut dec, script_cbor, verified_vkeys, validity_start, ttl, 0u64)?
+    try { dec.expect_end()? } catch { _ => fail .CodecFailure }
+    ok
+}
+
+// ============================================================================
+// MultiAsset & Output Checks
+// ============================================================================
+
+/// Validates min-UTxO, value CBOR size, and output address network ID for a single `TxOut`.
+priv fn validate_output(
+    tx_out: aorta_codec.TxOut,
+    pp: ProtocolParams,
+    expected_net: u8,
+) fails { LedgerError } {
+    let info = parse_address(tx_out.address.view_of())?
+    if !info.is_byron && info.network_id != expected_net {
+        fail .BadNetworkId
+    }
+    let enc_val = cbor.Encoder.new()
+    tx_out.value.encode_into(mut enc_val)
+    let val_cbor = enc_val.finish()
+    if val_cbor.len() > pp.max_value_size {
+        fail .ValueSizeExceeded
+    }
+    let out_cbor = tx_out.encode()
+    let .Some(total_bytes) = checked_add_u64(UTXO_ENTRY_OVERHEAD_BYTES, out_cbor.len()) else {
+        fail .OutputBelowMinUtxo
+    }
+    let .Some(min_ada) = checked_mul_u64(total_bytes, pp.coins_per_utxo_byte.lovelace) else {
+        fail .OutputBelowMinUtxo
+    }
+    if tx_out.value.coin.lovelace < min_ada {
+        fail .OutputBelowMinUtxo
+    }
+}
+
+priv fn add_asset_delta(
+    mut balances: std.Map<AssetKey, std.bigint.BigInt>,
+    policy_id: aorta_types.ScriptHash,
+    name: [u8],
+    delta: std.bigint.BigInt,
+) {
+    let key = AssetKey { policy_id, name: slice_to_vec(name) }
+    let next = match balances.get_cloned(key.clone()) {
+        .Some(cur) => cur.add(delta),
+        .None => delta.clone(),
+    }
+    balances.insert(move key, move next)
+}
+
+priv fn add_multi_asset(
+    mut balances: std.Map<AssetKey, std.bigint.BigInt>,
+    ma: [aorta_codec.PolicyAssets],
+    negate: bool,
+) {
+    for pa in ma {
+        for a in pa.assets {
+            let bi = std.bigint.BigInt.from_u64(a.quantity)
+            let signed = if negate { bi.neg() } else { bi }
+            add_asset_delta(mut balances, pa.policy_id, a.name.view_of(), signed)
+        }
+    }
+}
+
+priv fn all_asset_balances_zero(balances: std.Map<AssetKey, std.bigint.BigInt>) -> bool {
+    let all_zero: bool = true
+    balances.for_each(|_k: AssetKey, v: std.bigint.BigInt| {
+        if !v.is_zero() {
+            all_zero = false
+        }
+    })
+    all_zero
+}
+
+/// Canonical sorting helper for `Voter` (matches Conway CBOR tag ordering for redeemer indices).
+priv fn voter_tag(v: aorta_codec.Voter) -> u8 {
+    match v {
+        .CommitteeKeyHash(_) => 0u8,
+        .CommitteeScriptHash(_) => 1u8,
+        .DRepKeyHash(_) => 2u8,
+        .DRepScriptHash(_) => 3u8,
+        .StakePool(_) => 4u8,
+    }
+}
+
+priv fn voter_hash28(v: aorta_codec.Voter) -> aorta_types.Hash28 {
+    match v {
+        .CommitteeKeyHash(kh) => kh.hash,
+        .CommitteeScriptHash(sh) => sh.hash,
+        .DRepKeyHash(kh) => kh.hash,
+        .DRepScriptHash(sh) => sh.hash,
+        .StakePool(pid) => pid.hash,
+    }
+}
+
+priv fn compare_voter(a: aorta_codec.Voter, b: aorta_codec.Voter) -> std.Ordering {
+    let ta = voter_tag(a)
+    let tb = voter_tag(b)
+    if ta < tb {
+        .Less
+    } else if ta > tb {
+        .Greater
+    } else {
+        compare_hash28(voter_hash28(a), voter_hash28(b))
+    }
+}
+
+priv fn push_unique_key_hash(mut dst: Vec<aorta_types.KeyHash>, kh: aorta_types.KeyHash) {
+    for existing in dst {
+        if existing == kh {
+            return
+        }
+    }
+    dst.push(kh)
+}
+
+priv fn cert_witness_credential(cert: aorta_codec.Certificate) -> Option<aorta_codec.Credential> {
+    match cert {
+        .AccountRegistration { .. } => .None,
+        .AccountRegistrationDeposit { .. } => .None,
+        .AccountUnregistration { credential } => .Some(credential),
+        .AccountUnregistrationDeposit { credential, .. } => .Some(credential),
+        .StakeDelegation { credential, .. } => .Some(credential),
+        .VoteDelegation { credential, .. } => .Some(credential),
+        .StakeVoteDelegation { credential, .. } => .Some(credential),
+        .AccountRegStakeDelegation { credential, .. } => .Some(credential),
+        .AccountRegVoteDelegation { credential, .. } => .Some(credential),
+        .AccountRegStakeVoteDelegation { credential, .. } => .Some(credential),
+        .PoolRegistration { .. } => .None,
+        .PoolRetirement { .. } => .None,
+        .CommitteeAuthorization { cold_credential, .. } => .Some(cold_credential),
+        .CommitteeResignation { cold_credential, .. } => .Some(cold_credential),
+        .DRepRegistration { credential, .. } => .Some(credential),
+        .DRepUnregistration { credential, .. } => .Some(credential),
+        .DRepUpdate { credential, .. } => .Some(credential),
+    }
+}
+
+/// Validates Conway Phase-1 rules: tx size, inputs/ref-inputs existence & disjointness,
+/// validity interval, network IDs, min-UTxO & max value size, exact `Rational` minimum fee,
+/// certificates/withdrawals/governance dry-run, exact ADA & MultiAsset conservation,
+/// Ed25519 vkey witnesses, native scripts, and collateral rules.
+pub fn validate_tx_phase1(
+    state: LedgerState,
+    tx: aorta_codec.ConwayTx,
+    tx_wire_size: u64,
+    slot: aorta_types.SlotNo,
+) -> Phase1Outcome needs { aorta_crypto.Sodium } fails { LedgerError } {
+    let body = tx.body
+    let wits = tx.witness_set
+    let pp = state.pparams
+    let expected_net = network_id_byte(state.network_id)
+
+    // 1. Transaction size bound.
+    let effective_size = if tx_wire_size > 0u64 { tx_wire_size } else { tx.encode_wire().len() }
+    if effective_size > pp.max_tx_size {
+        fail .TxTooLarge
+    }
+
+    // 2. Network ID check on body.
+    if body.network_id is .Some(nid) && nid != expected_net {
+        fail .BadNetworkId
+    }
+
+    // 3. Validity interval bounds (`validity_interval_start <= slot < ttl`).
+    if body.validity_interval_start is .Some(start) && slot.raw < start.raw {
+        fail .InvalidBefore
+    }
+    if body.ttl is .Some(ttl) && slot.raw >= ttl.raw {
+        fail .ExpiredTtl
+    }
+
+    // 4. Inputs: non-empty, no duplicates, all exist in UTxO set.
+    if body.inputs.is_empty() {
+        fail .EmptyInputs
+    }
+    let seen_inputs: std.Set<LedgerUtxoKey> = std.Set.new()
+    let spent_pairs: Vec<(LedgerUtxoKey, aorta_codec.TxOut)> = Vec.with_capacity(body.inputs.len())
+    for inp in body.inputs {
+        let key = LedgerUtxoKey.from_input(inp)
+        if !seen_inputs.insert(key) {
+            fail .DuplicateInput
+        }
+        let .Some(tx_out) = state.utxos.get_cloned(key) else {
+            fail .InputNotFound
+        }
+        spent_pairs.push((key, move tx_out))
+    }
+
+    // Sort inputs in canonical Cardano TxIn order (for deterministic Spend redeemer indexing).
+    spent_pairs.sort_by(
+        |a: (LedgerUtxoKey, aorta_codec.TxOut), b: (LedgerUtxoKey, aorta_codec.TxOut)| -> std.Ordering {
+            std.Ord.cmp(a.0, b.0)
+        },
+    )
+
+    // 5. Reference inputs: all exist in UTxO set, and disjoint from spending inputs (Conway!).
+    let seen_refs: std.Set<LedgerUtxoKey> = std.Set.new()
+    let ref_pairs: Vec<(LedgerUtxoKey, aorta_codec.TxOut)> = Vec.with_capacity(body.reference_inputs.len())
+    for rinp in body.reference_inputs {
+        let key = LedgerUtxoKey.from_input(rinp)
+        if seen_inputs.contains(key) {
+            fail .DisjointInputsViolation
+        }
+        let .Some(tx_out) = state.utxos.get_cloned(key) else {
+            fail .ReferenceInputNotFound
+        }
+        if seen_refs.insert(key) {
+            ref_pairs.push((key, move tx_out))
+        }
+    }
+    ref_pairs.sort_by(
+        |a: (LedgerUtxoKey, aorta_codec.TxOut), b: (LedgerUtxoKey, aorta_codec.TxOut)| -> std.Ordering {
+            std.Ord.cmp(a.0, b.0)
+        },
+    )
+
+    // 6. Validate outputs (min-UTxO, value size, network ID).
+    for out in body.outputs {
+        validate_output(out, pp, expected_net)?
+    }
+
+    // 7. Declared redeemer ExUnits sum and tx ExUnits ceiling.
+    let decl_mem: u64 = 0u64
+    let decl_steps: u64 = 0u64
+    for r in wits.redeemers {
+        let .Some(nm) = checked_add_u64(decl_mem, r.ex_units.mem) else { fail .ExUnitsExceeded }
+        let .Some(ns) = checked_add_u64(decl_steps, r.ex_units.steps) else { fail .ExUnitsExceeded }
+        decl_mem = nm
+        decl_steps = ns
+    }
+    if decl_mem > pp.max_tx_ex_units.mem || decl_steps > pp.max_tx_ex_units.steps {
+        fail .ExUnitsExceeded
+    }
+
+    // 8. Reference script size & exact Rational minimum fee check.
+    let ref_script_bytes: u64 = 0u64
+    for pair in spent_pairs {
+        if pair.1.script_ref is .Some(sr) {
+            let .Some(nb) = checked_add_u64(ref_script_bytes, sr.len()) else { fail .FeeTooSmall }
+            ref_script_bytes = nb
+        }
+    }
+    for pair in ref_pairs {
+        if pair.1.script_ref is .Some(sr) {
+            let .Some(nb) = checked_add_u64(ref_script_bytes, sr.len()) else { fail .FeeTooSmall }
+            ref_script_bytes = nb
+        }
+    }
+
+    let linear_fee_bi = std.bigint.BigInt.from_u64(pp.min_fee_a.lovelace)
+        .mul(std.bigint.BigInt.from_u64(effective_size))
+        .add(std.bigint.BigInt.from_u64(pp.min_fee_b.lovelace))
+    let ex_fee_rat = rational.Rational.from_u64(decl_mem)
+        .mul(pp.price_mem)
+        .add(rational.Rational.from_u64(decl_steps).mul(pp.price_step))
+    let ex_fee = rat_ceil_u64(ex_fee_rat)
+    let ref_fee = compute_ref_script_fee(ref_script_bytes, pp.min_fee_ref_script_cost_per_byte)
+
+    let min_fee_bi = linear_fee_bi
+        .add(std.bigint.BigInt.from_u64(ex_fee))
+        .add(std.bigint.BigInt.from_u64(ref_fee))
+    let fee_bi = std.bigint.BigInt.from_u64(body.fee.lovelace)
+    if fee_bi < min_fee_bi {
+        fail .FeeTooSmall
+    }
+
+    // 9. Dry-run validate certificates, withdrawals, proposals, and voting procedures.
+    let cert_gov = validate_certs_withdrawals_gov(state, body)?
+
+    // 10. Exact ADA and MultiAsset preservation (arbitrary-precision BigInt, zero overflow).
+    let consumed_ada = std.bigint.BigInt.zero()
+    let asset_balances: std.Map<AssetKey, std.bigint.BigInt> = std.Map.new()
+    for pair in spent_pairs {
+        consumed_ada = consumed_ada.add(std.bigint.BigInt.from_u64(pair.1.value.coin.lovelace))
+        add_multi_asset(mut asset_balances, pair.1.value.multi_asset.view_of(), false)
+    }
+    consumed_ada = consumed_ada
+        .add(std.bigint.BigInt.from_u64(cert_gov.total_withdrawals))
+        .add(std.bigint.BigInt.from_u64(cert_gov.total_refunds))
+
+    for mp in body.mint {
+        for a in mp.assets {
+            add_asset_delta(
+                mut asset_balances,
+                mp.policy_id,
+                a.name.view_of(),
+                std.bigint.BigInt.from_i64(a.delta),
+            )
+        }
+    }
+
+    let produced_ada = std.bigint.BigInt.from_u64(body.fee.lovelace)
+        .add(std.bigint.BigInt.from_u64(cert_gov.total_deposits))
+    if body.treasury_donation is .Some(don) {
+        produced_ada = produced_ada.add(std.bigint.BigInt.from_u64(don.lovelace))
+    }
+    for out in body.outputs {
+        produced_ada = produced_ada.add(std.bigint.BigInt.from_u64(out.value.coin.lovelace))
+        add_multi_asset(mut asset_balances, out.value.multi_asset.view_of(), true)
+    }
+
+    if consumed_ada != produced_ada || !all_asset_balances_zero(asset_balances) {
+        fail .ValueNotPreserved
+    }
+
+    // 11. Verify all provided Ed25519 VKey witnesses against TxId = Blake2b-256(body.raw_bytes).
+    let tx_id = compute_tx_id(body)
+    let verified_vkeys: Vec<aorta_types.KeyHash> = Vec.with_capacity(wits.vkey_witnesses.len())
+    for vw in wits.vkey_witnesses {
+        let pk = aorta_crypto.Ed25519PublicKey { bytes: vw.vkey }
+        let sig = aorta_crypto.Ed25519Signature { bytes: vw.signature }
+        if !(aorta_crypto.ed25519_verify(pk, tx_id.hash.bytes, sig) is .Valid) {
+            fail .InvalidVKeyWitness
+        }
+        let h28 = try { aorta_crypto.blake2b_224(vw.vkey)? } catch {
+            _ => fail .CryptoFailure,
+        }
+        push_unique_key_hash(mut verified_vkeys, aorta_types.KeyHash { hash: h28 })
+    }
+
+    // 12. Index all available scripts (witness set + inputs/reference_inputs script_ref).
+    let scripts: std.Map<aorta_types.ScriptHash, ResolvedScript> = std.Map.new()
+    for ns in wits.native_scripts {
+        let sh = native_script_hash(ns.view_of())
+        scripts.insert(sh, .Native(ns.clone()))
+    }
+    for s in wits.plutus_v1_scripts {
+        let sh = plutus_script_hash(.V1, s.view_of())
+        scripts.insert(sh, .Plutus { version: .V1, cbor_bytes: s.clone() })
+    }
+    for s in wits.plutus_v2_scripts {
+        let sh = plutus_script_hash(.V2, s.view_of())
+        scripts.insert(sh, .Plutus { version: .V2, cbor_bytes: s.clone() })
+    }
+    for s in wits.plutus_v3_scripts {
+        let sh = plutus_script_hash(.V3, s.view_of())
+        scripts.insert(sh, .Plutus { version: .V3, cbor_bytes: s.clone() })
+    }
+    for pair in spent_pairs {
+        if pair.1.script_ref is .Some(sr) {
+            let (sh, resolved) = decode_ref_script(sr.view_of())?
+            scripts.insert(sh, move resolved)
+        }
+    }
+    for pair in ref_pairs {
+        if pair.1.script_ref is .Some(sr) {
+            let (sh, resolved) = decode_ref_script(sr.view_of())?
+            scripts.insert(sh, move resolved)
+        }
+    }
+
+    // 13. Collect required VKey hashes, required Native scripts, and Plutus invocations.
+    let req_vkeys: Vec<aorta_types.KeyHash> = Vec.new()
+    let req_native_scripts: Vec<Vec<u8>> = Vec.new()
+    let plutus_invocations: Vec<PlutusInvocation> = Vec.new()
+
+    // Required signers (body key 14).
+    for kh in body.required_signers {
+        push_unique_key_hash(mut req_vkeys, kh)
+    }
+
+    // Spend inputs (canonical sorted index).
+    for i in 0u64..spent_pairs.len() {
+        let key = spent_pairs[i].0
+        let tx_out = spent_pairs[i].1.clone()
+        let info = parse_address(tx_out.address.view_of())?
+        if info.payment is .Some(pay_cred) {
+            match pay_cred {
+                .Key(kh) => push_unique_key_hash(mut req_vkeys, kh),
+                .Script(sh) => {
+                    let .Some(sc) = scripts.get_cloned(sh) else { fail .ScriptNotFound }
+                    match move sc {
+                        .Native(raw) => req_native_scripts.push(move raw),
+                        .Plutus { version, cbor_bytes } => {
+                            plutus_invocations.push(PlutusInvocation {
+                                script_hash: sh,
+                                version,
+                                cbor_bytes: move cbor_bytes,
+                                tag: .Spend,
+                                index: i,
+                                spending_input: .Some(key),
+                                spending_output: .Some(move tx_out),
+                                policy_id: .None,
+                                reward_cred: .None,
+                                cert_index: .None,
+                                voter: .None,
+                                proposal_index: .None,
+                            })
+                        },
+                    }
+                },
+            }
+        }
+    }
+
+    // Minting policies (sorted by policy_id bytes).
+    if !body.mint.is_empty() {
+        let sorted_policies: Vec<aorta_types.ScriptHash> = Vec.with_capacity(body.mint.len())
+        for mp in body.mint {
+            sorted_policies.push(mp.policy_id)
+        }
+        sorted_policies.sort_by(|a: aorta_types.ScriptHash, b: aorta_types.ScriptHash| -> std.Ordering {
+            compare_hash28(a.hash, b.hash)
+        })
+        for i in 0u64..sorted_policies.len() {
+            let pid = sorted_policies[i]
+            let .Some(sc) = scripts.get_cloned(pid) else { fail .ScriptNotFound }
+            match move sc {
+                .Native(raw) => req_native_scripts.push(move raw),
+                .Plutus { version, cbor_bytes } => {
+                    plutus_invocations.push(PlutusInvocation {
+                        script_hash: pid,
+                        version,
+                        cbor_bytes: move cbor_bytes,
+                        tag: .Mint,
+                        index: i,
+                        spending_input: .None,
+                        spending_output: .None,
+                        policy_id: .Some(pid),
+                        reward_cred: .None,
+                        cert_index: .None,
+                        voter: .None,
+                        proposal_index: .None,
+                    })
+                },
+            }
+        }
+    }
+
+    // Certificates (0-based certificate list index).
+    for i in 0u64..body.certs.len() {
+        let cert = body.certs[i]
+        match cert {
+            .PoolRegistration { params } => {
+                push_unique_key_hash(mut req_vkeys, aorta_types.KeyHash { hash: params.operator.hash })
+                for owner in params.pool_owners {
+                    push_unique_key_hash(mut req_vkeys, owner)
+                }
+            },
+            .PoolRetirement { pool_id, .. } => {
+                push_unique_key_hash(mut req_vkeys, aorta_types.KeyHash { hash: pool_id.hash })
+            },
+            _ => {
+                if cert_witness_credential(cert) is .Some(cred) {
+                    match cred {
+                        .Key(kh) => push_unique_key_hash(mut req_vkeys, kh),
+                        .Script(sh) => {
+                            let .Some(sc) = scripts.get_cloned(sh) else { fail .ScriptNotFound }
+                            match move sc {
+                                .Native(raw) => req_native_scripts.push(move raw),
+                                .Plutus { version, cbor_bytes } => {
+                                    plutus_invocations.push(PlutusInvocation {
+                                        script_hash: sh,
+                                        version,
+                                        cbor_bytes: move cbor_bytes,
+                                        tag: .Cert,
+                                        index: i,
+                                        spending_input: .None,
+                                        spending_output: .None,
+                                        policy_id: .None,
+                                        reward_cred: .None,
+                                        cert_index: .Some(i),
+                                        voter: .None,
+                                        proposal_index: .None,
+                                    })
+                                },
+                            }
+                        },
+                    }
+                }
+            },
+        }
+    }
+
+    // Withdrawals (sorted by reward account bytes).
+    if !body.withdrawals.is_empty() {
+        let sorted_ws = body.withdrawals.clone()
+        sorted_ws.sort_by(|a: aorta_codec.Withdrawal, b: aorta_codec.Withdrawal| -> std.Ordering {
+            compare_bytes(a.reward_account.view_of(), b.reward_account.view_of())
+        })
+        for i in 0u64..sorted_ws.len() {
+            let (_, cred) = parse_reward_account(sorted_ws[i].reward_account.view_of())?
+            match cred {
+                .Key(kh) => push_unique_key_hash(mut req_vkeys, kh),
+                .Script(sh) => {
+                    let .Some(sc) = scripts.get_cloned(sh) else { fail .ScriptNotFound }
+                    match move sc {
+                        .Native(raw) => req_native_scripts.push(move raw),
+                        .Plutus { version, cbor_bytes } => {
+                            plutus_invocations.push(PlutusInvocation {
+                                script_hash: sh,
+                                version,
+                                cbor_bytes: move cbor_bytes,
+                                tag: .Reward,
+                                index: i,
+                                spending_input: .None,
+                                spending_output: .None,
+                                policy_id: .None,
+                                reward_cred: .Some(cred),
+                                cert_index: .None,
+                                voter: .None,
+                                proposal_index: .None,
+                            })
+                        },
+                    }
+                },
+            }
+        }
+    }
+
+    // Voting procedures (sorted by canonical Voter order).
+    if !body.voting_procedures.is_empty() {
+        let sorted_voters: Vec<aorta_codec.Voter> = Vec.with_capacity(body.voting_procedures.len())
+        for vv in body.voting_procedures {
+            sorted_voters.push(vv.voter)
+        }
+        sorted_voters.sort_by(|a: aorta_codec.Voter, b: aorta_codec.Voter| -> std.Ordering {
+            compare_voter(a, b)
+        })
+        for i in 0u64..sorted_voters.len() {
+            let voter = sorted_voters[i]
+            match voter {
+                .CommitteeKeyHash(kh) => push_unique_key_hash(mut req_vkeys, kh),
+                .DRepKeyHash(kh) => push_unique_key_hash(mut req_vkeys, kh),
+                .StakePool(pid) => push_unique_key_hash(mut req_vkeys, aorta_types.KeyHash { hash: pid.hash }),
+                .CommitteeScriptHash(sh) => {
+                    let .Some(sc) = scripts.get_cloned(sh) else { fail .ScriptNotFound }
+                    match move sc {
+                        .Native(raw) => req_native_scripts.push(move raw),
+                        .Plutus { version, cbor_bytes } => {
+                            plutus_invocations.push(PlutusInvocation {
+                                script_hash: sh,
+                                version,
+                                cbor_bytes: move cbor_bytes,
+                                tag: .Voting,
+                                index: i,
+                                spending_input: .None,
+                                spending_output: .None,
+                                policy_id: .None,
+                                reward_cred: .None,
+                                cert_index: .None,
+                                voter: .Some(voter),
+                                proposal_index: .None,
+                            })
+                        },
+                    }
+                },
+                .DRepScriptHash(sh) => {
+                    let .Some(sc) = scripts.get_cloned(sh) else { fail .ScriptNotFound }
+                    match move sc {
+                        .Native(raw) => req_native_scripts.push(move raw),
+                        .Plutus { version, cbor_bytes } => {
+                            plutus_invocations.push(PlutusInvocation {
+                                script_hash: sh,
+                                version,
+                                cbor_bytes: move cbor_bytes,
+                                tag: .Voting,
+                                index: i,
+                                spending_input: .None,
+                                spending_output: .None,
+                                policy_id: .None,
+                                reward_cred: .None,
+                                cert_index: .None,
+                                voter: .Some(voter),
+                                proposal_index: .None,
+                            })
+                        },
+                    }
+                },
+            }
+        }
+    }
+
+    // Proposing guardrails script (when constitution has guardrails_script_hash).
+    if state.constitution.guardrails_script_hash is .Some(guard_sh) {
+        for i in 0u64..body.proposal_procedures.len() {
+            let needs_guard: bool = match body.proposal_procedures[i].gov_action {
+                .ParameterChange { .. } => true,
+                .TreasuryWithdrawals { .. } => true,
+                _ => false,
+            }
+            if needs_guard {
+                let .Some(sc) = scripts.get_cloned(guard_sh) else { fail .ScriptNotFound }
+                match move sc {
+                    .Native(raw) => req_native_scripts.push(move raw),
+                    .Plutus { version, cbor_bytes } => {
+                        plutus_invocations.push(PlutusInvocation {
+                            script_hash: guard_sh,
+                            version,
+                            cbor_bytes: move cbor_bytes,
+                            tag: .Proposing,
+                            index: i,
+                            spending_input: .None,
+                            spending_output: .None,
+                            policy_id: .None,
+                            reward_cred: .None,
+                            cert_index: .None,
+                            voter: .None,
+                            proposal_index: .Some(i),
+                        })
+                    },
+                }
+            }
+        }
+    }
+
+    // 14. Validate collateral inputs (mandatory whenever Plutus scripts are invoked).
+    let collateral_spent: Vec<(LedgerUtxoKey, aorta_codec.TxOut)> = Vec.new()
+    let net_collateral: u64 = 0u64
+
+    if !plutus_invocations.is_empty() {
+        if body.collateral_inputs.is_empty() {
+            fail .MissingCollateral
+        }
+        if body.collateral_inputs.len() > pp.max_collateral_inputs {
+            fail .TooManyCollateralInputs
+        }
+        let seen_col: std.Set<LedgerUtxoKey> = std.Set.new()
+        let col_ada: u64 = 0u64
+        let col_ma: std.Map<AssetKey, std.bigint.BigInt> = std.Map.new()
+        for cinp in body.collateral_inputs {
+            let key = LedgerUtxoKey.from_input(cinp)
+            if !seen_col.insert(key) {
+                fail .DuplicateInput
+            }
+            let .Some(tx_out) = state.utxos.get_cloned(key) else {
+                fail .CollateralInputNotFound
+            }
+            let info = parse_address(tx_out.address.view_of())?
+            match info.payment {
+                .Some(.Key(kh)) => push_unique_key_hash(mut req_vkeys, kh),
+                _ => fail .CollateralNotKeyLocked,
+            }
+            let .Some(next_ada) = checked_add_u64(col_ada, tx_out.value.coin.lovelace) else {
+                fail .InsufficientCollateral
+            }
+            col_ada = next_ada
+            add_multi_asset(mut col_ma, tx_out.value.multi_asset.view_of(), false)
+            collateral_spent.push((key, move tx_out))
+        }
+
+        match body.collateral_return {
+            .None => {
+                if !all_asset_balances_zero(col_ma) {
+                    fail .CollateralContainsNonAda
+                }
+                net_collateral = col_ada
+            },
+            .Some(col_ret) => {
+                validate_output(col_ret, pp, expected_net)?
+                add_multi_asset(mut col_ma, col_ret.value.multi_asset.view_of(), true)
+                if !all_asset_balances_zero(col_ma) {
+                    fail .CollateralContainsNonAda
+                }
+                if col_ada < col_ret.value.coin.lovelace {
+                    fail .InsufficientCollateral
+                }
+                net_collateral = col_ada - col_ret.value.coin.lovelace
+            },
+        }
+
+        // Exact ceiling: ceil(fee * collateral_percentage / 100).
+        let req_col_rat = rational.Rational.from_u64(body.fee.lovelace)
+            .mul(rat_from_u64_ratio(pp.collateral_percentage, 100u64))
+        let min_col = rat_ceil_u64(req_col_rat)
+        if net_collateral < min_col {
+            fail .InsufficientCollateral
+        }
+        if body.total_collateral is .Some(tc) && tc.lovelace != net_collateral {
+            fail .TotalCollateralMismatch
+        }
+    }
+
+    // 15. Check every required Ed25519 VKey witness is present and verified.
+    for req_kh in req_vkeys {
+        if !key_hash_in_list(req_kh, verified_vkeys.view_of()) {
+            fail .MissingVKeyWitness
+        }
+    }
+
+    // 16. Evaluate every required Native script against verified keys and validity interval.
+    for raw_ns in req_native_scripts {
+        if !eval_native_script(
+            raw_ns.view_of(),
+            verified_vkeys.view_of(),
+            body.validity_interval_start,
+            body.ttl,
+        )? {
+            fail .NativeScriptFailed
+        }
+    }
+
+    Phase1Outcome {
+        tx_id,
+        sorted_inputs: move spent_pairs,
+        sorted_ref_inputs: move ref_pairs,
+        collateral_spent: move collateral_spent,
+        net_collateral: aorta_types.Coin { lovelace: net_collateral },
+        plutus_invocations: move plutus_invocations,
+        cert_gov,
+    }
+}
+
+// ============================================================================
+// Plutus V1 / V2 / V3 ScriptContext Construction & Phase-2 Evaluation
+// ============================================================================
+
+priv fn pd_constr(tag: u64, move fields: Vec<aorta_plutus.PlutusData>) -> aorta_plutus.PlutusData {
+    .Constr { tag, fields: move fields }
+}
+
+priv fn pd_int_u64(v: u64) -> aorta_plutus.PlutusData {
+    .Integer(std.bigint.BigInt.from_u64(v))
+}
+
+priv fn pd_int_i64(v: i64) -> aorta_plutus.PlutusData {
+    .Integer(std.bigint.BigInt.from_i64(v))
+}
+
+priv fn pd_bytes(src: [u8]) -> aorta_plutus.PlutusData {
+    .Bytes(slice_to_vec(src))
+}
+
+priv fn pd_bool(b: bool) -> aorta_plutus.PlutusData {
+    if b { pd_constr(1u64, Vec.new()) } else { pd_constr(0u64, Vec.new()) }
+}
+
+priv fn pd_none() -> aorta_plutus.PlutusData {
+    pd_constr(1u64, Vec.new())
+}
+
+priv fn pd_some(move d: aorta_plutus.PlutusData) -> aorta_plutus.PlutusData {
+    let f: Vec<aorta_plutus.PlutusData> = Vec.with_capacity(1u64)
+    f.push(move d)
+    pd_constr(0u64, move f)
+}
+
+priv fn pd_credential(c: aorta_codec.Credential) -> aorta_plutus.PlutusData {
+    let f: Vec<aorta_plutus.PlutusData> = Vec.with_capacity(1u64)
+    match c {
+        .Key(kh) => {
+            f.push(pd_bytes(kh.hash.bytes))
+            pd_constr(0u64, move f)
+        },
+        .Script(sh) => {
+            f.push(pd_bytes(sh.hash.bytes))
+            pd_constr(1u64, move f)
+        },
+    }
+}
+
+priv fn pd_staking_credential(c: aorta_codec.Credential) -> aorta_plutus.PlutusData {
+    let f: Vec<aorta_plutus.PlutusData> = Vec.with_capacity(1u64)
+    f.push(pd_credential(c))
+    pd_constr(0u64, move f)
+}
+
+priv fn pd_address(addr_bytes: [u8]) -> aorta_plutus.PlutusData {
+    let parsed = parse_address_opt(addr_bytes)
+    let pay_d = match parsed {
+        .Some(info) => match info.payment {
+            .Some(p) => pd_credential(p),
+            .None => pd_constr(0u64, [pd_bytes(addr_bytes)]),
+        },
+        .None => pd_constr(0u64, [pd_bytes(addr_bytes)]),
+    }
+    let stk_d = match parsed {
+        .Some(info) => match info.staking {
+            .Some(s) => pd_some(pd_staking_credential(s)),
+            .None => pd_none(),
+        },
+        .None => pd_none(),
+    }
+    let f: Vec<aorta_plutus.PlutusData> = Vec.with_capacity(2u64)
+    f.push(move pay_d)
+    f.push(move stk_d)
+    pd_constr(0u64, move f)
+}
+
+priv fn pd_value(v: aorta_codec.Value) -> aorta_plutus.PlutusData {
+    let outer: Vec<(aorta_plutus.PlutusData, aorta_plutus.PlutusData)> = Vec.new()
+    if v.coin.lovelace > 0u64 || v.multi_asset.is_empty() {
+        let ada_inner: Vec<(aorta_plutus.PlutusData, aorta_plutus.PlutusData)> = Vec.new()
+        ada_inner.push((.Bytes(Vec.new()), pd_int_u64(v.coin.lovelace)))
+        outer.push((.Bytes(Vec.new()), .Map(move ada_inner)))
+    }
+    for pa in v.multi_asset {
+        let inner: Vec<(aorta_plutus.PlutusData, aorta_plutus.PlutusData)> = Vec.new()
+        for a in pa.assets {
+            inner.push((.Bytes(a.name.clone()), pd_int_u64(a.quantity)))
+        }
+        outer.push((pd_bytes(pa.policy_id.hash.bytes), .Map(move inner)))
+    }
+    .Map(move outer)
+}
+
+priv fn pd_mint_value(mint: [aorta_codec.MintPolicyAssets]) -> aorta_plutus.PlutusData {
+    let outer: Vec<(aorta_plutus.PlutusData, aorta_plutus.PlutusData)> = Vec.new()
+    for mp in mint {
+        let inner: Vec<(aorta_plutus.PlutusData, aorta_plutus.PlutusData)> = Vec.new()
+        for a in mp.assets {
+            inner.push((.Bytes(a.name.clone()), pd_int_i64(a.delta)))
+        }
+        outer.push((pd_bytes(mp.policy_id.hash.bytes), .Map(move inner)))
+    }
+    .Map(move outer)
+}
+
+priv fn pd_tx_out_ref(key: LedgerUtxoKey, is_v3: bool) -> aorta_plutus.PlutusData {
+    let id_d = if is_v3 {
+        pd_bytes(key.tx_id.hash.bytes)
+    } else {
+        pd_constr(0u64, [pd_bytes(key.tx_id.hash.bytes)])
+    }
+    let f: Vec<aorta_plutus.PlutusData> = Vec.with_capacity(2u64)
+    f.push(move id_d)
+    f.push(pd_int_u64(key.output_index))
+    pd_constr(0u64, move f)
+}
+
+priv fn pd_tx_out(
+    o: aorta_codec.TxOut,
+    version: aorta_plutus.PlutusVersion,
+) -> aorta_plutus.PlutusData fails { LedgerError } {
+    let addr_d = pd_address(o.address.view_of())
+    let val_d = pd_value(o.value)
+    if version is .V1 {
+        let dh = match o.datum {
+            .Some(.Hash(h)) => pd_some(pd_bytes(h.bytes)),
+            _ => pd_none(),
+        }
+        let f: Vec<aorta_plutus.PlutusData> = Vec.with_capacity(3u64)
+        f.push(move addr_d)
+        f.push(move val_d)
+        f.push(move dh)
+        return pd_constr(0u64, move f)
+    }
+    let datum_d: aorta_plutus.PlutusData = match o.datum {
+        .None => pd_constr(0u64, Vec.new()),
+        .Some(.Hash(h)) => pd_constr(1u64, [pd_bytes(h.bytes)]),
+        .Some(.Inline(raw)) => {
+            let decoded = try { aorta_plutus.PlutusData.decode_cbor(raw.view_of())? } catch {
+                _ => fail .PlutusFailure,
+            }
+            pd_constr(2u64, [move decoded])
+        },
+    }
+    let ref_sc_d: aorta_plutus.PlutusData = match o.script_ref {
+        .None => pd_none(),
+        .Some(sr) => {
+            let (sh, _) = decode_ref_script(sr.view_of())?
+            pd_some(pd_bytes(sh.hash.bytes))
+        },
+    }
+    let f: Vec<aorta_plutus.PlutusData> = Vec.with_capacity(4u64)
+    f.push(move addr_d)
+    f.push(move val_d)
+    f.push(move datum_d)
+    f.push(move ref_sc_d)
+    pd_constr(0u64, move f)
+}
+
+priv fn pd_tx_in_info(
+    key: LedgerUtxoKey,
+    o: aorta_codec.TxOut,
+    version: aorta_plutus.PlutusVersion,
+) -> aorta_plutus.PlutusData fails { LedgerError } {
+    let is_v3 = version is .V3
+    let f: Vec<aorta_plutus.PlutusData> = Vec.with_capacity(2u64)
+    f.push(pd_tx_out_ref(key, is_v3))
+    f.push(pd_tx_out(o, version)?)
+    pd_constr(0u64, move f)
+}
+
+priv fn pd_valid_range(
+    start: Option<aorta_types.SlotNo>,
+    ttl: Option<aorta_types.SlotNo>,
+) -> aorta_plutus.PlutusData {
+    let lower_ext = match start {
+        .Some(s) => pd_constr(1u64, [pd_int_u64(s.raw)]),
+        .None => pd_constr(0u64, Vec.new()),
+    }
+    let lower_bound = pd_constr(0u64, [move lower_ext, pd_bool(true)])
+    let (upper_ext, upper_closed): (aorta_plutus.PlutusData, bool) = match ttl {
+        .Some(t) => (pd_constr(1u64, [pd_int_u64(t.raw)]), false),
+        .None => (pd_constr(2u64, Vec.new()), true),
+    }
+    let upper_bound = pd_constr(0u64, [move upper_ext, pd_bool(upper_closed)])
+    pd_constr(0u64, [move lower_bound, move upper_bound])
+}
+
+priv fn pd_drep(d: aorta_codec.DRep) -> aorta_plutus.PlutusData {
+    match d {
+        .KeyHash(kh) => pd_constr(0u64, [pd_credential(.Key(kh))]),
+        .ScriptHash(sh) => pd_constr(0u64, [pd_credential(.Script(sh))]),
+        .AlwaysAbstain => pd_constr(1u64, Vec.new()),
+        .AlwaysNoConfidence => pd_constr(2u64, Vec.new()),
+    }
+}
+
+priv fn pd_tx_cert_v3(cert: aorta_codec.Certificate) -> aorta_plutus.PlutusData {
+    match cert {
+        .AccountRegistration { credential } => pd_constr(0u64, [pd_credential(credential), pd_none()]),
+        .AccountRegistrationDeposit { credential, deposit } => {
+            pd_constr(0u64, [pd_credential(credential), pd_some(pd_int_u64(deposit.lovelace))])
+        },
+        .AccountUnregistration { credential } => pd_constr(1u64, [pd_credential(credential), pd_none()]),
+        .AccountUnregistrationDeposit { credential, refund } => {
+            pd_constr(1u64, [pd_credential(credential), pd_some(pd_int_u64(refund.lovelace))])
+        },
+        .StakeDelegation { credential, pool_id } => {
+            let del = pd_constr(0u64, [pd_bytes(pool_id.hash.bytes)])
+            pd_constr(2u64, [pd_credential(credential), move del])
+        },
+        .VoteDelegation { credential, drep } => {
+            let del = pd_constr(1u64, [pd_drep(drep)])
+            pd_constr(2u64, [pd_credential(credential), move del])
+        },
+        .StakeVoteDelegation { credential, pool_id, drep } => {
+            let del = pd_constr(2u64, [pd_bytes(pool_id.hash.bytes), pd_drep(drep)])
+            pd_constr(2u64, [pd_credential(credential), move del])
+        },
+        .AccountRegStakeDelegation { credential, pool_id, deposit } => {
+            let del = pd_constr(0u64, [pd_bytes(pool_id.hash.bytes)])
+            pd_constr(3u64, [pd_credential(credential), move del, pd_int_u64(deposit.lovelace)])
+        },
+        .AccountRegVoteDelegation { credential, drep, deposit } => {
+            let del = pd_constr(1u64, [pd_drep(drep)])
+            pd_constr(3u64, [pd_credential(credential), move del, pd_int_u64(deposit.lovelace)])
+        },
+        .AccountRegStakeVoteDelegation { credential, pool_id, drep, deposit } => {
+            let del = pd_constr(2u64, [pd_bytes(pool_id.hash.bytes), pd_drep(drep)])
+            pd_constr(3u64, [pd_credential(credential), move del, pd_int_u64(deposit.lovelace)])
+        },
+        .DRepRegistration { credential, deposit, .. } => {
+            pd_constr(4u64, [pd_credential(credential), pd_int_u64(deposit.lovelace)])
+        },
+        .DRepUpdate { credential, .. } => pd_constr(5u64, [pd_credential(credential)]),
+        .DRepUnregistration { credential, refund } => {
+            pd_constr(6u64, [pd_credential(credential), pd_int_u64(refund.lovelace)])
+        },
+        .PoolRegistration { params } => {
+            pd_constr(7u64, [pd_bytes(params.operator.hash.bytes), pd_bytes(params.vrf_keyhash.hash.bytes)])
+        },
+        .PoolRetirement { pool_id, epoch } => {
+            pd_constr(8u64, [pd_bytes(pool_id.hash.bytes), pd_int_u64(epoch.raw)])
+        },
+        .CommitteeAuthorization { cold_credential, hot_credential } => {
+            pd_constr(9u64, [pd_credential(cold_credential), pd_credential(hot_credential)])
+        },
+        .CommitteeResignation { cold_credential, .. } => {
+            pd_constr(10u64, [pd_credential(cold_credential)])
+        },
+    }
+}
+
+priv fn pd_voter(v: aorta_codec.Voter) -> aorta_plutus.PlutusData {
+    match v {
+        .CommitteeKeyHash(kh) => pd_constr(0u64, [pd_credential(.Key(kh))]),
+        .CommitteeScriptHash(sh) => pd_constr(0u64, [pd_credential(.Script(sh))]),
+        .DRepKeyHash(kh) => pd_constr(1u64, [pd_credential(.Key(kh))]),
+        .DRepScriptHash(sh) => pd_constr(1u64, [pd_credential(.Script(sh))]),
+        .StakePool(pid) => pd_constr(2u64, [pd_bytes(pid.hash.bytes)]),
+    }
+}
+
+priv fn pd_vote(v: aorta_codec.Vote) -> aorta_plutus.PlutusData {
+    match v {
+        .No => pd_constr(0u64, Vec.new()),
+        .Yes => pd_constr(1u64, Vec.new()),
+        .Abstain => pd_constr(2u64, Vec.new()),
+    }
+}
+
+priv fn pd_gov_action_id(id: aorta_codec.GovActionId) -> aorta_plutus.PlutusData {
+    pd_constr(0u64, [pd_bytes(id.tx_id.hash.bytes), pd_int_u64(id.index)])
+}
+
+priv fn pd_proposal_procedure(p: aorta_codec.ProposalProcedure) -> aorta_plutus.PlutusData {
+    let return_cred_d = match parse_reward_account_opt(p.reward_account.view_of()) {
+        .Some(pair) => pd_credential(pair.1),
+        .None => pd_bytes(p.reward_account.view_of()),
+    }
+    let action_d = pd_bytes(p.gov_action.encode().view_of())
+    pd_constr(0u64, [pd_int_u64(p.deposit.lovelace), move return_cred_d, move action_d])
+}
+
+priv fn pd_script_purpose(inv: PlutusInvocation, body: aorta_codec.TxBody) -> aorta_plutus.PlutusData {
+    let is_v3 = inv.version is .V3
+    match inv.tag {
+        .Mint => {
+            let pid = inv.policy_id ?? aorta_types.ScriptHash { hash: aorta_types.Hash28 { bytes: [0u8; 28] } }
+            pd_constr(0u64, [pd_bytes(pid.hash.bytes)])
+        },
+        .Spend => {
+            let key = inv.spending_input ?? LedgerUtxoKey {
+                tx_id: aorta_types.TxId { hash: aorta_types.Hash32 { bytes: [0u8; 32] } },
+                output_index: 0u64,
+            }
+            pd_constr(1u64, [pd_tx_out_ref(key, is_v3)])
+        },
+        .Reward => {
+            let cred = inv.reward_cred ?? aorta_codec.Credential.Key(
+                aorta_types.KeyHash { hash: aorta_types.Hash28 { bytes: [0u8; 28] } },
+            )
+            if is_v3 {
+                pd_constr(2u64, [pd_credential(cred)])
+            } else {
+                pd_constr(2u64, [pd_staking_credential(cred)])
+            }
+        },
+        .Cert => {
+            let idx = inv.cert_index ?? inv.index
+            let cert_d = if idx < body.certs.len() {
+                pd_tx_cert_v3(body.certs[idx])
+            } else {
+                pd_constr(0u64, Vec.new())
+            }
+            if is_v3 {
+                pd_constr(3u64, [pd_int_u64(idx), move cert_d])
+            } else {
+                pd_constr(3u64, [move cert_d])
+            }
+        },
+        .Voting => {
+            let v = inv.voter ?? aorta_codec.Voter.StakePool(
+                aorta_types.PoolId { hash: aorta_types.Hash28 { bytes: [0u8; 28] } },
+            )
+            pd_constr(4u64, [pd_voter(v)])
+        },
+        .Proposing => {
+            let idx = inv.proposal_index ?? inv.index
+            let prop_d = if idx < body.proposal_procedures.len() {
+                pd_proposal_procedure(body.proposal_procedures[idx])
+            } else {
+                pd_constr(0u64, Vec.new())
+            }
+            pd_constr(5u64, [pd_int_u64(idx), move prop_d])
+        },
+    }
+}
+
+priv fn pd_script_info_v3(
+    inv: PlutusInvocation,
+    body: aorta_codec.TxBody,
+    move opt_datum: Option<aorta_plutus.PlutusData>,
+) -> aorta_plutus.PlutusData {
+    match inv.tag {
+        .Spend => {
+            let key = inv.spending_input ?? LedgerUtxoKey {
+                tx_id: aorta_types.TxId { hash: aorta_types.Hash32 { bytes: [0u8; 32] } },
+                output_index: 0u64,
+            }
+            let md = match move opt_datum {
+                .Some(d) => pd_some(move d),
+                .None => pd_none(),
+            }
+            pd_constr(1u64, [pd_tx_out_ref(key, true), move md])
+        },
+        _ => pd_script_purpose(inv, body),
+    }
+}
+
+/// Builds the Plutus `TxInfo` `PlutusData` matching `PlutusLedgerApi.{V1,V2,V3}.Contexts.TxInfo`.
+priv fn build_tx_info(
+    tx: aorta_codec.ConwayTx,
+    phase1: Phase1Outcome,
+    version: aorta_plutus.PlutusVersion,
+) -> aorta_plutus.PlutusData fails { LedgerError } {
+    let body = tx.body
+    let wits = tx.witness_set
+
+    let inputs_pd: Vec<aorta_plutus.PlutusData> = Vec.with_capacity(phase1.sorted_inputs.len())
+    for pair in phase1.sorted_inputs {
+        inputs_pd.push(pd_tx_in_info(pair.0, pair.1, version)?)
+    }
+
+    let ref_inputs_pd: Vec<aorta_plutus.PlutusData> = Vec.with_capacity(phase1.sorted_ref_inputs.len())
+    for pair in phase1.sorted_ref_inputs {
+        ref_inputs_pd.push(pd_tx_in_info(pair.0, pair.1, version)?)
+    }
+
+    let outputs_pd: Vec<aorta_plutus.PlutusData> = Vec.with_capacity(body.outputs.len())
+    for out in body.outputs {
+        outputs_pd.push(pd_tx_out(out, version)?)
+    }
+
+    let fee_pd = if version is .V3 {
+        pd_int_u64(body.fee.lovelace)
+    } else {
+        pd_value(aorta_codec.Value.lovelace(body.fee.lovelace))
+    }
+
+    let mint_pd = pd_mint_value(body.mint.view_of())
+
+    let certs_pd: Vec<aorta_plutus.PlutusData> = Vec.with_capacity(body.certs.len())
+    for c in body.certs {
+        certs_pd.push(pd_tx_cert_v3(c))
+    }
+
+    let wdrl_pairs: Vec<(aorta_plutus.PlutusData, aorta_plutus.PlutusData)> = Vec.new()
+    for w in body.withdrawals {
+        if parse_reward_account_opt(w.reward_account.view_of()) is .Some(pair) {
+            let k = if version is .V3 { pd_credential(pair.1) } else { pd_staking_credential(pair.1) }
+            wdrl_pairs.push((move k, pd_int_u64(w.coin.lovelace)))
+        }
+    }
+
+    let valid_range_pd = pd_valid_range(body.validity_interval_start, body.ttl)
+
+    let sigs_pd: Vec<aorta_plutus.PlutusData> = Vec.with_capacity(body.required_signers.len())
+    for kh in body.required_signers {
+        sigs_pd.push(pd_bytes(kh.hash.bytes))
+    }
+
+    let redeemers_pd: Vec<(aorta_plutus.PlutusData, aorta_plutus.PlutusData)> = Vec.new()
+    for inv in phase1.plutus_invocations {
+        for r in wits.redeemers {
+            if r.tag == inv.tag && r.index == inv.index {
+                let rd = try { aorta_plutus.PlutusData.decode_cbor(r.data.view_of())? } catch {
+                    _ => fail .PlutusFailure,
+                }
+                redeemers_pd.push((pd_script_purpose(inv, body), move rd))
+                break
+            }
+        }
+    }
+
+    let datums_pd: Vec<(aorta_plutus.PlutusData, aorta_plutus.PlutusData)> = Vec.new()
+    for raw_d in wits.plutus_data {
+        let dh = blake2b_256_pure(raw_d.view_of())
+        let dd = try { aorta_plutus.PlutusData.decode_cbor(raw_d.view_of())? } catch {
+            _ => fail .PlutusFailure,
+        }
+        datums_pd.push((pd_bytes(dh.bytes), move dd))
+    }
+
+    if version is .V1 {
+        let wdrl_list: Vec<aorta_plutus.PlutusData> = Vec.new()
+        for pair in move wdrl_pairs {
+            wdrl_list.push(pd_constr(0u64, [move pair.0, move pair.1]))
+        }
+        let d_list: Vec<aorta_plutus.PlutusData> = Vec.new()
+        for pair in move datums_pd {
+            d_list.push(pd_constr(0u64, [move pair.0, move pair.1]))
+        }
+        return pd_constr(
+            0u64,
+            [
+                .List(move inputs_pd),
+                .List(move outputs_pd),
+                move fee_pd,
+                move mint_pd,
+                .List(move certs_pd),
+                .List(move wdrl_list),
+                move valid_range_pd,
+                .List(move sigs_pd),
+                .List(move d_list),
+                pd_constr(0u64, [pd_bytes(phase1.tx_id.hash.bytes)]),
+            ],
+        )
+    }
+
+    if version is .V2 {
+        return pd_constr(
+            0u64,
+            [
+                .List(move inputs_pd),
+                .List(move ref_inputs_pd),
+                .List(move outputs_pd),
+                move fee_pd,
+                move mint_pd,
+                .List(move certs_pd),
+                .Map(move wdrl_pairs),
+                move valid_range_pd,
+                .List(move sigs_pd),
+                .Map(move redeemers_pd),
+                .Map(move datums_pd),
+                pd_constr(0u64, [pd_bytes(phase1.tx_id.hash.bytes)]),
+            ],
+        )
+    }
+
+    // Plutus V3 (CIP-0069): 16-field Conway TxInfo.
+    let votes_pd: Vec<(aorta_plutus.PlutusData, aorta_plutus.PlutusData)> = Vec.new()
+    for vv in body.voting_procedures {
+        let inner: Vec<(aorta_plutus.PlutusData, aorta_plutus.PlutusData)> = Vec.new()
+        for gv in vv.votes {
+            inner.push((pd_gov_action_id(gv.action_id), pd_vote(gv.procedure.vote)))
+        }
+        votes_pd.push((pd_voter(vv.voter), .Map(move inner)))
+    }
+    let props_pd: Vec<aorta_plutus.PlutusData> = Vec.with_capacity(body.proposal_procedures.len())
+    for prop in body.proposal_procedures {
+        props_pd.push(pd_proposal_procedure(prop))
+    }
+    let ctv_pd = match body.current_treasury_value {
+        .Some(c) => pd_some(pd_int_u64(c.lovelace)),
+        .None => pd_none(),
+    }
+    let don_pd = match body.treasury_donation {
+        .Some(c) => pd_some(pd_int_u64(c.lovelace)),
+        .None => pd_none(),
+    }
+
+    pd_constr(
+        0u64,
+        [
+            .List(move inputs_pd),
+            .List(move ref_inputs_pd),
+            .List(move outputs_pd),
+            move fee_pd,
+            move mint_pd,
+            .List(move certs_pd),
+            .Map(move wdrl_pairs),
+            move valid_range_pd,
+            .List(move sigs_pd),
+            .Map(move redeemers_pd),
+            .Map(move datums_pd),
+            pd_bytes(phase1.tx_id.hash.bytes),
+            .Map(move votes_pd),
+            .List(move props_pd),
+            move ctv_pd,
+            move don_pd,
+        ],
+    )
+}
+
+/// Resolves the optional spending datum for a `Spend` invocation from inline datum or witness `plutus_data`.
+priv fn resolve_spending_datum(
+    spending_output: Option<aorta_codec.TxOut>,
+    witness_datums: [Vec<u8>],
+) -> Option<aorta_plutus.PlutusData> fails { LedgerError } {
+    let .Some(out) = spending_output else { return .None }
+    match out.datum {
+        .None => .None,
+        .Some(.Inline(raw)) => {
+            let d = try { aorta_plutus.PlutusData.decode_cbor(raw.view_of())? } catch {
+                _ => fail .PlutusFailure,
+            }
+            .Some(move d)
+        },
+        .Some(.Hash(target_h)) => {
+            for raw_d in witness_datums {
+                if blake2b_256_pure(raw_d.view_of()) == target_h {
+                    let d = try { aorta_plutus.PlutusData.decode_cbor(raw_d.view_of())? } catch {
+                        _ => fail .PlutusFailure,
+                    }
+                    return .Some(move d)
+                }
+            }
+            .None
+        },
+    }
+}
+
+priv fn find_redeemer(
+    redeemers: [aorta_codec.Redeemer],
+    tag: aorta_codec.RedeemerTag,
+    index: u64,
+) -> Option<aorta_codec.Redeemer> {
+    for r in redeemers {
+        if r.tag == tag && r.index == index {
+            return .Some(r.clone())
+        }
+    }
+    .None
+}
+
+/// Ensures `script_bytes` is CBOR-wrapped for `aorta_plutus.evaluate_script_cbor`:
+/// accepts both already-CBOR-wrapped `SerialisedScript` bytes (e.g. from `encode_cbor_wrapped_script`)
+/// and raw Flat UPLC program bytes (e.g. unwrapped from wire `TxWitnessSet.plutus_v*_scripts`).
+priv fn ensure_cbor_wrapped_plutus(script_bytes: [u8]) -> Vec<u8> {
+    if !script_bytes.is_empty() && (script_bytes[0] >> 5u8) == 2u8 {
+        let is_single_bstr: bool = try {
+            let dec = cbor.Decoder.new(script_bytes, cbor.Options.standard())?
+            let _ = dec.bytes_slice(script_bytes)?
+            dec.expect_end()?
+            true
+        } catch {
+            cbor.Error { .. } => false,
+        }
+        if is_single_bstr {
+            return slice_to_vec(script_bytes)
+        }
+    }
+    let enc = cbor.Encoder.with_capacity(script_bytes.len() + 5u64)
+    enc.bytes(script_bytes)
+    enc.finish()
+}
+
+/// Executes Phase-2 Plutus V1/V2/V3 scripts under live `ProtocolParams` cost models and
+/// enforces exact Conway `is_valid` semantics (`is_valid == false` permitted ONLY when
+/// at least one Plutus script fails, triggering collateral-only collection).
+pub fn validate_tx_phase2(
+    state: LedgerState,
+    tx: aorta_codec.ConwayTx,
+    phase1: Phase1Outcome,
+) -> Phase2Outcome needs {
+    aorta_crypto.Sodium,
+    aorta_crypto.Secp256k1,
+    aorta_crypto.Bls12381,
+} fails { LedgerError } {
+    if phase1.plutus_invocations.is_empty() {
+        if !tx.is_valid {
+            fail .InvalidIsValidFlag
+        }
+        return Phase2Outcome {
+            consumed_ex_units: aorta_codec.ExUnits { mem: 0u64, steps: 0u64 },
+            is_collateral_only: false,
+        }
+    }
+
+    let total_mem: u64 = 0u64
+    let total_steps: u64 = 0u64
+    let any_failed: bool = false
+
+    for inv in phase1.plutus_invocations {
+        let .Some(red) = find_redeemer(tx.witness_set.redeemers.view_of(), inv.tag, inv.index) else {
+            fail .MissingRedeemer
+        }
+        if red.ex_units.mem > I64_MAX_U64 || red.ex_units.steps > I64_MAX_U64 {
+            fail .ExUnitsExceeded
+        }
+        let redeemer_pd = try { aorta_plutus.PlutusData.decode_cbor(red.data.view_of())? } catch {
+            _ => fail .PlutusFailure,
+        }
+        let opt_datum = resolve_spending_datum(
+            inv.spending_output,
+            tx.witness_set.plutus_data.view_of(),
+        )?
+        let tx_info = build_tx_info(tx, phase1, inv.version)?
+        let cost_model = state.pparams.plutus_cost_model(inv.version)?
+        let budget = aorta_plutus.ExBudget {
+            cpu: red.ex_units.steps.to_i64(),
+            mem: red.ex_units.mem.to_i64(),
+        }
+
+        let wrapped_script = ensure_cbor_wrapped_plutus(inv.cbor_bytes.view_of())
+        let args: Vec<aorta_plutus.PlutusData> = Vec.new()
+        let script_passed: bool = match inv.version {
+            .V3 => {
+                // CIP-0069: single ScriptContext(tx_info, redeemer, script_info) argument;
+                // script succeeds iff it evaluates to Constant.Unit `()`.
+                let sinfo = pd_script_info_v3(inv, tx.body, move opt_datum)
+                let ctx = pd_constr(0u64, [move tx_info, move redeemer_pd, move sinfo])
+                args.push(move ctx)
+                let outcome = aorta_plutus.evaluate_script_cbor(
+                    wrapped_script.view_of(),
+                    args.view_of(),
+                    .V3,
+                    cost_model,
+                    budget,
+                )
+                let c_mem = if outcome.consumed.mem > 0i64 { outcome.consumed.mem.to_u64() } else { 0u64 }
+                let c_cpu = if outcome.consumed.cpu > 0i64 { outcome.consumed.cpu.to_u64() } else { 0u64 }
+                let .Some(nm) = checked_add_u64(total_mem, c_mem) else { fail .ExUnitsExceeded }
+                let .Some(ns) = checked_add_u64(total_steps, c_cpu) else { fail .ExUnitsExceeded }
+                total_mem = nm
+                total_steps = ns
+                match outcome.result {
+                    .Ok { value } => match value {
+                        .Constant(.Unit) => true,
+                        _ => false,
+                    },
+                    .Err { .. } => false,
+                }
+            },
+            _ => {
+                // Plutus V1 / V2: [datum, redeemer, ctx] for Spend; [redeemer, ctx] otherwise.
+                if inv.tag is .Spend {
+                    let .Some(d) = move opt_datum else {
+                        fail .PlutusFailure
+                    }
+                    args.push(move d)
+                }
+                let purpose = pd_script_purpose(inv, tx.body)
+                let ctx = pd_constr(0u64, [move tx_info, move purpose])
+                args.push(move redeemer_pd)
+                args.push(move ctx)
+                let outcome = aorta_plutus.evaluate_script_cbor(
+                    wrapped_script.view_of(),
+                    args.view_of(),
+                    inv.version,
+                    cost_model,
+                    budget,
+                )
+                let c_mem = if outcome.consumed.mem > 0i64 { outcome.consumed.mem.to_u64() } else { 0u64 }
+                let c_cpu = if outcome.consumed.cpu > 0i64 { outcome.consumed.cpu.to_u64() } else { 0u64 }
+                let .Some(nm) = checked_add_u64(total_mem, c_mem) else { fail .ExUnitsExceeded }
+                let .Some(ns) = checked_add_u64(total_steps, c_cpu) else { fail .ExUnitsExceeded }
+                total_mem = nm
+                total_steps = ns
+                outcome.result.is_ok()
+            },
+        }
+
+        if !script_passed {
+            any_failed = true
+        }
+    }
+
+    if total_mem > state.pparams.max_tx_ex_units.mem || total_steps > state.pparams.max_tx_ex_units.steps {
+        fail .ExUnitsExceeded
+    }
+
+    if any_failed {
+        if tx.is_valid {
+            fail .Phase2ScriptFailed
+        }
+        return Phase2Outcome {
+            consumed_ex_units: aorta_codec.ExUnits { mem: total_mem, steps: total_steps },
+            is_collateral_only: true,
+        }
+    }
+
+    // All scripts passed: `is_valid == false` is forbidden (cannot steal collateral!).
+    if !tx.is_valid {
+        fail .InvalidIsValidFlag
+    }
+
+    Phase2Outcome {
+        consumed_ex_units: aorta_codec.ExUnits { mem: total_mem, steps: total_steps },
+        is_collateral_only: false,
+    }
+}
+
+/// Builds a `TxValidationResult` summary from validated Phase-1 and Phase-2 outcomes.
+priv fn build_tx_validation_result(
+    tx: aorta_codec.ConwayTx,
+    phase1: Phase1Outcome,
+    phase2: Phase2Outcome,
+) -> TxValidationResult {
+    if phase2.is_collateral_only {
+        let created: Vec<(LedgerUtxoKey, aorta_codec.TxOut)> = Vec.new()
+        if tx.body.collateral_return is .Some(ret) {
+            // Babbage/Conway collateral return output index equals `tx.body.outputs.len()`.
+            let key = LedgerUtxoKey {
+                tx_id: phase1.tx_id,
+                output_index: tx.body.outputs.len(),
+            }
+            created.push((key, ret.clone()))
+        }
+        return TxValidationResult {
+            tx_id: phase1.tx_id,
+            consumed_ex_units: phase2.consumed_ex_units,
+            fee_collected: phase1.net_collateral,
+            is_collateral_only: true,
+            spent_utxos: phase1.collateral_spent.clone(),
+            created_utxos: move created,
+        }
+    }
+
+    let created: Vec<(LedgerUtxoKey, aorta_codec.TxOut)> = Vec.with_capacity(tx.body.outputs.len())
+    for i in 0u64..tx.body.outputs.len() {
+        created.push((
+            LedgerUtxoKey { tx_id: phase1.tx_id, output_index: i },
+            tx.body.outputs[i].clone(),
+        ))
+    }
+    TxValidationResult {
+        tx_id: phase1.tx_id,
+        consumed_ex_units: phase2.consumed_ex_units,
+        fee_collected: tx.body.fee,
+        is_collateral_only: false,
+        spent_utxos: phase1.sorted_inputs.clone(),
+        created_utxos: move created,
+    }
+}
+
+/// Validates a Conway transaction (Phase-1 + Phase-2) against `state` WITHOUT mutating `state`.
+/// Reused directly by Wave 3B `aorta_mempool` admission and dry-run RPC evaluation.
+pub fn validate_tx_readonly(
+    state: LedgerState,
+    tx: aorta_codec.ConwayTx,
+    tx_wire_size: u64,
+    slot: aorta_types.SlotNo,
+) -> TxValidationResult needs {
+    aorta_crypto.Sodium,
+    aorta_crypto.Secp256k1,
+    aorta_crypto.Bls12381,
+} fails { LedgerError } {
+    let p1 = validate_tx_phase1(state, tx, tx_wire_size, slot)?
+    let p2 = validate_tx_phase2(state, tx, p1)?
+    build_tx_validation_result(tx, p1, p2)
+}
+
+/// Internal transaction application helper shared by `validate_and_apply_tx` and `apply_block`,
+/// recording undo deltas and touched pools when `record_undo == true`.
+priv fn validate_and_apply_tx_inner(
+    mut state: LedgerState,
+    tx: aorta_codec.ConwayTx,
+    tx_wire_size: u64,
+    slot: aorta_types.SlotNo,
+    record_undo: bool,
+    mut undo: LedgerUndo,
+    mut touched_pools: Vec<aorta_types.PoolId>,
+) -> TxValidationResult needs {
+    aorta_crypto.Sodium,
+    aorta_crypto.Secp256k1,
+    aorta_crypto.Bls12381,
+} fails { LedgerError } {
+    // Run full Phase-1 and Phase-2 validation BEFORE mutating `state`.
+    let p1 = validate_tx_phase1(state, tx, tx_wire_size, slot)?
+    let p2 = validate_tx_phase2(state, tx, p1)?
+    let res = build_tx_validation_result(tx, p1, p2)
+
+    let tx_utxo_undo = TxUtxoUndo {
+        spent: res.spent_utxos.clone(),
+        created: Vec.with_capacity(res.created_utxos.len()),
+    }
+
+    for pair in res.spent_utxos {
+        let _ = state.utxos.remove(pair.0)
+    }
+    for pair in res.created_utxos {
+        state.utxos.insert(pair.0, pair.1.clone())
+        tx_utxo_undo.created.push(pair.0)
+    }
+
+    if record_undo {
+        undo.tx_utxo_undos.push(move tx_utxo_undo)
+    }
+
+    state.treasury.fee_pot = aorta_types.Coin {
+        lovelace: state.treasury.fee_pot.lovelace + res.fee_collected.lovelace,
+    }
+
+    if !res.is_collateral_only {
+        apply_certs_withdrawals_gov_inner(
+            mut state,
+            res.tx_id,
+            tx.body,
+            record_undo,
+            mut undo,
+            mut touched_pools,
+        )?
+    }
+
+    res
+}
+
+/// Validates and atomically applies one Conway transaction (Phase-1 + Phase-2) to `state`.
+/// On any failure, `state` is left completely untouched.
+pub fn validate_and_apply_tx(
+    mut state: LedgerState,
+    tx: aorta_codec.ConwayTx,
+    tx_wire_size: u64,
+    slot: aorta_types.SlotNo,
+) -> TxValidationResult needs {
+    aorta_crypto.Sodium,
+    aorta_crypto.Secp256k1,
+    aorta_crypto.Bls12381,
+} fails { LedgerError } {
+    let dummy_undo = empty_ledger_undo(state)
+    let touched_pools: Vec<aorta_types.PoolId> = Vec.new()
+    validate_and_apply_tx_inner(
+        mut state,
+        tx,
+        tx_wire_size,
+        slot,
+        false,
+        mut dummy_undo,
+        mut touched_pools,
+    )?
+}

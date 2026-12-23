@@ -1,0 +1,814 @@
+/// Live non-blocking Ouroboros `MuxBearer` over TCP (NtN) and Unix domain sockets (NtC),
+/// backed by `std.sys.Poll`, `aorta_ouroboros.MuxSegmenter`, and `aorta_ouroboros.MuxDemuxer`,
+/// plus live NtN and NtC Handshake runners.
+namespace aorta_net
+
+priv const BEARER_POLL_TOKEN: std.sys.Token = std.sys.Token { raw: 1u64 }
+priv const BEARER_READ_CHUNK: u64 = 16_384u64
+
+/// Negotiated Node-to-Node (NtN) handshake result.
+@derive(Copy, Eq, Hash, Show)
+pub struct NegotiatedNtn {
+    pub version: u16,
+    pub data: aorta_ouroboros.NtnVersionData,
+}
+
+/// Negotiated Node-to-Client (NtC) handshake result.
+@derive(Copy, Eq, Hash, Show)
+pub struct NegotiatedNtc {
+    pub version: u16,
+    pub data: aorta_ouroboros.NtcVersionData,
+}
+
+/// Linear non-blocking Ouroboros multiplexed bearer over a TCP or Unix stream socket.
+///
+/// Owns both the non-blocking socket `fd` and its dedicated `std.sys.Poller` handle, plus
+/// `MuxSegmenter` and `MuxDemuxer` enforcing per-protocol ingress limits and direction bits.
+/// Linearity guarantees `MuxBearer.close_quiet(move b)` is called so neither the socket nor
+/// the poller descriptor can leak.
+pub linear struct MuxBearer {
+    priv fd: std.os.Fd,
+    priv poller: std.sys.Poller,
+    priv segmenter: aorta_ouroboros.MuxSegmenter,
+    priv demuxer: aorta_ouroboros.MuxDemuxer,
+    priv profile: aorta_ouroboros.MuxProfile,
+    priv tx_mode: aorta_types.MuxMode,
+    priv rx_mode: aorta_types.MuxMode,
+}
+
+/// Validates that `proto` is permitted by `profile`.
+priv fn validate_profile_proto(
+    profile: aorta_ouroboros.MuxProfile,
+    proto: aorta_ouroboros.MiniProtocolId,
+) fails { NetError } {
+    let allowed: bool = match profile {
+        .Any => true,
+        .NodeToNode => proto.is_ntn(),
+        .NodeToClient => proto.is_ntc(),
+    }
+    if !allowed {
+        fail NetError.MuxError {
+            err: aorta_ouroboros.MuxError.UnknownProtocolId { protocol_id: proto.to_u16() },
+        }
+    }
+}
+
+/// Converts a `timeout_ns` duration into an absolute monotonic deadline.
+priv fn deadline_from_timeout(timeout_ns: Option<u64>) -> Option<u64> needs { std.sys.Clock } {
+    match timeout_ns {
+        .None => .None,
+        .Some(dur) => .Some(saturating_add_u64(std.sys.Clock.now(), dur)),
+    }
+}
+
+/// Computes remaining nanoseconds until `deadline_opt`, failing `NetError.Timeout` if expired.
+priv fn remaining_ns(deadline_opt: Option<u64>) -> Option<u64> needs { std.sys.Clock } fails { NetError } {
+    match deadline_opt {
+        .None => .None,
+        .Some(dl) => {
+            let now: u64 = std.sys.Clock.now()
+            if now >= dl {
+                fail NetError.Timeout
+            }
+            .Some(dl - now)
+        }
+    }
+}
+
+/// Waits once on `poller` until an event arrives or `deadline_opt` expires, retrying `EINTR`.
+priv fn wait_poller_event(
+    mut poller: std.sys.Poller,
+    mut events: Vec<std.sys.PollEvent>,
+    deadline_opt: Option<u64>,
+) -> std.sys.PollEvent
+    needs { std.sys.Poll, std.sys.Clock }
+    fails { NetError }
+{
+    loop {
+        let wait_opt: Option<u64> = remaining_ns(deadline_opt)?
+        let res: Result<u64, std.sys.IoError> = try {
+            Result.Ok(std.sys.Poll.wait(mut poller, mut events, wait_opt)?)
+        } catch {
+            e => Result.Err(e),
+        }
+        match res {
+            .Ok(ready) => {
+                if ready > 0u64 && events.len() > 0u64 {
+                    return events[0]
+                }
+                if poller.was_interrupted() {
+                    continue
+                }
+                fail NetError.Timeout
+            }
+            .Err(err) => {
+                if err.is_interrupted() {
+                    continue
+                }
+                fail NetError.IoError { err }
+            }
+        }
+    }
+}
+
+/// Quietly deregisters `fd` and closes `poller` during cleanup without masking an earlier error.
+priv fn cleanup_poller_and_fd(
+    mut poller: std.sys.Poller,
+    move fd: std.os.Fd,
+    registered: bool,
+) needs { std.sys.Net, std.sys.Poll } {
+    if registered {
+        let dereg_res: Result<(), std.sys.IoError> = try {
+            std.sys.Poll.deregister_fd(mut poller, fd.borrow())?
+            Result.Ok(())
+        } catch {
+            err => Result.Err(err),
+        }
+        let _ = dereg_res is .Ok(_)
+    }
+    let close_res: Result<(), std.sys.IoError> = try {
+        std.sys.Poll.close(mut poller)?
+        Result.Ok(())
+    } catch {
+        err => Result.Err(err),
+    }
+    let _ = close_res is .Ok(_)
+    std.sys.Net.close_quiet(move fd)
+}
+
+/// Builds a `MuxBearer` from an already-connected socket `fd`, switching it to non-blocking
+/// mode and registering it with a fresh `Poller` for `Readable` readiness. Closes `fd` and
+/// `poller` cleanly on every error path.
+priv fn init_bearer(
+    move fd: std.os.Fd,
+    profile: aorta_ouroboros.MuxProfile,
+    tx_mode: aorta_types.MuxMode,
+    rx_mode: aorta_types.MuxMode,
+) -> MuxBearer
+    needs { std.sys.Net, std.sys.Poll }
+    fails { NetError }
+{
+    let nb_res: Result<(), std.sys.IoError> = try {
+        std.sys.Net.set_nonblocking(fd, true)?
+        Result.Ok(())
+    } catch {
+        e => Result.Err(e),
+    }
+    if nb_res is .Err(err) {
+        std.sys.Net.close_quiet(move fd)
+        fail NetError.IoError { err }
+    }
+
+    let poller_res: Result<std.sys.Poller, std.sys.IoError> = try {
+        Result.Ok(std.sys.Poll.open()?)
+    } catch {
+        e => Result.Err(e),
+    }
+    let poller: std.sys.Poller = match poller_res {
+        .Ok(p) => p,
+        .Err(err) => {
+            std.sys.Net.close_quiet(move fd)
+            fail NetError.IoError { err }
+        }
+    }
+
+    let reg_res: Result<(), std.sys.IoError> = try {
+        std.sys.Poll.register_fd(
+            mut poller,
+            fd.borrow(),
+            BEARER_POLL_TOKEN,
+            std.sys.Interest.of(.Readable),
+        )?
+        Result.Ok(())
+    } catch {
+        e => Result.Err(e),
+    }
+    if reg_res is .Err(err) {
+        cleanup_poller_and_fd(mut poller, move fd, false)
+        fail NetError.IoError { err }
+    }
+
+    let demux_res: Result<aorta_ouroboros.MuxDemuxer, aorta_ouroboros.MuxError> = try {
+        Result.Ok(aorta_ouroboros.MuxDemuxer.with_config(
+            aorta_types.MUX_MAX_PAYLOAD,
+            profile,
+            .Some(rx_mode),
+        )?)
+    } catch {
+        e => Result.Err(e),
+    }
+    let demuxer: aorta_ouroboros.MuxDemuxer = match demux_res {
+        .Ok(d) => d,
+        .Err(err) => {
+            cleanup_poller_and_fd(mut poller, move fd, true)
+            fail NetError.MuxError { err }
+        }
+    }
+
+    MuxBearer {
+        fd,
+        poller,
+        segmenter: aorta_ouroboros.MuxSegmenter.default(),
+        demuxer,
+        profile,
+        tx_mode,
+        rx_mode,
+    }
+}
+
+/// Dials a remote NtN TCP peer non-blockingly using `Poll` with optional `timeout_ns`.
+/// Configures `profile = .NodeToNode`, `tx_mode = .Initiator`, `rx_mode = .Responder`.
+pub fn MuxBearer.connect_tcp(
+    addr: std.sys.SocketAddr,
+    timeout_ns: Option<u64>,
+) -> MuxBearer
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { NetError }
+{
+    let deadline_opt: Option<u64> = deadline_from_timeout(timeout_ns)
+    let start: std.os.TcpConnectStart = try {
+        std.sys.Net.connect_start(addr)?
+    } catch {
+        err => fail NetError.IoError { err },
+    }
+    match start {
+        .Connected { fd } => init_bearer(move fd, .NodeToNode, .Initiator, .Responder)?,
+        .InProgress { fd } => {
+            let poller_res: Result<std.sys.Poller, std.sys.IoError> = try {
+                Result.Ok(std.sys.Poll.open()?)
+            } catch {
+                e => Result.Err(e),
+            }
+            let poller: std.sys.Poller = match poller_res {
+                .Ok(p) => p,
+                .Err(err) => {
+                    std.sys.Net.close_quiet(move fd)
+                    fail NetError.IoError { err }
+                }
+            }
+
+            let reg_res: Result<(), std.sys.IoError> = try {
+                std.sys.Poll.register_fd(
+                    mut poller,
+                    fd.borrow(),
+                    BEARER_POLL_TOKEN,
+                    std.sys.Interest.of(.Writable),
+                )?
+                Result.Ok(())
+            } catch {
+                e => Result.Err(e),
+            }
+            if reg_res is .Err(err) {
+                cleanup_poller_and_fd(mut poller, move fd, false)
+                fail NetError.IoError { err }
+            }
+
+            let events: Vec<std.sys.PollEvent> = Vec.with_capacity(4u64)
+            let wait_res: Result<std.sys.PollEvent, NetError> = try {
+                Result.Ok(wait_poller_event(mut poller, mut events, deadline_opt)?)
+            } catch {
+                e => Result.Err(e),
+            }
+            if wait_res is .Err(err) {
+                cleanup_poller_and_fd(mut poller, move fd, true)
+                fail err
+            }
+
+            let fin_res: Result<(), std.sys.IoError> = try {
+                std.sys.Net.connect_finish(fd)?
+                Result.Ok(())
+            } catch {
+                e => Result.Err(e),
+            }
+            if fin_res is .Err(err) {
+                cleanup_poller_and_fd(mut poller, move fd, true)
+                fail NetError.IoError { err }
+            }
+
+            let mod_res: Result<(), std.sys.IoError> = try {
+                std.sys.Poll.modify_fd(
+                    mut poller,
+                    fd.borrow(),
+                    BEARER_POLL_TOKEN,
+                    std.sys.Interest.of(.Readable),
+                )?
+                Result.Ok(())
+            } catch {
+                e => Result.Err(e),
+            }
+            if mod_res is .Err(err) {
+                cleanup_poller_and_fd(mut poller, move fd, true)
+                fail NetError.IoError { err }
+            }
+
+            let demux_res: Result<aorta_ouroboros.MuxDemuxer, aorta_ouroboros.MuxError> = try {
+                Result.Ok(aorta_ouroboros.MuxDemuxer.with_config(
+                    aorta_types.MUX_MAX_PAYLOAD,
+                    .NodeToNode,
+                    .Some(.Responder),
+                )?)
+            } catch {
+                e => Result.Err(e),
+            }
+            let demuxer: aorta_ouroboros.MuxDemuxer = match demux_res {
+                .Ok(d) => d,
+                .Err(err) => {
+                    cleanup_poller_and_fd(mut poller, move fd, true)
+                    fail NetError.MuxError { err }
+                }
+            }
+
+            MuxBearer {
+                fd,
+                poller,
+                segmenter: aorta_ouroboros.MuxSegmenter.default(),
+                demuxer,
+                profile: .NodeToNode,
+                tx_mode: .Initiator,
+                rx_mode: .Responder,
+            }
+        }
+    }
+}
+
+/// Wraps an accepted inbound TCP socket as an NtN Responder `MuxBearer`
+/// (`profile = .NodeToNode`, `tx_mode = .Responder`, `rx_mode = .Initiator`).
+pub fn MuxBearer.from_tcp_accepted(move fd: std.os.Fd) -> MuxBearer
+    needs { std.sys.Net, std.sys.Poll }
+    fails { NetError }
+{
+    init_bearer(move fd, .NodeToNode, .Responder, .Initiator)?
+}
+
+/// Connects to a local Node-to-Client (NtC) Unix domain socket at `socket_path` as Initiator
+/// (`profile = .NodeToClient`, `tx_mode = .Initiator`, `rx_mode = .Responder`).
+pub fn MuxBearer.connect_unix(socket_path: str) -> MuxBearer
+    needs { std.sys.Net, std.sys.Unix, std.sys.Poll }
+    fails { NetError }
+{
+    let fd: std.os.Fd = try {
+        std.sys.Unix.connect(socket_path)?
+    } catch {
+        err => fail NetError.IoError { err },
+    }
+    init_bearer(move fd, .NodeToClient, .Initiator, .Responder)?
+}
+
+/// Wraps an accepted local Unix domain socket as an NtC Responder `MuxBearer`
+/// (`profile = .NodeToClient`, `tx_mode = .Responder`, `rx_mode = .Initiator`).
+pub fn MuxBearer.from_unix_accepted(move fd: std.os.Fd) -> MuxBearer
+    needs { std.sys.Net, std.sys.Poll }
+    fails { NetError }
+{
+    init_bearer(move fd, .NodeToClient, .Responder, .Initiator)?
+}
+
+/// Returns the bearer's `MuxProfile` (`.NodeToNode` or `.NodeToClient`).
+pub fn MuxBearer.profile(b: MuxBearer) -> aorta_ouroboros.MuxProfile {
+    b.profile
+}
+
+/// Returns the bearer's outbound `MuxMode`.
+pub fn MuxBearer.tx_mode(b: MuxBearer) -> aorta_types.MuxMode {
+    b.tx_mode
+}
+
+/// Returns the bearer's expected inbound `MuxMode`.
+pub fn MuxBearer.rx_mode(b: MuxBearer) -> aorta_types.MuxMode {
+    b.rx_mode
+}
+
+/// Overrides the per-protocol ingress reassembly byte limit on `b`.
+pub fn MuxBearer.set_ingress_limit(
+    mut b: MuxBearer,
+    proto: aorta_ouroboros.MiniProtocolId,
+    limit: u64,
+) {
+    b.demuxer.set_ingress_limit(proto, b.rx_mode, limit)
+}
+
+/// Overrides the maximum outbound SDU payload size (`1..=65_535`).
+pub fn MuxBearer.set_max_segment_size(mut b: MuxBearer, size: u16) fails { NetError } {
+    b.segmenter = try {
+        aorta_ouroboros.MuxSegmenter.new(size)?
+    } catch {
+        err => fail NetError.MuxError { err },
+    }
+}
+
+/// Returns how many reassembled payload bytes are currently buffered for `proto`.
+pub fn MuxBearer.buffered_len(b: MuxBearer, proto: aorta_ouroboros.MiniProtocolId) -> u64 {
+    b.demuxer.protocol_buffered_len(proto, b.rx_mode)
+}
+
+/// Shuts down the write half of the underlying stream socket so the peer observes EOF.
+pub fn MuxBearer.shutdown_write(b: MuxBearer) needs { std.sys.Net } fails { NetError } {
+    try {
+        std.sys.Net.shutdown_write(b.fd)?
+    } catch {
+        err => fail NetError.IoError { err },
+    }
+}
+
+/// Deregisters the socket, closes the `Poller`, and closes the underlying `std.os.Fd`.
+pub fn MuxBearer.close_quiet(move b: MuxBearer) needs { std.sys.Net, std.sys.Poll } {
+    let MuxBearer { fd, poller, .. } = move b
+    cleanup_poller_and_fd(mut poller, move fd, true)
+}
+
+/// Waits until `b.fd` becomes writable using `b.poller`, restoring `Readable` interest afterward.
+priv fn wait_bearer_writable(
+    mut b: MuxBearer,
+    deadline_opt: Option<u64>,
+) needs { std.sys.Poll, std.sys.Clock } fails { NetError } {
+    try {
+        std.sys.Poll.modify_fd(
+            mut b.poller,
+            b.fd.borrow(),
+            BEARER_POLL_TOKEN,
+            std.sys.Interest.of(.Writable),
+        )?
+    } catch {
+        err => fail NetError.IoError { err },
+    }
+    defer {
+        let restore_res: Result<(), std.sys.IoError> = try {
+            std.sys.Poll.modify_fd(
+                mut b.poller,
+                b.fd.borrow(),
+                BEARER_POLL_TOKEN,
+                std.sys.Interest.of(.Readable),
+            )?
+            Result.Ok(())
+        } catch {
+            err => Result.Err(err),
+        }
+        let _ = restore_res is .Ok(_)
+    }
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(4u64)
+    let _ev: std.sys.PollEvent = wait_poller_event(mut b.poller, mut events, deadline_opt)?
+}
+
+/// Stamps the 32-bit microsecond clock, segments `payload` through `MuxSegmenter`, and
+/// writes every frame byte completely over the non-blocking socket (waiting for `Writable`
+/// readiness via `Poll` on `WouldBlock`) with an optional `timeout_ns` deadline.
+pub fn MuxBearer.send_cbor_with_timeout(
+    mut b: MuxBearer,
+    proto: aorta_ouroboros.MiniProtocolId,
+    payload: [u8],
+    timeout_ns: Option<u64>,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { NetError } {
+    validate_profile_proto(b.profile, proto)?
+    let now_ns: u64 = std.sys.Clock.now()
+    let ts_us: u32 = ((now_ns / 1_000u64) & 0xffff_ffffu64).to_u32()
+    let wire_vec: Vec<u8> = try {
+        b.segmenter.segment_wire(proto, b.tx_mode, ts_us, payload)?
+    } catch {
+        err => fail NetError.MuxError { err },
+    }
+    let tx_bytes: std.bytes.Bytes = std.bytes.Bytes.from_vec(move wire_vec)
+    let total: u64 = tx_bytes.len()
+    let deadline_opt: Option<u64> = deadline_from_timeout(timeout_ns)
+    let offset: u64 = 0u64
+    while offset < total {
+        let res: Result<u64, std.sys.IoError> = try {
+            Result.Ok(std.sys.Net.send_from(b.fd, tx_bytes, offset)?)
+        } catch {
+            e => Result.Err(e),
+        }
+        match res {
+            .Ok(n) => {
+                if n == 0u64 {
+                    fail NetError.ConnectionClosed
+                }
+                offset += n
+            }
+            .Err(err) => {
+                if err.is_interrupted() {
+                    continue
+                }
+                match err.kind {
+                    .BrokenPipe => fail NetError.ConnectionClosed,
+                    .WouldBlock => {
+                        wait_bearer_writable(mut b, deadline_opt)?
+                    }
+                    _ => fail NetError.IoError { err },
+                }
+            }
+        }
+    }
+}
+
+/// Stamps the 32-bit microsecond clock, frames `payload` through `MuxSegmenter`, and writes
+/// the complete framed message over `b`.
+pub fn MuxBearer.send_cbor(
+    mut b: MuxBearer,
+    proto: aorta_ouroboros.MiniProtocolId,
+    payload: [u8],
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { NetError } {
+    b.send_cbor_with_timeout(proto, payload, .None)?
+}
+
+/// Receives the next complete CBOR message for `proto` on `b`.
+///
+/// Drains any already-buffered complete CBOR item from `b.demuxer` first; otherwise reads
+/// non-blockingly and waits on `std.sys.Poll` until a complete item arrives for `proto`,
+/// failing `NetError.ConnectionClosed` on EOF or `NetError.Timeout` when `timeout_ns` expires.
+pub fn MuxBearer.recv_cbor(
+    mut b: MuxBearer,
+    proto: aorta_ouroboros.MiniProtocolId,
+    timeout_ns: Option<u64>,
+) -> Vec<u8>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { NetError }
+{
+    validate_profile_proto(b.profile, proto)?
+    let buffered: Option<Vec<u8>> = try {
+        b.demuxer.try_pop_cbor_message(proto, b.rx_mode)?
+    } catch {
+        err => fail NetError.CodecError { err },
+    }
+    if buffered is .Some(msg) {
+        return msg
+    }
+
+    let deadline_opt: Option<u64> = deadline_from_timeout(timeout_ns)
+    let chunk: std.bytes.Bytes = std.bytes.Bytes.with_capacity(BEARER_READ_CHUNK)
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(4u64)
+
+    loop {
+        chunk.clear()
+        let read_res: Result<u64, std.sys.IoError> = try {
+            Result.Ok(std.sys.Net.recv_upto(b.fd, mut chunk, BEARER_READ_CHUNK)?)
+        } catch {
+            e => Result.Err(e),
+        }
+        match read_res {
+            .Ok(n) => {
+                if n == 0u64 {
+                    fail NetError.ConnectionClosed
+                }
+                let _frames = try {
+                    b.demuxer.feed(chunk.view_of())?
+                } catch {
+                    err => fail NetError.MuxError { err },
+                }
+                let popped: Option<Vec<u8>> = try {
+                    b.demuxer.try_pop_cbor_message(proto, b.rx_mode)?
+                } catch {
+                    err => fail NetError.CodecError { err },
+                }
+                if popped is .Some(msg) {
+                    return msg
+                }
+            }
+            .Err(err) => {
+                if err.is_interrupted() {
+                    continue
+                }
+                if err.kind is .WouldBlock {
+                    let _ev: std.sys.PollEvent = wait_poller_event(mut b.poller, mut events, deadline_opt)?
+                } else {
+                    fail NetError.IoError { err }
+                }
+            }
+        }
+    }
+}
+
+// ============================================================================
+// Live Ouroboros Handshake Runners (NtN & NtC)
+// ============================================================================
+
+priv fn step_handshake(
+    state: aorta_ouroboros.HandshakeState,
+    msg: aorta_ouroboros.HandshakeMsg,
+) -> aorta_ouroboros.HandshakeState fails { NetError } {
+    try {
+        state.step(msg)?
+    } catch {
+        err => fail NetError.ProtocolError { err },
+    }
+}
+
+priv fn decode_handshake(wire: [u8]) -> aorta_ouroboros.HandshakeMsg fails { NetError } {
+    try {
+        aorta_ouroboros.HandshakeMsg.decode_cbor(wire)?
+    } catch {
+        err => fail NetError.CodecError { err },
+    }
+}
+
+priv fn fail_from_refuse_reason(move reason: aorta_ouroboros.RefuseReason) -> NetError {
+    match move reason {
+        .VersionMismatch { supported_versions } => NetError.HandshakeVersionMismatch { supported_versions },
+        .HandshakeDecodeError { version, message } => NetError.HandshakeRefused { version, message },
+        .Refused { version, message } => NetError.HandshakeRefused { version, message },
+    }
+}
+
+/// Runs the live Node-to-Node (NtN) Handshake mini-protocol as client (Initiator).
+pub fn ntn_handshake_client(
+    mut b: MuxBearer,
+    offers: [aorta_ouroboros.NtnOfferedVersion],
+    timeout_ns: Option<u64>,
+) -> NegotiatedNtn
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { NetError }
+{
+    if offers.len == 0u64 {
+        fail NetError.ProtocolError { err: .UnexpectedMessage }
+    }
+    let hs: aorta_ouroboros.HandshakeState = .Propose
+    let propose: aorta_ouroboros.HandshakeMsg = aorta_ouroboros.propose_ntn(offers)
+    hs = step_handshake(hs, propose)?
+    b.send_cbor_with_timeout(.Handshake, propose.encode_cbor().view_of(), timeout_ns)?
+
+    let rx_wire: Vec<u8> = b.recv_cbor(.Handshake, timeout_ns)?
+    let reply: aorta_ouroboros.HandshakeMsg = decode_handshake(rx_wire.view_of())?
+    hs = step_handshake(hs, reply)?
+
+    match move reply {
+        .AcceptVersion { version, data_cbor } => {
+            let offered_idx: Option<u64> = .None
+            for i in 0u64..offers.len {
+                if offers[i].version == version {
+                    offered_idx = .Some(i)
+                    break
+                }
+            }
+            let .Some(idx) = offered_idx else {
+                let supported: Vec<u16> = []
+                for i in 0u64..offers.len {
+                    supported.push(offers[i].version)
+                }
+                fail NetError.HandshakeVersionMismatch { supported_versions: supported }
+            }
+            let data: aorta_ouroboros.NtnVersionData = try {
+                aorta_ouroboros.NtnVersionData.decode_cbor(data_cbor.view_of())?
+            } catch {
+                err => fail NetError.CodecError { err },
+            }
+            if data.network_magic != offers[idx].data.network_magic {
+                fail NetError.HandshakeRefused {
+                    version,
+                    message: "accepted network magic mismatch",
+                }
+            }
+            NegotiatedNtn { version, data }
+        }
+        .Refuse { reason } => fail fail_from_refuse_reason(move reason),
+        .QueryReply { .. } | .ProposeVersions { .. } => {
+            fail NetError.ProtocolError { err: .UnexpectedMessage }
+        }
+    }
+}
+
+/// Runs the live Node-to-Node (NtN) Handshake mini-protocol as server (Responder).
+pub fn ntn_handshake_server(
+    mut b: MuxBearer,
+    local_offers: [aorta_ouroboros.NtnOfferedVersion],
+    timeout_ns: Option<u64>,
+) -> NegotiatedNtn
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { NetError }
+{
+    let hs: aorta_ouroboros.HandshakeState = .Propose
+    let rx_wire: Vec<u8> = b.recv_cbor(.Handshake, timeout_ns)?
+    let rx_msg: aorta_ouroboros.HandshakeMsg = decode_handshake(rx_wire.view_of())?
+    hs = step_handshake(hs, rx_msg)?
+
+    let .ProposeVersions { versions: proposed } = rx_msg else {
+        fail NetError.ProtocolError { err: .UnexpectedMessage }
+    }
+    let outcome: aorta_ouroboros.NtnNegotiationOutcome = aorta_ouroboros.negotiate_ntn(
+        local_offers,
+        proposed.view_of(),
+    )
+    match move outcome {
+        .Accepted { version, data, reply } => {
+            hs = step_handshake(hs, reply)?
+            b.send_cbor_with_timeout(.Handshake, reply.encode_cbor().view_of(), timeout_ns)?
+            NegotiatedNtn { version, data }
+        }
+        .QueryReplied { reply } => {
+            hs = step_handshake(hs, reply)?
+            b.send_cbor_with_timeout(.Handshake, reply.encode_cbor().view_of(), timeout_ns)?
+            fail NetError.HandshakeRefused {
+                version: 0u16,
+                message: "handshake query replied",
+            }
+        }
+        .Refused { reply } => {
+            hs = step_handshake(hs, reply)?
+            b.send_cbor_with_timeout(.Handshake, reply.encode_cbor().view_of(), timeout_ns)?
+            match move reply {
+                .Refuse { reason } => fail fail_from_refuse_reason(move reason),
+                _ => fail NetError.ProtocolError { err: .UnexpectedMessage },
+            }
+        }
+    }
+}
+
+/// Runs the live Node-to-Client (NtC) Handshake mini-protocol as client (Initiator).
+pub fn ntc_handshake_client(
+    mut b: MuxBearer,
+    offers: [aorta_ouroboros.NtcOfferedVersion],
+    timeout_ns: Option<u64>,
+) -> NegotiatedNtc
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { NetError }
+{
+    if offers.len == 0u64 {
+        fail NetError.ProtocolError { err: .UnexpectedMessage }
+    }
+    let hs: aorta_ouroboros.HandshakeState = .Propose
+    let propose: aorta_ouroboros.HandshakeMsg = aorta_ouroboros.propose_ntc(offers)
+    hs = step_handshake(hs, propose)?
+    b.send_cbor_with_timeout(.Handshake, propose.encode_cbor().view_of(), timeout_ns)?
+
+    let rx_wire: Vec<u8> = b.recv_cbor(.Handshake, timeout_ns)?
+    let reply: aorta_ouroboros.HandshakeMsg = decode_handshake(rx_wire.view_of())?
+    hs = step_handshake(hs, reply)?
+
+    match move reply {
+        .AcceptVersion { version, data_cbor } => {
+            let offered_idx: Option<u64> = .None
+            for i in 0u64..offers.len {
+                if offers[i].version == version {
+                    offered_idx = .Some(i)
+                    break
+                }
+            }
+            let .Some(idx) = offered_idx else {
+                let supported: Vec<u16> = []
+                for i in 0u64..offers.len {
+                    supported.push(offers[i].version)
+                }
+                fail NetError.HandshakeVersionMismatch { supported_versions: supported }
+            }
+            let data: aorta_ouroboros.NtcVersionData = try {
+                aorta_ouroboros.NtcVersionData.decode_cbor(data_cbor.view_of())?
+            } catch {
+                err => fail NetError.CodecError { err },
+            }
+            if data.network_magic != offers[idx].data.network_magic {
+                fail NetError.HandshakeRefused {
+                    version,
+                    message: "accepted network magic mismatch",
+                }
+            }
+            NegotiatedNtc { version, data }
+        }
+        .Refuse { reason } => fail fail_from_refuse_reason(move reason),
+        .QueryReply { .. } | .ProposeVersions { .. } => {
+            fail NetError.ProtocolError { err: .UnexpectedMessage }
+        }
+    }
+}
+
+/// Runs the live Node-to-Client (NtC) Handshake mini-protocol as server (Responder).
+pub fn ntc_handshake_server(
+    mut b: MuxBearer,
+    local_offers: [aorta_ouroboros.NtcOfferedVersion],
+    timeout_ns: Option<u64>,
+) -> NegotiatedNtc
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { NetError }
+{
+    let hs: aorta_ouroboros.HandshakeState = .Propose
+    let rx_wire: Vec<u8> = b.recv_cbor(.Handshake, timeout_ns)?
+    let rx_msg: aorta_ouroboros.HandshakeMsg = decode_handshake(rx_wire.view_of())?
+    hs = step_handshake(hs, rx_msg)?
+
+    let .ProposeVersions { versions: proposed } = rx_msg else {
+        fail NetError.ProtocolError { err: .UnexpectedMessage }
+    }
+    let outcome: aorta_ouroboros.NtcNegotiationOutcome = aorta_ouroboros.negotiate_ntc(
+        local_offers,
+        proposed.view_of(),
+    )
+    match move outcome {
+        .Accepted { version, data, reply } => {
+            hs = step_handshake(hs, reply)?
+            b.send_cbor_with_timeout(.Handshake, reply.encode_cbor().view_of(), timeout_ns)?
+            NegotiatedNtc { version, data }
+        }
+        .QueryReplied { reply } => {
+            hs = step_handshake(hs, reply)?
+            b.send_cbor_with_timeout(.Handshake, reply.encode_cbor().view_of(), timeout_ns)?
+            fail NetError.HandshakeRefused {
+                version: 0u16,
+                message: "handshake query replied",
+            }
+        }
+        .Refused { reply } => {
+            hs = step_handshake(hs, reply)?
+            b.send_cbor_with_timeout(.Handshake, reply.encode_cbor().view_of(), timeout_ns)?
+            match move reply {
+                .Refuse { reason } => fail fail_from_refuse_reason(move reason),
+                _ => fail NetError.ProtocolError { err: .UnexpectedMessage },
+            }
+        }
+    }
+}

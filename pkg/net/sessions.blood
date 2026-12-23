@@ -1,0 +1,1647 @@
+/// Live typed Ouroboros mini-protocol session drivers over `MuxBearer`.
+///
+/// Every driver holds the real protocol state from `aorta_ouroboros` and validates EVERY
+/// transmitted and received message through `.step(...)` before returning to the caller.
+///
+/// Covered mini-protocols:
+/// - NtN & NtC ChainSync (ID 2 / ID 5 via configurable `proto_id`)
+/// - NtN BlockFetch (ID 3)
+/// - NtN TxSubmission2 (ID 4)
+/// - NtN KeepAlive (ID 8)
+/// - NtN PeerSharing (ID 10)
+/// - NtC LocalTxSubmission (ID 6)
+/// - NtC LocalStateQuery (ID 7)
+/// - NtC LocalTxMonitor (ID 9)
+namespace aorta_net
+
+// ============================================================================
+// 1. ChainSync Client & Server Sessions (NtN ID 2 and NtC ID 5)
+// ============================================================================
+
+/// Outcome of `ChainSyncClientSession.find_intersect`.
+@derive(Copy, Eq, Hash)
+pub enum IntersectOutcome {
+    Found { point: aorta_types.Point, tip: aorta_types.Tip },
+    NotFound { tip: aorta_types.Tip },
+}
+
+/// Next chain event delivered by `ChainSyncClientSession.request_next`.
+pub enum ChainSyncNext {
+    RollForward { payload_cbor: Vec<u8>, tip: aorta_types.Tip },
+    RollBackward { point: aorta_types.Point, tip: aorta_types.Tip },
+}
+
+/// Inbound client request received by `ChainSyncServerSession.recv_request`.
+pub enum ChainSyncRequest {
+    RequestNext,
+    FindIntersect { points: Vec<aorta_types.Point> },
+    Done,
+}
+
+/// Typed ChainSync client session driver supporting both NtN (`.ChainSync`) and
+/// NtC (`.LocalChainSync`) via `proto_id`.
+@derive(Copy, Eq, Show)
+pub struct ChainSyncClientSession {
+    pub proto_id: aorta_ouroboros.MiniProtocolId,
+    pub state: aorta_ouroboros.ChainSyncState,
+    pub timeout_ns: Option<u64>,
+}
+
+/// Typed ChainSync server session driver supporting both NtN (`.ChainSync`) and
+/// NtC (`.LocalChainSync`) via `proto_id`.
+@derive(Copy, Eq, Show)
+pub struct ChainSyncServerSession {
+    pub proto_id: aorta_ouroboros.MiniProtocolId,
+    pub state: aorta_ouroboros.ChainSyncState,
+    pub timeout_ns: Option<u64>,
+}
+
+priv fn step_chain_sync(
+    state: aorta_ouroboros.ChainSyncState,
+    msg: aorta_ouroboros.ChainSyncMsg,
+) -> aorta_ouroboros.ChainSyncState fails { NetError } {
+    try {
+        state.step(msg)?
+    } catch {
+        err => fail NetError.ProtocolError { err },
+    }
+}
+
+priv fn decode_chain_sync(wire: [u8]) -> aorta_ouroboros.ChainSyncMsg fails { NetError } {
+    try {
+        aorta_ouroboros.ChainSyncMsg.decode_cbor(wire)?
+    } catch {
+        err => fail NetError.CodecError { err },
+    }
+}
+
+/// Creates a `ChainSyncClientSession` bound to `proto_id` (`.ChainSync` or `.LocalChainSync`).
+pub fn ChainSyncClientSession.new(proto_id: aorta_ouroboros.MiniProtocolId) -> ChainSyncClientSession {
+    ChainSyncClientSession {
+        proto_id,
+        state: .Idle,
+        timeout_ns: .None,
+    }
+}
+
+/// Creates an NtN ChainSync client session (Protocol ID 2).
+pub fn ChainSyncClientSession.new_ntn() -> ChainSyncClientSession {
+    ChainSyncClientSession.new(.ChainSync)
+}
+
+/// Creates an NtC LocalChainSync client session (Protocol ID 5).
+pub fn ChainSyncClientSession.new_ntc() -> ChainSyncClientSession {
+    ChainSyncClientSession.new(.LocalChainSync)
+}
+
+/// Configures the per-receive timeout on `s`.
+pub fn ChainSyncClientSession.with_timeout(
+    s: ChainSyncClientSession,
+    timeout_ns: Option<u64>,
+) -> ChainSyncClientSession {
+    ChainSyncClientSession {
+        proto_id: s.proto_id,
+        state: s.state,
+        timeout_ns,
+    }
+}
+
+/// Sends `MsgFindIntersect` and awaits `MsgIntersectFound` or `MsgIntersectNotFound`.
+pub fn ChainSyncClientSession.find_intersect(
+    mut s: ChainSyncClientSession,
+    mut b: MuxBearer,
+    move points: Vec<aorta_types.Point>,
+) -> IntersectOutcome
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { NetError }
+{
+    let req: aorta_ouroboros.ChainSyncMsg = .FindIntersect { points }
+    s.state = step_chain_sync(s.state, req)?
+    b.send_cbor_with_timeout(s.proto_id, req.encode_cbor().view_of(), s.timeout_ns)?
+
+    let wire: Vec<u8> = b.recv_cbor(s.proto_id, s.timeout_ns)?
+    let reply: aorta_ouroboros.ChainSyncMsg = decode_chain_sync(wire.view_of())?
+    s.state = step_chain_sync(s.state, reply)?
+    match move reply {
+        .IntersectFound { point, tip } => .Found { point, tip },
+        .IntersectNotFound { tip } => .NotFound { tip },
+        _ => fail NetError.ProtocolError { err: .UnexpectedMessage },
+    }
+}
+
+/// Sends `MsgRequestNext`, handles an optional `MsgAwaitReply` transition (`CanAwait -> MustReply`),
+/// and returns the resulting `RollForward` or `RollBackward`.
+pub fn ChainSyncClientSession.request_next(
+    mut s: ChainSyncClientSession,
+    mut b: MuxBearer,
+) -> ChainSyncNext
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { NetError }
+{
+    let req: aorta_ouroboros.ChainSyncMsg = .RequestNext
+    s.state = step_chain_sync(s.state, req)?
+    b.send_cbor_with_timeout(s.proto_id, req.encode_cbor().view_of(), s.timeout_ns)?
+
+    loop {
+        let wire: Vec<u8> = b.recv_cbor(s.proto_id, s.timeout_ns)?
+        let reply: aorta_ouroboros.ChainSyncMsg = decode_chain_sync(wire.view_of())?
+        s.state = step_chain_sync(s.state, reply)?
+        match move reply {
+            .AwaitReply => continue,
+            .RollForward { payload_cbor, tip } => return .RollForward { payload_cbor, tip },
+            .RollBackward { point, tip } => return .RollBackward { point, tip },
+            _ => fail NetError.ProtocolError { err: .UnexpectedMessage },
+        }
+    }
+}
+
+/// Sends `MsgDone` and transitions the client session to `.Done`.
+pub fn ChainSyncClientSession.done(
+    mut s: ChainSyncClientSession,
+    mut b: MuxBearer,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { NetError } {
+    let msg: aorta_ouroboros.ChainSyncMsg = .Done
+    s.state = step_chain_sync(s.state, msg)?
+    b.send_cbor_with_timeout(s.proto_id, msg.encode_cbor().view_of(), s.timeout_ns)?
+}
+
+/// Creates a `ChainSyncServerSession` bound to `proto_id` (`.ChainSync` or `.LocalChainSync`).
+pub fn ChainSyncServerSession.new(proto_id: aorta_ouroboros.MiniProtocolId) -> ChainSyncServerSession {
+    ChainSyncServerSession {
+        proto_id,
+        state: .Idle,
+        timeout_ns: .None,
+    }
+}
+
+/// Creates an NtN ChainSync server session (Protocol ID 2).
+pub fn ChainSyncServerSession.new_ntn() -> ChainSyncServerSession {
+    ChainSyncServerSession.new(.ChainSync)
+}
+
+/// Creates an NtC LocalChainSync server session (Protocol ID 5).
+pub fn ChainSyncServerSession.new_ntc() -> ChainSyncServerSession {
+    ChainSyncServerSession.new(.LocalChainSync)
+}
+
+/// Configures the per-receive timeout on `s`.
+pub fn ChainSyncServerSession.with_timeout(
+    s: ChainSyncServerSession,
+    timeout_ns: Option<u64>,
+) -> ChainSyncServerSession {
+    ChainSyncServerSession {
+        proto_id: s.proto_id,
+        state: s.state,
+        timeout_ns,
+    }
+}
+
+/// Receives and validates the next client ChainSync request (`RequestNext`, `FindIntersect`, or `Done`).
+pub fn ChainSyncServerSession.recv_request(
+    mut s: ChainSyncServerSession,
+    mut b: MuxBearer,
+) -> ChainSyncRequest
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { NetError }
+{
+    let wire: Vec<u8> = b.recv_cbor(s.proto_id, s.timeout_ns)?
+    let msg: aorta_ouroboros.ChainSyncMsg = decode_chain_sync(wire.view_of())?
+    s.state = step_chain_sync(s.state, msg)?
+    match move msg {
+        .RequestNext => .RequestNext,
+        .FindIntersect { points } => .FindIntersect { points },
+        .Done => .Done,
+        _ => fail NetError.ProtocolError { err: .UnexpectedMessage },
+    }
+}
+
+/// Sends `MsgAwaitReply` (`CanAwait -> MustReply`).
+pub fn ChainSyncServerSession.send_await_reply(
+    mut s: ChainSyncServerSession,
+    mut b: MuxBearer,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { NetError } {
+    let msg: aorta_ouroboros.ChainSyncMsg = .AwaitReply
+    s.state = step_chain_sync(s.state, msg)?
+    b.send_cbor_with_timeout(s.proto_id, msg.encode_cbor().view_of(), s.timeout_ns)?
+}
+
+/// Sends `MsgRollForward` (`CanAwait | MustReply -> Idle`).
+pub fn ChainSyncServerSession.send_roll_forward(
+    mut s: ChainSyncServerSession,
+    mut b: MuxBearer,
+    move payload_cbor: Vec<u8>,
+    tip: aorta_types.Tip,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { NetError } {
+    let msg: aorta_ouroboros.ChainSyncMsg = .RollForward { payload_cbor, tip }
+    s.state = step_chain_sync(s.state, msg)?
+    b.send_cbor_with_timeout(s.proto_id, msg.encode_cbor().view_of(), s.timeout_ns)?
+}
+
+/// Sends `MsgRollBackward` (`CanAwait | MustReply -> Idle`).
+pub fn ChainSyncServerSession.send_roll_backward(
+    mut s: ChainSyncServerSession,
+    mut b: MuxBearer,
+    point: aorta_types.Point,
+    tip: aorta_types.Tip,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { NetError } {
+    let msg: aorta_ouroboros.ChainSyncMsg = .RollBackward { point, tip }
+    s.state = step_chain_sync(s.state, msg)?
+    b.send_cbor_with_timeout(s.proto_id, msg.encode_cbor().view_of(), s.timeout_ns)?
+}
+
+/// Sends `MsgIntersectFound` (`Intersect -> Idle`).
+pub fn ChainSyncServerSession.send_intersect_found(
+    mut s: ChainSyncServerSession,
+    mut b: MuxBearer,
+    point: aorta_types.Point,
+    tip: aorta_types.Tip,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { NetError } {
+    let msg: aorta_ouroboros.ChainSyncMsg = .IntersectFound { point, tip }
+    s.state = step_chain_sync(s.state, msg)?
+    b.send_cbor_with_timeout(s.proto_id, msg.encode_cbor().view_of(), s.timeout_ns)?
+}
+
+/// Sends `MsgIntersectNotFound` (`Intersect -> Idle`).
+pub fn ChainSyncServerSession.send_intersect_not_found(
+    mut s: ChainSyncServerSession,
+    mut b: MuxBearer,
+    tip: aorta_types.Tip,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { NetError } {
+    let msg: aorta_ouroboros.ChainSyncMsg = .IntersectNotFound { tip }
+    s.state = step_chain_sync(s.state, msg)?
+    b.send_cbor_with_timeout(s.proto_id, msg.encode_cbor().view_of(), s.timeout_ns)?
+}
+
+// ============================================================================
+// 2. BlockFetch Client & Server Sessions (NtN ID 3)
+// ============================================================================
+
+/// Outcome of `BlockFetchClientSession.request_range_collect`.
+pub enum BlockFetchBatch {
+    Blocks { blocks: Vec<Vec<u8>> },
+    NoBlocks,
+}
+
+/// Inbound client request received by `BlockFetchServerSession.recv_request`.
+@derive(Copy, Eq, Hash)
+pub enum BlockFetchRequest {
+    RequestRange { lower: aorta_types.Point, upper: aorta_types.Point },
+    ClientDone,
+}
+
+/// Typed BlockFetch client session driver (NtN ID 3).
+@derive(Copy, Eq, Show)
+pub struct BlockFetchClientSession {
+    pub state: aorta_ouroboros.BlockFetchState,
+    pub timeout_ns: Option<u64>,
+}
+
+/// Typed BlockFetch server session driver (NtN ID 3).
+@derive(Copy, Eq, Show)
+pub struct BlockFetchServerSession {
+    pub state: aorta_ouroboros.BlockFetchState,
+    pub timeout_ns: Option<u64>,
+}
+
+priv fn step_block_fetch(
+    state: aorta_ouroboros.BlockFetchState,
+    msg: aorta_ouroboros.BlockFetchMsg,
+) -> aorta_ouroboros.BlockFetchState fails { NetError } {
+    try {
+        state.step(msg)?
+    } catch {
+        err => fail NetError.ProtocolError { err },
+    }
+}
+
+priv fn decode_block_fetch(wire: [u8]) -> aorta_ouroboros.BlockFetchMsg fails { NetError } {
+    try {
+        aorta_ouroboros.BlockFetchMsg.decode_cbor(wire)?
+    } catch {
+        err => fail NetError.CodecError { err },
+    }
+}
+
+pub fn BlockFetchClientSession.new() -> BlockFetchClientSession {
+    BlockFetchClientSession { state: .Idle, timeout_ns: .None }
+}
+
+pub fn BlockFetchClientSession.with_timeout(
+    s: BlockFetchClientSession,
+    timeout_ns: Option<u64>,
+) -> BlockFetchClientSession {
+    BlockFetchClientSession { state: s.state, timeout_ns }
+}
+
+/// Sends `MsgRequestRange` and collects either `StartBatch -> Block* -> BatchDone` or `NoBlocks`.
+pub fn BlockFetchClientSession.request_range_collect(
+    mut s: BlockFetchClientSession,
+    mut b: MuxBearer,
+    lower: aorta_types.Point,
+    upper: aorta_types.Point,
+) -> BlockFetchBatch
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { NetError }
+{
+    let req: aorta_ouroboros.BlockFetchMsg = .RequestRange { lower, upper }
+    s.state = step_block_fetch(s.state, req)?
+    b.send_cbor_with_timeout(.BlockFetch, req.encode_cbor().view_of(), s.timeout_ns)?
+
+    let first_wire: Vec<u8> = b.recv_cbor(.BlockFetch, s.timeout_ns)?
+    let first: aorta_ouroboros.BlockFetchMsg = decode_block_fetch(first_wire.view_of())?
+    s.state = step_block_fetch(s.state, first)?
+    match first {
+        .NoBlocks => return .NoBlocks,
+        .StartBatch => {}
+        _ => fail NetError.ProtocolError { err: .UnexpectedMessage },
+    }
+
+    let blocks: Vec<Vec<u8>> = []
+    loop {
+        let wire: Vec<u8> = b.recv_cbor(.BlockFetch, s.timeout_ns)?
+        let msg: aorta_ouroboros.BlockFetchMsg = decode_block_fetch(wire.view_of())?
+        s.state = step_block_fetch(s.state, msg)?
+        match move msg {
+            .Block { wrapped_block } => blocks.push(move wrapped_block),
+            .BatchDone => return .Blocks { blocks },
+            _ => fail NetError.ProtocolError { err: .UnexpectedMessage },
+        }
+    }
+}
+
+/// Sends `MsgClientDone` and transitions the BlockFetch client session to `.Done`.
+pub fn BlockFetchClientSession.done(
+    mut s: BlockFetchClientSession,
+    mut b: MuxBearer,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { NetError } {
+    let msg: aorta_ouroboros.BlockFetchMsg = .ClientDone
+    s.state = step_block_fetch(s.state, msg)?
+    b.send_cbor_with_timeout(.BlockFetch, msg.encode_cbor().view_of(), s.timeout_ns)?
+}
+
+pub fn BlockFetchServerSession.new() -> BlockFetchServerSession {
+    BlockFetchServerSession { state: .Idle, timeout_ns: .None }
+}
+
+pub fn BlockFetchServerSession.with_timeout(
+    s: BlockFetchServerSession,
+    timeout_ns: Option<u64>,
+) -> BlockFetchServerSession {
+    BlockFetchServerSession { state: s.state, timeout_ns }
+}
+
+/// Receives the next BlockFetch client request (`RequestRange` or `ClientDone`).
+pub fn BlockFetchServerSession.recv_request(
+    mut s: BlockFetchServerSession,
+    mut b: MuxBearer,
+) -> BlockFetchRequest
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { NetError }
+{
+    let wire: Vec<u8> = b.recv_cbor(.BlockFetch, s.timeout_ns)?
+    let msg: aorta_ouroboros.BlockFetchMsg = decode_block_fetch(wire.view_of())?
+    s.state = step_block_fetch(s.state, msg)?
+    match msg {
+        .RequestRange { lower, upper } => .RequestRange { lower, upper },
+        .ClientDone => .ClientDone,
+        _ => fail NetError.ProtocolError { err: .UnexpectedMessage },
+    }
+}
+
+/// Streams `MsgStartBatch`, each `MsgBlock` in `wrapped_blocks`, and `MsgBatchDone`.
+pub fn BlockFetchServerSession.send_batch(
+    mut s: BlockFetchServerSession,
+    mut b: MuxBearer,
+    move wrapped_blocks: Vec<Vec<u8>>,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { NetError } {
+    let start: aorta_ouroboros.BlockFetchMsg = .StartBatch
+    s.state = step_block_fetch(s.state, start)?
+    b.send_cbor_with_timeout(.BlockFetch, start.encode_cbor().view_of(), s.timeout_ns)?
+
+    for blk in move wrapped_blocks {
+        let blk_msg: aorta_ouroboros.BlockFetchMsg = .Block { wrapped_block: blk }
+        s.state = step_block_fetch(s.state, blk_msg)?
+        b.send_cbor_with_timeout(.BlockFetch, blk_msg.encode_cbor().view_of(), s.timeout_ns)?
+    }
+
+    let end_msg: aorta_ouroboros.BlockFetchMsg = .BatchDone
+    s.state = step_block_fetch(s.state, end_msg)?
+    b.send_cbor_with_timeout(.BlockFetch, end_msg.encode_cbor().view_of(), s.timeout_ns)?
+}
+
+/// Sends `MsgNoBlocks` (`Busy -> Idle`).
+pub fn BlockFetchServerSession.send_no_blocks(
+    mut s: BlockFetchServerSession,
+    mut b: MuxBearer,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { NetError } {
+    let msg: aorta_ouroboros.BlockFetchMsg = .NoBlocks
+    s.state = step_block_fetch(s.state, msg)?
+    b.send_cbor_with_timeout(.BlockFetch, msg.encode_cbor().view_of(), s.timeout_ns)?
+}
+
+// ============================================================================
+// 3. TxSubmission2 Client & Server Sessions (NtN ID 4)
+// ============================================================================
+
+/// Inbound server request received by `TxSubmissionClientSession.recv_request`.
+pub enum TxSubmissionServerRequest {
+    RequestTxIds { blocking: bool, ack: u16, req: u16 },
+    RequestTxs { tx_ids: Vec<aorta_ouroboros.EraTxId> },
+}
+
+/// Reply received by `TxSubmissionServerSession.request_tx_ids`.
+pub enum TxIdsReply {
+    TxIds { tx_ids: Vec<aorta_ouroboros.TxIdAndSize> },
+    Done,
+}
+
+/// Typed TxSubmission2 client session driver (NtN ID 4).
+@derive(Copy, Eq, Show)
+pub struct TxSubmissionClientSession {
+    pub state: aorta_ouroboros.TxSubmissionState,
+    pub max_window: u16,
+    pub timeout_ns: Option<u64>,
+}
+
+/// Typed TxSubmission2 server session driver (NtN ID 4).
+@derive(Copy, Eq, Show)
+pub struct TxSubmissionServerSession {
+    pub state: aorta_ouroboros.TxSubmissionState,
+    pub max_window: u16,
+    pub timeout_ns: Option<u64>,
+}
+
+priv fn step_tx_sub(
+    state: aorta_ouroboros.TxSubmissionState,
+    msg: aorta_ouroboros.TxSubmissionMsg,
+    max_window: u16,
+) -> aorta_ouroboros.TxSubmissionState fails { NetError } {
+    try {
+        state.step_with_window(msg, max_window)?
+    } catch {
+        err => fail NetError.ProtocolError { err },
+    }
+}
+
+priv fn decode_tx_sub(wire: [u8]) -> aorta_ouroboros.TxSubmissionMsg fails { NetError } {
+    try {
+        aorta_ouroboros.TxSubmissionMsg.decode_cbor(wire)?
+    } catch {
+        err => fail NetError.CodecError { err },
+    }
+}
+
+pub fn TxSubmissionClientSession.new() -> TxSubmissionClientSession {
+    TxSubmissionClientSession {
+        state: .Init,
+        max_window: aorta_ouroboros.TX_SUBMISSION_DEFAULT_MAX_WINDOW,
+        timeout_ns: .None,
+    }
+}
+
+pub fn TxSubmissionClientSession.with_max_window(
+    s: TxSubmissionClientSession,
+    max_window: u16,
+) -> TxSubmissionClientSession {
+    TxSubmissionClientSession {
+        state: s.state,
+        max_window,
+        timeout_ns: s.timeout_ns,
+    }
+}
+
+pub fn TxSubmissionClientSession.with_timeout(
+    s: TxSubmissionClientSession,
+    timeout_ns: Option<u64>,
+) -> TxSubmissionClientSession {
+    TxSubmissionClientSession {
+        state: s.state,
+        max_window: s.max_window,
+        timeout_ns,
+    }
+}
+
+/// Sends `MsgInit` (`Init -> Idle { unacked: 0 }`).
+pub fn TxSubmissionClientSession.init(
+    mut s: TxSubmissionClientSession,
+    mut b: MuxBearer,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { NetError } {
+    let msg: aorta_ouroboros.TxSubmissionMsg = .Init
+    s.state = step_tx_sub(s.state, msg, s.max_window)?
+    b.send_cbor_with_timeout(.TxSubmission, msg.encode_cbor().view_of(), s.timeout_ns)?
+}
+
+/// Receives the next server request (`MsgRequestTxIds` or `MsgRequestTxs`).
+pub fn TxSubmissionClientSession.recv_request(
+    mut s: TxSubmissionClientSession,
+    mut b: MuxBearer,
+) -> TxSubmissionServerRequest
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { NetError }
+{
+    let wire: Vec<u8> = b.recv_cbor(.TxSubmission, s.timeout_ns)?
+    let msg: aorta_ouroboros.TxSubmissionMsg = decode_tx_sub(wire.view_of())?
+    s.state = step_tx_sub(s.state, msg, s.max_window)?
+    match move msg {
+        .RequestTxIds { blocking, ack, req } => .RequestTxIds { blocking, ack, req },
+        .RequestTxs { tx_ids } => .RequestTxs { tx_ids },
+        _ => fail NetError.ProtocolError { err: .UnexpectedMessage },
+    }
+}
+
+/// Sends `MsgReplyTxIds` (`TxIdsBlocking | TxIdsNonBlocking -> Idle`).
+pub fn TxSubmissionClientSession.reply_tx_ids(
+    mut s: TxSubmissionClientSession,
+    mut b: MuxBearer,
+    move tx_ids: Vec<aorta_ouroboros.TxIdAndSize>,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { NetError } {
+    let msg: aorta_ouroboros.TxSubmissionMsg = .ReplyTxIds { tx_ids }
+    s.state = step_tx_sub(s.state, msg, s.max_window)?
+    b.send_cbor_with_timeout(.TxSubmission, msg.encode_cbor().view_of(), s.timeout_ns)?
+}
+
+/// Sends `MsgReplyTxs` (`Txs -> Idle`).
+pub fn TxSubmissionClientSession.reply_txs(
+    mut s: TxSubmissionClientSession,
+    mut b: MuxBearer,
+    move txs: Vec<aorta_ouroboros.EraTxBody>,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { NetError } {
+    let msg: aorta_ouroboros.TxSubmissionMsg = .ReplyTxs { txs }
+    s.state = step_tx_sub(s.state, msg, s.max_window)?
+    b.send_cbor_with_timeout(.TxSubmission, msg.encode_cbor().view_of(), s.timeout_ns)?
+}
+
+/// Sends `MsgDone` (only legal in `TxIdsBlocking -> Done`).
+pub fn TxSubmissionClientSession.done(
+    mut s: TxSubmissionClientSession,
+    mut b: MuxBearer,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { NetError } {
+    let msg: aorta_ouroboros.TxSubmissionMsg = .Done
+    s.state = step_tx_sub(s.state, msg, s.max_window)?
+    b.send_cbor_with_timeout(.TxSubmission, msg.encode_cbor().view_of(), s.timeout_ns)?
+}
+
+pub fn TxSubmissionServerSession.new() -> TxSubmissionServerSession {
+    TxSubmissionServerSession {
+        state: .Init,
+        max_window: aorta_ouroboros.TX_SUBMISSION_DEFAULT_MAX_WINDOW,
+        timeout_ns: .None,
+    }
+}
+
+pub fn TxSubmissionServerSession.with_max_window(
+    s: TxSubmissionServerSession,
+    max_window: u16,
+) -> TxSubmissionServerSession {
+    TxSubmissionServerSession {
+        state: s.state,
+        max_window,
+        timeout_ns: s.timeout_ns,
+    }
+}
+
+pub fn TxSubmissionServerSession.with_timeout(
+    s: TxSubmissionServerSession,
+    timeout_ns: Option<u64>,
+) -> TxSubmissionServerSession {
+    TxSubmissionServerSession {
+        state: s.state,
+        max_window: s.max_window,
+        timeout_ns,
+    }
+}
+
+/// Awaits `MsgInit` from the client (`Init -> Idle { unacked: 0 }`).
+pub fn TxSubmissionServerSession.recv_init(
+    mut s: TxSubmissionServerSession,
+    mut b: MuxBearer,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { NetError } {
+    let wire: Vec<u8> = b.recv_cbor(.TxSubmission, s.timeout_ns)?
+    let msg: aorta_ouroboros.TxSubmissionMsg = decode_tx_sub(wire.view_of())?
+    s.state = step_tx_sub(s.state, msg, s.max_window)?
+}
+
+/// Sends `MsgRequestTxIds` and receives `MsgReplyTxIds` or `MsgDone` (if blocking).
+pub fn TxSubmissionServerSession.request_tx_ids(
+    mut s: TxSubmissionServerSession,
+    mut b: MuxBearer,
+    blocking: bool,
+    ack: u16,
+    req: u16,
+) -> TxIdsReply
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { NetError }
+{
+    let req_msg: aorta_ouroboros.TxSubmissionMsg = .RequestTxIds { blocking, ack, req }
+    s.state = step_tx_sub(s.state, req_msg, s.max_window)?
+    b.send_cbor_with_timeout(.TxSubmission, req_msg.encode_cbor().view_of(), s.timeout_ns)?
+
+    let wire: Vec<u8> = b.recv_cbor(.TxSubmission, s.timeout_ns)?
+    let reply: aorta_ouroboros.TxSubmissionMsg = decode_tx_sub(wire.view_of())?
+    s.state = step_tx_sub(s.state, reply, s.max_window)?
+    match move reply {
+        .ReplyTxIds { tx_ids } => .TxIds { tx_ids },
+        .Done => .Done,
+        _ => fail NetError.ProtocolError { err: .UnexpectedMessage },
+    }
+}
+
+/// Sends `MsgRequestTxs` and receives `MsgReplyTxs`.
+pub fn TxSubmissionServerSession.request_txs(
+    mut s: TxSubmissionServerSession,
+    mut b: MuxBearer,
+    move tx_ids: Vec<aorta_ouroboros.EraTxId>,
+) -> Vec<aorta_ouroboros.EraTxBody>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { NetError }
+{
+    let req_msg: aorta_ouroboros.TxSubmissionMsg = .RequestTxs { tx_ids }
+    s.state = step_tx_sub(s.state, req_msg, s.max_window)?
+    b.send_cbor_with_timeout(.TxSubmission, req_msg.encode_cbor().view_of(), s.timeout_ns)?
+
+    let wire: Vec<u8> = b.recv_cbor(.TxSubmission, s.timeout_ns)?
+    let reply: aorta_ouroboros.TxSubmissionMsg = decode_tx_sub(wire.view_of())?
+    s.state = step_tx_sub(s.state, reply, s.max_window)?
+    match move reply {
+        .ReplyTxs { txs } => txs,
+        _ => fail NetError.ProtocolError { err: .UnexpectedMessage },
+    }
+}
+
+// ============================================================================
+// 4. KeepAlive Client & Server Sessions (NtN ID 8)
+// ============================================================================
+
+/// Outcome of one `KeepAliveServerSession.serve_next` turn.
+@derive(Copy, Eq, Hash, Show)
+pub enum KeepAliveServed {
+    Ping { cookie: u16 },
+    Done,
+}
+
+/// Typed KeepAlive client session driver (NtN ID 8).
+@derive(Copy, Eq, Show)
+pub struct KeepAliveClientSession {
+    pub state: aorta_ouroboros.KeepAliveState,
+    pub timeout_ns: Option<u64>,
+}
+
+/// Typed KeepAlive server session driver (NtN ID 8).
+@derive(Copy, Eq, Show)
+pub struct KeepAliveServerSession {
+    pub state: aorta_ouroboros.KeepAliveState,
+    pub timeout_ns: Option<u64>,
+}
+
+priv fn step_keep_alive(
+    state: aorta_ouroboros.KeepAliveState,
+    msg: aorta_ouroboros.KeepAliveMsg,
+) -> aorta_ouroboros.KeepAliveState fails { NetError } {
+    try {
+        state.step(msg)?
+    } catch {
+        err => fail NetError.ProtocolError { err },
+    }
+}
+
+priv fn decode_keep_alive(wire: [u8]) -> aorta_ouroboros.KeepAliveMsg fails { NetError } {
+    try {
+        aorta_ouroboros.KeepAliveMsg.decode_cbor(wire)?
+    } catch {
+        err => fail NetError.CodecError { err },
+    }
+}
+
+pub fn KeepAliveClientSession.new() -> KeepAliveClientSession {
+    KeepAliveClientSession { state: .Client, timeout_ns: .None }
+}
+
+pub fn KeepAliveClientSession.with_timeout(
+    s: KeepAliveClientSession,
+    timeout_ns: Option<u64>,
+) -> KeepAliveClientSession {
+    KeepAliveClientSession { state: s.state, timeout_ns }
+}
+
+/// Sends `MsgKeepAlive(cookie)` and verifies the peer echoes the exact `cookie` in
+/// `MsgKeepAliveResponse(cookie)`, failing `ProtocolError.CookieMismatch` otherwise.
+pub fn KeepAliveClientSession.ping(
+    mut s: KeepAliveClientSession,
+    mut b: MuxBearer,
+    cookie: u16,
+) -> u16
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { NetError }
+{
+    let req: aorta_ouroboros.KeepAliveMsg = .KeepAlive { cookie }
+    s.state = step_keep_alive(s.state, req)?
+    b.send_cbor_with_timeout(.KeepAlive, req.encode_cbor().view_of(), s.timeout_ns)?
+
+    let wire: Vec<u8> = b.recv_cbor(.KeepAlive, s.timeout_ns)?
+    let reply: aorta_ouroboros.KeepAliveMsg = decode_keep_alive(wire.view_of())?
+    s.state = step_keep_alive(s.state, reply)?
+    match reply {
+        .KeepAliveResponse { cookie: echoed } => echoed,
+        _ => fail NetError.ProtocolError { err: .UnexpectedMessage },
+    }
+}
+
+/// Sends `MsgDone` and transitions the KeepAlive client session to `.Done`.
+pub fn KeepAliveClientSession.done(
+    mut s: KeepAliveClientSession,
+    mut b: MuxBearer,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { NetError } {
+    let msg: aorta_ouroboros.KeepAliveMsg = .Done
+    s.state = step_keep_alive(s.state, msg)?
+    b.send_cbor_with_timeout(.KeepAlive, msg.encode_cbor().view_of(), s.timeout_ns)?
+}
+
+pub fn KeepAliveServerSession.new() -> KeepAliveServerSession {
+    KeepAliveServerSession { state: .Client, timeout_ns: .None }
+}
+
+pub fn KeepAliveServerSession.with_timeout(
+    s: KeepAliveServerSession,
+    timeout_ns: Option<u64>,
+) -> KeepAliveServerSession {
+    KeepAliveServerSession { state: s.state, timeout_ns }
+}
+
+/// Serves one KeepAlive turn: echoes `MsgKeepAliveResponse(cookie)` on `MsgKeepAlive`,
+/// or transitions cleanly to `.Done` on `MsgDone`.
+pub fn KeepAliveServerSession.serve_next(
+    mut s: KeepAliveServerSession,
+    mut b: MuxBearer,
+) -> KeepAliveServed
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { NetError }
+{
+    let wire: Vec<u8> = b.recv_cbor(.KeepAlive, s.timeout_ns)?
+    let msg: aorta_ouroboros.KeepAliveMsg = decode_keep_alive(wire.view_of())?
+    s.state = step_keep_alive(s.state, msg)?
+    match msg {
+        .KeepAlive { cookie } => {
+            let resp: aorta_ouroboros.KeepAliveMsg = .KeepAliveResponse { cookie }
+            s.state = step_keep_alive(s.state, resp)?
+            b.send_cbor_with_timeout(.KeepAlive, resp.encode_cbor().view_of(), s.timeout_ns)?
+            .Ping { cookie }
+        }
+        .Done => .Done,
+        _ => fail NetError.ProtocolError { err: .UnexpectedMessage },
+    }
+}
+
+// ============================================================================
+// 5. PeerSharing Client & Server Sessions (NtN ID 10)
+// ============================================================================
+
+/// Outcome of one `PeerSharingServerSession.serve_next` turn.
+@derive(Copy, Eq, Hash, Show)
+pub enum PeerSharingServed {
+    Shared { requested: u8, sent: u64 },
+    Done,
+}
+
+/// Inbound client request received by `PeerSharingServerSession.recv_request`.
+@derive(Copy, Eq, Hash, Show)
+pub enum PeerSharingRequest {
+    ShareRequest { amount: u8 },
+    Done,
+}
+
+/// Typed PeerSharing client session driver (NtN ID 10).
+@derive(Copy, Eq, Show)
+pub struct PeerSharingClientSession {
+    pub state: aorta_ouroboros.PeerSharingState,
+    pub timeout_ns: Option<u64>,
+}
+
+/// Typed PeerSharing server session driver (NtN ID 10).
+@derive(Copy, Eq, Show)
+pub struct PeerSharingServerSession {
+    pub state: aorta_ouroboros.PeerSharingState,
+    pub timeout_ns: Option<u64>,
+}
+
+priv fn step_peer_sharing(
+    state: aorta_ouroboros.PeerSharingState,
+    msg: aorta_ouroboros.PeerSharingMsg,
+) -> aorta_ouroboros.PeerSharingState fails { NetError } {
+    try {
+        state.step(msg)?
+    } catch {
+        err => fail NetError.ProtocolError { err },
+    }
+}
+
+priv fn decode_peer_sharing(wire: [u8]) -> aorta_ouroboros.PeerSharingMsg fails { NetError } {
+    try {
+        aorta_ouroboros.PeerSharingMsg.decode_cbor(wire)?
+    } catch {
+        err => fail NetError.CodecError { err },
+    }
+}
+
+pub fn PeerSharingClientSession.new() -> PeerSharingClientSession {
+    PeerSharingClientSession { state: .Idle, timeout_ns: .None }
+}
+
+pub fn PeerSharingClientSession.with_timeout(
+    s: PeerSharingClientSession,
+    timeout_ns: Option<u64>,
+) -> PeerSharingClientSession {
+    PeerSharingClientSession { state: s.state, timeout_ns }
+}
+
+/// Sends `MsgShareRequest(amount)` and returns the shared peers, verifying `peers.len() <= amount`.
+pub fn PeerSharingClientSession.request_peers(
+    mut s: PeerSharingClientSession,
+    mut b: MuxBearer,
+    amount: u8,
+) -> Vec<aorta_ouroboros.PeerAddress>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { NetError }
+{
+    let req: aorta_ouroboros.PeerSharingMsg = .ShareRequest { amount }
+    s.state = step_peer_sharing(s.state, req)?
+    b.send_cbor_with_timeout(.PeerSharing, req.encode_cbor().view_of(), s.timeout_ns)?
+
+    let wire: Vec<u8> = b.recv_cbor(.PeerSharing, s.timeout_ns)?
+    let reply: aorta_ouroboros.PeerSharingMsg = decode_peer_sharing(wire.view_of())?
+    s.state = step_peer_sharing(s.state, reply)?
+    match move reply {
+        .SharePeers { peers } => peers,
+        _ => fail NetError.ProtocolError { err: .UnexpectedMessage },
+    }
+}
+
+/// Sends `MsgDone` and transitions the PeerSharing client session to `.Done`.
+pub fn PeerSharingClientSession.done(
+    mut s: PeerSharingClientSession,
+    mut b: MuxBearer,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { NetError } {
+    let msg: aorta_ouroboros.PeerSharingMsg = .Done
+    s.state = step_peer_sharing(s.state, msg)?
+    b.send_cbor_with_timeout(.PeerSharing, msg.encode_cbor().view_of(), s.timeout_ns)?
+}
+
+pub fn PeerSharingServerSession.new() -> PeerSharingServerSession {
+    PeerSharingServerSession { state: .Idle, timeout_ns: .None }
+}
+
+pub fn PeerSharingServerSession.with_timeout(
+    s: PeerSharingServerSession,
+    timeout_ns: Option<u64>,
+) -> PeerSharingServerSession {
+    PeerSharingServerSession { state: s.state, timeout_ns }
+}
+
+/// Receives the next PeerSharing client request (`ShareRequest` or `Done`).
+pub fn PeerSharingServerSession.recv_request(
+    mut s: PeerSharingServerSession,
+    mut b: MuxBearer,
+) -> PeerSharingRequest
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { NetError }
+{
+    let wire: Vec<u8> = b.recv_cbor(.PeerSharing, s.timeout_ns)?
+    let msg: aorta_ouroboros.PeerSharingMsg = decode_peer_sharing(wire.view_of())?
+    s.state = step_peer_sharing(s.state, msg)?
+    match msg {
+        .ShareRequest { amount } => .ShareRequest { amount },
+        .Done => .Done,
+        _ => fail NetError.ProtocolError { err: .UnexpectedMessage },
+    }
+}
+
+/// Sends `MsgSharePeers` (`Busy -> Idle`), verifying `peers.len() <= requested`.
+pub fn PeerSharingServerSession.send_peers(
+    mut s: PeerSharingServerSession,
+    mut b: MuxBearer,
+    move peers: Vec<aorta_ouroboros.PeerAddress>,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { NetError } {
+    let msg: aorta_ouroboros.PeerSharingMsg = .SharePeers { peers }
+    s.state = step_peer_sharing(s.state, msg)?
+    b.send_cbor_with_timeout(.PeerSharing, msg.encode_cbor().view_of(), s.timeout_ns)?
+}
+
+/// Serves one PeerSharing turn from `available_peers`, capping the reply at
+/// `min(amount, available_peers.len, PEER_SHARING_MAX_SHARED_PEERS)`.
+pub fn PeerSharingServerSession.serve_next(
+    mut s: PeerSharingServerSession,
+    mut b: MuxBearer,
+    available_peers: [aorta_ouroboros.PeerAddress],
+) -> PeerSharingServed
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { NetError }
+{
+    match s.recv_request(mut b)? {
+        .ShareRequest { amount } => {
+            let cap: u64 = min_u64(
+                min_u64(amount.to_u64(), available_peers.len),
+                aorta_ouroboros.PEER_SHARING_MAX_SHARED_PEERS,
+            )
+            let selected: Vec<aorta_ouroboros.PeerAddress> = Vec.with_capacity(cap)
+            for i in 0u64..cap {
+                selected.push(available_peers[i])
+            }
+            s.send_peers(mut b, move selected)?
+            .Shared { requested: amount, sent: cap }
+        }
+        .Done => .Done,
+    }
+}
+
+// ============================================================================
+// 6. LocalTxSubmission Client & Server Sessions (NtC ID 6)
+// ============================================================================
+
+/// Outcome of `LocalTxSubmissionClientSession.submit_tx`.
+pub enum LocalTxSubmitOutcome {
+    Accepted,
+    Rejected { reason_cbor: Vec<u8> },
+}
+
+/// Inbound client request received by `LocalTxSubmissionServerSession.recv_submit`.
+pub enum LocalTxSubmitRequest {
+    SubmitTx { era_id: u16, tx_cbor: Vec<u8> },
+    Done,
+}
+
+/// Typed LocalTxSubmission client session driver (NtC ID 6).
+@derive(Copy, Eq, Show)
+pub struct LocalTxSubmissionClientSession {
+    pub state: aorta_ouroboros.LocalTxSubmissionState,
+    pub timeout_ns: Option<u64>,
+}
+
+/// Typed LocalTxSubmission server session driver (NtC ID 6).
+@derive(Copy, Eq, Show)
+pub struct LocalTxSubmissionServerSession {
+    pub state: aorta_ouroboros.LocalTxSubmissionState,
+    pub timeout_ns: Option<u64>,
+}
+
+priv fn step_local_tx_sub(
+    state: aorta_ouroboros.LocalTxSubmissionState,
+    msg: aorta_ouroboros.LocalTxSubmissionMsg,
+) -> aorta_ouroboros.LocalTxSubmissionState fails { NetError } {
+    try {
+        state.step(msg)?
+    } catch {
+        err => fail NetError.ProtocolError { err },
+    }
+}
+
+priv fn decode_local_tx_sub(wire: [u8]) -> aorta_ouroboros.LocalTxSubmissionMsg fails { NetError } {
+    try {
+        aorta_ouroboros.LocalTxSubmissionMsg.decode_cbor(wire)?
+    } catch {
+        err => fail NetError.CodecError { err },
+    }
+}
+
+pub fn LocalTxSubmissionClientSession.new() -> LocalTxSubmissionClientSession {
+    LocalTxSubmissionClientSession { state: .Idle, timeout_ns: .None }
+}
+
+pub fn LocalTxSubmissionClientSession.with_timeout(
+    s: LocalTxSubmissionClientSession,
+    timeout_ns: Option<u64>,
+) -> LocalTxSubmissionClientSession {
+    LocalTxSubmissionClientSession { state: s.state, timeout_ns }
+}
+
+/// Submits a raw era-tagged CBOR transaction and awaits `AcceptTx` or `RejectTx`.
+pub fn LocalTxSubmissionClientSession.submit_tx(
+    mut s: LocalTxSubmissionClientSession,
+    mut b: MuxBearer,
+    era_id: u16,
+    move tx_cbor: Vec<u8>,
+) -> LocalTxSubmitOutcome
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { NetError }
+{
+    let req: aorta_ouroboros.LocalTxSubmissionMsg = .SubmitTx { era_id, tx_cbor }
+    s.state = step_local_tx_sub(s.state, req)?
+    b.send_cbor_with_timeout(.LocalTxSubmission, req.encode_cbor().view_of(), s.timeout_ns)?
+
+    let wire: Vec<u8> = b.recv_cbor(.LocalTxSubmission, s.timeout_ns)?
+    let reply: aorta_ouroboros.LocalTxSubmissionMsg = decode_local_tx_sub(wire.view_of())?
+    s.state = step_local_tx_sub(s.state, reply)?
+    match move reply {
+        .AcceptTx => .Accepted,
+        .RejectTx { reason_cbor } => .Rejected { reason_cbor },
+        _ => fail NetError.ProtocolError { err: .UnexpectedMessage },
+    }
+}
+
+/// Sends `MsgDone` and transitions the LocalTxSubmission client session to `.Done`.
+pub fn LocalTxSubmissionClientSession.done(
+    mut s: LocalTxSubmissionClientSession,
+    mut b: MuxBearer,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { NetError } {
+    let msg: aorta_ouroboros.LocalTxSubmissionMsg = .Done
+    s.state = step_local_tx_sub(s.state, msg)?
+    b.send_cbor_with_timeout(.LocalTxSubmission, msg.encode_cbor().view_of(), s.timeout_ns)?
+}
+
+pub fn LocalTxSubmissionServerSession.new() -> LocalTxSubmissionServerSession {
+    LocalTxSubmissionServerSession { state: .Idle, timeout_ns: .None }
+}
+
+pub fn LocalTxSubmissionServerSession.with_timeout(
+    s: LocalTxSubmissionServerSession,
+    timeout_ns: Option<u64>,
+) -> LocalTxSubmissionServerSession {
+    LocalTxSubmissionServerSession { state: s.state, timeout_ns }
+}
+
+/// Receives the next client submission (`SubmitTx` or `Done`).
+pub fn LocalTxSubmissionServerSession.recv_submit(
+    mut s: LocalTxSubmissionServerSession,
+    mut b: MuxBearer,
+) -> LocalTxSubmitRequest
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { NetError }
+{
+    let wire: Vec<u8> = b.recv_cbor(.LocalTxSubmission, s.timeout_ns)?
+    let msg: aorta_ouroboros.LocalTxSubmissionMsg = decode_local_tx_sub(wire.view_of())?
+    s.state = step_local_tx_sub(s.state, msg)?
+    match move msg {
+        .SubmitTx { era_id, tx_cbor } => .SubmitTx { era_id, tx_cbor },
+        .Done => .Done,
+        _ => fail NetError.ProtocolError { err: .UnexpectedMessage },
+    }
+}
+
+/// Sends `MsgAcceptTx` (`Busy -> Idle`).
+pub fn LocalTxSubmissionServerSession.accept(
+    mut s: LocalTxSubmissionServerSession,
+    mut b: MuxBearer,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { NetError } {
+    let msg: aorta_ouroboros.LocalTxSubmissionMsg = .AcceptTx
+    s.state = step_local_tx_sub(s.state, msg)?
+    b.send_cbor_with_timeout(.LocalTxSubmission, msg.encode_cbor().view_of(), s.timeout_ns)?
+}
+
+/// Sends `MsgRejectTx(reason_cbor)` (`Busy -> Idle`).
+pub fn LocalTxSubmissionServerSession.reject(
+    mut s: LocalTxSubmissionServerSession,
+    mut b: MuxBearer,
+    move reason_cbor: Vec<u8>,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { NetError } {
+    let msg: aorta_ouroboros.LocalTxSubmissionMsg = .RejectTx { reason_cbor }
+    s.state = step_local_tx_sub(s.state, msg)?
+    b.send_cbor_with_timeout(.LocalTxSubmission, msg.encode_cbor().view_of(), s.timeout_ns)?
+}
+
+// ============================================================================
+// 7. LocalStateQuery Client & Server Sessions (NtC ID 7)
+// ============================================================================
+
+/// Outcome of a LocalStateQuery acquire or re-acquire operation.
+@derive(Copy, Eq, Hash, Show)
+pub enum AcquireOutcome {
+    Acquired,
+    Failed { failure: aorta_ouroboros.AcquireFailure },
+}
+
+/// Inbound client request received by `LocalStateQueryServerSession.recv_request`.
+pub enum LocalStateQueryRequest {
+    Acquire { point: aorta_types.Point },
+    AcquireVolatileTip,
+    AcquireImmutableTip,
+    ReAcquire { point: aorta_types.Point },
+    ReAcquireVolatileTip,
+    ReAcquireImmutableTip,
+    Query { query_cbor: Vec<u8> },
+    Release,
+    Done,
+}
+
+/// Typed LocalStateQuery client session driver (NtC ID 7).
+@derive(Copy, Eq, Show)
+pub struct LocalStateQueryClientSession {
+    pub state: aorta_ouroboros.LocalStateQueryState,
+    pub timeout_ns: Option<u64>,
+}
+
+/// Typed LocalStateQuery server session driver (NtC ID 7).
+@derive(Copy, Eq, Show)
+pub struct LocalStateQueryServerSession {
+    pub state: aorta_ouroboros.LocalStateQueryState,
+    pub timeout_ns: Option<u64>,
+}
+
+priv fn step_lsq(
+    state: aorta_ouroboros.LocalStateQueryState,
+    msg: aorta_ouroboros.LocalStateQueryMsg,
+) -> aorta_ouroboros.LocalStateQueryState fails { NetError } {
+    try {
+        state.step(msg)?
+    } catch {
+        err => fail NetError.ProtocolError { err },
+    }
+}
+
+priv fn decode_lsq(wire: [u8]) -> aorta_ouroboros.LocalStateQueryMsg fails { NetError } {
+    try {
+        aorta_ouroboros.LocalStateQueryMsg.decode_cbor(wire)?
+    } catch {
+        err => fail NetError.CodecError { err },
+    }
+}
+
+pub fn LocalStateQueryClientSession.new() -> LocalStateQueryClientSession {
+    LocalStateQueryClientSession { state: .Idle, timeout_ns: .None }
+}
+
+pub fn LocalStateQueryClientSession.with_timeout(
+    s: LocalStateQueryClientSession,
+    timeout_ns: Option<u64>,
+) -> LocalStateQueryClientSession {
+    LocalStateQueryClientSession { state: s.state, timeout_ns }
+}
+
+priv fn lsq_send_acquire(
+    mut s: LocalStateQueryClientSession,
+    mut b: MuxBearer,
+    req: aorta_ouroboros.LocalStateQueryMsg,
+) -> AcquireOutcome
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { NetError }
+{
+    s.state = step_lsq(s.state, req)?
+    b.send_cbor_with_timeout(.LocalStateQuery, req.encode_cbor().view_of(), s.timeout_ns)?
+
+    let wire: Vec<u8> = b.recv_cbor(.LocalStateQuery, s.timeout_ns)?
+    let reply: aorta_ouroboros.LocalStateQueryMsg = decode_lsq(wire.view_of())?
+    s.state = step_lsq(s.state, reply)?
+    match reply {
+        .Acquired => .Acquired,
+        .Failure { failure } => .Failed { failure },
+        _ => fail NetError.ProtocolError { err: .UnexpectedMessage },
+    }
+}
+
+/// Acquires ledger state at a specific `point` (`Idle -> Acquiring -> Acquired | Idle`).
+pub fn LocalStateQueryClientSession.acquire_point(
+    mut s: LocalStateQueryClientSession,
+    mut b: MuxBearer,
+    point: aorta_types.Point,
+) -> AcquireOutcome
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { NetError }
+{
+    lsq_send_acquire(mut s, mut b, .Acquire { point })?
+}
+
+/// Acquires ledger state at the node's volatile tip (NtC v16+).
+pub fn LocalStateQueryClientSession.acquire_volatile_tip(
+    mut s: LocalStateQueryClientSession,
+    mut b: MuxBearer,
+) -> AcquireOutcome
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { NetError }
+{
+    lsq_send_acquire(mut s, mut b, .AcquireVolatileTip)?
+}
+
+/// Acquires ledger state at the node's immutable tip (NtC v16+).
+pub fn LocalStateQueryClientSession.acquire_immutable_tip(
+    mut s: LocalStateQueryClientSession,
+    mut b: MuxBearer,
+) -> AcquireOutcome
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { NetError }
+{
+    lsq_send_acquire(mut s, mut b, .AcquireImmutableTip)?
+}
+
+/// Re-acquires ledger state at a specific `point` from `.Acquired`.
+pub fn LocalStateQueryClientSession.reacquire_point(
+    mut s: LocalStateQueryClientSession,
+    mut b: MuxBearer,
+    point: aorta_types.Point,
+) -> AcquireOutcome
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { NetError }
+{
+    lsq_send_acquire(mut s, mut b, .ReAcquire { point })?
+}
+
+/// Re-acquires ledger state at the node's volatile tip from `.Acquired`.
+pub fn LocalStateQueryClientSession.reacquire_volatile_tip(
+    mut s: LocalStateQueryClientSession,
+    mut b: MuxBearer,
+) -> AcquireOutcome
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { NetError }
+{
+    lsq_send_acquire(mut s, mut b, .ReAcquireVolatileTip)?
+}
+
+/// Re-acquires ledger state at the node's immutable tip from `.Acquired`.
+pub fn LocalStateQueryClientSession.reacquire_immutable_tip(
+    mut s: LocalStateQueryClientSession,
+    mut b: MuxBearer,
+) -> AcquireOutcome
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { NetError }
+{
+    lsq_send_acquire(mut s, mut b, .ReAcquireImmutableTip)?
+}
+
+/// Executes a raw CBOR state query against the currently acquired snapshot (`Acquired -> Querying -> Acquired`).
+pub fn LocalStateQueryClientSession.query(
+    mut s: LocalStateQueryClientSession,
+    mut b: MuxBearer,
+    move query_cbor: Vec<u8>,
+) -> Vec<u8>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { NetError }
+{
+    let req: aorta_ouroboros.LocalStateQueryMsg = .Query { query_cbor }
+    s.state = step_lsq(s.state, req)?
+    b.send_cbor_with_timeout(.LocalStateQuery, req.encode_cbor().view_of(), s.timeout_ns)?
+
+    let wire: Vec<u8> = b.recv_cbor(.LocalStateQuery, s.timeout_ns)?
+    let reply: aorta_ouroboros.LocalStateQueryMsg = decode_lsq(wire.view_of())?
+    s.state = step_lsq(s.state, reply)?
+    match move reply {
+        .Result { result_cbor } => result_cbor,
+        _ => fail NetError.ProtocolError { err: .UnexpectedMessage },
+    }
+}
+
+/// Releases the currently acquired state snapshot (`Acquired -> Idle`).
+pub fn LocalStateQueryClientSession.release(
+    mut s: LocalStateQueryClientSession,
+    mut b: MuxBearer,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { NetError } {
+    let msg: aorta_ouroboros.LocalStateQueryMsg = .Release
+    s.state = step_lsq(s.state, msg)?
+    b.send_cbor_with_timeout(.LocalStateQuery, msg.encode_cbor().view_of(), s.timeout_ns)?
+}
+
+/// Sends `MsgDone` (`Idle -> Done`).
+pub fn LocalStateQueryClientSession.done(
+    mut s: LocalStateQueryClientSession,
+    mut b: MuxBearer,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { NetError } {
+    let msg: aorta_ouroboros.LocalStateQueryMsg = .Done
+    s.state = step_lsq(s.state, msg)?
+    b.send_cbor_with_timeout(.LocalStateQuery, msg.encode_cbor().view_of(), s.timeout_ns)?
+}
+
+pub fn LocalStateQueryServerSession.new() -> LocalStateQueryServerSession {
+    LocalStateQueryServerSession { state: .Idle, timeout_ns: .None }
+}
+
+pub fn LocalStateQueryServerSession.with_timeout(
+    s: LocalStateQueryServerSession,
+    timeout_ns: Option<u64>,
+) -> LocalStateQueryServerSession {
+    LocalStateQueryServerSession { state: s.state, timeout_ns }
+}
+
+/// Receives and validates the next client LocalStateQuery message.
+pub fn LocalStateQueryServerSession.recv_request(
+    mut s: LocalStateQueryServerSession,
+    mut b: MuxBearer,
+) -> LocalStateQueryRequest
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { NetError }
+{
+    let wire: Vec<u8> = b.recv_cbor(.LocalStateQuery, s.timeout_ns)?
+    let msg: aorta_ouroboros.LocalStateQueryMsg = decode_lsq(wire.view_of())?
+    s.state = step_lsq(s.state, msg)?
+    match move msg {
+        .Acquire { point } => .Acquire { point },
+        .AcquireVolatileTip => .AcquireVolatileTip,
+        .AcquireImmutableTip => .AcquireImmutableTip,
+        .ReAcquire { point } => .ReAcquire { point },
+        .ReAcquireVolatileTip => .ReAcquireVolatileTip,
+        .ReAcquireImmutableTip => .ReAcquireImmutableTip,
+        .Query { query_cbor } => .Query { query_cbor },
+        .Release => .Release,
+        .Done => .Done,
+        _ => fail NetError.ProtocolError { err: .UnexpectedMessage },
+    }
+}
+
+/// Sends `MsgAcquired` (`Acquiring -> Acquired`).
+pub fn LocalStateQueryServerSession.send_acquired(
+    mut s: LocalStateQueryServerSession,
+    mut b: MuxBearer,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { NetError } {
+    let msg: aorta_ouroboros.LocalStateQueryMsg = .Acquired
+    s.state = step_lsq(s.state, msg)?
+    b.send_cbor_with_timeout(.LocalStateQuery, msg.encode_cbor().view_of(), s.timeout_ns)?
+}
+
+/// Sends `MsgFailure(failure)` (`Acquiring -> Idle`).
+pub fn LocalStateQueryServerSession.send_failure(
+    mut s: LocalStateQueryServerSession,
+    mut b: MuxBearer,
+    failure: aorta_ouroboros.AcquireFailure,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { NetError } {
+    let msg: aorta_ouroboros.LocalStateQueryMsg = .Failure { failure }
+    s.state = step_lsq(s.state, msg)?
+    b.send_cbor_with_timeout(.LocalStateQuery, msg.encode_cbor().view_of(), s.timeout_ns)?
+}
+
+/// Sends `MsgResult(result_cbor)` (`Querying -> Acquired`).
+pub fn LocalStateQueryServerSession.send_result(
+    mut s: LocalStateQueryServerSession,
+    mut b: MuxBearer,
+    move result_cbor: Vec<u8>,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { NetError } {
+    let msg: aorta_ouroboros.LocalStateQueryMsg = .Result { result_cbor }
+    s.state = step_lsq(s.state, msg)?
+    b.send_cbor_with_timeout(.LocalStateQuery, msg.encode_cbor().view_of(), s.timeout_ns)?
+}
+
+// ============================================================================
+// 8. LocalTxMonitor Client & Server Sessions (NtC ID 9)
+// ============================================================================
+
+/// Result of `LocalTxMonitorClientSession.get_measures` (NtC v20+).
+pub struct MempoolMeasuresReply {
+    pub tx_count: u32,
+    pub measures: Vec<aorta_ouroboros.MempoolMeasure>,
+}
+
+/// Inbound client request received by `LocalTxMonitorServerSession.recv_request`.
+@derive(Copy, Eq, Hash)
+pub enum LocalTxMonitorRequest {
+    Acquire,
+    Release,
+    NextTx,
+    HasTx { era_id: u8, tx_id: aorta_types.TxId },
+    GetSizes,
+    GetMeasures,
+    Done,
+}
+
+/// Typed LocalTxMonitor client session driver (NtC ID 9).
+@derive(Copy, Eq, Show)
+pub struct LocalTxMonitorClientSession {
+    pub state: aorta_ouroboros.LocalTxMonitorState,
+    pub timeout_ns: Option<u64>,
+}
+
+/// Typed LocalTxMonitor server session driver (NtC ID 9).
+@derive(Copy, Eq, Show)
+pub struct LocalTxMonitorServerSession {
+    pub state: aorta_ouroboros.LocalTxMonitorState,
+    pub timeout_ns: Option<u64>,
+}
+
+priv fn step_ltm(
+    state: aorta_ouroboros.LocalTxMonitorState,
+    msg: aorta_ouroboros.LocalTxMonitorMsg,
+) -> aorta_ouroboros.LocalTxMonitorState fails { NetError } {
+    try {
+        state.step(msg)?
+    } catch {
+        err => fail NetError.ProtocolError { err },
+    }
+}
+
+priv fn decode_ltm(wire: [u8]) -> aorta_ouroboros.LocalTxMonitorMsg fails { NetError } {
+    try {
+        aorta_ouroboros.LocalTxMonitorMsg.decode_cbor(wire)?
+    } catch {
+        err => fail NetError.CodecError { err },
+    }
+}
+
+pub fn LocalTxMonitorClientSession.new() -> LocalTxMonitorClientSession {
+    LocalTxMonitorClientSession { state: .Idle, timeout_ns: .None }
+}
+
+pub fn LocalTxMonitorClientSession.with_timeout(
+    s: LocalTxMonitorClientSession,
+    timeout_ns: Option<u64>,
+) -> LocalTxMonitorClientSession {
+    LocalTxMonitorClientSession { state: s.state, timeout_ns }
+}
+
+/// Sends `MsgAcquire` (or `MsgAwaitAcquire` if already `.Acquired`) and returns the snapshot slot.
+pub fn LocalTxMonitorClientSession.acquire(
+    mut s: LocalTxMonitorClientSession,
+    mut b: MuxBearer,
+) -> aorta_types.SlotNo
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { NetError }
+{
+    let req: aorta_ouroboros.LocalTxMonitorMsg = .Acquire
+    s.state = step_ltm(s.state, req)?
+    b.send_cbor_with_timeout(.LocalTxMonitor, req.encode_cbor().view_of(), s.timeout_ns)?
+
+    let wire: Vec<u8> = b.recv_cbor(.LocalTxMonitor, s.timeout_ns)?
+    let reply: aorta_ouroboros.LocalTxMonitorMsg = decode_ltm(wire.view_of())?
+    s.state = step_ltm(s.state, reply)?
+    match reply {
+        .Acquired { slot } => slot,
+        _ => fail NetError.ProtocolError { err: .UnexpectedMessage },
+    }
+}
+
+/// Requests the next transaction in the acquired mempool snapshot (`MsgNextTx` -> `MsgReplyNextTx`).
+pub fn LocalTxMonitorClientSession.next_tx(
+    mut s: LocalTxMonitorClientSession,
+    mut b: MuxBearer,
+) -> Option<aorta_ouroboros.MonitoredTx>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { NetError }
+{
+    let req: aorta_ouroboros.LocalTxMonitorMsg = .NextTx
+    s.state = step_ltm(s.state, req)?
+    b.send_cbor_with_timeout(.LocalTxMonitor, req.encode_cbor().view_of(), s.timeout_ns)?
+
+    let wire: Vec<u8> = b.recv_cbor(.LocalTxMonitor, s.timeout_ns)?
+    let reply: aorta_ouroboros.LocalTxMonitorMsg = decode_ltm(wire.view_of())?
+    s.state = step_ltm(s.state, reply)?
+    match move reply {
+        .ReplyNextTx { tx } => tx,
+        _ => fail NetError.ProtocolError { err: .UnexpectedMessage },
+    }
+}
+
+/// Queries whether `(era_id, tx_id)` is present in the acquired mempool snapshot.
+pub fn LocalTxMonitorClientSession.has_tx(
+    mut s: LocalTxMonitorClientSession,
+    mut b: MuxBearer,
+    era_id: u8,
+    tx_id: aorta_types.TxId,
+) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { NetError }
+{
+    let req: aorta_ouroboros.LocalTxMonitorMsg = .HasTx { era_id, tx_id }
+    s.state = step_ltm(s.state, req)?
+    b.send_cbor_with_timeout(.LocalTxMonitor, req.encode_cbor().view_of(), s.timeout_ns)?
+
+    let wire: Vec<u8> = b.recv_cbor(.LocalTxMonitor, s.timeout_ns)?
+    let reply: aorta_ouroboros.LocalTxMonitorMsg = decode_ltm(wire.view_of())?
+    s.state = step_ltm(s.state, reply)?
+    match reply {
+        .ReplyHasTx { present } => present,
+        _ => fail NetError.ProtocolError { err: .UnexpectedMessage },
+    }
+}
+
+/// Queries mempool capacity, current byte size, and transaction count (`MsgGetSizes`).
+pub fn LocalTxMonitorClientSession.get_sizes(
+    mut s: LocalTxMonitorClientSession,
+    mut b: MuxBearer,
+) -> aorta_ouroboros.MempoolSizes
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { NetError }
+{
+    let req: aorta_ouroboros.LocalTxMonitorMsg = .GetSizes
+    s.state = step_ltm(s.state, req)?
+    b.send_cbor_with_timeout(.LocalTxMonitor, req.encode_cbor().view_of(), s.timeout_ns)?
+
+    let wire: Vec<u8> = b.recv_cbor(.LocalTxMonitor, s.timeout_ns)?
+    let reply: aorta_ouroboros.LocalTxMonitorMsg = decode_ltm(wire.view_of())?
+    s.state = step_ltm(s.state, reply)?
+    match reply {
+        .ReplyGetSizes { sizes } => sizes,
+        _ => fail NetError.ProtocolError { err: .UnexpectedMessage },
+    }
+}
+
+/// Queries named NtC v20+ mempool measures (`MsgGetMeasures` -> `MsgReplyGetMeasures`).
+pub fn LocalTxMonitorClientSession.get_measures(
+    mut s: LocalTxMonitorClientSession,
+    mut b: MuxBearer,
+) -> MempoolMeasuresReply
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { NetError }
+{
+    let req: aorta_ouroboros.LocalTxMonitorMsg = .GetMeasures
+    s.state = step_ltm(s.state, req)?
+    b.send_cbor_with_timeout(.LocalTxMonitor, req.encode_cbor().view_of(), s.timeout_ns)?
+
+    let wire: Vec<u8> = b.recv_cbor(.LocalTxMonitor, s.timeout_ns)?
+    let reply: aorta_ouroboros.LocalTxMonitorMsg = decode_ltm(wire.view_of())?
+    s.state = step_ltm(s.state, reply)?
+    match move reply {
+        .ReplyGetMeasures { tx_count, measures } => MempoolMeasuresReply { tx_count, measures },
+        _ => fail NetError.ProtocolError { err: .UnexpectedMessage },
+    }
+}
+
+/// Releases the acquired mempool snapshot (`Acquired -> Idle`).
+pub fn LocalTxMonitorClientSession.release(
+    mut s: LocalTxMonitorClientSession,
+    mut b: MuxBearer,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { NetError } {
+    let msg: aorta_ouroboros.LocalTxMonitorMsg = .Release
+    s.state = step_ltm(s.state, msg)?
+    b.send_cbor_with_timeout(.LocalTxMonitor, msg.encode_cbor().view_of(), s.timeout_ns)?
+}
+
+/// Sends `MsgDone` (`Idle -> Done`).
+pub fn LocalTxMonitorClientSession.done(
+    mut s: LocalTxMonitorClientSession,
+    mut b: MuxBearer,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { NetError } {
+    let msg: aorta_ouroboros.LocalTxMonitorMsg = .Done
+    s.state = step_ltm(s.state, msg)?
+    b.send_cbor_with_timeout(.LocalTxMonitor, msg.encode_cbor().view_of(), s.timeout_ns)?
+}
+
+pub fn LocalTxMonitorServerSession.new() -> LocalTxMonitorServerSession {
+    LocalTxMonitorServerSession { state: .Idle, timeout_ns: .None }
+}
+
+pub fn LocalTxMonitorServerSession.with_timeout(
+    s: LocalTxMonitorServerSession,
+    timeout_ns: Option<u64>,
+) -> LocalTxMonitorServerSession {
+    LocalTxMonitorServerSession { state: s.state, timeout_ns }
+}
+
+/// Receives and validates the next client LocalTxMonitor request.
+pub fn LocalTxMonitorServerSession.recv_request(
+    mut s: LocalTxMonitorServerSession,
+    mut b: MuxBearer,
+) -> LocalTxMonitorRequest
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { NetError }
+{
+    let wire: Vec<u8> = b.recv_cbor(.LocalTxMonitor, s.timeout_ns)?
+    let msg: aorta_ouroboros.LocalTxMonitorMsg = decode_ltm(wire.view_of())?
+    s.state = step_ltm(s.state, msg)?
+    match msg {
+        .Acquire => .Acquire,
+        .Release => .Release,
+        .NextTx => .NextTx,
+        .HasTx { era_id, tx_id } => .HasTx { era_id, tx_id },
+        .GetSizes => .GetSizes,
+        .GetMeasures => .GetMeasures,
+        .Done => .Done,
+        _ => fail NetError.ProtocolError { err: .UnexpectedMessage },
+    }
+}
+
+/// Sends `MsgAcquired(slot)` (`Acquiring -> Acquired`).
+pub fn LocalTxMonitorServerSession.send_acquired(
+    mut s: LocalTxMonitorServerSession,
+    mut b: MuxBearer,
+    slot: aorta_types.SlotNo,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { NetError } {
+    let msg: aorta_ouroboros.LocalTxMonitorMsg = .Acquired { slot }
+    s.state = step_ltm(s.state, msg)?
+    b.send_cbor_with_timeout(.LocalTxMonitor, msg.encode_cbor().view_of(), s.timeout_ns)?
+}
+
+/// Sends `MsgReplyNextTx(tx)` (`Busy { .NextTx } -> Acquired`).
+pub fn LocalTxMonitorServerSession.send_next_tx(
+    mut s: LocalTxMonitorServerSession,
+    mut b: MuxBearer,
+    move tx: Option<aorta_ouroboros.MonitoredTx>,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { NetError } {
+    let msg: aorta_ouroboros.LocalTxMonitorMsg = .ReplyNextTx { tx }
+    s.state = step_ltm(s.state, msg)?
+    b.send_cbor_with_timeout(.LocalTxMonitor, msg.encode_cbor().view_of(), s.timeout_ns)?
+}
+
+/// Sends `MsgReplyHasTx(present)` (`Busy { .HasTx } -> Acquired`).
+pub fn LocalTxMonitorServerSession.send_has_tx(
+    mut s: LocalTxMonitorServerSession,
+    mut b: MuxBearer,
+    present: bool,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { NetError } {
+    let msg: aorta_ouroboros.LocalTxMonitorMsg = .ReplyHasTx { present }
+    s.state = step_ltm(s.state, msg)?
+    b.send_cbor_with_timeout(.LocalTxMonitor, msg.encode_cbor().view_of(), s.timeout_ns)?
+}
+
+/// Sends `MsgReplyGetSizes(sizes)` (`Busy { .GetSizes } -> Acquired`).
+pub fn LocalTxMonitorServerSession.send_sizes(
+    mut s: LocalTxMonitorServerSession,
+    mut b: MuxBearer,
+    sizes: aorta_ouroboros.MempoolSizes,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { NetError } {
+    let msg: aorta_ouroboros.LocalTxMonitorMsg = .ReplyGetSizes { sizes }
+    s.state = step_ltm(s.state, msg)?
+    b.send_cbor_with_timeout(.LocalTxMonitor, msg.encode_cbor().view_of(), s.timeout_ns)?
+}
+
+/// Sends `MsgReplyGetMeasures(tx_count, measures)` (`Busy { .GetMeasures } -> Acquired`).
+pub fn LocalTxMonitorServerSession.send_measures(
+    mut s: LocalTxMonitorServerSession,
+    mut b: MuxBearer,
+    tx_count: u32,
+    move measures: Vec<aorta_ouroboros.MempoolMeasure>,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { NetError } {
+    let msg: aorta_ouroboros.LocalTxMonitorMsg = .ReplyGetMeasures { tx_count, measures }
+    s.state = step_ltm(s.state, msg)?
+    b.send_cbor_with_timeout(.LocalTxMonitor, msg.encode_cbor().view_of(), s.timeout_ns)?
+}

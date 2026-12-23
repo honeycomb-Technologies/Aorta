@@ -1,0 +1,215 @@
+/// `aorta_forger`: Cardano Conway block-production engine.
+///
+/// Modules:
+/// - `forger.blood`: core error model (`ForgerError`), leadership types
+///   (`SlotLeaderWin`, `EpochLeaderSchedule`), forged block output
+///   (`ForgedBlock`), epoch-ticked ledger views, and pure helpers.
+/// - `schedule.blood`: single-source-of-truth per-slot and epoch Praos
+///   leadership scheduling from `aorta_ledger.LedgerState` (`snapshots.go` +
+///   `nonce_state`) and deterministic multi-pool slot arbitration.
+/// - `forge.blood`: slot-battle parent resolution (`ParentContext`,
+///   `ParentSelection`, `would_win_slot_battle`), Conway block body assembly
+///   with exact CBOR container-overhead and ExUnits enforcement, local
+///   `PoolCredentials` and remote Unix-socket `KesAgentClient` forging, and
+///   mandatory `aorta_ledger.apply_block(..., true)` self-validation.
+///
+/// Zero `std.Unsafe` and zero floating-point arithmetic (`f32`/`f64`).
+namespace aorta_forger
+
+/// Maximum unsigned 64-bit integer value (`2^64 - 1`).
+priv const U64_MAX: u64 = 18_446_744_073_709_551_615u64
+
+/// Exhaustive typed errors for scheduling, slot-battle parent resolution,
+/// block assembly, KES/OpCert checks, signing, and mandatory self-validation.
+@derive(Copy, Eq, Show)
+pub enum ForgerError {
+    NotLeader,
+    PoolNotInGoSnapshot,
+    ZeroActiveStake,
+    KesPeriodBeforeStart,
+    KesPeriodExpired,
+    OpCertCounterStale,
+    KeyError(aorta_keys.KeyError),
+    ConsensusError(aorta_consensus.ConsensusError),
+    LedgerError(aorta_ledger.LedgerError),
+    SelfValidationFailed(aorta_ledger.LedgerError),
+    HeaderTooLarge,
+    BodyTooLarge,
+    CodecError(aorta_types.CodecError),
+    CryptoError(aorta_crypto.CryptoError),
+    SlotNotAfterParent,
+    InvalidRivalParent,
+}
+
+/// Certified Praos VRF leadership win for one stake pool at one slot.
+@derive(Eq)
+pub struct SlotLeaderWin {
+    pub slot: aorta_types.SlotNo,
+    pub pool_id: aorta_types.PoolId,
+    pub vrf_cert: aorta_codec.VrfCert,
+    pub leader_value: aorta_types.Hash32,
+    pub nonce_value: aorta_types.Hash32,
+}
+
+/// Complete leadership schedule computed for one stake pool over an epoch
+/// (or a bounded prefix of the epoch when `max_slots_override` is supplied).
+@derive(Eq)
+pub struct EpochLeaderSchedule {
+    pub epoch: aorta_types.EpochNo,
+    pub pool_id: aorta_types.PoolId,
+    pub pool_stake: u64,
+    pub total_active_stake: u64,
+    pub wins: Vec<SlotLeaderWin>,
+}
+
+/// Fully signed, HFC-wrapped, and self-validated Conway block ready for broadcast.
+@derive(Eq)
+pub struct ForgedBlock {
+    pub block: aorta_codec.ConwayBlock,
+    pub envelope_wire: Vec<u8>,
+    pub header_hash: aorta_types.Hash32,
+    pub slot: aorta_types.SlotNo,
+    pub block_no: aorta_types.BlockNo,
+    pub pool_id: aorta_types.PoolId,
+    pub leader_value: aorta_types.Hash32,
+    pub included_tx_count: u64,
+    pub invalid_tx_count: u64,
+    pub skipped_tx_count: u64,
+    pub is_slot_battle_rival: bool,
+}
+
+/// Converts a `ForgedBlock` into an `aorta_consensus.HeaderSummary` suitable for
+/// direct insertion into `aorta_consensus.ChainSelector` or `compare_praos_tips`.
+pub fn ForgedBlock.header_summary(fb: ForgedBlock) -> aorta_consensus.HeaderSummary {
+    aorta_consensus.HeaderSummary {
+        hash: fb.header_hash,
+        prev_hash: fb.block.header.body.prev_hash,
+        slot: fb.slot,
+        block_no: fb.block_no,
+        issuer_pool: fb.pool_id,
+        ocert_seq_no: fb.block.header.body.operational_cert.sequence_number,
+        vrf_leader_value: fb.leader_value,
+    }
+}
+
+/// Returns a cloned copy of `ledger` ticked forward to `epoch` if `epoch > ledger.current_epoch`.
+///
+/// Ensures epoch-boundary scheduling and forging read the rotated `Go` stake snapshot,
+/// newly derived `epoch_nonce`, and any enacted Conway protocol parameters.
+pub fn ledger_for_epoch(
+    ledger: aorta_ledger.LedgerState,
+    epoch: aorta_types.EpochNo,
+) -> aorta_ledger.LedgerState {
+    let st = ledger.clone()
+    if epoch.raw > st.current_epoch.raw {
+        aorta_ledger.tick_epoch(mut st, epoch)
+    }
+    st
+}
+
+/// Returns a cloned copy of `ledger` ticked forward to the epoch containing `slot`
+/// if `slot` crosses an epoch boundary.
+pub fn ledger_for_slot(
+    ledger: aorta_ledger.LedgerState,
+    slot: aorta_types.SlotNo,
+) -> aorta_ledger.LedgerState {
+    let target_epoch = ledger.praos_params.slot_epoch(slot)
+    ledger_for_epoch(ledger, target_epoch)
+}
+
+/// Pure RFC 7693 Blake2b-256 digest matching `aorta_crypto.blake2b_256` byte-for-byte.
+priv fn blake2b_256_pure(data: [u8]) -> aorta_types.Hash32 {
+    let out: [u8; 32] = [0u8; 32]
+    try {
+        std.crypto.blake2b_into(data, mut out)?
+        aorta_types.Hash32 { bytes: out }
+    } catch {
+        std.crypto.Blake2bError.InvalidOutputLength => aorta_types.Hash32 { bytes: out },
+        std.crypto.Blake2bError.InvalidKeyLength => aorta_types.Hash32 { bytes: out },
+    }
+}
+
+/// Lexicographic unsigned big-endian comparison on two 32-byte digests.
+priv fn compare_hash32(a: aorta_types.Hash32, b: aorta_types.Hash32) -> std.Ordering {
+    for i in 0u64..32u64 {
+        if a.bytes[i] < b.bytes[i] {
+            return .Less
+        }
+        if a.bytes[i] > b.bytes[i] {
+            return .Greater
+        }
+    }
+    .Equal
+}
+
+/// Lexicographic unsigned big-endian comparison on two 28-byte digests.
+priv fn compare_hash28(a: aorta_types.Hash28, b: aorta_types.Hash28) -> std.Ordering {
+    for i in 0u64..28u64 {
+        if a.bytes[i] < b.bytes[i] {
+            return .Less
+        }
+        if a.bytes[i] > b.bytes[i] {
+            return .Greater
+        }
+    }
+    .Equal
+}
+
+/// Checked `u64` addition returning `.None` on overflow.
+priv fn checked_add_u64(a: u64, b: u64) -> Option<u64> {
+    if a > U64_MAX - b {
+        .None
+    } else {
+        .Some(a + b)
+    }
+}
+
+/// Checked `u64` multiplication returning `.None` on overflow.
+priv fn checked_mul_u64(a: u64, b: u64) -> Option<u64> {
+    if a == 0u64 || b == 0u64 {
+        return .Some(0u64)
+    }
+    if a > U64_MAX / b {
+        .None
+    } else {
+        .Some(a * b)
+    }
+}
+
+/// Minimum of two `u64` values.
+priv fn min_u64(a: u64, b: u64) -> u64 {
+    if a < b { a } else { b }
+}
+
+/// Exact canonical CBOR encoded byte length of an unsigned integer or container header of count `n`.
+priv fn cbor_uint_len(n: u64) -> u64 {
+    if n < 24u64 {
+        1u64
+    } else if n <= 255u64 {
+        2u64
+    } else if n <= 65_535u64 {
+        3u64
+    } else if n <= 4_294_967_295u64 {
+        5u64
+    } else {
+        9u64
+    }
+}
+
+/// Computes the exact 4-section Conway `block_body_hash`:
+/// `Blake2b-256(H(raw_tx_bodies) || H(raw_tx_witnesses) || H(raw_aux_data) || H(raw_invalid_txs))`.
+priv fn compute_sections_body_hash(sections: aorta_codec.BlockBodySections) -> aorta_types.Hash32 {
+    let h0 = blake2b_256_pure(sections.raw_tx_bodies.view_of())
+    let h1 = blake2b_256_pure(sections.raw_tx_witnesses.view_of())
+    let h2 = blake2b_256_pure(sections.raw_aux_data.view_of())
+    let h3 = blake2b_256_pure(sections.raw_invalid_txs.view_of())
+
+    let combined: [u8; 128] = [0u8; 128]
+    for i in 0u64..32u64 {
+        combined[i] = h0.bytes[i]
+        combined[32u64 + i] = h1.bytes[i]
+        combined[64u64 + i] = h2.bytes[i]
+        combined[96u64 + i] = h3.bytes[i]
+    }
+    blake2b_256_pure(combined)
+}

@@ -1,0 +1,977 @@
+/// Comprehensive unit and integration tests for `aorta_mempool`:
+/// 1. `MempoolConfig.from_pparams` defaults (`2 * max_block_body_size`, `2 * max_block_ex_units`)
+///    and empty mempool accessors.
+/// 2. Chained intra-mempool transactions (`Tx A -> Tx B`) with cascading dependency eviction
+///    on `remove_tx(Tx A)` while independent transactions survive with preserved `seq`.
+/// 3. Rejection atomicity tests (`DuplicateTx`, `TxTooLarge`, `CapacityExceeded`,
+///    `ExUnitsExceeded`, invalid/missing Ed25519 signature, insufficient fee, double-spend,
+///    expired TTL, invalid-before) proving `working_state` and counters remain bit-for-bit
+///    untouched after every failure.
+/// 4. Revalidation via `sync_with_ledger`: block adoption evicting `Tx A` while keeping chained
+///    `Tx B`, slot advancement past TTL evicting `Tx C`, protocol-param tightening eviction,
+///    and rollback to an earlier tip enabling clean re-admission.
+/// 5. Real Plutus V3 Phase-2 execution in the mempool, `ExUnits` accounting, `Phase2ScriptFailed`
+///    rejection, `ExUnitsExceeded` cap enforcement, and `select_txs_for_block` byte + ExUnits
+///    prefix selection preserving parent-before-child ordering.
+/// 6. NtN `TxSubmission2` (`tx_ids_after`, `get_tx_bodies_by_ids`) and NtC `LocalTxMonitor`
+///    (`snapshot`, isolation under concurrent mutations, `SnapshotStale`, `sizes_tuple`,
+///    `measures`, `next_tx_at`, `next_tx`, `has_tx`).
+namespace aorta_mempool
+
+// ============================================================================
+// Shared Pure & Crypto Test Helpers
+// ============================================================================
+
+priv const TEST_MAX_SUPPLY: u64 = 100_000_000_000u64
+
+priv fn t_make_seed(tag: u8) -> aorta_crypto.SecretSeed needs { aorta_crypto.Sodium } {
+    let raw: [u8; 32] = [tag; 32]
+    aorta_crypto.SecretSeed.from_mut_bytes(mut raw)
+}
+
+priv fn t_key_hash_from_seed(
+    seed: aorta_crypto.SecretSeed,
+) -> (aorta_crypto.Ed25519PublicKey, aorta_types.KeyHash) needs { aorta_crypto.Sodium } fails { aorta_crypto.CryptoError } {
+    let pk = aorta_crypto.ed25519_public_key(seed)?
+    let h = aorta_crypto.blake2b_224(pk.bytes)?
+    (pk, aorta_types.KeyHash { hash: h })
+}
+
+priv fn t_sign_body(
+    body: aorta_codec.TxBody,
+    seed: aorta_crypto.SecretSeed,
+) -> aorta_codec.VkeyWitness needs { aorta_crypto.Sodium } fails { aorta_crypto.CryptoError } {
+    let tx_id = aorta_ledger.compute_tx_id(body)
+    let pk = aorta_crypto.ed25519_public_key(seed)?
+    let sig = aorta_crypto.ed25519_sign(seed, tx_id.hash.bytes)?
+    aorta_codec.VkeyWitness { vkey: pk.bytes, signature: sig.bytes }
+}
+
+priv fn t_signed_tx(
+    body: aorta_codec.TxBody,
+    seed: aorta_crypto.SecretSeed,
+) -> aorta_codec.ConwayTx needs { aorta_crypto.Sodium } fails { aorta_crypto.CryptoError } {
+    let wit = t_sign_body(body, seed)?
+    aorta_codec.ConwayTx {
+        body: body.clone(),
+        witness_set: aorta_codec.TxWitnessSet {
+            vkey_witnesses: [wit],
+        },
+        is_valid: true,
+    }
+}
+
+priv const TEST_SHELLEY_GENESIS_JSON: str = "{\"activeSlotsCoeff\":0.05,\"epochLength\":1000,\"genDelegs\":{},\"initialFunds\":{},\"maxKESEvolutions\":62,\"maxLovelaceSupply\":100000000000,\"networkId\":\"Testnet\",\"networkMagic\":2,\"protocolParams\":{\"a0\":0.3,\"decentralisationParam\":0,\"eMax\":18,\"extraEntropy\":{\"tag\":\"NeutralNonce\"},\"keyDeposit\":2000000,\"maxBlockBodySize\":65536,\"maxBlockHeaderSize\":1100,\"maxTxSize\":16384,\"minFeeA\":44,\"minFeeB\":155381,\"minPoolCost\":340000000,\"minUTxOValue\":1000000,\"nOpt\":150,\"poolDeposit\":500000000,\"protocolVersion\":{\"major\":10,\"minor\":0},\"rho\":0.003,\"tau\":0.2},\"securityParam\":10,\"slotLength\":1,\"slotsPerKESPeriod\":1000,\"systemStart\":\"2022-10-25T00:00:00Z\",\"updateQuorum\":5}"
+
+priv const TEST_ALONZO_GENESIS_JSON: str = "{\"lovelacePerUTxOWord\":34482,\"executionPrices\":{\"prSteps\":0.0000721,\"prMem\":0.0577},\"maxTxExUnits\":{\"exUnitsMem\":14000000,\"exUnitsSteps\":10000000000},\"maxBlockExUnits\":{\"exUnitsMem\":62000000,\"exUnitsSteps\":20000000000},\"maxValueSize\":5000,\"collateralPercentage\":150,\"maxCollateralInputs\":3,\"costModels\":{\"PlutusV1\":[]}}"
+
+priv const TEST_CONWAY_GENESIS_JSON: str = "{\"poolVotingThresholds\":{\"motionNoConfidence\":0.51,\"committeeNormal\":0.51,\"committeeNoConfidence\":0.51,\"hardForkInitiation\":0.51,\"ppSecurityGroup\":0.51},\"dRepVotingThresholds\":{\"motionNoConfidence\":0.67,\"committeeNormal\":0.67,\"committeeNoConfidence\":0.60,\"updateToConstitution\":0.75,\"hardForkInitiation\":0.60,\"ppNetworkGroup\":0.67,\"ppEconomicGroup\":0.67,\"ppTechnicalGroup\":0.67,\"ppGovGroup\":0.75,\"treasuryWithdrawal\":0.67},\"committeeMinSize\":0,\"committeeMaxTermLength\":365,\"govActionLifetime\":5,\"govActionDeposit\":100000000000,\"dRepDeposit\":500000000,\"dRepActivity\":2,\"minFeeRefScriptCostPerByte\":15,\"plutusV3CostModel\":[],\"constitution\":{\"anchor\":{\"url\":\"https://example.org/c\",\"dataHash\":\"1111111111111111111111111111111111111111111111111111111111111111\"}},\"committee\":{\"members\":{},\"threshold\":0}}"
+
+/// Builds a fresh Conway `LedgerState` with zero initial UTxOs (all lovelace in reserves).
+priv fn t_empty_ledger() -> aorta_ledger.LedgerState fails { aorta_codec.GenesisError, aorta_ledger.LedgerError } {
+    let sg = aorta_codec.ShelleyGenesis.from_json(std.bytes.of_str(TEST_SHELLEY_GENESIS_JSON).view_of())?
+    let ag = aorta_codec.AlonzoGenesis.from_json(std.bytes.of_str(TEST_ALONZO_GENESIS_JSON).view_of())?
+    let cg = aorta_codec.ConwayGenesis.from_json(std.bytes.of_str(TEST_CONWAY_GENESIS_JSON).view_of())?
+    aorta_ledger.LedgerState.from_geneses(sg, ag, cg)?
+}
+
+/// Seeds one UTxO into `st` by deducting `lovelace` from `st.treasury.reserves` so exact
+/// lovelace conservation (`total_lovelace_in_ledger == TEST_MAX_SUPPLY`) always holds.
+priv fn t_seed_utxo(
+    mut st: aorta_ledger.LedgerState,
+    tag: u8,
+    index: u64,
+    address: Vec<u8>,
+    lovelace: u64,
+    datum: Option<aorta_codec.DatumOption>,
+) -> aorta_codec.TxInput {
+    let tx_id = aorta_types.TxId { hash: aorta_types.Hash32 { bytes: [tag; 32] } }
+    let key = aorta_ledger.LedgerUtxoKey { tx_id, output_index: index }
+    st.utxos.insert(
+        key,
+        aorta_codec.TxOut {
+            address: address.clone(),
+            value: aorta_codec.Value.lovelace(lovelace),
+            datum: datum.clone(),
+        },
+    )
+    st.treasury.reserves = aorta_types.Coin {
+        lovelace: st.treasury.reserves.lovelace - lovelace,
+    }
+    aorta_codec.TxInput { tx_id, index }
+}
+
+priv fn t_expect_add_err(
+    mut mp: Mempool,
+    tx: aorta_codec.ConwayTx,
+    raw: Vec<u8>,
+    expected: MempoolError,
+) needs {
+    aorta_crypto.Sodium,
+    aorta_crypto.Secp256k1,
+    aorta_crypto.Bls12381,
+    std.r#test.Asserts,
+} {
+    let before = mp.clone()
+    let res: Result<MempoolEntry, MempoolError> = try {
+        .Ok(mp.add_tx(tx, raw)?)
+    } catch {
+        err => .Err(err),
+    }
+    match res {
+        .Ok(_) => assert false,
+        .Err(actual) => assert actual == expected,
+    }
+    // Every rejected tx MUST leave Mempool (including working_state) completely untouched!
+    assert mp == before
+}
+
+/// Minimal CBOR-wrapped Plutus V3 (UPLC 1.1.0) validator `lam _ -> ()` (always succeeds).
+/// Flat: `01 01 00` (v1.1.0), `0010` (LamAbs), `0100` (Constant), `1 0011 0` (Unit type), `01` (filler).
+priv fn t_plutus_v3_always_succeeds() -> Vec<u8> {
+    [0x45u8, 0x01u8, 0x01u8, 0x00u8, 0x24u8, 0x99u8]
+}
+
+/// Minimal CBOR-wrapped Plutus V3 (UPLC 1.1.0) validator `lam _ -> error` (always fails).
+/// Flat: `01 01 00` (v1.1.0), `0010` (LamAbs), `0110` (Error), `00000001` (filler).
+priv fn t_plutus_v3_always_fails() -> Vec<u8> {
+    [0x45u8, 0x01u8, 0x01u8, 0x00u8, 0x26u8, 0x01u8]
+}
+
+priv fn t_cbor_uint(n: u64) -> Vec<u8> {
+    let enc = cbor.Encoder.new()
+    enc.u64(n)
+    enc.finish()
+}
+
+// ============================================================================
+// 1. Config Defaults & Empty Mempool
+// ============================================================================
+
+test "MempoolConfig.from_pparams defaults to 2x block capacity and empty Mempool accessors" {
+    let st = t_empty_ledger()?
+    let cfg = MempoolConfig.from_pparams(st.pparams)
+
+    assert cfg.capacity_bytes == 2u64 * st.pparams.max_block_body_size
+    assert cfg.capacity_bytes == 131_072u64
+    assert cfg.max_tx_bytes == 16_384u64
+    assert cfg.max_ex_units == aorta_codec.ExUnits {
+        mem: 2u64 * st.pparams.max_block_ex_units.mem,
+        steps: 2u64 * st.pparams.max_block_ex_units.steps,
+    }
+
+    let mp = Mempool.new(st, aorta_types.SlotNo { raw: 10u64 }, cfg)
+    assert mp.is_empty()
+    assert mp.len() == 0u64
+    assert mp.total_bytes() == 0u64
+    assert mp.total_ex_units() == aorta_codec.ExUnits { mem: 0u64, steps: 0u64 }
+    assert mp.capacity_bytes() == 131_072u64
+    assert mp.config() == cfg
+    assert mp.eval_slot() == aorta_types.SlotNo { raw: 10u64 }
+    assert mp.base_tip().point is .Origin
+    assert mp.next_seq() == 1u64
+    assert mp.tx_ids_after(0u64, 10u64).is_empty()
+    assert mp.select_txs_for_block(65_536u64, st.pparams.max_block_ex_units).is_empty()
+
+    let snap = mp.snapshot()
+    assert snap.is_empty()
+    assert snap.len() == 0u64
+    assert snap.sizes_tuple() == (131_072u32, 0u32, 0u32)
+    assert snap.next_tx_at(0u64) is .None
+    assert mp.is_snapshot_fresh(snap)
+    mp.ensure_snapshot_fresh(snap)?
+}
+
+// ============================================================================
+// 2. Chained Intra-Mempool Transactions & Cascading Dependency Eviction
+// ============================================================================
+
+test "chained intra-mempool txs (Tx A -> Tx B) validate and remove_tx(Tx A) evicts dependent Tx B" {
+    provide { aorta_crypto.Sodium, aorta_crypto.Secp256k1, aorta_crypto.Bls12381 } {
+        aorta_crypto.init()?
+
+        let alice_seed = t_make_seed(0x11u8)
+        defer alice_seed.wipe()
+        let bob_seed = t_make_seed(0x22u8)
+        defer bob_seed.wipe()
+        let carol_seed = t_make_seed(0x33u8)
+        defer carol_seed.wipe()
+
+        let (_, alice_kh) = t_key_hash_from_seed(alice_seed)?
+        let (_, bob_kh) = t_key_hash_from_seed(bob_seed)?
+        let (_, carol_kh) = t_key_hash_from_seed(carol_seed)?
+
+        let alice_addr = aorta_ledger.encode_enterprise_address(0u8, .Key(alice_kh))
+        let bob_addr = aorta_ledger.encode_enterprise_address(0u8, .Key(bob_kh))
+        let carol_addr = aorta_ledger.encode_enterprise_address(0u8, .Key(carol_kh))
+
+        let base = t_empty_ledger()?
+        let alice_in = t_seed_utxo(mut base, 0xa1u8, 0u64, alice_addr, 50_000_000u64, .None)
+        let carol_in = t_seed_utxo(mut base, 0xc1u8, 0u64, carol_addr, 40_000_000u64, .None)
+        assert aorta_ledger.total_lovelace_in_ledger(base) == TEST_MAX_SUPPLY
+
+        let cfg = MempoolConfig.from_pparams(base.pparams)
+        let mp = Mempool.new(base, aorta_types.SlotNo { raw: 10u64 }, cfg)
+
+        // Tx A: Alice sends 10 ADA to Bob and 39.7 ADA change back to Alice (fee = 300_000).
+        let body_a = aorta_codec.TxBody {
+            inputs: [alice_in],
+            outputs: [
+                aorta_codec.TxOut { address: alice_addr.clone(), value: aorta_codec.Value.lovelace(39_700_000u64) },
+                aorta_codec.TxOut { address: bob_addr.clone(), value: aorta_codec.Value.lovelace(10_000_000u64) },
+            ],
+            fee: aorta_types.Coin { lovelace: 300_000u64 },
+        }
+        let tx_a = t_signed_tx(body_a, alice_seed)?
+        let raw_a = tx_a.encode_wire()
+        let entry_a = mp.add_tx(tx_a, raw_a)?
+        assert entry_a.seq == 1u64
+        assert entry_a.wire_size == raw_a.len()
+        assert entry_a.fee == aorta_types.Coin { lovelace: 300_000u64 }
+
+        // Tx B: Chained child spending Tx A's output #0 (created inside mempool working_state!).
+        let body_b = aorta_codec.TxBody {
+            inputs: [aorta_codec.TxInput { tx_id: entry_a.tx_id, index: 0u64 }],
+            outputs: [
+                aorta_codec.TxOut { address: bob_addr.clone(), value: aorta_codec.Value.lovelace(15_000_000u64) },
+                aorta_codec.TxOut { address: alice_addr.clone(), value: aorta_codec.Value.lovelace(24_400_000u64) },
+            ],
+            fee: aorta_types.Coin { lovelace: 300_000u64 },
+        }
+        let tx_b = t_signed_tx(body_b, alice_seed)?
+        let raw_b = tx_b.encode_wire()
+        let entry_b = mp.add_tx(tx_b, raw_b)?
+        assert entry_b.seq == 2u64
+
+        // Tx C: Independent transaction from Carol.
+        let body_c = aorta_codec.TxBody {
+            inputs: [carol_in],
+            outputs: [
+                aorta_codec.TxOut { address: bob_addr.clone(), value: aorta_codec.Value.lovelace(5_000_000u64) },
+                aorta_codec.TxOut { address: carol_addr.clone(), value: aorta_codec.Value.lovelace(34_700_000u64) },
+            ],
+            fee: aorta_types.Coin { lovelace: 300_000u64 },
+        }
+        let tx_c = t_signed_tx(body_c, carol_seed)?
+        let raw_c = tx_c.encode_wire()
+        let entry_c = mp.add_tx(tx_c, raw_c)?
+        assert entry_c.seq == 3u64
+
+        assert mp.len() == 3u64
+        assert mp.total_bytes() == raw_a.len() + raw_b.len() + raw_c.len()
+        assert mp.contains(entry_a.tx_id)
+        assert mp.contains(entry_b.tx_id)
+        assert mp.contains(entry_c.tx_id)
+        assert aorta_ledger.total_lovelace_in_ledger(mp.working_state()) == TEST_MAX_SUPPLY
+
+        // Removing Tx A MUST evict BOTH Tx A and dependent Tx B, while keeping independent Tx C!
+        let removed = mp.remove_tx(base, entry_a.tx_id)
+        assert removed
+        assert !mp.contains(entry_a.tx_id)
+        assert !mp.contains(entry_b.tx_id)
+        assert mp.contains(entry_c.tx_id)
+        assert mp.len() == 1u64
+        assert mp.total_bytes() == raw_c.len()
+        let .Some(kept_c) = mp.get_tx(entry_c.tx_id) else {
+            assert false
+            return
+        }
+        assert kept_c.seq == 3u64 // Original seq preserved!
+        assert aorta_ledger.total_lovelace_in_ledger(mp.working_state()) == TEST_MAX_SUPPLY
+
+        // Removing an absent TxId returns false and leaves mempool untouched.
+        assert !mp.remove_tx(base, entry_a.tx_id)
+
+        // Because Tx A was removed, Alice's genesis UTxO is live again -> re-admitting Tx A succeeds with seq 4!
+        let entry_a2 = mp.add_tx(tx_a, Vec.new())? // Also tests empty raw_bytes fallback to encode_wire()!
+        assert entry_a2.seq == 4u64
+        assert entry_a2.tx_id == entry_a.tx_id
+        assert entry_a2.wire_size == raw_a.len()
+        assert mp.len() == 2u64
+    }
+}
+
+// ============================================================================
+// 3. Rejection Tests & Working-State Cleanliness
+// ============================================================================
+
+test "mempool rejections (duplicate, oversized, capacity, ExUnits, bad sig, low fee, double-spend, TTL) never corrupt state" {
+    provide { aorta_crypto.Sodium, aorta_crypto.Secp256k1, aorta_crypto.Bls12381 } {
+        aorta_crypto.init()?
+
+        let alice_seed = t_make_seed(0x12u8)
+        defer alice_seed.wipe()
+        let bob_seed = t_make_seed(0x23u8)
+        defer bob_seed.wipe()
+
+        let (_, alice_kh) = t_key_hash_from_seed(alice_seed)?
+        let (_, bob_kh) = t_key_hash_from_seed(bob_seed)?
+        let alice_addr = aorta_ledger.encode_enterprise_address(0u8, .Key(alice_kh))
+        let bob_addr = aorta_ledger.encode_enterprise_address(0u8, .Key(bob_kh))
+
+        let base = t_empty_ledger()?
+        let alice_in1 = t_seed_utxo(mut base, 0xb1u8, 0u64, alice_addr, 30_000_000u64, .None)
+        let alice_in2 = t_seed_utxo(mut base, 0xb2u8, 0u64, alice_addr, 30_000_000u64, .None)
+
+        // Build two valid independent transactions.
+        let body1 = aorta_codec.TxBody {
+            inputs: [alice_in1],
+            outputs: [aorta_codec.TxOut { address: bob_addr.clone(), value: aorta_codec.Value.lovelace(29_700_000u64) }],
+            fee: aorta_types.Coin { lovelace: 300_000u64 },
+        }
+        let tx1 = t_signed_tx(body1, alice_seed)?
+        let raw1 = tx1.encode_wire()
+
+        let body2 = aorta_codec.TxBody {
+            inputs: [alice_in2],
+            outputs: [aorta_codec.TxOut { address: bob_addr.clone(), value: aorta_codec.Value.lovelace(29_700_000u64) }],
+            fee: aorta_types.Coin { lovelace: 300_000u64 },
+        }
+        let tx2 = t_signed_tx(body2, alice_seed)?
+        let raw2 = tx2.encode_wire()
+
+        // Tight mempool: fits tx1, rejects single tx > max_tx_bytes, rejects tx1 + tx2 > capacity_bytes!
+        let cfg = MempoolConfig {
+            capacity_bytes: raw1.len() + 50u64,
+            max_tx_bytes: raw1.len() + 20u64,
+            max_ex_units: aorta_codec.ExUnits { mem: 500_000u64, steps: 200_000_000u64 },
+        }
+        let mp = Mempool.new(base, aorta_types.SlotNo { raw: 25u64 }, cfg)
+
+        // 1. TxTooLarge (oversized wire buffer) before mutating state.
+        let oversized: Vec<u8> = Vec.with_capacity(cfg.max_tx_bytes + 1u64)
+        for _ in 0u64..(cfg.max_tx_bytes + 1u64) {
+            oversized.push(0x00u8)
+        }
+        t_expect_add_err(mut mp, tx1, oversized, .TxTooLarge)
+
+        // 2. ExUnitsExceeded before ledger validation (tx declares > config.max_ex_units).
+        let heavy_ex_tx = aorta_codec.ConwayTx {
+            body: body1.clone(),
+            witness_set: aorta_codec.TxWitnessSet {
+                vkey_witnesses: [t_sign_body(body1, alice_seed)?],
+                redeemers: [
+                    aorta_codec.Redeemer {
+                        tag: .Spend,
+                        index: 0u64,
+                        data: t_cbor_uint(0u64),
+                        ex_units: aorta_codec.ExUnits { mem: 600_000u64, steps: 100_000u64 },
+                    },
+                ],
+            },
+            is_valid: true,
+        }
+        t_expect_add_err(mut mp, heavy_ex_tx, raw1, .ExUnitsExceeded)
+
+        // 3. Invalid signature (corrupted signature byte) -> LedgerRejected(.InvalidVKeyWitness).
+        let bad_wit = t_sign_body(body1, alice_seed)?
+        bad_wit.signature[0] = bad_wit.signature[0] ^ 0xffu8
+        let bad_sig_tx = aorta_codec.ConwayTx {
+            body: body1.clone(),
+            witness_set: aorta_codec.TxWitnessSet { vkey_witnesses: [bad_wit] },
+            is_valid: true,
+        }
+        t_expect_add_err(mut mp, bad_sig_tx, raw1, .LedgerRejected(.InvalidVKeyWitness))
+
+        // 4. Missing required signer (signed by Bob instead of Alice) -> LedgerRejected(.MissingVKeyWitness).
+        let wrong_signer_tx = t_signed_tx(body1, bob_seed)?
+        t_expect_add_err(mut mp, wrong_signer_tx, raw1, .LedgerRejected(.MissingVKeyWitness))
+
+        // 5. Insufficient fee -> LedgerRejected(.FeeTooSmall).
+        let low_fee_body = aorta_codec.TxBody {
+            inputs: [alice_in1],
+            outputs: [aorta_codec.TxOut { address: bob_addr.clone(), value: aorta_codec.Value.lovelace(29_999_999u64) }],
+            fee: aorta_types.Coin { lovelace: 1u64 },
+        }
+        let low_fee_tx = t_signed_tx(low_fee_body, alice_seed)?
+        t_expect_add_err(mut mp, low_fee_tx, low_fee_tx.encode_wire(), .LedgerRejected(.FeeTooSmall))
+
+        // 6. Expired TTL (ttl == 25 <= eval_slot == 25) -> LedgerRejected(.ExpiredTtl).
+        let expired_body = aorta_codec.TxBody {
+            inputs: [alice_in1],
+            outputs: [aorta_codec.TxOut { address: bob_addr.clone(), value: aorta_codec.Value.lovelace(29_700_000u64) }],
+            fee: aorta_types.Coin { lovelace: 300_000u64 },
+            ttl: .Some(aorta_types.SlotNo { raw: 25u64 }),
+        }
+        let expired_tx = t_signed_tx(expired_body, alice_seed)?
+        t_expect_add_err(mut mp, expired_tx, expired_tx.encode_wire(), .LedgerRejected(.ExpiredTtl))
+
+        // 7. InvalidBefore (start == 30 > eval_slot == 25) -> LedgerRejected(.InvalidBefore).
+        let future_body = aorta_codec.TxBody {
+            inputs: [alice_in1],
+            outputs: [aorta_codec.TxOut { address: bob_addr.clone(), value: aorta_codec.Value.lovelace(29_700_000u64) }],
+            fee: aorta_types.Coin { lovelace: 300_000u64 },
+            validity_interval_start: .Some(aorta_types.SlotNo { raw: 30u64 }),
+        }
+        let future_tx = t_signed_tx(future_body, alice_seed)?
+        t_expect_add_err(mut mp, future_tx, future_tx.encode_wire(), .LedgerRejected(.InvalidBefore))
+
+        // Mempool is still completely empty after 7 rejected transactions!
+        assert mp.is_empty()
+        assert mp.working_state() == base
+
+        // Admit tx1 -> succeeds!
+        let e1 = mp.add_tx(tx1, raw1)?
+        assert e1.seq == 1u64
+
+        // 8. Duplicate tx1 -> DuplicateTx (checked before CapacityExceeded!).
+        t_expect_add_err(mut mp, tx1, raw1, .DuplicateTx)
+
+        // 9. CapacityExceeded when admitting tx2 (`raw1.len() + raw2.len() > capacity_bytes`).
+        t_expect_add_err(mut mp, tx2, raw2, .CapacityExceeded)
+
+        // 10. Double-spend of alice_in1 in a roomy mempool -> LedgerRejected(.InputNotFound).
+        let roomy = Mempool.new(base, aorta_types.SlotNo { raw: 25u64 }, MempoolConfig.from_pparams(base.pparams))
+        let _ = roomy.add_tx(tx1, raw1)?
+        let conflict_body = aorta_codec.TxBody {
+            inputs: [alice_in1],
+            outputs: [aorta_codec.TxOut { address: alice_addr.clone(), value: aorta_codec.Value.lovelace(29_700_000u64) }],
+            fee: aorta_types.Coin { lovelace: 300_000u64 },
+        }
+        let conflict_tx = t_signed_tx(conflict_body, alice_seed)?
+        t_expect_add_err(mut roomy, conflict_tx, conflict_tx.encode_wire(), .LedgerRejected(.InputNotFound))
+    }
+}
+
+// ============================================================================
+// 4. Revalidation on Block Adoption, TTL Expiry, Param Change & Rollback
+// ============================================================================
+
+test "sync_with_ledger handles block adoption, TTL expiry, param tightening, and rollback cleanly" {
+    provide { aorta_crypto.Sodium, aorta_crypto.Secp256k1, aorta_crypto.Bls12381 } {
+        aorta_crypto.init()?
+
+        let alice_seed = t_make_seed(0x41u8)
+        defer alice_seed.wipe()
+        let bob_seed = t_make_seed(0x42u8)
+        defer bob_seed.wipe()
+        let carol_seed = t_make_seed(0x43u8)
+        defer carol_seed.wipe()
+
+        let (_, alice_kh) = t_key_hash_from_seed(alice_seed)?
+        let (_, bob_kh) = t_key_hash_from_seed(bob_seed)?
+        let (_, carol_kh) = t_key_hash_from_seed(carol_seed)?
+
+        let alice_addr = aorta_ledger.encode_enterprise_address(0u8, .Key(alice_kh))
+        let bob_addr = aorta_ledger.encode_enterprise_address(0u8, .Key(bob_kh))
+        let carol_addr = aorta_ledger.encode_enterprise_address(0u8, .Key(carol_kh))
+
+        let genesis_ledger = t_empty_ledger()?
+        let alice_in = t_seed_utxo(mut genesis_ledger, 0xd1u8, 0u64, alice_addr, 50_000_000u64, .None)
+        let carol_in = t_seed_utxo(mut genesis_ledger, 0xd2u8, 0u64, carol_addr, 40_000_000u64, .None)
+
+        let cfg = MempoolConfig.from_pparams(genesis_ledger.pparams)
+        let mp = Mempool.new(genesis_ledger, aorta_types.SlotNo { raw: 10u64 }, cfg)
+
+        // Tx A (Alice parent)
+        let body_a = aorta_codec.TxBody {
+            inputs: [alice_in],
+            outputs: [aorta_codec.TxOut { address: alice_addr.clone(), value: aorta_codec.Value.lovelace(49_700_000u64) }],
+            fee: aorta_types.Coin { lovelace: 300_000u64 },
+        }
+        let tx_a = t_signed_tx(body_a, alice_seed)?
+        let raw_a = tx_a.encode_wire()
+        let entry_a = mp.add_tx(tx_a, raw_a)?
+
+        // Tx B (chained child spending Tx A's output #0)
+        let body_b = aorta_codec.TxBody {
+            inputs: [aorta_codec.TxInput { tx_id: entry_a.tx_id, index: 0u64 }],
+            outputs: [aorta_codec.TxOut { address: bob_addr.clone(), value: aorta_codec.Value.lovelace(49_400_000u64) }],
+            fee: aorta_types.Coin { lovelace: 300_000u64 },
+        }
+        let tx_b = t_signed_tx(body_b, alice_seed)?
+        let raw_b = tx_b.encode_wire()
+        let entry_b = mp.add_tx(tx_b, raw_b)?
+
+        // Tx C (independent tx with TTL = slot 50)
+        let body_c = aorta_codec.TxBody {
+            inputs: [carol_in],
+            outputs: [aorta_codec.TxOut { address: bob_addr.clone(), value: aorta_codec.Value.lovelace(39_700_000u64) }],
+            fee: aorta_types.Coin { lovelace: 300_000u64 },
+            ttl: .Some(aorta_types.SlotNo { raw: 50u64 }),
+        }
+        let tx_c = t_signed_tx(body_c, carol_seed)?
+        let raw_c = tx_c.encode_wire()
+        let entry_c = mp.add_tx(tx_c, raw_c)?
+
+        assert mp.len() == 3u64
+
+        // 1. Adopt a block containing Tx A at slot 20 -> sync_with_ledger evicts Tx A, KEEPS Tx B & Tx C!
+        let block1_ledger = genesis_ledger.clone()
+        let _ = aorta_ledger.validate_and_apply_tx(
+            mut block1_ledger,
+            tx_a,
+            raw_a.len(),
+            aorta_types.SlotNo { raw: 20u64 },
+        )?
+        block1_ledger.tip = aorta_types.Tip {
+            point: .Block {
+                slot: aorta_types.SlotNo { raw: 20u64 },
+                hash: aorta_types.Hash32 { bytes: [0x01u8; 32] },
+            },
+            block_no: aorta_types.BlockNo { raw: 1u64 },
+        }
+
+        let sum1 = mp.sync_with_ledger(block1_ledger, aorta_types.SlotNo { raw: 20u64 })
+        assert sum1.evicted == 1u64
+        assert sum1.kept == 2u64
+        assert sum1.evicted_tx_ids == [entry_a.tx_id]
+        assert !mp.contains(entry_a.tx_id)
+        assert mp.contains(entry_b.tx_id)
+        assert mp.contains(entry_c.tx_id)
+        assert mp.base_tip() == block1_ledger.tip
+        assert mp.eval_slot() == aorta_types.SlotNo { raw: 20u64 }
+        assert mp.total_bytes() == raw_b.len() + raw_c.len()
+        // Preserved original seq numbers for Tx B (2) and Tx C (3):
+        let ids_after_adopt = mp.tx_ids_after(0u64, 10u64)
+        assert ids_after_adopt.len() == 2u64
+        assert ids_after_adopt[0].0 == 2u64 && ids_after_adopt[0].1 == entry_b.tx_id
+        assert ids_after_adopt[1].0 == 3u64 && ids_after_adopt[1].1 == entry_c.tx_id
+
+        // 2. Advance slot past Tx C's TTL (slot 55 >= 50) -> sync_with_ledger evicts Tx C, KEEPS Tx B!
+        let sum2 = mp.sync_with_ledger(block1_ledger, aorta_types.SlotNo { raw: 55u64 })
+        assert sum2.evicted == 1u64
+        assert sum2.kept == 1u64
+        assert sum2.evicted_tx_ids == [entry_c.tx_id]
+        assert mp.contains(entry_b.tx_id)
+        assert !mp.contains(entry_c.tx_id)
+
+        // 3. Protocol parameter tightening (e.g. min_fee_b raised above Tx B's fee) evicts Tx B!
+        let tightened_ledger = block1_ledger.clone()
+        tightened_ledger.pparams.min_fee_b = aorta_types.Coin { lovelace: 1_000_000u64 }
+        let mp_tight = mp.clone()
+        let sum_tight = mp_tight.sync_with_ledger(tightened_ledger, aorta_types.SlotNo { raw: 55u64 })
+        assert sum_tight.evicted == 1u64
+        assert sum_tight.kept == 0u64
+        assert sum_tight.evicted_tx_ids == [entry_b.tx_id]
+        assert mp_tight.is_empty()
+
+        // 4. Rollback to genesis_ledger (slot 10) where Tx A's input is still unspent:
+        //    Tx B is evicted (Tx A is no longer on-chain), then Tx A and Tx B can be re-admitted cleanly!
+        let sum3 = mp.sync_with_ledger(genesis_ledger, aorta_types.SlotNo { raw: 10u64 })
+        assert sum3.evicted == 1u64
+        assert sum3.kept == 0u64
+        assert sum3.evicted_tx_ids == [entry_b.tx_id]
+        assert mp.is_empty()
+        assert mp.base_tip() == genesis_ledger.tip
+
+        let re_a = mp.add_tx(tx_a, raw_a)?
+        let re_b = mp.add_tx(tx_b, raw_b)?
+        assert re_a.seq == 4u64
+        assert re_b.seq == 5u64
+        assert mp.len() == 2u64
+        assert aorta_ledger.total_lovelace_in_ledger(mp.working_state()) == TEST_MAX_SUPPLY
+    }
+}
+
+// ============================================================================
+// 5. Plutus V3 Script Execution, ExUnits Accounting & Block Candidate Selection
+// ============================================================================
+
+test "Plutus V3 script txs validate in mempool, track ExUnits, and respect select_txs_for_block caps" {
+    provide { aorta_crypto.Sodium, aorta_crypto.Secp256k1, aorta_crypto.Bls12381 } {
+        aorta_crypto.init()?
+
+        let alice_seed = t_make_seed(0x51u8)
+        defer alice_seed.wipe()
+        let (_, alice_kh) = t_key_hash_from_seed(alice_seed)?
+        let alice_addr = aorta_ledger.encode_enterprise_address(0u8, .Key(alice_kh))
+
+        let v3_ok = t_plutus_v3_always_succeeds()
+        let v3_fail = t_plutus_v3_always_fails()
+        let ok_sh = aorta_ledger.compute_script_hash(3u8, v3_ok.view_of())
+        let fail_sh = aorta_ledger.compute_script_hash(3u8, v3_fail.view_of())
+        let ok_script_addr = aorta_ledger.encode_enterprise_address(0u8, .Script(ok_sh))
+        let fail_script_addr = aorta_ledger.encode_enterprise_address(0u8, .Script(fail_sh))
+
+        let base = t_empty_ledger()?
+        let inline_d = Option<aorta_codec.DatumOption>.Some(.Inline(t_cbor_uint(7u64)))
+        let s_in1 = t_seed_utxo(mut base, 0xe1u8, 0u64, ok_script_addr, 10_000_000u64, inline_d)
+        let s_in2 = t_seed_utxo(mut base, 0xe1u8, 1u64, ok_script_addr, 10_000_000u64, inline_d)
+        let s_in3 = t_seed_utxo(mut base, 0xe1u8, 2u64, ok_script_addr, 10_000_000u64, inline_d)
+        let fail_in = t_seed_utxo(mut base, 0xe2u8, 0u64, fail_script_addr, 10_000_000u64, inline_d)
+        let col_in = t_seed_utxo(mut base, 0xe3u8, 0u64, alice_addr, 5_000_000u64, .None)
+
+        let tx_budget = aorta_codec.ExUnits { mem: 1_000_000u64, steps: 500_000_000u64 }
+        let cfg = MempoolConfig {
+            capacity_bytes: 65_536u64,
+            max_tx_bytes: 16_384u64,
+            // Allows 2 script txs (2M mem, 1B steps), rejects a 3rd script tx!
+            max_ex_units: aorta_codec.ExUnits { mem: 2_000_000u64, steps: 1_000_000_000u64 },
+        }
+        let mp = Mempool.new(base, aorta_types.SlotNo { raw: 10u64 }, cfg)
+
+        // 1. Failing Plutus V3 validator with is_valid=true -> LedgerRejected(.Phase2ScriptFailed), state clean!
+        let fail_body = aorta_codec.TxBody {
+            inputs: [fail_in],
+            outputs: [aorta_codec.TxOut { address: alice_addr.clone(), value: aorta_codec.Value.lovelace(9_000_000u64) }],
+            fee: aorta_types.Coin { lovelace: 1_000_000u64 },
+            collateral_inputs: [col_in],
+            total_collateral: .Some(aorta_types.Coin { lovelace: 5_000_000u64 }),
+        }
+        let fail_tx = aorta_codec.ConwayTx {
+            body: fail_body.clone(),
+            witness_set: aorta_codec.TxWitnessSet {
+                vkey_witnesses: [t_sign_body(fail_body, alice_seed)?],
+                plutus_v3_scripts: [v3_fail],
+                redeemers: [
+                    aorta_codec.Redeemer {
+                        tag: .Spend,
+                        index: 0u64,
+                        data: t_cbor_uint(42u64),
+                        ex_units: tx_budget,
+                    },
+                ],
+            },
+            is_valid: true,
+        }
+        t_expect_add_err(mut mp, fail_tx, fail_tx.encode_wire(), .LedgerRejected(.Phase2ScriptFailed))
+
+        // 2. Admit Plutus V3 script_tx_1 -> passes Phase-2 CEK and tracks ExUnits!
+        let body1 = aorta_codec.TxBody {
+            inputs: [s_in1],
+            outputs: [aorta_codec.TxOut { address: alice_addr.clone(), value: aorta_codec.Value.lovelace(9_000_000u64) }],
+            fee: aorta_types.Coin { lovelace: 1_000_000u64 },
+            collateral_inputs: [col_in],
+            total_collateral: .Some(aorta_types.Coin { lovelace: 5_000_000u64 }),
+        }
+        let stx1 = aorta_codec.ConwayTx {
+            body: body1.clone(),
+            witness_set: aorta_codec.TxWitnessSet {
+                vkey_witnesses: [t_sign_body(body1, alice_seed)?],
+                plutus_v3_scripts: [v3_ok.clone()],
+                redeemers: [
+                    aorta_codec.Redeemer {
+                        tag: .Spend,
+                        index: 0u64,
+                        data: t_cbor_uint(42u64),
+                        ex_units: tx_budget,
+                    },
+                ],
+            },
+            is_valid: true,
+        }
+        let raw1 = stx1.encode_wire()
+        let e1 = mp.add_tx(stx1, raw1)?
+        assert e1.ex_units == tx_budget
+        assert mp.total_ex_units() == tx_budget
+
+        // 3. Admit Plutus V3 script_tx_2 -> total ExUnits doubles cleanly!
+        let body2 = aorta_codec.TxBody {
+            inputs: [s_in2],
+            outputs: [aorta_codec.TxOut { address: alice_addr.clone(), value: aorta_codec.Value.lovelace(9_000_000u64) }],
+            fee: aorta_types.Coin { lovelace: 1_000_000u64 },
+            collateral_inputs: [col_in],
+            total_collateral: .Some(aorta_types.Coin { lovelace: 5_000_000u64 }),
+        }
+        let stx2 = aorta_codec.ConwayTx {
+            body: body2.clone(),
+            witness_set: aorta_codec.TxWitnessSet {
+                vkey_witnesses: [t_sign_body(body2, alice_seed)?],
+                plutus_v3_scripts: [v3_ok.clone()],
+                redeemers: [
+                    aorta_codec.Redeemer {
+                        tag: .Spend,
+                        index: 0u64,
+                        data: t_cbor_uint(42u64),
+                        ex_units: tx_budget,
+                    },
+                ],
+            },
+            is_valid: true,
+        }
+        let raw2 = stx2.encode_wire()
+        let e2 = mp.add_tx(stx2, raw2)?
+        assert e2.ex_units == tx_budget
+        assert mp.total_ex_units() == aorta_codec.ExUnits { mem: 2_000_000u64, steps: 1_000_000_000u64 }
+
+        // 4. 3rd Plutus V3 tx exceeds mempool max_ex_units -> ExUnitsExceeded before ledger mutation!
+        let body3 = aorta_codec.TxBody {
+            inputs: [s_in3],
+            outputs: [aorta_codec.TxOut { address: alice_addr.clone(), value: aorta_codec.Value.lovelace(9_000_000u64) }],
+            fee: aorta_types.Coin { lovelace: 1_000_000u64 },
+            collateral_inputs: [col_in],
+            total_collateral: .Some(aorta_types.Coin { lovelace: 5_000_000u64 }),
+        }
+        let stx3 = aorta_codec.ConwayTx {
+            body: body3.clone(),
+            witness_set: aorta_codec.TxWitnessSet {
+                vkey_witnesses: [t_sign_body(body3, alice_seed)?],
+                plutus_v3_scripts: [v3_ok],
+                redeemers: [
+                    aorta_codec.Redeemer {
+                        tag: .Spend,
+                        index: 0u64,
+                        data: t_cbor_uint(42u64),
+                        ex_units: tx_budget,
+                    },
+                ],
+            },
+            is_valid: true,
+        }
+        t_expect_add_err(mut mp, stx3, stx3.encode_wire(), .ExUnitsExceeded)
+
+        // 5. select_txs_for_block enforces BOTH mem, steps, and byte budgets strictly!
+        let sel_mem_cap = mp.select_txs_for_block(
+            65_536u64,
+            aorta_codec.ExUnits { mem: 1_500_000u64, steps: 2_000_000_000u64 },
+        )
+        assert sel_mem_cap.len() == 1u64
+        assert aorta_ledger.compute_tx_id(sel_mem_cap[0].body) == e1.tx_id
+
+        let sel_steps_cap = mp.select_txs_for_block(
+            65_536u64,
+            aorta_codec.ExUnits { mem: 5_000_000u64, steps: 750_000_000u64 },
+        )
+        assert sel_steps_cap.len() == 1u64
+        assert aorta_ledger.compute_tx_id(sel_steps_cap[0].body) == e1.tx_id
+
+        let sel_bytes_cap = mp.select_txs_for_block(
+            raw1.len() + raw2.len() - 1u64,
+            aorta_codec.ExUnits { mem: 5_000_000u64, steps: 2_000_000_000u64 },
+        )
+        assert sel_bytes_cap.len() == 1u64
+
+        let sel_tiny = mp.select_txs_for_block(
+            raw1.len() - 1u64,
+            aorta_codec.ExUnits { mem: 5_000_000u64, steps: 2_000_000_000u64 },
+        )
+        assert sel_tiny.is_empty()
+
+        let sel_both = mp.select_txs_for_block(
+            raw1.len() + raw2.len(),
+            aorta_codec.ExUnits { mem: 2_000_000u64, steps: 1_000_000_000u64 },
+        )
+        assert sel_both.len() == 2u64
+        assert aorta_ledger.compute_tx_id(sel_both[0].body) == e1.tx_id
+        assert aorta_ledger.compute_tx_id(sel_both[1].body) == e2.tx_id
+    }
+}
+
+// ============================================================================
+// 6. TxSubmission2 & LocalTxMonitor Snapshot Isolation Tests
+// ============================================================================
+
+test "TxSubmission2 tx_ids_after/get_tx_bodies_by_ids and LocalTxMonitor snapshot isolation" {
+    provide { aorta_crypto.Sodium, aorta_crypto.Secp256k1, aorta_crypto.Bls12381 } {
+        aorta_crypto.init()?
+
+        let alice_seed = t_make_seed(0x61u8)
+        defer alice_seed.wipe()
+        let (_, alice_kh) = t_key_hash_from_seed(alice_seed)?
+        let alice_addr = aorta_ledger.encode_enterprise_address(0u8, .Key(alice_kh))
+
+        let base = t_empty_ledger()?
+        let in1 = t_seed_utxo(mut base, 0xf1u8, 0u64, alice_addr, 20_000_000u64, .None)
+        let in2 = t_seed_utxo(mut base, 0xf2u8, 0u64, alice_addr, 20_000_000u64, .None)
+        let in3 = t_seed_utxo(mut base, 0xf3u8, 0u64, alice_addr, 20_000_000u64, .None)
+
+        let cfg = MempoolConfig.from_pparams(base.pparams)
+        let mp = Mempool.new(base, aorta_types.SlotNo { raw: 100u64 }, cfg)
+
+        let tx1 = t_signed_tx(
+            aorta_codec.TxBody {
+                inputs: [in1],
+                outputs: [aorta_codec.TxOut { address: alice_addr.clone(), value: aorta_codec.Value.lovelace(19_700_000u64) }],
+                fee: aorta_types.Coin { lovelace: 300_000u64 },
+            },
+            alice_seed,
+        )?
+        let tx2 = t_signed_tx(
+            aorta_codec.TxBody {
+                inputs: [in2],
+                outputs: [aorta_codec.TxOut { address: alice_addr.clone(), value: aorta_codec.Value.lovelace(19_700_000u64) }],
+                fee: aorta_types.Coin { lovelace: 300_000u64 },
+            },
+            alice_seed,
+        )?
+        let tx3 = t_signed_tx(
+            aorta_codec.TxBody {
+                inputs: [in3],
+                outputs: [aorta_codec.TxOut { address: alice_addr.clone(), value: aorta_codec.Value.lovelace(19_700_000u64) }],
+                fee: aorta_types.Coin { lovelace: 300_000u64 },
+            },
+            alice_seed,
+        )?
+
+        let raw1 = tx1.encode_wire()
+        let raw2 = tx2.encode_wire()
+        let raw3 = tx3.encode_wire()
+
+        let e1 = mp.add_tx(tx1, raw1)?
+        let e2 = mp.add_tx(tx2, raw2)?
+
+        // Acquire snapshot with [tx1, tx2] BEFORE admitting tx3 or removing tx1.
+        let snap1 = mp.snapshot()
+        assert mp.is_snapshot_fresh(snap1)
+        mp.ensure_snapshot_fresh(snap1)?
+        assert snap1.len() == 2u64
+        assert snap1.slot == aorta_types.SlotNo { raw: 100u64 }
+        assert snap1.has_tx(e1.tx_id)
+        assert snap1.has_tx(e2.tx_id)
+
+        // Iterate snapshot via next_tx_at AND next_tx(mut cursor).
+        let .Some(n0) = snap1.next_tx_at(0u64) else { assert false; return }
+        let .Some(n1) = snap1.next_tx_at(1u64) else { assert false; return }
+        assert n0.tx_id == e1.tx_id && n1.tx_id == e2.tx_id
+        assert snap1.next_tx_at(2u64) is .None
+
+        let cur: u64 = 0u64
+        let .Some(c0) = snap1.next_tx(mut cur) else { assert false; return }
+        let .Some(c1) = snap1.next_tx(mut cur) else { assert false; return }
+        assert cur == 2u64
+        assert c0.tx_id == e1.tx_id && c1.tx_id == e2.tx_id
+        assert snap1.next_tx(mut cur) is .None
+        assert cur == 2u64
+
+        assert snap1.sizes_tuple() == (
+            cfg.capacity_bytes.to_u32(),
+            (raw1.len() + raw2.len()).to_u32(),
+            2u32,
+        )
+        let ms = snap1.measures()
+        assert ms.len() == 3u64
+        assert ms[0] == (MEASURE_TRANSACTION_BYTES, raw1.len() + raw2.len(), cfg.capacity_bytes)
+        assert ms[1] == (MEASURE_EX_UNITS_MEMORY, 0u64, cfg.max_ex_units.mem)
+        assert ms[2] == (MEASURE_EX_UNITS_STEPS, 0u64, cfg.max_ex_units.steps)
+
+        // Mutate live mempool: add tx3 and remove tx1!
+        let e3 = mp.add_tx(tx3, raw3)?
+        assert mp.remove_tx(base, e1.tx_id)
+
+        // snap1 MUST remain completely immutable and isolated from the live mempool mutations!
+        assert snap1.len() == 2u64
+        assert snap1.has_tx(e1.tx_id)
+        assert snap1.has_tx(e2.tx_id)
+        assert !snap1.has_tx(e3.tx_id)
+        assert snap1.total_bytes == raw1.len() + raw2.len()
+
+        // And snap1 is now reported as SnapshotStale against the mutated live mempool!
+        assert !mp.is_snapshot_fresh(snap1)
+        let stale_res: Result<(), MempoolError> = try {
+            mp.ensure_snapshot_fresh(snap1)?
+            .Ok(())
+        } catch {
+            err => .Err(err),
+        }
+        assert stale_res is .Err(.SnapshotStale)
+
+        // TxSubmission2 cursor paging over live mempool ([e2(seq=2), e3(seq=3)]):
+        assert mp.tx_ids_after(0u64, 0u64).is_empty()
+        let page1 = mp.tx_ids_after(0u64, 1u64)
+        assert page1.len() == 1u64
+        assert page1[0] == (2u64, e2.tx_id, raw2.len().to_u32())
+
+        let page2 = mp.tx_ids_after(page1[0].0, 10u64)
+        assert page2.len() == 1u64
+        assert page2[0] == (3u64, e3.tx_id, raw3.len().to_u32())
+
+        assert mp.tx_ids_after(page2[0].0, 10u64).is_empty()
+
+        // TxSubmission2 body lookup omits absent/evicted IDs (e1) and preserves requested order.
+        let unknown_id = aorta_types.TxId { hash: aorta_types.Hash32 { bytes: [0x99u8; 32] } }
+        let bodies = mp.get_tx_bodies_by_ids([e3.tx_id, e1.tx_id, unknown_id, e2.tx_id])
+        assert bodies.len() == 2u64
+        assert bodies[0] == raw3
+        assert bodies[1] == raw2
+
+        // Snapshot TxSubmission2 helpers match live mempool on fresh snapshot.
+        let snap2 = mp.snapshot()
+        assert mp.is_snapshot_fresh(snap2)
+        assert snap2.tx_ids_after(0u64, 10u64) == mp.tx_ids_after(0u64, 10u64)
+        assert snap2.get_tx_bodies_by_ids([e2.tx_id, e3.tx_id]) == [raw2, raw3]
+    }
+}
+
+test "select_txs_for_block preserves parent-before-child prefix ordering on chained transactions" {
+    provide { aorta_crypto.Sodium, aorta_crypto.Secp256k1, aorta_crypto.Bls12381 } {
+        aorta_crypto.init()?
+
+        let alice_seed = t_make_seed(0x71u8)
+        defer alice_seed.wipe()
+        let (_, alice_kh) = t_key_hash_from_seed(alice_seed)?
+        let alice_addr = aorta_ledger.encode_enterprise_address(0u8, .Key(alice_kh))
+
+        let base = t_empty_ledger()?
+        let genesis_in = t_seed_utxo(mut base, 0x77u8, 0u64, alice_addr, 50_000_000u64, .None)
+
+        let cfg = MempoolConfig.from_pparams(base.pparams)
+        let mp = Mempool.new(base, aorta_types.SlotNo { raw: 10u64 }, cfg)
+
+        // Tx A (small): 1 output
+        let tx_a = t_signed_tx(
+            aorta_codec.TxBody {
+                inputs: [genesis_in],
+                outputs: [
+                    aorta_codec.TxOut { address: alice_addr.clone(), value: aorta_codec.Value.lovelace(49_700_000u64) },
+                ],
+                fee: aorta_types.Coin { lovelace: 300_000u64 },
+            },
+            alice_seed,
+        )?
+        let raw_a = tx_a.encode_wire()
+        let ea = mp.add_tx(tx_a, raw_a)?
+
+        // Tx B (larger child of Tx A): 4 outputs so wire_size(B) > wire_size(C)
+        let tx_b = t_signed_tx(
+            aorta_codec.TxBody {
+                inputs: [aorta_codec.TxInput { tx_id: ea.tx_id, index: 0u64 }],
+                outputs: [
+                    aorta_codec.TxOut { address: alice_addr.clone(), value: aorta_codec.Value.lovelace(40_000_000u64) },
+                    aorta_codec.TxOut { address: alice_addr.clone(), value: aorta_codec.Value.lovelace(3_000_000u64) },
+                    aorta_codec.TxOut { address: alice_addr.clone(), value: aorta_codec.Value.lovelace(3_000_000u64) },
+                    aorta_codec.TxOut { address: alice_addr.clone(), value: aorta_codec.Value.lovelace(3_400_000u64) },
+                ],
+                fee: aorta_types.Coin { lovelace: 300_000u64 },
+            },
+            alice_seed,
+        )?
+        let raw_b = tx_b.encode_wire()
+        let eb = mp.add_tx(tx_b, raw_b)?
+
+        // Tx C (small grandchild spending Tx B output #0)
+        let tx_c = t_signed_tx(
+            aorta_codec.TxBody {
+                inputs: [aorta_codec.TxInput { tx_id: eb.tx_id, index: 0u64 }],
+                outputs: [
+                    aorta_codec.TxOut { address: alice_addr.clone(), value: aorta_codec.Value.lovelace(39_700_000u64) },
+                ],
+                fee: aorta_types.Coin { lovelace: 300_000u64 },
+            },
+            alice_seed,
+        )?
+        let raw_c = tx_c.encode_wire()
+        let ec = mp.add_tx(tx_c, raw_c)?
+
+        assert raw_b.len() > raw_c.len()
+
+        // Budget fits Tx A + Tx C, but NOT Tx A + Tx B: MUST return strict prefix [Tx A] only!
+        let cap_mid = raw_a.len() + raw_c.len()
+        assert cap_mid < raw_a.len() + raw_b.len()
+        let sel_prefix = mp.select_txs_for_block(cap_mid, base.pparams.max_block_ex_units)
+        assert sel_prefix.len() == 1u64
+        assert aorta_ledger.compute_tx_id(sel_prefix[0].body) == ea.tx_id
+
+        // Budget fits all three -> returns [Tx A, Tx B, Tx C] in exact parent-before-child order,
+        // and applying them sequentially onto `base` succeeds!
+        let sel_all = mp.select_txs_for_block(
+            raw_a.len() + raw_b.len() + raw_c.len(),
+            base.pparams.max_block_ex_units,
+        )
+        assert sel_all.len() == 3u64
+        assert aorta_ledger.compute_tx_id(sel_all[0].body) == ea.tx_id
+        assert aorta_ledger.compute_tx_id(sel_all[1].body) == eb.tx_id
+        assert aorta_ledger.compute_tx_id(sel_all[2].body) == ec.tx_id
+
+        let replay = base.clone()
+        for t in sel_all {
+            let _ = aorta_ledger.validate_and_apply_tx(
+                mut replay,
+                t,
+                t.encode_wire().len(),
+                aorta_types.SlotNo { raw: 10u64 },
+            )?
+        }
+        assert replay == mp.working_state()
+    }
+}

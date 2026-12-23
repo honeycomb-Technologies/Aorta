@@ -1,0 +1,817 @@
+/// Unix-socket KES Agent client and server with kernel `SO_PEERCRED` enforcement.
+///
+/// Isolates the forward-secure linear `Sum6KesSecretKey` inside a dedicated KES Agent
+/// server so block-producing processes can query status, request header-body signatures,
+/// and rotate operational certificates without ever holding raw KES secret key bytes.
+///
+/// Wire framing: `[len_be: u32][cbor_payload]` (`1 <= len <= MAX_AGENT_FRAME_BYTES`).
+/// Request CBOR tags:
+/// - `0`: `GetInfo` => `[0]`
+/// - `1`: `SignHeaderBody` => `[1, abs_kes_period, bstr(raw_header_body)]`
+/// - `2`: `UpdateOpCert` => `[2, bstr(opcert_cbor), bstr(cold_vkey_32)]`
+/// - `3`: `Shutdown` => `[3]`
+///
+/// Response CBOR tags:
+/// - `0`: `Info` => `[0, bstr(kes_vkey_32), current_rel_period, bstr(opcert_cbor)]`
+/// - `1`: `Signature` => `[1, bstr(sig_448)]`
+/// - `2`: `Ok` => `[2]`
+/// - `3`: `Error` => `[3, code, text(message)]`
+namespace aorta_keys
+
+/// Kernel `SO_PEERCRED` access policy verified on both server accept and client connect.
+@derive(Copy, Eq, Show)
+pub struct PeerPolicy {
+    pub allowed_uid: Option<u32>,
+    pub allowed_gid: Option<u32>,
+}
+
+/// Policy requiring the peer to match this process's current effective UID and GID.
+pub fn PeerPolicy.current_process() -> PeerPolicy {
+    PeerPolicy {
+        allowed_uid: std.os.current_euid(),
+        allowed_gid: std.os.current_egid(),
+    }
+}
+
+/// Policy requiring the peer to match `uid` (any GID).
+pub fn PeerPolicy.uid_only(uid: u32) -> PeerPolicy {
+    PeerPolicy {
+        allowed_uid: .Some(uid),
+        allowed_gid: .None,
+    }
+}
+
+/// Policy requiring the peer to match both `uid` and `gid`.
+pub fn PeerPolicy.uid_and_gid(uid: u32, gid: u32) -> PeerPolicy {
+    PeerPolicy {
+        allowed_uid: .Some(uid),
+        allowed_gid: .Some(gid),
+    }
+}
+
+/// Policy permitting any local peer that can connect to the Unix domain socket.
+pub fn PeerPolicy.allow_any() -> PeerPolicy {
+    PeerPolicy {
+        allowed_uid: .None,
+        allowed_gid: .None,
+    }
+}
+
+/// Queries kernel peer credentials (`SO_PEERCRED` / `getpeereid`) on `fd` and enforces `policy`.
+/// Fails `KeyError.PeerAuthFailed` on credential lookup failure or UID/GID mismatch.
+pub fn PeerPolicy.verify_fd(
+    policy: PeerPolicy,
+    fd: std.os.Fd,
+) -> std.os.UnixPeer needs { std.sys.Unix } fails { KeyError } {
+    let peer = try {
+        std.sys.Unix.peer(fd)?
+    } catch {
+        _ => fail .PeerAuthFailed,
+    }
+    if policy.allowed_uid is .Some(want_uid) && peer.uid() != want_uid {
+        fail .PeerAuthFailed
+    }
+    if policy.allowed_gid is .Some(want_gid) && peer.gid() != want_gid {
+        fail .PeerAuthFailed
+    }
+    peer
+}
+
+/// Decoded status returned by `KesAgentClient.get_info`.
+@derive(Eq)
+pub struct KesAgentInfo {
+    pub kes_vkey: aorta_crypto.Sum6KesPublicKey,
+    pub current_rel_period: u64,
+    pub opcert: aorta_codec.OperationalCert,
+}
+
+/// Typed KES Agent request message.
+@derive(Eq)
+pub enum AgentRequest {
+    GetInfo,
+    SignHeaderBody {
+        abs_kes_period: u64,
+        raw_header_body: Vec<u8>,
+    },
+    UpdateOpCert {
+        opcert_cbor: Vec<u8>,
+        cold_vkey: [u8; 32],
+    },
+    Shutdown,
+}
+
+/// Typed KES Agent response message.
+@derive(Eq)
+pub enum AgentResponse {
+    Info {
+        kes_vkey: [u8; 32],
+        current_rel_period: u64,
+        opcert_cbor: Vec<u8>,
+    },
+    Signature {
+        sig_448: [u8; 448],
+    },
+    Ok,
+    Error {
+        code: u64,
+        message: str,
+    },
+}
+
+/// Outcome of handling one client connection in [[KesAgentServer.serve_one]].
+@derive(Copy, Eq, Show)
+pub enum ServeOutcome {
+    Handled,
+    ShutdownRequested,
+    PeerRejected,
+    ClientError { error: KeyError },
+    AcceptFailed,
+}
+
+/// Encodes `AgentRequest` to canonical CBOR.
+pub fn AgentRequest.encode(req: AgentRequest) -> Vec<u8> {
+    let enc = cbor.Encoder.with_capacity(128u64)
+    match req {
+        .GetInfo => {
+            enc.array(1u64)
+            enc.u64(0u64)
+        }
+        .SignHeaderBody { abs_kes_period, raw_header_body } => {
+            enc.array(3u64)
+            enc.u64(1u64)
+            enc.u64(abs_kes_period)
+            enc.bytes(raw_header_body.view_of())
+        }
+        .UpdateOpCert { opcert_cbor, cold_vkey } => {
+            enc.array(3u64)
+            enc.u64(2u64)
+            enc.bytes(opcert_cbor.view_of())
+            enc.bytes(cold_vkey)
+        }
+        .Shutdown => {
+            enc.array(1u64)
+            enc.u64(3u64)
+        }
+    }
+    enc.finish()
+}
+
+/// Decodes `AgentRequest` from CBOR payload bytes.
+pub fn AgentRequest.decode(wire: [u8]) -> AgentRequest fails { KeyError } {
+    if wire.is_empty() {
+        fail .AgentProtocolError
+    }
+    let dec = try {
+        cbor.Decoder.new(wire, cbor.Options.standard())?
+    } catch {
+        _ => fail .AgentProtocolError,
+    }
+    let arr_len = try {
+        dec.array(wire)?
+    } catch {
+        _ => fail .AgentProtocolError,
+    }
+    let .Some(n) = arr_len else {
+        fail .AgentProtocolError
+    }
+    if n == 0u64 {
+        fail .AgentProtocolError
+    }
+    let tag = try {
+        dec.u64(wire)?
+    } catch {
+        _ => fail .AgentProtocolError,
+    }
+    let req: AgentRequest = match tag {
+        0u64 => {
+            if n != 1u64 {
+                fail .AgentProtocolError
+            }
+            .GetInfo
+        }
+        1u64 => {
+            if n != 3u64 {
+                fail .AgentProtocolError
+            }
+            let abs_kes_period = try { dec.u64(wire)? } catch { _ => fail .AgentProtocolError }
+            let raw_header_body = try { dec.bytes(wire)? } catch { _ => fail .AgentProtocolError }
+            .SignHeaderBody { abs_kes_period, raw_header_body }
+        }
+        2u64 => {
+            if n != 3u64 {
+                fail .AgentProtocolError
+            }
+            let opcert_cbor = try { dec.bytes(wire)? } catch { _ => fail .AgentProtocolError }
+            let vk_vec = try { dec.bytes(wire)? } catch { _ => fail .AgentProtocolError }
+            let cold_vkey = copy_slice_32(vk_vec.view_of())?
+            .UpdateOpCert { opcert_cbor, cold_vkey }
+        }
+        3u64 => {
+            if n != 1u64 {
+                fail .AgentProtocolError
+            }
+            .Shutdown
+        }
+        _ => fail .AgentProtocolError,
+    }
+    try {
+        dec.expect_end()?
+    } catch {
+        _ => fail .AgentProtocolError,
+    }
+    req
+}
+
+/// Encodes `AgentResponse` to canonical CBOR.
+pub fn AgentResponse.encode(resp: AgentResponse) -> Vec<u8> {
+    let enc = cbor.Encoder.with_capacity(512u64)
+    match resp {
+        .Info { kes_vkey, current_rel_period, opcert_cbor } => {
+            enc.array(4u64)
+            enc.u64(0u64)
+            enc.bytes(kes_vkey)
+            enc.u64(current_rel_period)
+            enc.bytes(opcert_cbor.view_of())
+        }
+        .Signature { sig_448 } => {
+            enc.array(2u64)
+            enc.u64(1u64)
+            enc.bytes(sig_448)
+        }
+        .Ok => {
+            enc.array(1u64)
+            enc.u64(2u64)
+        }
+        .Error { code, message } => {
+            enc.array(3u64)
+            enc.u64(3u64)
+            enc.u64(code)
+            enc.text(message)
+        }
+    }
+    enc.finish()
+}
+
+/// Decodes `AgentResponse` from CBOR payload bytes.
+pub fn AgentResponse.decode(wire: [u8]) -> AgentResponse fails { KeyError } {
+    if wire.is_empty() {
+        fail .AgentProtocolError
+    }
+    let dec = try {
+        cbor.Decoder.new(wire, cbor.Options.standard())?
+    } catch {
+        _ => fail .AgentProtocolError,
+    }
+    let arr_len = try {
+        dec.array(wire)?
+    } catch {
+        _ => fail .AgentProtocolError,
+    }
+    let .Some(n) = arr_len else {
+        fail .AgentProtocolError
+    }
+    if n == 0u64 {
+        fail .AgentProtocolError
+    }
+    let tag = try {
+        dec.u64(wire)?
+    } catch {
+        _ => fail .AgentProtocolError,
+    }
+    let resp: AgentResponse = match tag {
+        0u64 => {
+            if n != 4u64 {
+                fail .AgentProtocolError
+            }
+            let vk_vec = try { dec.bytes(wire)? } catch { _ => fail .AgentProtocolError }
+            let kes_vkey = copy_slice_32(vk_vec.view_of())?
+            let current_rel_period = try { dec.u64(wire)? } catch { _ => fail .AgentProtocolError }
+            let opcert_cbor = try { dec.bytes(wire)? } catch { _ => fail .AgentProtocolError }
+            .Info { kes_vkey, current_rel_period, opcert_cbor }
+        }
+        1u64 => {
+            if n != 2u64 {
+                fail .AgentProtocolError
+            }
+            let sig_vec = try { dec.bytes(wire)? } catch { _ => fail .AgentProtocolError }
+            let sig_448 = copy_slice_448(sig_vec.view_of())?
+            .Signature { sig_448 }
+        }
+        2u64 => {
+            if n != 1u64 {
+                fail .AgentProtocolError
+            }
+            .Ok
+        }
+        3u64 => {
+            if n != 3u64 {
+                fail .AgentProtocolError
+            }
+            let code = try { dec.u64(wire)? } catch { _ => fail .AgentProtocolError }
+            let message = try { dec.text(wire)? } catch { _ => fail .AgentProtocolError }
+            .Error { code, message }
+        }
+        _ => fail .AgentProtocolError,
+    }
+    try {
+        dec.expect_end()?
+    } catch {
+        _ => fail .AgentProtocolError,
+    }
+    resp
+}
+
+priv fn key_error_to_wire_code(e: KeyError) -> (u64, str) {
+    match e {
+        .InvalidOpCertSignature => (1u64, "invalid operational certificate signature"),
+        .KesHotKeyMismatch => (2u64, "KES hot verification key mismatch"),
+        .KesPeriodOutOfRange => (3u64, "KES period out of range"),
+        .KesExpired => (4u64, "KES key expired"),
+        .MalformedCbor => (5u64, "malformed CBOR"),
+        .PeerAuthFailed => (6u64, "peer authentication failed"),
+        .CryptoFailure => (7u64, "cryptographic failure"),
+        _ => (99u64, "agent protocol error"),
+    }
+}
+
+priv fn wire_code_to_key_error(code: u64) -> KeyError {
+    match code {
+        1u64 => .InvalidOpCertSignature,
+        2u64 => .KesHotKeyMismatch,
+        3u64 => .KesPeriodOutOfRange,
+        4u64 => .KesExpired,
+        5u64 => .MalformedCbor,
+        6u64 => .PeerAuthFailed,
+        7u64 => .CryptoFailure,
+        _ => .AgentProtocolError,
+    }
+}
+
+/// Writes one length-prefixed frame `[len_be: u32][payload]` to `fd`.
+priv fn write_agent_frame(
+    fd: std.os.Fd,
+    payload: [u8],
+) needs { std.sys.Net } fails { KeyError } {
+    if payload.is_empty() || payload.len() > MAX_AGENT_FRAME_BYTES {
+        fail .AgentProtocolError
+    }
+    let frame = std.bytes.Bytes.with_capacity(4u64 + payload.len())
+    frame.push_u32_be(payload.len().to_u32())
+    frame.push_bytes(payload)
+    try {
+        std.sys.Net.send(fd, frame.view_of())?
+    } catch {
+        _ => fail .IoError,
+    }
+}
+
+/// Reads exact `want` bytes from `fd` into `buf`. Returns `false` only on clean EOF at byte 0;
+/// fails `.AgentProtocolError` on truncated EOF mid-frame and `.IoError` on socket failure.
+priv fn read_exact_or_clean_eof(
+    fd: std.os.Fd,
+    mut buf: std.bytes.Bytes,
+    want: u64,
+    allow_initial_eof: bool,
+) -> bool needs { std.sys.Net } fails { KeyError } {
+    let start_len = buf.len()
+    while buf.len() - start_len < want {
+        let rem = want - (buf.len() - start_len)
+        let n = try {
+            std.sys.Net.recv_upto(fd, mut buf, rem)?
+        } catch {
+            _ => fail .IoError,
+        }
+        if n == 0u64 {
+            if allow_initial_eof && buf.len() == start_len {
+                return false
+            }
+            fail .AgentProtocolError
+        }
+    }
+    true
+}
+
+/// Reads one length-prefixed frame `[len_be: u32][payload]` from `fd`.
+/// Returns `.None` on clean EOF before the 4-byte length prefix when `allow_clean_eof` is `true`.
+priv fn read_agent_frame(
+    fd: std.os.Fd,
+    allow_clean_eof: bool,
+) -> Option<Vec<u8>> needs { std.sys.Net } fails { KeyError } {
+    let hdr = std.bytes.Bytes.with_capacity(4u64)
+    let got_hdr = read_exact_or_clean_eof(fd, mut hdr, 4u64, allow_clean_eof)?
+    if !got_hdr {
+        return .None
+    }
+    let r = std.bytes.Reader.new(hdr.view_of())
+    let .Some(len_u32) = r.u32_be() else {
+        fail .AgentProtocolError
+    }
+    let payload_len: u64 = len_u32.to_u64()
+    if payload_len == 0u64 || payload_len > MAX_AGENT_FRAME_BYTES {
+        fail .AgentProtocolError
+    }
+    let body = std.bytes.Bytes.with_capacity(payload_len)
+    let _ = read_exact_or_clean_eof(fd, mut body, payload_len, false)?
+    .Some(std.bytes.Bytes.into_vec(move body))
+}
+
+/// Linear Unix-socket KES Agent server holding the live `Sum6KesSecretKey` in isolation.
+pub linear struct KesAgentServer {
+    priv listener: std.os.Fd,
+    priv kes_sk: aorta_crypto.Sum6KesSecretKey,
+    priv kes_vkey: aorta_crypto.Sum6KesPublicKey,
+    priv opcert: aorta_codec.OperationalCert,
+    priv cold_vkey: aorta_crypto.Ed25519PublicKey,
+    priv policy: PeerPolicy,
+}
+
+/// Binds a new `KesAgentServer` at Unix domain socket `socket_path` with `policy`.
+///
+/// Verifies `opcert` against `cold_vkey` and `kes_sk.public_key() == opcert.hot_vkey`
+/// before binding the socket. Wipes `kes_sk` on any error.
+pub fn KesAgentServer.bind(
+    socket_path: str,
+    move kes_sk: aorta_crypto.Sum6KesSecretKey,
+    opcert: aorta_codec.OperationalCert,
+    cold_vkey: aorta_crypto.Ed25519PublicKey,
+    policy: PeerPolicy,
+) -> KesAgentServer needs { std.sys.Unix, aorta_crypto.Sodium } fails { KeyError } {
+    errdefer kes_sk.wipe()
+    verify_opcert(opcert, cold_vkey)?
+    let kes_vkey = verify_kes_matches_opcert(kes_sk, opcert)?
+    let listener = try {
+        std.sys.Unix.listen(socket_path, 16i32)?
+    } catch {
+        _ => fail .IoError,
+    }
+    KesAgentServer {
+        listener,
+        kes_sk,
+        kes_vkey,
+        opcert: opcert.clone(),
+        cold_vkey,
+        policy,
+    }
+}
+
+/// Returns the server's current relative KES period (`0..63`).
+pub fn KesAgentServer.current_rel_kes_period(srv: KesAgentServer) -> u64 {
+    srv.kes_sk.period().raw
+}
+
+/// Returns a copy of the server's active `OperationalCert`.
+pub fn KesAgentServer.opcert(srv: KesAgentServer) -> aorta_codec.OperationalCert {
+    srv.opcert.clone()
+}
+
+/// Validates a candidate `UpdateOpCert` payload against `expected_kes_vkey`.
+priv fn validate_opcert_update(
+    opcert_cbor: [u8],
+    new_cold: aorta_crypto.Ed25519PublicKey,
+    expected_kes_vkey: aorta_crypto.Sum6KesPublicKey,
+) -> aorta_codec.OperationalCert needs { aorta_crypto.Sodium } fails { KeyError } {
+    let oc = try {
+        aorta_codec.OperationalCert.decode(opcert_cbor)?
+    } catch {
+        _ => fail .MalformedCbor,
+    }
+    verify_opcert(oc, new_cold)?
+    if !std.crypto.ct_eq_fixed(expected_kes_vkey.bytes, oc.hot_vkey) {
+        fail .KesHotKeyMismatch
+    }
+    oc
+}
+
+/// Processes a single decoded `AgentRequest`, evolving `srv.kes_sk` forward if required
+/// without ever exposing raw secret key bytes.
+///
+/// Validation errors (bad OpCert, KES mismatch, period out of range, expired KES) return
+/// `srv` untouched with an `AgentResponse.Error`. Only a fatal libsodium error mid-evolution
+/// closes `listener` and raises `KeyError.CryptoFailure`.
+priv fn handle_agent_request(
+    move srv: KesAgentServer,
+    req: AgentRequest,
+) -> (KesAgentServer, AgentResponse, bool) needs { std.sys.Net, aorta_crypto.Sodium } fails { KeyError } {
+    match req {
+        .GetInfo => {
+            let resp = AgentResponse.Info {
+                kes_vkey: srv.kes_vkey.bytes,
+                current_rel_period: srv.kes_sk.period().raw,
+                opcert_cbor: srv.opcert.encode(),
+            }
+            (move srv, resp, false)
+        }
+        .Shutdown => (move srv, .Ok, true),
+        .UpdateOpCert { opcert_cbor, cold_vkey } => {
+            let new_cold = aorta_crypto.Ed25519PublicKey { bytes: cold_vkey }
+            let parsed_res: Result<aorta_codec.OperationalCert, KeyError> = try {
+                .Ok(validate_opcert_update(opcert_cbor.view_of(), new_cold, srv.kes_vkey)?)
+            } catch {
+                e => .Err(e),
+            }
+            match parsed_res {
+                .Ok(new_oc) => {
+                    let KesAgentServer {
+                        listener,
+                        kes_sk,
+                        kes_vkey,
+                        policy,
+                        ..
+                    } = move srv
+                    let next_srv = KesAgentServer {
+                        listener,
+                        kes_sk,
+                        kes_vkey,
+                        opcert: new_oc,
+                        cold_vkey: new_cold,
+                        policy,
+                    }
+                    (move next_srv, .Ok, false)
+                }
+                .Err(err) => {
+                    let (code, message) = key_error_to_wire_code(err)
+                    (move srv, .Error { code, message }, false)
+                }
+            }
+        }
+        .SignHeaderBody { abs_kes_period, raw_header_body } => {
+            if abs_kes_period < srv.opcert.kes_period.raw {
+                let (code, message) = key_error_to_wire_code(.KesPeriodOutOfRange)
+                return (move srv, .Error { code, message }, false)
+            }
+            let target_rel: u64 = abs_kes_period - srv.opcert.kes_period.raw
+            let cur_rel: u64 = srv.kes_sk.period().raw
+            if target_rel < cur_rel {
+                let (code, message) = key_error_to_wire_code(.KesPeriodOutOfRange)
+                return (move srv, .Error { code, message }, false)
+            }
+            if target_rel >= aorta_crypto.SUM6_KES_TOTAL_PERIODS {
+                let (code, message) = key_error_to_wire_code(.KesExpired)
+                return (move srv, .Error { code, message }, false)
+            }
+
+            let KesAgentServer {
+                listener,
+                kes_sk,
+                kes_vkey,
+                opcert,
+                cold_vkey,
+                policy,
+            } = move srv
+
+            let evolved_res: Result<aorta_crypto.Sum6KesSecretKey, KeyError> = try {
+                .Ok(evolve_kes_key_to(move kes_sk, target_rel)?)
+            } catch {
+                e => .Err(e),
+            }
+            let cur_sk = match move evolved_res {
+                .Ok(sk) => move sk,
+                .Err(err) => {
+                    std.sys.Net.close_quiet(move listener)
+                    fail err
+                }
+            }
+
+            let sig_res: Result<aorta_crypto.Sum6KesSignature, KeyError> = try {
+                .Ok(cur_sk.sign(raw_header_body.view_of())?)
+            } catch {
+                _ => .Err(.CryptoFailure),
+            }
+
+            let next_srv = KesAgentServer {
+                listener,
+                kes_sk: cur_sk,
+                kes_vkey,
+                opcert,
+                cold_vkey,
+                policy,
+            }
+            match sig_res {
+                .Ok(sig) => (move next_srv, .Signature { sig_448: sig.bytes }, false),
+                .Err(err) => {
+                    let (code, message) = key_error_to_wire_code(err)
+                    (move next_srv, .Error { code, message }, false)
+                }
+            }
+        }
+    }
+}
+
+/// Accepts and serves one client connection on `srv`.
+///
+/// Immediately checks `srv.policy.verify_fd(conn)` via kernel `SO_PEERCRED` before reading
+/// any frame. Handles one or more request frames on that connection until clean EOF or
+/// `Shutdown`, returning the live linear `KesAgentServer` alongside `ServeOutcome`.
+pub fn KesAgentServer.serve_one(
+    move srv: KesAgentServer,
+) -> (KesAgentServer, ServeOutcome) needs { std.sys.Unix, std.sys.Net, aorta_crypto.Sodium } fails { KeyError } {
+    let conn_res: Result<std.os.Fd, KeyError> = try {
+        .Ok(std.sys.Unix.accept(srv.listener)?)
+    } catch {
+        _ => .Err(.IoError),
+    }
+    let conn = match move conn_res {
+        .Ok(fd) => move fd,
+        .Err(_) => return (move srv, .AcceptFailed),
+    }
+    defer std.sys.Net.close_quiet(move conn)
+
+    let peer_res: Result<std.os.UnixPeer, KeyError> = try {
+        .Ok(srv.policy.verify_fd(conn)?)
+    } catch {
+        e => .Err(e),
+    }
+    if peer_res is .Err(_) {
+        return (move srv, .PeerRejected)
+    }
+
+    let cur = move srv
+    loop {
+        let frame_res: Result<Option<Vec<u8>>, KeyError> = try {
+            .Ok(read_agent_frame(conn, true)?)
+        } catch {
+            e => .Err(e),
+        }
+        let payload = match frame_res {
+            .Ok(.Some(bytes)) => bytes,
+            .Ok(.None) => return (move cur, .Handled),
+            .Err(err) => return (move cur, .ClientError { error: err }),
+        }
+
+        let req_res: Result<AgentRequest, KeyError> = try {
+            .Ok(AgentRequest.decode(payload.view_of())?)
+        } catch {
+            e => .Err(e),
+        }
+        let req = match req_res {
+            .Ok(r) => r,
+            .Err(err) => {
+                let (code, message) = key_error_to_wire_code(err)
+                let err_wire = AgentResponse.Error { code, message }.encode()
+                let reply_res: Result<(), KeyError> = try {
+                    write_agent_frame(conn, err_wire.view_of())?
+                    .Ok(())
+                } catch {
+                    write_err => .Err(write_err),
+                }
+                match reply_res {
+                    .Ok(_) => return (move cur, .ClientError { error: err }),
+                    .Err(write_err) => return (move cur, .ClientError { error: write_err }),
+                }
+            }
+        }
+
+        let (next_srv, resp, should_shutdown) = handle_agent_request(move cur, req)?
+        cur = move next_srv
+
+        let resp_wire = resp.encode()
+        let write_res: Result<(), KeyError> = try {
+            write_agent_frame(conn, resp_wire.view_of())?
+            .Ok(())
+        } catch {
+            write_err => .Err(write_err),
+        }
+        if write_res is .Err(write_err) {
+            return (move cur, .ClientError { error: write_err })
+        }
+        if should_shutdown {
+            return (move cur, .ShutdownRequested)
+        }
+    }
+}
+
+/// Runs `serve_one` repeatedly until a client sends `Shutdown` or the listener fails.
+pub fn KesAgentServer.serve_until_shutdown(
+    move srv: KesAgentServer,
+) -> KesAgentServer needs { std.sys.Unix, std.sys.Net, aorta_crypto.Sodium } fails { KeyError } {
+    let cur = move srv
+    loop {
+        let (next_srv, outcome) = cur.serve_one()?
+        cur = move next_srv
+        match outcome {
+            .ShutdownRequested | .AcceptFailed => return move cur,
+            .Handled | .PeerRejected | .ClientError { .. } => {}
+        }
+    }
+}
+
+/// Closes the listening Unix socket and scrubs the isolated `Sum6KesSecretKey` via `sodium_memzero`.
+pub fn KesAgentServer.close(move srv: KesAgentServer) needs { std.sys.Net, aorta_crypto.Sodium } {
+    let KesAgentServer { listener, kes_sk, .. } = move srv
+    std.sys.Net.close_quiet(move listener)
+    kes_sk.wipe()
+}
+
+/// Unix-socket KES Agent client enforcing kernel `SO_PEERCRED` verification on every call.
+@derive(Eq, Show)
+pub struct KesAgentClient {
+    pub socket_path: str,
+    pub policy: PeerPolicy,
+}
+
+/// Creates a `KesAgentClient` targeting `socket_path` with peer verification `policy`.
+pub fn KesAgentClient.new(socket_path: str, policy: PeerPolicy) -> KesAgentClient {
+    KesAgentClient { socket_path: socket_path.clone(), policy }
+}
+
+/// Executes one framed RPC against `client.socket_path`, verifying `SO_PEERCRED` first.
+priv fn kes_agent_rpc(
+    client: KesAgentClient,
+    req: AgentRequest,
+) -> AgentResponse needs { std.sys.Unix, std.sys.Net } fails { KeyError } {
+    let fd = try {
+        std.sys.Unix.connect(client.socket_path)?
+    } catch {
+        _ => fail .IoError,
+    }
+    defer std.sys.Net.close_quiet(move fd)
+
+    let _peer = client.policy.verify_fd(fd)?
+
+    let req_wire = req.encode()
+    write_agent_frame(fd, req_wire.view_of())?
+
+    let .Some(resp_wire) = read_agent_frame(fd, false)? else {
+        fail .AgentProtocolError
+    }
+    AgentResponse.decode(resp_wire.view_of())?
+}
+
+/// Queries the remote KES Agent's verification key, current relative KES period, and OpCert.
+pub fn KesAgentClient.get_info(
+    client: KesAgentClient,
+) -> KesAgentInfo needs { std.sys.Unix, std.sys.Net } fails { KeyError } {
+    let resp = kes_agent_rpc(client, .GetInfo)?
+    match resp {
+        .Info { kes_vkey, current_rel_period, opcert_cbor } => {
+            let opcert = try {
+                aorta_codec.OperationalCert.decode(opcert_cbor.view_of())?
+            } catch {
+                _ => fail .MalformedCbor,
+            }
+            KesAgentInfo {
+                kes_vkey: aorta_crypto.Sum6KesPublicKey { bytes: kes_vkey },
+                current_rel_period,
+                opcert,
+            }
+        }
+        .Error { code, .. } => fail wire_code_to_key_error(code),
+        _ => fail .AgentProtocolError,
+    }
+}
+
+/// Requests a 448-byte `Sum6KES` signature over `raw_header_body` at `abs_kes_period`.
+pub fn KesAgentClient.sign_header_body(
+    client: KesAgentClient,
+    abs_kes_period: aorta_types.KesPeriod,
+    raw_header_body: [u8],
+) -> aorta_crypto.Sum6KesSignature needs { std.sys.Unix, std.sys.Net } fails { KeyError } {
+    let body_buf = std.bytes.Bytes.with_capacity(raw_header_body.len())
+    if !raw_header_body.is_empty() {
+        body_buf.push_bytes(raw_header_body)
+    }
+    let resp = kes_agent_rpc(
+        client,
+        .SignHeaderBody {
+            abs_kes_period: abs_kes_period.raw,
+            raw_header_body: body_buf.into_vec(),
+        },
+    )?
+    match resp {
+        .Signature { sig_448 } => aorta_crypto.Sum6KesSignature { bytes: sig_448 },
+        .Error { code, .. } => fail wire_code_to_key_error(code),
+        _ => fail .AgentProtocolError,
+    }
+}
+
+/// Updates the remote KES Agent's active `OperationalCert` and `cold_vkey`.
+pub fn KesAgentClient.update_opcert(
+    client: KesAgentClient,
+    opcert: aorta_codec.OperationalCert,
+    cold_vkey: aorta_crypto.Ed25519PublicKey,
+) needs { std.sys.Unix, std.sys.Net } fails { KeyError } {
+    let resp = kes_agent_rpc(
+        client,
+        .UpdateOpCert {
+            opcert_cbor: opcert.encode(),
+            cold_vkey: cold_vkey.bytes,
+        },
+    )?
+    match resp {
+        .Ok => {}
+        .Error { code, .. } => fail wire_code_to_key_error(code),
+        _ => fail .AgentProtocolError,
+    }
+}
+
+/// Requests graceful shutdown of the remote KES Agent server.
+pub fn KesAgentClient.shutdown(
+    client: KesAgentClient,
+) needs { std.sys.Unix, std.sys.Net } fails { KeyError } {
+    let resp = kes_agent_rpc(client, .Shutdown)?
+    match resp {
+        .Ok => {}
+        .Error { code, .. } => fail wire_code_to_key_error(code),
+        _ => fail .AgentProtocolError,
+    }
+}

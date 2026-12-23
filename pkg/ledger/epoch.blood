@@ -1,0 +1,829 @@
+/// Conway epoch rollover (`tick_epoch`):
+/// 1. Exact `Rational` monetary expansion, treasury cut, and pool/delegator reward distribution.
+/// 2. Conway CIP-1694 governance ratification, enactment, expiry, and deposit refunds.
+/// 3. Inactive DRep expiry with deposit conservation.
+/// 4. `POOLREAP`: retiring pools at `new_epoch` and refunding pool deposits.
+/// 5. `SNAP`: 3-epoch Mark -> Set -> Go active stake snapshot pipeline.
+/// 6. Praos epoch nonce transition and per-pool block counter reset.
+///
+/// Every step preserves exact lovelace supply conservation (`sum(utxos) + sum(rewards)
+/// + sum(deposits) + treasury + reserves + fee_pot == max_lovelace_supply`) with zero floats.
+namespace aorta_ledger
+
+/// Computes a deterministic `StakeSnapshot` from the current UTxOs, registered stake accounts,
+/// and registered stake pools.
+pub fn snapshot_active_stake(
+    utxos: std.Map<LedgerUtxoKey, aorta_codec.TxOut>,
+    accounts: std.Map<aorta_codec.Credential, StakeAccount>,
+    pools: std.Map<aorta_types.PoolId, PoolRecord>,
+) -> StakeSnapshot {
+    let stake_by_pool: std.Map<aorta_types.PoolId, u64> = std.Map.new()
+
+    // Initialize every live pool with 0 stake so its VRF key hash is captured in the snapshot.
+    pools.for_each(|pid: aorta_types.PoolId, _rec: PoolRecord| {
+        stake_by_pool.insert(pid, 0u64)
+    })
+
+    // 1. Sum UTxO coin balances delegated via staking credentials.
+    utxos.for_each(|_k: LedgerUtxoKey, tx_out: aorta_codec.TxOut| {
+        if parse_address_opt(tx_out.address.view_of()) is .Some(info) {
+            if info.staking is .Some(sc) {
+                if accounts.get_view(sc) is .Some(acc) {
+                    if acc.registered {
+                        if acc.delegated_pool is .Some(pid) {
+                            if pools.contains(pid) {
+                                let cur = stake_by_pool.get_cloned(pid) ?? 0u64
+                                stake_by_pool.insert(pid, cur + tx_out.value.coin.lovelace)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    })
+
+    // 2. Add registered accounts' reward balances to their delegated pools.
+    accounts.for_each(|_cred: aorta_codec.Credential, acc: StakeAccount| {
+        if acc.registered && acc.reward_balance.lovelace > 0u64 {
+            if acc.delegated_pool is .Some(pid) {
+                if pools.contains(pid) {
+                    let cur = stake_by_pool.get_cloned(pid) ?? 0u64
+                    stake_by_pool.insert(pid, cur + acc.reward_balance.lovelace)
+                }
+            }
+        }
+    })
+
+    // 3. Emit canonically sorted pool_stakes and pool_vrf_hashes.
+    let pool_ids: Vec<aorta_types.PoolId> = Vec.with_capacity(pools.len())
+    pools.for_each(|pid: aorta_types.PoolId, _rec: PoolRecord| {
+        pool_ids.push(pid)
+    })
+    pool_ids.sort_by(|a: aorta_types.PoolId, b: aorta_types.PoolId| -> std.Ordering {
+        compare_hash28(a.hash, b.hash)
+    })
+
+    let pool_stakes: Vec<(aorta_types.PoolId, u64)> = Vec.with_capacity(pool_ids.len())
+    let pool_vrf_hashes: Vec<(aorta_types.PoolId, aorta_types.VrfKeyHash)> = Vec.with_capacity(pool_ids.len())
+    let total_active_stake: u64 = 0u64
+    for pid in pool_ids {
+        let st = stake_by_pool.get_cloned(pid) ?? 0u64
+        pool_stakes.push((pid, st))
+        total_active_stake = total_active_stake + st
+        if pools.get_view(pid) is .Some(rec) {
+            pool_vrf_hashes.push((pid, rec.params.vrf_keyhash))
+        }
+    }
+
+    StakeSnapshot {
+        pool_stakes,
+        pool_vrf_hashes,
+        total_active_stake,
+    }
+}
+
+/// Credits `amount` lovelace to `reward_account` if registered in `state.accounts`;
+/// otherwise deposits it into `state.treasury.treasury` so total lovelace is strictly conserved.
+priv fn credit_reward_account_or_treasury(
+    mut state: LedgerState,
+    reward_account: [u8],
+    amount: u64,
+) {
+    if amount == 0u64 {
+        return
+    }
+    if parse_reward_account_opt(reward_account) is .Some(pair) {
+        let cred = pair.1
+        if state.accounts.get_cloned(cred) is .Some(acc) && acc.registered {
+            state.accounts.insert(
+                cred,
+                StakeAccount {
+                    registered: acc.registered,
+                    deposit: acc.deposit,
+                    reward_balance: aorta_types.Coin { lovelace: acc.reward_balance.lovelace + amount },
+                    delegated_pool: acc.delegated_pool,
+                    delegated_drep: acc.delegated_drep,
+                },
+            )
+            return
+        }
+    }
+    state.treasury.treasury = aorta_types.Coin {
+        lovelace: state.treasury.treasury.lovelace + amount,
+    }
+}
+
+/// Computes current stake per stake credential (UTxO balance + reward balance) for
+/// delegator reward splits and DRep voting power.
+priv fn compute_stake_by_credential(
+    utxos: std.Map<LedgerUtxoKey, aorta_codec.TxOut>,
+    accounts: std.Map<aorta_codec.Credential, StakeAccount>,
+) -> std.Map<aorta_codec.Credential, u64> {
+    let stakes: std.Map<aorta_codec.Credential, u64> = std.Map.new()
+    accounts.for_each(|cred: aorta_codec.Credential, acc: StakeAccount| {
+        if acc.registered {
+            stakes.insert(cred, acc.reward_balance.lovelace)
+        }
+    })
+    utxos.for_each(|_k: LedgerUtxoKey, tx_out: aorta_codec.TxOut| {
+        if parse_address_opt(tx_out.address.view_of()) is .Some(info) {
+            if info.staking is .Some(sc) {
+                if stakes.get_cloned(sc) is .Some(cur) {
+                    stakes.insert(sc, cur + tx_out.value.coin.lovelace)
+                }
+            }
+        }
+    })
+    stakes
+}
+
+/// Distributes epoch rewards from monetary expansion (`floor(reserves * rho)`) + `fee_pot`,
+/// sending `floor(pot * tau)` to `treasury`, distributing the remainder proportionally to
+/// `blocks_minted_in_epoch * pool_stake(go)` across active pools in `snapshots.go`, and
+/// returning any undistributed remainder to `reserves`.
+///
+/// Exact algebraic invariant:
+/// `new_reserves + new_treasury + new_fee_pot + sum(new_rewards)
+///   == old_reserves + old_treasury + old_fee_pot + sum(old_rewards)`.
+priv fn distribute_epoch_rewards(mut state: LedgerState) {
+    let reserves = state.treasury.reserves.lovelace
+    let fee_pot = state.treasury.fee_pot.lovelace
+
+    let delta_r1 = rat_floor_u64(
+        rational.Rational.from_u64(reserves).mul(state.pparams.rho),
+    )
+    let total_pot = delta_r1 + fee_pot
+    let treasury_cut = rat_floor_u64(
+        rational.Rational.from_u64(total_pot).mul(state.pparams.tau),
+    )
+    let reward_pot = total_pot - treasury_cut
+
+    let paid_to_accounts: u64 = 0u64
+
+    if reward_pot > 0u64 && state.snapshots.go.total_active_stake > 0u64 {
+        // Compute exact BigInt weight = blocks_minted * go_stake per active pool.
+        let pool_weights: Vec<(aorta_types.PoolId, std.bigint.BigInt)> = Vec.new()
+        let total_weight = std.bigint.BigInt.zero()
+
+        for pair in state.snapshots.go.pool_stakes {
+            let pid = pair.0
+            let go_stake = pair.1
+            if go_stake == 0u64 {
+                continue
+            }
+            if state.pools.get_view(pid) is .Some(rec) && rec.blocks_minted_in_epoch > 0u64 {
+                let w = std.bigint.BigInt.from_u64(rec.blocks_minted_in_epoch)
+                    .mul(std.bigint.BigInt.from_u64(go_stake))
+                total_weight = total_weight.add(w)
+                pool_weights.push((pid, w))
+            }
+        }
+
+        if total_weight.is_pos() {
+            let cred_stakes = compute_stake_by_credential(state.utxos, state.accounts)
+            let reward_pot_bi = std.bigint.BigInt.from_u64(reward_pot)
+
+            for pw in pool_weights {
+                let pid = pw.0
+                let w = pw.1
+                let share_rat = try {
+                    rational.Rational.from_bigint_ratio(reward_pot_bi.mul(w), total_weight)?
+                } catch {
+                    std.DivByZero => rational.Rational.zero(),
+                }
+                let pool_reward = rat_floor_u64(share_rat)
+                let rem_budget = reward_pot - paid_to_accounts
+                let capped_reward = if pool_reward > rem_budget { rem_budget } else { pool_reward }
+                if capped_reward == 0u64 {
+                    continue
+                }
+
+                let .Some(pool_rec) = state.pools.get_cloned(pid) else { continue }
+                let cost = pool_rec.params.cost.lovelace
+                let margin_rat = unit_interval_to_rat_or(pool_rec.params.margin, rational.Rational.zero())
+
+                let (leader_reward, member_pot): (u64, u64) = if capped_reward <= cost {
+                    (capped_reward, 0u64)
+                } else {
+                    let excess = capped_reward - cost
+                    let margin_cut = rat_floor_u64(rational.Rational.from_u64(excess).mul(margin_rat))
+                    (cost + margin_cut, excess - margin_cut)
+                }
+
+                // Credit operator reward account if registered (else remains unspent -> reserves).
+                if parse_reward_account_opt(pool_rec.params.reward_account.view_of()) is .Some(op_pair)
+                    && leader_reward > 0u64
+                {
+                    let op_cred = op_pair.1
+                    if state.accounts.get_cloned(op_cred) is .Some(acc) && acc.registered {
+                        state.accounts.insert(
+                            op_cred,
+                            StakeAccount {
+                                registered: acc.registered,
+                                deposit: acc.deposit,
+                                reward_balance: aorta_types.Coin {
+                                    lovelace: acc.reward_balance.lovelace + leader_reward,
+                                },
+                                delegated_pool: acc.delegated_pool,
+                                delegated_drep: acc.delegated_drep,
+                            },
+                        )
+                        paid_to_accounts = paid_to_accounts + leader_reward
+                    }
+                }
+
+                // Credit registered delegators proportionally to their stake.
+                if member_pot > 0u64 {
+                    let delegators: Vec<(aorta_codec.Credential, u64)> = Vec.new()
+                    let total_del_stake: u64 = 0u64
+                    state.accounts.for_each(|cred: aorta_codec.Credential, acc: StakeAccount| {
+                        if acc.registered && acc.delegated_pool == .Some(pid) {
+                            let st = cred_stakes.get_cloned(cred) ?? 0u64
+                            if st > 0u64 {
+                                delegators.push((cred, st))
+                                total_del_stake = total_del_stake + st
+                            }
+                        }
+                    })
+
+                    if total_del_stake > 0u64 {
+                        let mp_bi = std.bigint.BigInt.from_u64(member_pot)
+                        let td_bi = std.bigint.BigInt.from_u64(total_del_stake)
+                        for del in delegators {
+                            let del_cred = del.0
+                            let del_st = del.1
+                            let d_rat = try {
+                                rational.Rational.from_bigint_ratio(
+                                    mp_bi.mul(std.bigint.BigInt.from_u64(del_st)),
+                                    td_bi,
+                                )?
+                            } catch {
+                                std.DivByZero => rational.Rational.zero(),
+                            }
+                            let d_amt = rat_floor_u64(d_rat)
+                            let avail = reward_pot - paid_to_accounts
+                            let pay = if d_amt > avail { avail } else { d_amt }
+                            if pay > 0u64 {
+                                if state.accounts.get_cloned(del_cred) is .Some(acc) && acc.registered {
+                                    state.accounts.insert(
+                                        del_cred,
+                                        StakeAccount {
+                                            registered: acc.registered,
+                                            deposit: acc.deposit,
+                                            reward_balance: aorta_types.Coin {
+                                                lovelace: acc.reward_balance.lovelace + pay,
+                                            },
+                                            delegated_pool: acc.delegated_pool,
+                                            delegated_drep: acc.delegated_drep,
+                                        },
+                                    )
+                                    paid_to_accounts = paid_to_accounts + pay
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let unspent = total_pot - treasury_cut - paid_to_accounts
+    state.treasury.reserves = aorta_types.Coin {
+        lovelace: (reserves - delta_r1) + unspent,
+    }
+    state.treasury.treasury = aorta_types.Coin {
+        lovelace: state.treasury.treasury.lovelace + treasury_cut,
+    }
+    state.treasury.fee_pot = aorta_types.Coin { lovelace: 0u64 }
+}
+
+/// Checks whether a `ProtocolParamUpdate` modifies any Conway security-group parameter
+/// (requiring SPO ratification in addition to CC and DRep approval).
+priv fn ppu_touches_security_group(u: aorta_codec.ProtocolParamUpdate) -> bool {
+    u.max_block_body_size.is_some()
+        || u.max_tx_size.is_some()
+        || u.max_block_header_size.is_some()
+        || u.max_value_size.is_some()
+        || u.max_block_ex_units.is_some()
+        || u.minfee_a.is_some()
+        || u.minfee_b.is_some()
+        || u.ada_per_utxo_byte.is_some()
+        || u.gov_action_deposit.is_some()
+        || u.minfee_refscript_coins_per_byte.is_some()
+}
+
+/// Returns the required Conway DRep ratification threshold for `action`.
+priv fn drep_threshold_for_action(
+    pp: ProtocolParams,
+    action: aorta_codec.GovAction,
+    in_no_confidence: bool,
+) -> rational.Rational {
+    let dt = pp.drep_voting_thresholds
+    match action {
+        .NoConfidence { .. } => dt.motion_no_confidence.clone(),
+        .UpdateCommittee { .. } => if in_no_confidence {
+            dt.committee_no_confidence.clone()
+        } else {
+            dt.committee_normal.clone()
+        },
+        .NewConstitution { .. } => dt.update_to_constitution.clone(),
+        .HardForkInitiation { .. } => dt.hard_fork_initiation.clone(),
+        .TreasuryWithdrawals { .. } => dt.treasury_withdrawal.clone(),
+        .ParameterChange { update, .. } => {
+            // Maximum threshold across all touched parameter groups (Conway CIP-1694 rule).
+            let req = rational.Rational.zero()
+            let has_net = update.max_block_body_size.is_some()
+                || update.max_tx_size.is_some()
+                || update.max_block_header_size.is_some()
+                || update.max_value_size.is_some()
+                || update.max_tx_ex_units.is_some()
+                || update.max_block_ex_units.is_some()
+                || update.max_collateral_inputs.is_some()
+            if has_net && dt.pp_network_group.gt(req) {
+                req = dt.pp_network_group.clone()
+            }
+            let has_econ = update.minfee_a.is_some()
+                || update.minfee_b.is_some()
+                || update.key_deposit.is_some()
+                || update.pool_deposit.is_some()
+                || update.expansion_rate.is_some()
+                || update.treasury_growth_rate.is_some()
+                || update.min_pool_cost.is_some()
+                || update.ada_per_utxo_byte.is_some()
+                || update.execution_costs.is_some()
+                || update.minfee_refscript_coins_per_byte.is_some()
+            if has_econ && dt.pp_economic_group.gt(req) {
+                req = dt.pp_economic_group.clone()
+            }
+            let has_tech = update.pool_pledge_influence.is_some()
+                || update.maximum_epoch.is_some()
+                || update.n_opt.is_some()
+                || update.cost_models.is_some()
+                || update.collateral_percentage.is_some()
+            if has_tech && dt.pp_technical_group.gt(req) {
+                req = dt.pp_technical_group.clone()
+            }
+            let has_gov = update.pool_voting_thresholds.is_some()
+                || update.drep_voting_thresholds.is_some()
+                || update.min_committee_size.is_some()
+                || update.committee_term_limit.is_some()
+                || update.gov_action_validity_period.is_some()
+                || update.gov_action_deposit.is_some()
+                || update.drep_deposit.is_some()
+                || update.drep_inactivity_period.is_some()
+            if has_gov && dt.pp_gov_group.gt(req) {
+                req = dt.pp_gov_group.clone()
+            }
+            if req.is_zero() {
+                dt.pp_technical_group.clone()
+            } else {
+                req
+            }
+        },
+        .InfoAction => rational.Rational.one(),
+    }
+}
+
+/// Returns the optional SPO ratification threshold for `action` (`.None` when SPOs do not vote).
+priv fn spo_threshold_for_action(
+    pp: ProtocolParams,
+    action: aorta_codec.GovAction,
+    in_no_confidence: bool,
+) -> Option<rational.Rational> {
+    let pt = pp.pool_voting_thresholds
+    match action {
+        .NoConfidence { .. } => .Some(pt.motion_no_confidence.clone()),
+        .UpdateCommittee { .. } => if in_no_confidence {
+            .Some(pt.committee_no_confidence.clone())
+        } else {
+            .Some(pt.committee_normal.clone())
+        },
+        .HardForkInitiation { .. } => .Some(pt.hard_fork_initiation.clone()),
+        .ParameterChange { update, .. } => if ppu_touches_security_group(update) {
+            .Some(pt.pp_security_group.clone())
+        } else {
+            .None
+        },
+        .TreasuryWithdrawals { .. } => .None,
+        .NewConstitution { .. } => .None,
+        .InfoAction => .None,
+    }
+}
+
+/// Evaluates whether the Constitutional Committee approves `gas` at `epoch`.
+priv fn cc_approves(
+    state: LedgerState,
+    gas: GovActionState,
+    epoch: aorta_types.EpochNo,
+) -> bool {
+    match gas.proposal.gov_action {
+        .NoConfidence { .. } => return true,
+        .UpdateCommittee { .. } => return true,
+        .InfoAction => return false,
+        _ => {},
+    }
+    let active_members = state.committee.active_member_count(epoch)
+    if active_members < state.pparams.committee_min_size {
+        return false
+    }
+    if active_members == 0u64 {
+        // Bootstrap / empty committee with min_size == 0 passes vacuously when quorum == 0.
+        return !state.committee.quorum.is_pos()
+    }
+    let yes_count: u64 = 0u64
+    let abstain_count: u64 = 0u64
+    for m in state.committee.members {
+        let cold = m.0
+        if epoch.raw > m.1.raw || state.committee.is_resigned(cold) {
+            continue
+        }
+        for v in gas.cc_votes {
+            if v.0 == cold {
+                match v.1 {
+                    .Yes => yes_count += 1u64,
+                    .Abstain => abstain_count += 1u64,
+                    .No => {},
+                }
+                break
+            }
+        }
+    }
+    let denom = active_members - abstain_count
+    if denom == 0u64 {
+        return false
+    }
+    rat_from_u64_ratio(yes_count, denom).ge(state.committee.quorum)
+}
+
+/// Evaluates whether DReps approve `gas` given the per-DRep delegated stake distribution.
+priv fn drep_approves(
+    state: LedgerState,
+    gas: GovActionState,
+    drep_stakes: std.Map<aorta_codec.Credential, u64>,
+    always_no_conf_stake: u64,
+    in_no_confidence: bool,
+    epoch: aorta_types.EpochNo,
+) -> bool {
+    if gas.proposal.gov_action is .InfoAction {
+        return false
+    }
+    let threshold = drep_threshold_for_action(state.pparams, gas.proposal.gov_action, in_no_confidence)
+    let is_no_conf = gas.proposal.gov_action is .NoConfidence { .. }
+
+    let yes_stake: u64 = if is_no_conf { always_no_conf_stake } else { 0u64 }
+    let total_stake: u64 = always_no_conf_stake
+
+    state.dreps.for_each(|cred: aorta_codec.Credential, rec: DRepRecord| {
+        // Only active DReps (not expired) participate in voting stake.
+        if epoch.raw <= rec.expiry_epoch.raw {
+            let st = drep_stakes.get_cloned(cred) ?? 0u64
+            let vote_opt: Option<aorta_codec.Vote> = .None
+            for v in gas.drep_votes {
+                if v.0 == cred {
+                    vote_opt = .Some(v.1)
+                    break
+                }
+            }
+            match vote_opt {
+                .Some(.Abstain) => {},
+                .Some(.Yes) => {
+                    yes_stake = yes_stake + st
+                    total_stake = total_stake + st
+                },
+                _ => {
+                    total_stake = total_stake + st
+                },
+            }
+        }
+    })
+
+    if total_stake == 0u64 {
+        return false
+    }
+    rat_from_u64_ratio(yes_stake, total_stake).ge(threshold)
+}
+
+/// Evaluates whether SPOs approve `gas` under the live pool stake snapshot.
+priv fn spo_approves(
+    state: LedgerState,
+    gas: GovActionState,
+    spo_snap: StakeSnapshot,
+    in_no_confidence: bool,
+) -> bool {
+    let .Some(threshold) = spo_threshold_for_action(state.pparams, gas.proposal.gov_action, in_no_confidence) else {
+        return true
+    }
+    let yes_stake: u64 = 0u64
+    let total_stake: u64 = 0u64
+
+    for pair in spo_snap.pool_stakes {
+        let pid = pair.0
+        let st = pair.1
+        let vote_opt: Option<aorta_codec.Vote> = .None
+        for v in gas.spo_votes {
+            if v.0 == pid {
+                vote_opt = .Some(v.1)
+                break
+            }
+        }
+        match vote_opt {
+            .Some(.Abstain) => {},
+            .Some(.Yes) => {
+                yes_stake = yes_stake + st
+                total_stake = total_stake + st
+            },
+            _ => {
+                total_stake = total_stake + st
+            },
+        }
+    }
+
+    if total_stake == 0u64 {
+        return false
+    }
+    rat_from_u64_ratio(yes_stake, total_stake).ge(threshold)
+}
+
+/// Enacts a ratified Conway governance action onto `state`. Returns `true` if enacted
+/// (`TreasuryWithdrawals` fails enactment if treasury funds are insufficient).
+priv fn enact_gov_action(mut state: LedgerState, action: aorta_codec.GovAction) -> bool {
+    match action {
+        .ParameterChange { update, .. } => {
+            state.pparams.apply_update(update)
+            state.praos_params.max_header_size = state.pparams.max_block_header_size
+            state.praos_params.max_block_body_size = state.pparams.max_block_body_size
+            true
+        },
+        .HardForkInitiation { protocol_version, .. } => {
+            state.pparams.protocol_version = protocol_version
+            true
+        },
+        .TreasuryWithdrawals { withdrawals, .. } => {
+            let total_req: u64 = 0u64
+            for w in withdrawals {
+                let .Some(next) = checked_add_u64(total_req, w.coin.lovelace) else {
+                    return false
+                }
+                total_req = next
+            }
+            if total_req > state.treasury.treasury.lovelace {
+                return false
+            }
+            state.treasury.treasury = aorta_types.Coin {
+                lovelace: state.treasury.treasury.lovelace - total_req,
+            }
+            for w in withdrawals {
+                credit_reward_account_or_treasury(mut state, w.reward_account.view_of(), w.coin.lovelace)
+            }
+            true
+        },
+        .NewConstitution { constitution, .. } => {
+            state.constitution = constitution.clone()
+            true
+        },
+        .NoConfidence { .. } => {
+            state.committee.members = Vec.new()
+            state.committee.hot_keys = Vec.new()
+            state.committee.resigned = Vec.new()
+            true
+        },
+        .UpdateCommittee { members_to_remove, members_to_add, quorum_threshold, .. } => {
+            let next_members: Vec<(aorta_codec.Credential, aorta_types.EpochNo)> = Vec.new()
+            for m in state.committee.members {
+                let removed = for rem in members_to_remove {
+                    if rem == m.0 { break true }
+                } else {
+                    false
+                }
+                if !removed {
+                    next_members.push(m)
+                }
+            }
+            for add_m in members_to_add {
+                let updated = for i in 0u64..next_members.len() {
+                    if next_members[i].0 == add_m.cold_credential {
+                        next_members[i] = (add_m.cold_credential, add_m.expiry_epoch)
+                        break true
+                    }
+                } else {
+                    false
+                }
+                if !updated {
+                    next_members.push((add_m.cold_credential, add_m.expiry_epoch))
+                }
+            }
+            // Clear resignations/hot keys for removed or re-added members.
+            let next_resigned: Vec<aorta_codec.Credential> = Vec.new()
+            for r in state.committee.resigned {
+                let still_member = for m in next_members {
+                    if m.0 == r { break true }
+                } else {
+                    false
+                }
+                let re_added = for add_m in members_to_add {
+                    if add_m.cold_credential == r { break true }
+                } else {
+                    false
+                }
+                if still_member && !re_added {
+                    next_resigned.push(r)
+                }
+            }
+            let next_hot: Vec<(aorta_codec.Credential, aorta_codec.Credential)> = Vec.new()
+            for hk in state.committee.hot_keys {
+                let keep = for m in next_members {
+                    if m.0 == hk.0 { break true }
+                } else {
+                    false
+                }
+                if keep {
+                    next_hot.push(hk)
+                }
+            }
+            state.committee.members = move next_members
+            state.committee.resigned = move next_resigned
+            state.committee.hot_keys = move next_hot
+            state.committee.quorum = unit_interval_to_rat_or(quorum_threshold, state.committee.quorum.clone())
+            true
+        },
+        .InfoAction => false,
+    }
+}
+
+/// Ratifies, enacts, and expires pending Conway governance proposals at epoch boundary `new_epoch`,
+/// refunding proposal deposits to their return reward accounts (or treasury if unregistered).
+priv fn ratify_and_enact_proposals(mut state: LedgerState, new_epoch: aorta_types.EpochNo) {
+    if state.proposals.is_empty() {
+        return
+    }
+    let cred_stakes = compute_stake_by_credential(state.utxos, state.accounts)
+    let drep_stakes: std.Map<aorta_codec.Credential, u64> = std.Map.new()
+    let always_no_conf_stake: u64 = 0u64
+
+    state.accounts.for_each(|cred: aorta_codec.Credential, acc: StakeAccount| {
+        if acc.registered {
+            let st = cred_stakes.get_cloned(cred) ?? 0u64
+            if acc.delegated_drep is .Some(dr) {
+                match dr {
+                    .KeyHash(kh) => {
+                        let dc = aorta_codec.Credential.Key(kh)
+                        let cur = drep_stakes.get_cloned(dc) ?? 0u64
+                        drep_stakes.insert(dc, cur + st)
+                    },
+                    .ScriptHash(sh) => {
+                        let dc = aorta_codec.Credential.Script(sh)
+                        let cur = drep_stakes.get_cloned(dc) ?? 0u64
+                        drep_stakes.insert(dc, cur + st)
+                    },
+                    .AlwaysNoConfidence => {
+                        always_no_conf_stake = always_no_conf_stake + st
+                    },
+                    .AlwaysAbstain => {},
+                }
+            }
+        }
+    })
+
+    // Use live pool stake distribution for SPO voting power (Conway mark distribution).
+    let spo_snap = snapshot_active_stake(state.utxos, state.accounts, state.pools)
+    let eval_epoch = state.current_epoch
+
+    let pending = std.mem.replace(mut state.proposals, Vec.new())
+    let surviving: Vec<GovActionState> = Vec.new()
+
+    for gas in move pending {
+        let active_cc = state.committee.active_member_count(eval_epoch)
+        let in_no_confidence = active_cc < state.pparams.committee_min_size
+
+        let cc_ok = cc_approves(state, gas, eval_epoch)
+        let drep_ok = drep_approves(state, gas, drep_stakes, always_no_conf_stake, in_no_confidence, eval_epoch)
+        let spo_ok = spo_approves(state, gas, spo_snap, in_no_confidence)
+
+        if cc_ok && drep_ok && spo_ok && enact_gov_action(mut state, gas.proposal.gov_action) {
+            credit_reward_account_or_treasury(
+                mut state,
+                gas.proposal.reward_account.view_of(),
+                gas.proposal.deposit.lovelace,
+            )
+        } else if new_epoch.raw > gas.expires_after.raw {
+            credit_reward_account_or_treasury(
+                mut state,
+                gas.proposal.reward_account.view_of(),
+                gas.proposal.deposit.lovelace,
+            )
+        } else {
+            surviving.push(move gas)
+        }
+    }
+
+    state.proposals = move surviving
+}
+
+/// Expires inactive DReps whose `expiry_epoch < new_epoch` and conserves their deposits
+/// by crediting their stake account (if registered) or the treasury.
+priv fn expire_inactive_dreps(mut state: LedgerState, new_epoch: aorta_types.EpochNo) {
+    let expired: Vec<(aorta_codec.Credential, u64)> = Vec.new()
+    state.dreps.for_each(|cred: aorta_codec.Credential, rec: DRepRecord| {
+        if new_epoch.raw > rec.expiry_epoch.raw {
+            expired.push((cred, rec.deposit.lovelace))
+        }
+    })
+    let net_byte = network_id_byte(state.network_id)
+    for item in expired {
+        let cred = item.0
+        let dep = item.1
+        let _ = state.dreps.remove(cred)
+        let reward_acct = encode_reward_account(net_byte, cred)
+        credit_reward_account_or_treasury(mut state, reward_acct.view_of(), dep)
+    }
+}
+
+/// Executes `POOLREAP`: removes pools scheduled to retire at or before `new_epoch`,
+/// refunding each pool's deposit to its reward account (if registered) or the treasury.
+/// Returns the list of retired pool IDs.
+priv fn reap_retiring_pools(mut state: LedgerState, new_epoch: aorta_types.EpochNo) -> Vec<aorta_types.PoolId> {
+    let retired: Vec<(aorta_types.PoolId, Vec<u8>, u64)> = Vec.new()
+    state.pools.for_each(|pid: aorta_types.PoolId, rec: PoolRecord| {
+        if rec.retiring_epoch is .Some(re) && re.raw <= new_epoch.raw {
+            retired.push((pid, rec.params.reward_account.clone(), rec.deposit.lovelace))
+        }
+    })
+    let retired_ids: Vec<aorta_types.PoolId> = Vec.with_capacity(retired.len())
+    for item in retired {
+        let pid = item.0
+        let reward_acct = item.1
+        let dep = item.2
+        let _ = state.pools.remove(pid)
+        credit_reward_account_or_treasury(mut state, reward_acct.view_of(), dep)
+        retired_ids.push(pid)
+    }
+    retired_ids
+}
+
+/// Resets `blocks_minted_in_epoch = 0` on every live stake pool after epoch reward settlement.
+priv fn reset_pool_block_counts(mut state: LedgerState) {
+    let pids: Vec<aorta_types.PoolId> = Vec.with_capacity(state.pools.len())
+    state.pools.for_each(|pid: aorta_types.PoolId, _rec: PoolRecord| {
+        pids.push(pid)
+    })
+    for pid in pids {
+        if state.pools.get_cloned(pid) is .Some(rec) {
+            if rec.blocks_minted_in_epoch != 0u64 {
+                state.pools.insert(
+                    pid,
+                    PoolRecord {
+                        params: rec.params,
+                        retiring_epoch: rec.retiring_epoch,
+                        last_ocert_counter: rec.last_ocert_counter,
+                        blocks_minted_in_epoch: 0u64,
+                        deposit: rec.deposit,
+                    },
+                )
+            }
+        }
+    }
+}
+
+/// Advances `state` across one or more epoch boundaries up to `new_epoch`.
+///
+/// Idempotent when `new_epoch <= state.current_epoch`. At each stepped epoch:
+/// 1. Distributes rewards (`delta_r1 = floor(reserves * rho)`, `tau` treasury cut, pool/delegator shares).
+/// 2. Ratifies/enacts/expires Conway governance proposals and refunds deposits.
+/// 3. Expires inactive DReps while conserving deposits.
+/// 4. Runs `POOLREAP` to retire scheduled pools and refund `pool_deposit`.
+/// 5. Rotates `SNAP` (`go = set`, `set = mark`, `mark = snapshot_active_stake(...)`).
+/// 6. Advances `nonce_state.tick_epoch` and resets `blocks_minted_in_epoch = 0`.
+pub fn tick_epoch(mut state: LedgerState, new_epoch: aorta_types.EpochNo) {
+    if new_epoch.raw <= state.current_epoch.raw {
+        return
+    }
+    let ep = state.current_epoch.raw + 1u64
+    while ep <= new_epoch.raw {
+        let ep_no = aorta_types.EpochNo { raw: ep }
+
+        // 1. Monetary expansion & reward distribution from finishing epoch's `go` snapshot + block counts.
+        distribute_epoch_rewards(mut state)
+
+        // 2. Conway ratification, enactment, and proposal expiry.
+        ratify_and_enact_proposals(mut state, ep_no)
+
+        // 3. Inactive DRep expiry (preserving exact lovelace conservation).
+        expire_inactive_dreps(mut state, ep_no)
+
+        // 4. POOLREAP: retire scheduled pools and refund deposits.
+        let _ = reap_retiring_pools(mut state, ep_no)
+
+        // 5. SNAP: rotate Mark -> Set -> Go and take fresh Mark snapshot.
+        let new_mark = snapshot_active_stake(state.utxos, state.accounts, state.pools)
+        let prev_mark = std.mem.replace(mut state.snapshots.mark, move new_mark)
+        let prev_set = std.mem.replace(mut state.snapshots.set, move prev_mark)
+        state.snapshots.go = move prev_set
+
+        // 6. Advance Praos epoch nonce and reset per-pool minted block counters.
+        state.nonce_state = state.nonce_state.tick_epoch(ep_no)
+        reset_pool_block_counts(mut state)
+        state.current_epoch = ep_no
+
+        ep = ep + 1u64
+    }
+}

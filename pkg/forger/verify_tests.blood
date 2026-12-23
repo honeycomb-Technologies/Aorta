@@ -1,0 +1,652 @@
+/// Exhaustive `verify` BFS model-checking proof (`ForgerPolicyModel`) for `aorta_forger`.
+///
+/// Drives the real `aorta_forger` policy functions (`arbitrate_slot_winners`,
+/// `resolve_parent_for_slot`, `would_win_slot_battle`) together with
+/// `aorta_consensus.compare_praos_tips` and `aorta_consensus.check_ocert_counter`
+/// across all reachable interleavings of:
+/// - Normal chain extension from `Origin` and across multiple KES periods
+/// - Rival block arrivals at advancing slots and same-slot battle rival forging
+///   against shared parents (both winning and losing Praos VRF tiebreakers)
+/// - Multi-pool slot competition and deterministic VRF / `PoolId` arbitration
+/// - Forward-secure KES evolution within `[opcert_start, opcert_start + max_kes_evolutions)`
+///   and OpCert counter monotonicity (`baseline <= seq <= baseline + 1`)
+///
+/// Asserts `space.is_exhausted() == true` with zero invariant violations.
+namespace aorta_forger
+
+priv const VERIFY_OPCERT_START: u64 = 1u64
+priv const VERIFY_MAX_KES_EVOLUTIONS: u64 = 3u64
+priv const VERIFY_SLOTS_PER_KES: u64 = 2u64
+priv const VERIFY_MAX_STEPS: u64 = 5u64
+
+priv fn forger_inv_err(suite: str, op: str) -> verify.FailureId {
+    verify.FailureId.invariant(suite, verify.FailureKind.Custom(op.clone()))
+}
+
+priv fn v_hash32(tag: u8) -> aorta_types.Hash32 {
+    aorta_types.Hash32 { bytes: [tag; 32] }
+}
+
+priv fn v_pool_id(tag: u8) -> aorta_types.PoolId {
+    aorta_types.PoolId { hash: aorta_types.Hash28 { bytes: [tag; 28] } }
+}
+
+priv fn v_win(slot: u64, pool_tag: u8, vrf_byte: u8) -> SlotLeaderWin {
+    SlotLeaderWin {
+        slot: aorta_types.SlotNo { raw: slot },
+        pool_id: v_pool_id(pool_tag),
+        vrf_cert: aorta_codec.VrfCert {
+            output: [vrf_byte; 64],
+            proof: [vrf_byte; 80],
+        },
+        leader_value: v_hash32(vrf_byte),
+        nonce_value: v_hash32(vrf_byte ^ 0x55u8),
+    }
+}
+
+priv fn v_tip(present: bool, slot: u64, block_no: u64, hash_tag: u8) -> aorta_types.Tip {
+    if !present {
+        return aorta_types.Tip {
+            point: .Origin,
+            block_no: aorta_types.BlockNo { raw: 0u64 },
+        }
+    }
+    aorta_types.Tip {
+        point: .Block {
+            slot: aorta_types.SlotNo { raw: slot },
+            hash: v_hash32(hash_tag),
+        },
+        block_no: aorta_types.BlockNo { raw: block_no },
+    }
+}
+
+/// Builds a lightweight `LedgerState` carrying `tip` for driving real `resolve_parent_for_slot`.
+priv fn v_ledger_with_tip(tip: aorta_types.Tip) -> aorta_ledger.LedgerState {
+    let base = f_devnet_ledger(
+        rational.Rational.one(),
+        100u64,
+        VERIFY_SLOTS_PER_KES,
+        VERIFY_MAX_KES_EVOLUTIONS,
+        10_000_000_000u64,
+    ) ?? v_unreachable_ledger()
+    base.tip = tip
+    base
+}
+
+priv fn v_unreachable_ledger() -> aorta_ledger.LedgerState {
+    assert false
+    v_ledger_with_tip(aorta_types.Tip {
+        point: .Origin,
+        block_no: aorta_types.BlockNo { raw: 0u64 },
+    })
+}
+
+/// Evaluates the exact KES period policy enforced by `forge_block_local`:
+/// - `abs < opcert_start` => `.KesPeriodBeforeStart`
+/// - `abs - opcert_start >= max_kes_evolutions || >= 64` => `.KesPeriodExpired`
+/// - `abs - opcert_start < current_rel` => `.KeyError(.KesPeriodOutOfRange)`
+/// - otherwise returns `.Ok(target_rel)` with `target_rel >= current_rel`.
+priv fn v_check_kes_policy(
+    slot: u64,
+    opcert_start: u64,
+    max_kes_evolutions: u64,
+    slots_per_kes: u64,
+    current_rel: u64,
+) -> Result<u64, ForgerError> {
+    let abs = slot / slots_per_kes
+    if abs < opcert_start {
+        return .Err(.KesPeriodBeforeStart)
+    }
+    let rel = abs - opcert_start
+    if rel >= max_kes_evolutions || rel >= aorta_crypto.SUM6_KES_TOTAL_PERIODS {
+        return .Err(.KesPeriodExpired)
+    }
+    if rel < current_rel {
+        return .Err(.KeyError(.KesPeriodOutOfRange))
+    }
+    .Ok(rel)
+}
+
+/// Reachable abstract state of the block-production policy state machine.
+@derive(Eq, Hash)
+priv struct ForgerPolicyState {
+    tip_present: bool,
+    tip_slot: u64,
+    tip_block_no: u64,
+    tip_hash_tag: u8,
+    parent_present: bool,
+    parent_slot: u64,
+    parent_block_no: u64,
+    parent_hash_tag: u8,
+    rival_at_tip: bool,
+    rival_vrf_byte: u8,
+    kes_rel_current: u64,
+    last_forged_abs_kes: Option<u64>,
+    last_ocert_counter: Option<u64>,
+    steps: u64,
+}
+
+/// Deterministic actions explored exhaustively by `verify` BFS.
+@derive(Copy, Eq, Ord, Hash)
+priv enum ForgerPolicyAct {
+    /// Forge locally on top of active tip (when `slot_delta > 0`) or as a same-slot rival
+    /// against the shared parent (when `slot_delta == 0` and `rival_at_tip == true`),
+    /// competing across 3 local pools via `arbitrate_slot_winners`.
+    ForgeLocal {
+        slot_delta: u64,
+        win_vrf_byte: u8,
+        inc_ocert: bool,
+    },
+    /// A peer's rival block arrives at `tip_slot + slot_delta` (or slot `2` from Origin),
+    /// recording the prior tip as the shared parent for potential same-slot battle forging.
+    RivalArrives {
+        slot_delta: u64,
+        rival_vrf_byte: u8,
+    },
+    /// Terminal stutter at `max_steps` to satisfy `deadlock: true`.
+    DoneStutter,
+}
+
+@derive(Copy)
+priv struct ForgerPolicyModel {
+    opcert_start: u64,
+    max_kes_evolutions: u64,
+    slots_per_kes: u64,
+    max_steps: u64,
+}
+
+priv fn v_rival_summary(s: ForgerPolicyState) -> Option<aorta_consensus.HeaderSummary> {
+    if !s.rival_at_tip || !s.tip_present {
+        return .None
+    }
+    let prev_hash: Option<aorta_types.Hash32> = if s.parent_present {
+        .Some(v_hash32(s.parent_hash_tag))
+    } else {
+        .None
+    }
+    .Some(aorta_consensus.HeaderSummary {
+        hash: v_hash32(s.tip_hash_tag),
+        prev_hash,
+        slot: aorta_types.SlotNo { raw: s.tip_slot },
+        block_no: aorta_types.BlockNo { raw: s.tip_block_no },
+        issuer_pool: v_pool_id(0xf0u8),
+        ocert_seq_no: 1u64,
+        vrf_leader_value: v_hash32(s.rival_vrf_byte),
+    })
+}
+
+priv fn v_parent_ctx(s: ForgerPolicyState, is_same_slot: bool) -> ParentContext {
+    let active_tip = v_tip(s.tip_present, s.tip_slot, s.tip_block_no, s.tip_hash_tag)
+    if is_same_slot && s.rival_at_tip {
+        let shared_tip = v_tip(s.parent_present, s.parent_slot, s.parent_block_no, s.parent_hash_tag)
+        ParentContext {
+            active_tip,
+            parent_ledger: v_ledger_with_tip(shared_tip),
+            rival_at_same_slot: v_rival_summary(s),
+        }
+    } else {
+        ParentContext {
+            active_tip,
+            parent_ledger: v_ledger_with_tip(active_tip),
+            rival_at_same_slot: .None,
+        }
+    }
+}
+
+impl verify.Named<ForgerPolicyAct> for ForgerPolicyModel {
+    fn action_name(_m: Self, a: ForgerPolicyAct) -> str {
+        match a {
+            .ForgeLocal { .. } => "ForgeLocal",
+            .RivalArrives { .. } => "RivalArrives",
+            .DoneStutter => "DoneStutter",
+        }
+    }
+}
+
+impl verify.Model<ForgerPolicyState, ForgerPolicyAct> for ForgerPolicyModel {
+    fn init(_m: Self, mut out: Vec<ForgerPolicyState>) {
+        out.push(ForgerPolicyState {
+            tip_present: false,
+            tip_slot: 0u64,
+            tip_block_no: 0u64,
+            tip_hash_tag: 0u8,
+            parent_present: false,
+            parent_slot: 0u64,
+            parent_block_no: 0u64,
+            parent_hash_tag: 0u8,
+            rival_at_tip: false,
+            rival_vrf_byte: 0u8,
+            kes_rel_current: 0u64,
+            last_forged_abs_kes: .None,
+            last_ocert_counter: .None,
+            steps: 0u64,
+        })
+    }
+
+    fn actions(m: Self, s: ForgerPolicyState, mut out: Vec<ForgerPolicyAct>) {
+        let max_valid_slot = (m.opcert_start + m.max_kes_evolutions) * m.slots_per_kes
+        let kes_window_done = s.tip_present && !s.rival_at_tip && s.tip_slot + 1u64 >= max_valid_slot
+        if s.steps >= m.max_steps || kes_window_done {
+            out.push(.DoneStutter)
+            return
+        }
+        // Same-slot battle forging when a rival sits at the tip (delta = 0, winning & losing VRF).
+        if s.rival_at_tip {
+            out.push(.ForgeLocal { slot_delta: 0u64, win_vrf_byte: 0x10u8, inc_ocert: false })
+            out.push(.ForgeLocal { slot_delta: 0u64, win_vrf_byte: 0x30u8, inc_ocert: true })
+        }
+        // Normal chain extension: +1 slot (usually same KES period) and +2 slots (next KES period).
+        out.push(.ForgeLocal { slot_delta: 1u64, win_vrf_byte: 0x18u8, inc_ocert: false })
+        out.push(.ForgeLocal { slot_delta: 2u64, win_vrf_byte: 0x18u8, inc_ocert: true })
+        // Rival arrives at +1 or +2 slots with mid VRF rank `0x20` (so 0x10 wins, 0x30 loses!).
+        out.push(.RivalArrives { slot_delta: 1u64, rival_vrf_byte: 0x20u8 })
+        out.push(.RivalArrives { slot_delta: 2u64, rival_vrf_byte: 0x20u8 })
+    }
+
+    fn step(m: Self, s: ForgerPolicyState, a: ForgerPolicyAct) -> Option<ForgerPolicyState> {
+        let max_valid_slot = (m.opcert_start + m.max_kes_evolutions) * m.slots_per_kes
+        let kes_window_done = s.tip_present && !s.rival_at_tip && s.tip_slot + 1u64 >= max_valid_slot
+        match a {
+            .DoneStutter => if s.steps >= m.max_steps || kes_window_done { .Some(s.clone()) } else { .None },
+            .RivalArrives { slot_delta, rival_vrf_byte } => {
+                if s.steps >= m.max_steps || slot_delta == 0u64 {
+                    return .None
+                }
+                let next_slot: u64 = if !s.tip_present {
+                    m.opcert_start * m.slots_per_kes + (slot_delta - 1u64)
+                } else {
+                    s.tip_slot + slot_delta
+                }
+                let max_valid_slot = (m.opcert_start + m.max_kes_evolutions) * m.slots_per_kes
+                if next_slot >= max_valid_slot {
+                    return .None
+                }
+                let next_bno = if s.tip_present { s.tip_block_no + 1u64 } else { 0u64 }
+                let next_tag = ((next_slot * 7u64 + 0x80u64) & 0xffu64).to_u8()
+                .Some(ForgerPolicyState {
+                    tip_present: true,
+                    tip_slot: next_slot,
+                    tip_block_no: next_bno,
+                    tip_hash_tag: next_tag,
+                    parent_present: s.tip_present,
+                    parent_slot: s.tip_slot,
+                    parent_block_no: s.tip_block_no,
+                    parent_hash_tag: s.tip_hash_tag,
+                    rival_at_tip: true,
+                    rival_vrf_byte,
+                    kes_rel_current: s.kes_rel_current,
+                    last_forged_abs_kes: s.last_forged_abs_kes,
+                    last_ocert_counter: s.last_ocert_counter,
+                    steps: s.steps + 1u64,
+                })
+            }
+            .ForgeLocal { slot_delta, win_vrf_byte, inc_ocert } => {
+                if s.steps >= m.max_steps {
+                    return .None
+                }
+                let forge_slot: u64 = if !s.tip_present {
+                    if slot_delta == 0u64 {
+                        return .None
+                    }
+                    m.opcert_start * m.slots_per_kes + (slot_delta - 1u64)
+                } else {
+                    s.tip_slot + slot_delta
+                }
+                let is_same_slot = s.tip_present && forge_slot == s.tip_slot
+                if is_same_slot && !s.rival_at_tip {
+                    return .None
+                }
+
+                // 1. Run real multi-pool arbitration across 3 local competing wins.
+                let w_best = v_win(forge_slot, 0x11u8, win_vrf_byte)
+                let w_mid = v_win(forge_slot, 0x22u8, win_vrf_byte + 0x10u8)
+                let w_hi = v_win(forge_slot, 0x33u8, win_vrf_byte + 0x20u8)
+                let .Some(chosen_win) = arbitrate_slot_winners([w_hi, w_best, w_mid]) else {
+                    return .None
+                }
+
+                // 2. Run real slot-battle parent selection.
+                let ctx = v_parent_ctx(s, is_same_slot)
+                let sel_res: Result<ParentSelection, ForgerError> = try {
+                    .Ok(resolve_parent_for_slot(ctx, aorta_types.SlotNo { raw: forge_slot })?)
+                } catch {
+                    e => .Err(e),
+                }
+                let .Ok(sel) = sel_res else {
+                    return .None
+                }
+
+                // 3. Enforce KES forward-security policy within [opcert_start, opcert_start + max_kes_evolutions).
+                let .Ok(next_rel) = v_check_kes_policy(
+                    forge_slot,
+                    m.opcert_start,
+                    m.max_kes_evolutions,
+                    m.slots_per_kes,
+                    s.kes_rel_current,
+                ) else {
+                    return .None
+                }
+
+                // 4. Enforce OpCert counter monotonicity via real `aorta_consensus.check_ocert_counter`.
+                let base_seq: u64 = match s.last_ocert_counter {
+                    .Some(c) => c,
+                    .None => 0u64,
+                }
+                let next_seq: u64 = if inc_ocert { base_seq + 1u64 } else { base_seq }
+                let oc_ok: Result<(), aorta_consensus.ConsensusError> = try {
+                    aorta_consensus.check_ocert_counter(s.last_ocert_counter, next_seq)?
+                    .Ok(())
+                } catch {
+                    e => .Err(e),
+                }
+                if oc_ok is .Err(_) {
+                    return .None
+                }
+
+                let abs_kes = m.opcert_start + next_rel
+                let our_hash_tag = ((forge_slot * 13u64 + next_seq + 0x10u64) & 0x7fu64).to_u8()
+
+                // 5. On same-slot battle, adopt our forged block iff `would_win_slot_battle` says we win!
+                if sel.is_slot_battle_rival {
+                    let adopt_ours: bool = match sel.rival {
+                        .Some(rv) => would_win_slot_battle(chosen_win, rv, next_seq),
+                        .None => true,
+                    }
+                    if adopt_ours {
+                        return .Some(ForgerPolicyState {
+                            tip_present: true,
+                            tip_slot: forge_slot,
+                            tip_block_no: sel.next_block_no.raw,
+                            tip_hash_tag: our_hash_tag,
+                            parent_present: s.parent_present,
+                            parent_slot: s.parent_slot,
+                            parent_block_no: s.parent_block_no,
+                            parent_hash_tag: s.parent_hash_tag,
+                            rival_at_tip: false,
+                            rival_vrf_byte: 0u8,
+                            kes_rel_current: next_rel,
+                            last_forged_abs_kes: .Some(abs_kes),
+                            last_ocert_counter: .Some(next_seq),
+                            steps: s.steps + 1u64,
+                        })
+                    }
+                    // Rival kept as active tip, but our local KES key evolved and counter recorded.
+                    return .Some(ForgerPolicyState {
+                        kes_rel_current: next_rel,
+                        last_forged_abs_kes: .Some(abs_kes),
+                        last_ocert_counter: .Some(next_seq),
+                        steps: s.steps + 1u64,
+                        ..s.clone()
+                    })
+                }
+
+                // Normal chain extension: our newly forged block becomes the active tip.
+                .Some(ForgerPolicyState {
+                    tip_present: true,
+                    tip_slot: forge_slot,
+                    tip_block_no: sel.next_block_no.raw,
+                    tip_hash_tag: our_hash_tag,
+                    parent_present: s.tip_present,
+                    parent_slot: s.tip_slot,
+                    parent_block_no: s.tip_block_no,
+                    parent_hash_tag: s.tip_hash_tag,
+                    rival_at_tip: false,
+                    rival_vrf_byte: 0u8,
+                    kes_rel_current: next_rel,
+                    last_forged_abs_kes: .Some(abs_kes),
+                    last_ocert_counter: .Some(next_seq),
+                    steps: s.steps + 1u64,
+                })
+            }
+        }
+    }
+
+    fn check(m: Self, s: ForgerPolicyState, mut broken: Vec<verify.FailureId>) {
+        // --------------------------------------------------------------------
+        // Invariant 1: Multi-pool arbitration ALWAYS selects the unique minimum
+        //              (leader_value, pool_id) across all permutations & ties!
+        // --------------------------------------------------------------------
+        if !(arbitrate_slot_winners([]) is .None) {
+            broken.push(forger_inv_err("forger", "arbitrate-empty-not-none"))
+        }
+        let wa = v_win(s.tip_slot, 0x33u8, 0x10u8)
+        let wb = v_win(s.tip_slot, 0x22u8, 0x20u8)
+        let wc = v_win(s.tip_slot, 0x11u8, 0x30u8)
+        let p0 = arbitrate_slot_winners([wa.clone(), wb.clone(), wc.clone()])
+        let p1 = arbitrate_slot_winners([wa.clone(), wc.clone(), wb.clone()])
+        let p2 = arbitrate_slot_winners([wb.clone(), wa.clone(), wc.clone()])
+        let p3 = arbitrate_slot_winners([wb.clone(), wc.clone(), wa.clone()])
+        let p4 = arbitrate_slot_winners([wc.clone(), wa.clone(), wb.clone()])
+        let p5 = arbitrate_slot_winners([wc.clone(), wb.clone(), wa.clone()])
+        let want_min: Option<SlotLeaderWin> = .Some(wa.clone())
+        if p0 != want_min || p1 != want_min || p2 != want_min
+            || p3 != want_min || p4 != want_min || p5 != want_min
+        {
+            broken.push(forger_inv_err("forger", "arbitrate-not-unique-min-vrf"))
+        }
+        // Equal-VRF tiebreak MUST pick strictly smaller PoolId deterministically.
+        let tie_lo = v_win(s.tip_slot, 0x10u8, 0x25u8)
+        let tie_hi = v_win(s.tip_slot, 0x90u8, 0x25u8)
+        if arbitrate_slot_winners([tie_hi.clone(), tie_lo.clone()]) != .Some(tie_lo.clone())
+            || arbitrate_slot_winners([tie_lo.clone(), tie_hi]) != .Some(tie_lo)
+        {
+            broken.push(forger_inv_err("forger", "arbitrate-equal-vrf-tiebreak"))
+        }
+
+        // --------------------------------------------------------------------
+        // Invariant 2: Slot-battle parent selection NEVER forges on top of a
+        //              same-slot rival and NEVER forges behind parent slot!
+        // --------------------------------------------------------------------
+        let active_tip = v_tip(s.tip_present, s.tip_slot, s.tip_block_no, s.tip_hash_tag)
+        let active_ledger = v_ledger_with_tip(active_tip)
+
+        for probe_slot in 0u64..10u64 {
+            let slot_no = aorta_types.SlotNo { raw: probe_slot }
+
+            // A. Never forge behind active tip (`probe_slot < tip_slot` => SlotNotAfterParent).
+            if s.tip_present && probe_slot < s.tip_slot {
+                let behind_res: Result<ParentSelection, ForgerError> = try {
+                    .Ok(resolve_parent_for_slot(
+                        ParentContext {
+                            active_tip,
+                            parent_ledger: active_ledger.clone(),
+                            rival_at_same_slot: .None,
+                        },
+                        slot_no,
+                    )?)
+                } catch {
+                    e => .Err(e),
+                }
+                if !(behind_res is .Err(.SlotNotAfterParent)) {
+                    broken.push(forger_inv_err("forger", "forged-behind-parent-slot"))
+                }
+            }
+
+            // B. Same-slot rival (`probe_slot == tip_slot`):
+            //    - Passing rival's own ledger as parent MUST fail InvalidRivalParent!
+            //    - Passing valid shared parent MUST return `is_slot_battle_rival == true`
+            //      with `parent_tip.slot < probe_slot` (or Origin)!
+            if s.tip_present && probe_slot == s.tip_slot {
+                let bad_same_res: Result<ParentSelection, ForgerError> = try {
+                    .Ok(resolve_parent_for_slot(
+                        ParentContext {
+                            active_tip,
+                            parent_ledger: active_ledger.clone(),
+                            rival_at_same_slot: v_rival_summary(s),
+                        },
+                        slot_no,
+                    )?)
+                } catch {
+                    e => .Err(e),
+                }
+                if !(bad_same_res is .Err(.InvalidRivalParent)) {
+                    broken.push(forger_inv_err("forger", "forged-on-top-of-same-slot-rival"))
+                }
+
+                if s.rival_at_tip {
+                    let good_same_res: Result<ParentSelection, ForgerError> = try {
+                        .Ok(resolve_parent_for_slot(v_parent_ctx(s, true), slot_no)?)
+                    } catch {
+                        e => .Err(e),
+                    }
+                    match good_same_res {
+                        .Ok(sel) => {
+                            if !sel.is_slot_battle_rival || sel.next_block_no.raw != s.tip_block_no {
+                                broken.push(forger_inv_err("forger", "rival-selection-metadata-mismatch"))
+                            }
+                            if sel.parent_tip.point is .Block { slot: pslot, .. } {
+                                if pslot.raw >= probe_slot {
+                                    broken.push(forger_inv_err("forger", "rival-parent-not-strictly-before-slot"))
+                                }
+                            }
+                        }
+                        .Err(_) => broken.push(forger_inv_err("forger", "valid-rival-parent-rejected")),
+                    }
+
+                    // Verify `would_win_slot_battle` matches `aorta_consensus.compare_praos_tips`.
+                    if v_rival_summary(s) is .Some(rv) {
+                        for vbyte in [0x10u8, 0x20u8, 0x30u8] {
+                            let cand_win = v_win(probe_slot, 0x11u8, vbyte)
+                            let helper_wins = would_win_slot_battle(cand_win.clone(), rv.clone(), 1u64)
+                            let direct_wins = aorta_consensus.compare_praos_tips(
+                                aorta_consensus.HeaderSummary {
+                                    hash: v_hash32(0u8),
+                                    prev_hash: rv.prev_hash,
+                                    slot: cand_win.slot,
+                                    block_no: rv.block_no,
+                                    issuer_pool: cand_win.pool_id,
+                                    ocert_seq_no: 1u64,
+                                    vrf_leader_value: cand_win.leader_value,
+                                },
+                                rv.clone(),
+                            ) is .PreferA
+                            if helper_wins != direct_wins {
+                                broken.push(forger_inv_err("forger", "would-win-slot-battle-drift"))
+                            }
+                        }
+                    }
+                }
+            }
+
+            // C. Forward slot (`!tip_present || probe_slot > tip_slot`):
+            //    MUST select active_tip with `is_slot_battle_rival == false` and exact next block_no.
+            if !s.tip_present || probe_slot > s.tip_slot {
+                let fwd_res: Result<ParentSelection, ForgerError> = try {
+                    .Ok(resolve_parent_for_slot(v_parent_ctx(s, false), slot_no)?)
+                } catch {
+                    e => .Err(e),
+                }
+                match fwd_res {
+                    .Ok(sel) => {
+                        let expected_bno = if s.tip_present { s.tip_block_no + 1u64 } else { 0u64 }
+                        if sel.is_slot_battle_rival
+                            || sel.parent_tip != active_tip
+                            || sel.next_block_no.raw != expected_bno
+                        {
+                            broken.push(forger_inv_err("forger", "forward-parent-selection-mismatch"))
+                        }
+                    }
+                    .Err(_) => broken.push(forger_inv_err("forger", "forward-parent-selection-failed")),
+                }
+            }
+        }
+
+        // --------------------------------------------------------------------
+        // Invariant 3: Forged KES period is monotonically non-decreasing within
+        //              [opcert_start, opcert_start + max_kes_evolutions), NEVER
+        //              reuses an evolved-past period, and OpCert counter matches
+        //              `aorta_consensus.check_ocert_counter`.
+        // --------------------------------------------------------------------
+        if s.kes_rel_current >= m.max_kes_evolutions
+            || s.kes_rel_current >= aorta_crypto.SUM6_KES_TOTAL_PERIODS
+        {
+            broken.push(forger_inv_err("forger", "kes-rel-out-of-bounds"))
+        }
+        if s.last_forged_abs_kes is .Some(last_abs) {
+            if last_abs < m.opcert_start
+                || last_abs >= m.opcert_start + m.max_kes_evolutions
+                || last_abs != m.opcert_start + s.kes_rel_current
+            {
+                broken.push(forger_inv_err("forger", "forged-kes-period-monotonicity-broken"))
+            }
+        }
+
+        for probe_slot in 0u64..10u64 {
+            let abs = probe_slot / m.slots_per_kes
+            let res = v_check_kes_policy(
+                probe_slot,
+                m.opcert_start,
+                m.max_kes_evolutions,
+                m.slots_per_kes,
+                s.kes_rel_current,
+            )
+            if abs < m.opcert_start {
+                if !(res is .Err(.KesPeriodBeforeStart)) {
+                    broken.push(forger_inv_err("forger", "kes-before-start-not-rejected"))
+                }
+            } else if abs >= m.opcert_start + m.max_kes_evolutions {
+                if !(res is .Err(.KesPeriodExpired)) {
+                    broken.push(forger_inv_err("forger", "kes-expired-not-rejected"))
+                }
+            } else if abs < m.opcert_start + s.kes_rel_current {
+                if !(res is .Err(.KeyError(.KesPeriodOutOfRange))) {
+                    broken.push(forger_inv_err("forger", "evolved-past-kes-period-reused"))
+                }
+            } else {
+                match res {
+                    .Ok(rel) => {
+                        if rel < s.kes_rel_current || rel >= m.max_kes_evolutions {
+                            broken.push(forger_inv_err("forger", "kes-accepted-invalid-rel"))
+                        }
+                    }
+                    .Err(_) => broken.push(forger_inv_err("forger", "valid-kes-period-rejected")),
+                }
+            }
+        }
+
+        let baseline: u64 = match s.last_ocert_counter {
+            .Some(c) => c,
+            .None => 0u64,
+        }
+        for seq in 0u64..6u64 {
+            let oc_res: Result<(), aorta_consensus.ConsensusError> = try {
+                aorta_consensus.check_ocert_counter(s.last_ocert_counter, seq)?
+                .Ok(())
+            } catch {
+                e => .Err(e),
+            }
+            let expected_ok = seq >= baseline && seq <= baseline + 1u64
+            if (oc_res is .Ok(())) != expected_ok {
+                broken.push(forger_inv_err("forger", "ocert-counter-check-mismatch"))
+            }
+        }
+    }
+}
+
+priv fn forger_explore_opts(name: str, max_states: u64) -> verify.ExploreOptions {
+    .{ name: name.clone(), max_states: .Some(max_states), deadlock: true }
+}
+
+test "verify exhaustively proves ForgerPolicyModel (multi-pool arbitration, slot-battle parent safety, and KES monotonicity)" {
+    let model = ForgerPolicyModel {
+        opcert_start: VERIFY_OPCERT_START,
+        max_kes_evolutions: VERIFY_MAX_KES_EVOLUTIONS,
+        slots_per_kes: VERIFY_SLOTS_PER_KES,
+        max_steps: VERIFY_MAX_STEPS,
+    }
+    let sp = verify.spec<ForgerPolicyModel, ForgerPolicyState, ForgerPolicyAct>(model)
+    let res = sp.try_explore(forger_explore_opts("forger-policy", 10_000u64))
+    assert res.space.is_exhausted()
+    assert res.verdict is .Proved { stats: .Graph { states: 590u64, edges: 1_429u64, depth: 6u32, .. } }
+    let space = sp.explore(forger_explore_opts("forger-policy-assert", 10_000u64))
+    assert space.is_exhausted() && space.states_len() == 590u64
+    assert verify.Named.action_name(model, ForgerPolicyAct.DoneStutter) == "DoneStutter"
+    assert verify.Named.action_name(
+        model,
+        ForgerPolicyAct.RivalArrives { slot_delta: 1u64, rival_vrf_byte: 0x20u8 },
+    ) == "RivalArrives"
+    assert verify.Named.action_name(
+        model,
+        ForgerPolicyAct.ForgeLocal { slot_delta: 1u64, win_vrf_byte: 0x10u8, inc_ocert: false },
+    ) == "ForgeLocal"
+}

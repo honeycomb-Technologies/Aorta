@@ -1,0 +1,223 @@
+/// Strict secure key and operational certificate file loader.
+///
+/// Enforces symlink rejection (`lstat` + `O_NOFOLLOW`), regular-file checks,
+/// strict upper size bounds, POSIX `0o077` permission checks on secret files,
+/// raw buffer scrubbing via `sodium_memzero`, and cryptographic cross-checks
+/// between Operational Certificates, Cold Verification Keys, and `Sum6KES` keys.
+namespace aorta_keys
+
+/// Filesystem paths for a block-producing stake pool's operational credentials.
+@derive(Eq, Show)
+pub struct KeyPaths {
+    pub vrf_skey_path: str,
+    pub kes_skey_path: str,
+    pub opcert_path: str,
+}
+
+/// Maps `std.sys.IoError` returned by `read_regular_bounded_nofollow` into `KeyError`.
+priv fn map_nofollow_read_err(e: std.sys.IoError) -> KeyError {
+    match e.kind {
+        .Other { code } if code == std.os.ELOOP => .SymlinkNotAllowed,
+        .IsDir => .NotRegularFile,
+        .Invalid => .FileTooLarge,
+        _ => .IoError,
+    }
+}
+
+/// Reads a regular file without following symlinks and within `max_bytes`.
+/// When `require_private_mode` is `true`, rejects any POSIX file whose group or
+/// world permission bits (`mode & 0o077`) are non-zero (while permitting `mode == 0`
+/// for virtual layers such as `MemFs` that do not store POSIX permission bits).
+priv fn read_file_strict(
+    path: str,
+    max_bytes: u64,
+    require_private_mode: bool,
+) -> Vec<u8> needs { std.sys.Fs } fails { KeyError } {
+    let st = try {
+        std.sys.Fs.lstat(path)?
+    } catch {
+        _ => fail .IoError,
+    }
+    if st.kind is .Symlink {
+        fail .SymlinkNotAllowed
+    }
+    if !(st.kind is .File) {
+        fail .NotRegularFile
+    }
+    if st.len > max_bytes {
+        fail .FileTooLarge
+    }
+    if require_private_mode
+        && st.mode != 0u16
+        && (st.mode & FORBIDDEN_SECRET_MODE_MASK) != 0u16
+    {
+        fail .InsecurePermissions { mode: st.mode }
+    }
+    let bytes = try {
+        std.sys.Fs.read_regular_bounded_nofollow(path, max_bytes)?
+    } catch {
+        e => fail map_nofollow_read_err(e),
+    }
+    std.bytes.Bytes.into_vec(move bytes)
+}
+
+/// Reads a secret key file (`vrf.skey`, `kes.skey`, `cold.skey`) enforcing:
+/// 1. `lstat` rejects symlinks (`.SymlinkNotAllowed`) and non-regular files (`.NotRegularFile`).
+/// 2. File size `<= max_bytes` (`.FileTooLarge`).
+/// 3. POSIX permissions have zero group/world bits (`(mode & 0o077) == 0`, else `.InsecurePermissions`);
+///    virtual filesystems reporting `mode == 0` (`MemFs`) are permitted for deterministic tests.
+/// 4. Bounded `O_NOFOLLOW` read via `std.sys.Fs.read_regular_bounded_nofollow`.
+pub fn read_secret_file_strict(
+    path: str,
+    max_bytes: u64,
+) -> Vec<u8> needs { std.sys.Fs } fails { KeyError } {
+    read_file_strict(path, max_bytes, true)?
+}
+
+/// Reads a public key or operational certificate file (`node.cert`, `*.vkey`) enforcing
+/// symlink rejection, regular-file check, size bound, and `O_NOFOLLOW` bounded read,
+/// while allowing standard read permissions (e.g. `0o644`).
+pub fn read_public_file_strict(
+    path: str,
+    max_bytes: u64,
+) -> Vec<u8> needs { std.sys.Fs } fails { KeyError } {
+    read_file_strict(path, max_bytes, false)?
+}
+
+/// Atomically writes secret key material to `path` with strict POSIX `0o600` permissions.
+///
+/// Creates an exclusive sibling temporary file with mode `0o600` (`O_CREAT | O_EXCL`),
+/// writes all bytes, syncs durably, closes, and renames over `path` so secret bytes
+/// never appear on disk with wider permissions.
+pub fn write_secret_file_strict(
+    path: str,
+    content: [u8],
+) needs { std.sys.Fs } fails { KeyError } {
+    let (pid, nonce) = std.sys.Fs.temp_seed(path)
+    let tmp_buf = std.bytes.Bytes.with_capacity(path.len() + 40u64)
+    tmp_buf.push_str(path)
+    tmp_buf.push_str(".aorta_tmp.")
+    tmp_buf.push_i64(pid.to_i64())
+    tmp_buf.push_byte(46u8)
+    tmp_buf.push_u64(nonce)
+    let tmp_path = try {
+        tmp_buf.into_str()?
+    } catch {
+        _ => fail .IoError,
+    }
+
+    let tmp_os = std.path.OsPath.from_str(tmp_path)
+    let fd = try {
+        std.sys.Fs.open_mode_os(tmp_os, .CreateNew, SECRET_FILE_MODE)?
+    } catch {
+        _ => fail .IoError,
+    }
+    errdefer {
+        let _ = try std.sys.Fs.remove(tmp_path)
+    }
+
+    let write_res: Result<(), KeyError> = try {
+        std.sys.Fs.write_all(fd, content)?
+        std.sys.Fs.sync(fd, .Stable)?
+        .Ok(())
+    } catch {
+        _ => .Err(.IoError),
+    }
+
+    let close_res: Result<(), KeyError> = try {
+        std.sys.Fs.close(move fd)?
+        .Ok(())
+    } catch {
+        _ => .Err(.IoError),
+    }
+
+    match write_res {
+        .Ok(_) => {}
+        .Err(e) => fail e,
+    }
+    match close_res {
+        .Ok(_) => {}
+        .Err(e) => fail e,
+    }
+
+    try {
+        std.sys.Fs.rename(tmp_path, path)?
+    } catch {
+        _ => fail .IoError,
+    }
+}
+
+/// Verifies `opcert.cold_signature` over `encode_ocert_signable(hot_vkey, seq_no, kes_period)`
+/// using `cold_vkey`. Fails `.InvalidOpCertSignature` if invalid.
+pub fn verify_opcert(
+    opcert: aorta_codec.OperationalCert,
+    cold_vkey: aorta_crypto.Ed25519PublicKey,
+) needs { aorta_crypto.Sodium } fails { KeyError } {
+    let signable = aorta_consensus.encode_ocert_signable(
+        opcert.hot_vkey,
+        opcert.sequence_number,
+        opcert.kes_period,
+    )
+    let cold_sig = aorta_crypto.Ed25519Signature { bytes: opcert.cold_signature }
+    if !(aorta_crypto.ed25519_verify(cold_vkey, signable, cold_sig) is .Valid) {
+        fail .InvalidOpCertSignature
+    }
+}
+
+/// Verifies that `kes_sk`'s derived root verification key matches `opcert.hot_vkey`
+/// in constant time, returning the verified `Sum6KesPublicKey`.
+pub fn verify_kes_matches_opcert(
+    kes_sk: aorta_crypto.Sum6KesSecretKey,
+    opcert: aorta_codec.OperationalCert,
+) -> aorta_crypto.Sum6KesPublicKey needs { aorta_crypto.Sodium } fails { KeyError } {
+    let kes_vk = try {
+        kes_sk.public_key()?
+    } catch {
+        _ => fail .CryptoFailure,
+    }
+    if !std.crypto.ct_eq_fixed(kes_vk.bytes, opcert.hot_vkey) {
+        fail .KesHotKeyMismatch
+    }
+    kes_vk
+}
+
+/// Loads, parses, and verifies a `NodeOperationalCertificate` TextEnvelope file.
+pub fn load_opcert_file(
+    path: str,
+) -> LoadedOpCert needs { std.sys.Fs, aorta_crypto.Sodium } fails { KeyError } {
+    let raw = read_public_file_strict(path, DEFAULT_MAX_KEY_FILE_BYTES)?
+    let loaded = decode_opcert_envelope(raw.view_of())?
+    verify_opcert(loaded.opcert, loaded.cold_vkey)?
+    loaded
+}
+
+/// Loads a `VrfSigningKey_PraosVRF` TextEnvelope file with strict security checks,
+/// scrubbing the raw file buffer via `sodium_memzero` on exit.
+pub fn load_vrf_skey_file(
+    path: str,
+) -> aorta_crypto.VrfSecretKey needs { std.sys.Fs, aorta_crypto.Sodium, aorta_crypto.PraosVrf } fails { KeyError } {
+    let raw = read_secret_file_strict(path, DEFAULT_MAX_KEY_FILE_BYTES)?
+    defer wipe_vec(mut raw)
+    decode_vrf_skey_envelope(raw.view_of())?
+}
+
+/// Loads a `KesSigningKey_ed25519_kes_2^6` TextEnvelope file at `current_rel_period`
+/// with strict security checks, scrubbing the raw file buffer via `sodium_memzero` on exit.
+pub fn load_kes_skey_file(
+    path: str,
+    current_rel_period: u64,
+) -> aorta_crypto.Sum6KesSecretKey needs { std.sys.Fs, aorta_crypto.Sodium } fails { KeyError } {
+    let raw = read_secret_file_strict(path, DEFAULT_MAX_KEY_FILE_BYTES)?
+    defer wipe_vec(mut raw)
+    decode_kes_skey_envelope(raw.view_of(), current_rel_period)?
+}
+
+/// Loads a `StakePoolSigningKey_ed25519` TextEnvelope file with strict security checks,
+/// scrubbing the raw file buffer via `sodium_memzero` on exit.
+pub fn load_cold_skey_file(
+    path: str,
+) -> aorta_crypto.SecretSeed needs { std.sys.Fs, aorta_crypto.Sodium } fails { KeyError } {
+    let raw = read_secret_file_strict(path, DEFAULT_MAX_KEY_FILE_BYTES)?
+    defer wipe_vec(mut raw)
+    decode_cold_skey_envelope(raw.view_of())?
+}

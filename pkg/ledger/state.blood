@@ -1,0 +1,730 @@
+/// Conway ledger state, protocol parameters, stake accounts, stake pools, DReps,
+/// constitutional committee, governance action states, Mark/Set/Go stake snapshots,
+/// treasury accounting, and rollback undo entries.
+///
+/// Zero floating-point math (`f32`/`f64`) anywhere: every continuous parameter uses
+/// exact arbitrary-precision `rational.Rational`.
+namespace aorta_ledger
+
+/// Exhaustive typed ledger validation and transition errors covering Phase-1,
+/// Phase-2 Plutus, certificates, governance, block verification, and rollback.
+@derive(Copy, Eq, Hash, Show)
+pub enum LedgerError {
+    EmptyInputs,
+    InputNotFound,
+    DuplicateInput,
+    ReferenceInputNotFound,
+    DisjointInputsViolation,
+    InvalidBefore,
+    ExpiredTtl,
+    TxTooLarge,
+    OutputBelowMinUtxo,
+    ValueSizeExceeded,
+    FeeTooSmall,
+    ValueNotPreserved,
+    MissingVKeyWitness,
+    InvalidVKeyWitness,
+    NativeScriptFailed,
+    MissingCollateral,
+    TooManyCollateralInputs,
+    CollateralInputNotFound,
+    CollateralNotKeyLocked,
+    InsufficientCollateral,
+    TotalCollateralMismatch,
+    CollateralContainsNonAda,
+    BadNetworkId,
+    DuplicatePoolOrAccount,
+    StakeAccountNotRegistered,
+    StakeAccountAlreadyRegistered,
+    WithdrawalMismatch,
+    PoolNotRegistered,
+    DRepNotRegistered,
+    GovActionNotFound,
+    ScriptNotFound,
+    MissingRedeemer,
+    Phase2ScriptFailed,
+    InvalidIsValidFlag,
+    ExUnitsExceeded,
+    BlockBodyHashMismatch,
+    BlockBodySizeMismatch,
+    BlockTxCountMismatch,
+    ConsensusFailure,
+    NoUndoAvailable,
+    CryptoFailure,
+    CodecFailure,
+    PlutusFailure,
+}
+
+/// Canonical UTxO map key `(tx_id, output_index)` ordered lexicographically by
+/// `tx_id` bytes and then `output_index` (matching Cardano `TxIn` ordering).
+@derive(Copy, Eq, Hash)
+pub struct LedgerUtxoKey {
+    pub tx_id: aorta_types.TxId,
+    pub output_index: u64,
+}
+
+impl std.Ord for LedgerUtxoKey {
+    fn cmp(a: Self, b: Self) -> std.Ordering {
+        let hcmp = compare_hash32(a.tx_id.hash, b.tx_id.hash)
+        if !(hcmp is .Equal) {
+            return hcmp
+        }
+        if a.output_index < b.output_index {
+            .Less
+        } else if a.output_index > b.output_index {
+            .Greater
+        } else {
+            .Equal
+        }
+    }
+
+    fn unordered(_v: Self) -> bool {
+        false
+    }
+}
+
+/// Converts a codec `TxInput` into a `LedgerUtxoKey`.
+pub fn LedgerUtxoKey.from_input(inp: aorta_codec.TxInput) -> LedgerUtxoKey {
+    LedgerUtxoKey { tx_id: inp.tx_id, output_index: inp.index }
+}
+
+/// Registered staking/reward credential account.
+@derive(Eq)
+pub struct StakeAccount {
+    pub registered: bool,
+    pub deposit: aorta_types.Coin,
+    pub reward_balance: aorta_types.Coin,
+    pub delegated_pool: Option<aorta_types.PoolId>,
+    pub delegated_drep: Option<aorta_codec.DRep>,
+}
+
+/// Live stake pool registration, operational certificate watermark, and epoch minting count.
+@derive(Eq)
+pub struct PoolRecord {
+    pub params: aorta_codec.PoolParams,
+    pub retiring_epoch: Option<aorta_types.EpochNo>,
+    pub last_ocert_counter: Option<u64>,
+    pub blocks_minted_in_epoch: u64,
+    /// Deposit paid upon initial pool registration (refunded by `POOLREAP`).
+    pub deposit: aorta_types.Coin = aorta_types.Coin { lovelace: 0u64 },
+}
+
+/// Registered Conway Delegated Representative (DRep).
+@derive(Eq)
+pub struct DRepRecord {
+    pub deposit: aorta_types.Coin,
+    pub expiry_epoch: aorta_types.EpochNo,
+    pub anchor: Option<aorta_codec.Anchor>,
+}
+
+/// Conway Constitutional Committee membership, hot-key delegations, resignations, and quorum.
+@derive(Eq)
+pub struct CommitteeState {
+    pub members: Vec<(aorta_codec.Credential, aorta_types.EpochNo)>,
+    pub hot_keys: Vec<(aorta_codec.Credential, aorta_codec.Credential)>,
+    pub resigned: Vec<aorta_codec.Credential>,
+    pub quorum: rational.Rational,
+}
+
+/// Constructs an empty `CommitteeState` with zero quorum.
+pub fn CommitteeState.empty() -> CommitteeState {
+    CommitteeState {
+        members: Vec.new(),
+        hot_keys: Vec.new(),
+        resigned: Vec.new(),
+        quorum: rational.Rational.zero(),
+    }
+}
+
+/// Returns `true` if `cold` is listed in `committee.members`.
+pub fn CommitteeState.has_member(c: CommitteeState, cold: aorta_codec.Credential) -> bool {
+    for pair in c.members {
+        if pair.0 == cold {
+            return true
+        }
+    }
+    false
+}
+
+/// Returns `true` if `cold` has resigned from the committee.
+pub fn CommitteeState.is_resigned(c: CommitteeState, cold: aorta_codec.Credential) -> bool {
+    for r in c.resigned {
+        if r == cold {
+            return true
+        }
+    }
+    false
+}
+
+/// Resolves an authorized `hot` credential back to its active, non-resigned, non-expired `cold` member credential.
+pub fn CommitteeState.active_cold_for_hot(
+    c: CommitteeState,
+    hot: aorta_codec.Credential,
+    current_epoch: aorta_types.EpochNo,
+) -> Option<aorta_codec.Credential> {
+    for hk in c.hot_keys {
+        if hk.1 == hot {
+            let cold = hk.0
+            if c.is_resigned(cold) {
+                continue
+            }
+            for m in c.members {
+                if m.0 == cold && current_epoch.raw <= m.1.raw {
+                    return .Some(cold)
+                }
+            }
+        }
+    }
+    .None
+}
+
+/// Counts committee members who are not resigned and whose term has not expired at `epoch`.
+pub fn CommitteeState.active_member_count(c: CommitteeState, epoch: aorta_types.EpochNo) -> u64 {
+    let n: u64 = 0u64
+    for m in c.members {
+        if epoch.raw <= m.1.raw && !c.is_resigned(m.0) {
+            n += 1u64
+        }
+    }
+    n
+}
+
+/// Pending Conway governance proposal with recorded DRep, SPO, and CC votes.
+@derive(Eq)
+pub struct GovActionState {
+    pub id: aorta_codec.GovActionId,
+    pub proposal: aorta_codec.ProposalProcedure,
+    pub proposed_in: aorta_types.EpochNo,
+    pub expires_after: aorta_types.EpochNo,
+    pub drep_votes: Vec<(aorta_codec.Credential, aorta_codec.Vote)>,
+    pub spo_votes: Vec<(aorta_types.PoolId, aorta_codec.Vote)>,
+    pub cc_votes: Vec<(aorta_codec.Credential, aorta_codec.Vote)>,
+}
+
+/// Single-epoch pool stake and VRF-key snapshot (one stage of the Mark/Set/Go pipeline).
+@derive(Eq)
+pub struct StakeSnapshot {
+    pub pool_stakes: Vec<(aorta_types.PoolId, u64)>,
+    pub pool_vrf_hashes: Vec<(aorta_types.PoolId, aorta_types.VrfKeyHash)>,
+    pub total_active_stake: u64,
+}
+
+/// Constructs an empty `StakeSnapshot` with zero active stake.
+pub fn StakeSnapshot.empty() -> StakeSnapshot {
+    StakeSnapshot {
+        pool_stakes: Vec.new(),
+        pool_vrf_hashes: Vec.new(),
+        total_active_stake: 0u64,
+    }
+}
+
+/// Looks up the active stake delegated to `pool_id` in `snap` (`0` if absent).
+pub fn pool_stake(snap: StakeSnapshot, pool_id: aorta_types.PoolId) -> u64 {
+    for pair in snap.pool_stakes {
+        if pair.0 == pool_id {
+            return pair.1
+        }
+    }
+    0u64
+}
+
+/// Looks up the registered VRF key hash for `pool_id` in `snap`.
+pub fn pool_vrf_hash(snap: StakeSnapshot, pool_id: aorta_types.PoolId) -> Option<aorta_types.VrfKeyHash> {
+    for pair in snap.pool_vrf_hashes {
+        if pair.0 == pool_id {
+            return .Some(pair.1)
+        }
+    }
+    .None
+}
+
+/// Cardano's 3-epoch Mark -> Set -> Go stake snapshot pipeline.
+@derive(Eq)
+pub struct StakeSnapshots {
+    pub mark: StakeSnapshot,
+    pub set: StakeSnapshot,
+    pub go: StakeSnapshot,
+}
+
+/// Constructs an empty 3-epoch `StakeSnapshots` pipeline.
+pub fn StakeSnapshots.empty() -> StakeSnapshots {
+    StakeSnapshots {
+        mark: StakeSnapshot.empty(),
+        set: StakeSnapshot.empty(),
+        go: StakeSnapshot.empty(),
+    }
+}
+
+/// Live Conway protocol parameters initialized from Shelley, Alonzo, and Conway geneses
+/// and updatable via enacted `ParameterChange` governance actions.
+@derive(Eq)
+pub struct ProtocolParams {
+    pub min_fee_a: aorta_types.Coin,
+    pub min_fee_b: aorta_types.Coin,
+    pub max_block_body_size: u64,
+    pub max_tx_size: u64,
+    pub max_block_header_size: u64,
+    pub key_deposit: aorta_types.Coin,
+    pub pool_deposit: aorta_types.Coin,
+    pub e_max: aorta_types.EpochNo,
+    pub n_opt: u64,
+    pub a0: rational.Rational,
+    pub rho: rational.Rational,
+    pub tau: rational.Rational,
+    pub coins_per_utxo_byte: aorta_types.Coin,
+    pub collateral_percentage: u64,
+    pub max_collateral_inputs: u64,
+    pub max_tx_ex_units: aorta_codec.ExUnits,
+    pub max_block_ex_units: aorta_codec.ExUnits,
+    pub max_value_size: u64,
+    pub min_pool_cost: aorta_types.Coin,
+    pub protocol_version: aorta_types.ProtocolVersion,
+    pub price_mem: rational.Rational,
+    pub price_step: rational.Rational,
+    pub cost_model_v1: Vec<i64>,
+    pub cost_model_v2: Vec<i64>,
+    pub cost_model_v3: Vec<i64>,
+    pub gov_action_deposit: aorta_types.Coin,
+    pub drep_deposit: aorta_types.Coin,
+    pub drep_activity: aorta_types.EpochNo,
+    pub gov_action_lifetime: aorta_types.EpochNo,
+    pub committee_min_size: u64,
+    pub committee_max_term_length: aorta_types.EpochNo,
+    pub min_fee_ref_script_cost_per_byte: rational.Rational,
+    pub pool_voting_thresholds: aorta_codec.GenesisPoolVotingThresholds,
+    pub drep_voting_thresholds: aorta_codec.GenesisDRepVotingThresholds,
+}
+
+/// Initializes live Conway `ProtocolParams` from parsed Shelley, Alonzo, and Conway genesis files.
+pub fn ProtocolParams.from_geneses(
+    shelley: aorta_codec.ShelleyGenesis,
+    alonzo: aorta_codec.AlonzoGenesis,
+    conway: aorta_codec.ConwayGenesis,
+) -> ProtocolParams {
+    let sp = shelley.protocol_params
+    // Babbage/Conway coins_per_utxo_byte = floor(lovelacePerUTxOWord / 8).
+    let coins_per_byte = aorta_types.Coin {
+        lovelace: alonzo.lovelace_per_utxo_word.lovelace / 8u64,
+    }
+    let cm_v2: Vec<i64> = match alonzo.plutus_v2_cost_model {
+        .Some(v) => v.clone(),
+        .None => Vec.new(),
+    }
+    let cm_v3: Vec<i64> = if !conway.plutus_v3_cost_model.is_empty() {
+        conway.plutus_v3_cost_model.clone()
+    } else {
+        match alonzo.plutus_v3_cost_model {
+            .Some(v) => v.clone(),
+            .None => Vec.new(),
+        }
+    }
+
+    ProtocolParams {
+        min_fee_a: sp.min_fee_a,
+        min_fee_b: sp.min_fee_b,
+        max_block_body_size: sp.max_block_body_size,
+        max_tx_size: sp.max_tx_size,
+        max_block_header_size: sp.max_block_header_size,
+        key_deposit: sp.key_deposit,
+        pool_deposit: sp.pool_deposit,
+        e_max: sp.e_max,
+        n_opt: sp.n_opt,
+        a0: sp.a0.clone(),
+        rho: sp.rho.clone(),
+        tau: sp.tau.clone(),
+        coins_per_utxo_byte: coins_per_byte,
+        collateral_percentage: alonzo.collateral_percentage,
+        max_collateral_inputs: alonzo.max_collateral_inputs,
+        max_tx_ex_units: alonzo.max_tx_ex_units,
+        max_block_ex_units: alonzo.max_block_ex_units,
+        max_value_size: alonzo.max_value_size,
+        min_pool_cost: sp.min_pool_cost,
+        protocol_version: sp.protocol_version,
+        price_mem: alonzo.execution_prices.pr_mem.clone(),
+        price_step: alonzo.execution_prices.pr_steps.clone(),
+        cost_model_v1: alonzo.plutus_v1_cost_model.clone(),
+        cost_model_v2: cm_v2,
+        cost_model_v3: cm_v3,
+        gov_action_deposit: conway.gov_action_deposit,
+        drep_deposit: conway.drep_deposit,
+        drep_activity: conway.drep_activity,
+        gov_action_lifetime: conway.gov_action_lifetime,
+        committee_min_size: conway.committee_min_size,
+        committee_max_term_length: conway.committee_max_term_length,
+        min_fee_ref_script_cost_per_byte: conway.min_fee_ref_script_cost_per_byte.clone(),
+        pool_voting_thresholds: conway.pool_voting_thresholds.clone(),
+        drep_voting_thresholds: conway.drep_voting_thresholds.clone(),
+    }
+}
+
+priv fn unit_interval_to_rat_or(u: aorta_codec.UnitInterval, fallback: rational.Rational) -> rational.Rational {
+    try {
+        u.to_rational()?
+    } catch {
+        aorta_types.CodecError.Truncated => fallback,
+        aorta_types.CodecError.InvalidProtocolId => fallback,
+        aorta_types.CodecError.InvalidHashLength { .. } => fallback,
+        aorta_types.CodecError.MalformedCbor => fallback,
+        aorta_types.CodecError.TrailingBytes => fallback,
+    }
+}
+
+priv fn nonneg_interval_to_rat_or(
+    n: aorta_codec.NonnegativeInterval,
+    fallback: rational.Rational,
+) -> rational.Rational {
+    try {
+        n.to_rational()?
+    } catch {
+        aorta_types.CodecError.Truncated => fallback,
+        aorta_types.CodecError.InvalidProtocolId => fallback,
+        aorta_types.CodecError.InvalidHashLength { .. } => fallback,
+        aorta_types.CodecError.MalformedCbor => fallback,
+        aorta_types.CodecError.TrailingBytes => fallback,
+    }
+}
+
+/// Applies an enacted Conway `ProtocolParamUpdate` delta onto `pp` in place.
+pub fn ProtocolParams.apply_update(mut pp: ProtocolParams, update: aorta_codec.ProtocolParamUpdate) {
+    if update.minfee_a is .Some(v) { pp.min_fee_a = v }
+    if update.minfee_b is .Some(v) { pp.min_fee_b = v }
+    if update.max_block_body_size is .Some(v) { pp.max_block_body_size = v }
+    if update.max_tx_size is .Some(v) { pp.max_tx_size = v }
+    if update.max_block_header_size is .Some(v) { pp.max_block_header_size = v }
+    if update.key_deposit is .Some(v) { pp.key_deposit = v }
+    if update.pool_deposit is .Some(v) { pp.pool_deposit = v }
+    if update.maximum_epoch is .Some(v) { pp.e_max = v }
+    if update.n_opt is .Some(v) { pp.n_opt = v }
+    if update.pool_pledge_influence is .Some(v) {
+        pp.a0 = nonneg_interval_to_rat_or(v, pp.a0.clone())
+    }
+    if update.expansion_rate is .Some(v) {
+        pp.rho = unit_interval_to_rat_or(v, pp.rho.clone())
+    }
+    if update.treasury_growth_rate is .Some(v) {
+        pp.tau = unit_interval_to_rat_or(v, pp.tau.clone())
+    }
+    if update.min_pool_cost is .Some(v) { pp.min_pool_cost = v }
+    if update.ada_per_utxo_byte is .Some(v) { pp.coins_per_utxo_byte = v }
+    if update.cost_models is .Some(cms) {
+        for cm in cms {
+            if cm.language == 0u8 {
+                pp.cost_model_v1 = cm.values.clone()
+            } else if cm.language == 1u8 {
+                pp.cost_model_v2 = cm.values.clone()
+            } else if cm.language == 2u8 {
+                pp.cost_model_v3 = cm.values.clone()
+            }
+        }
+    }
+    if update.execution_costs is .Some(ec) {
+        pp.price_mem = nonneg_interval_to_rat_or(ec.mem_price, pp.price_mem.clone())
+        pp.price_step = nonneg_interval_to_rat_or(ec.step_price, pp.price_step.clone())
+    }
+    if update.max_tx_ex_units is .Some(v) { pp.max_tx_ex_units = v }
+    if update.max_block_ex_units is .Some(v) { pp.max_block_ex_units = v }
+    if update.max_value_size is .Some(v) { pp.max_value_size = v }
+    if update.collateral_percentage is .Some(v) { pp.collateral_percentage = v }
+    if update.max_collateral_inputs is .Some(v) { pp.max_collateral_inputs = v }
+    if update.pool_voting_thresholds is .Some(t) {
+        pp.pool_voting_thresholds = aorta_codec.GenesisPoolVotingThresholds {
+            motion_no_confidence: unit_interval_to_rat_or(
+                t.motion_no_confidence,
+                pp.pool_voting_thresholds.motion_no_confidence.clone(),
+            ),
+            committee_normal: unit_interval_to_rat_or(
+                t.committee_normal,
+                pp.pool_voting_thresholds.committee_normal.clone(),
+            ),
+            committee_no_confidence: unit_interval_to_rat_or(
+                t.committee_no_confidence,
+                pp.pool_voting_thresholds.committee_no_confidence.clone(),
+            ),
+            hard_fork_initiation: unit_interval_to_rat_or(
+                t.hard_fork_initiation,
+                pp.pool_voting_thresholds.hard_fork_initiation.clone(),
+            ),
+            pp_security_group: unit_interval_to_rat_or(
+                t.pp_security_group,
+                pp.pool_voting_thresholds.pp_security_group.clone(),
+            ),
+        }
+    }
+    if update.drep_voting_thresholds is .Some(t) {
+        pp.drep_voting_thresholds = aorta_codec.GenesisDRepVotingThresholds {
+            motion_no_confidence: unit_interval_to_rat_or(
+                t.motion_no_confidence,
+                pp.drep_voting_thresholds.motion_no_confidence.clone(),
+            ),
+            committee_normal: unit_interval_to_rat_or(
+                t.committee_normal,
+                pp.drep_voting_thresholds.committee_normal.clone(),
+            ),
+            committee_no_confidence: unit_interval_to_rat_or(
+                t.committee_no_confidence,
+                pp.drep_voting_thresholds.committee_no_confidence.clone(),
+            ),
+            update_to_constitution: unit_interval_to_rat_or(
+                t.update_to_constitution,
+                pp.drep_voting_thresholds.update_to_constitution.clone(),
+            ),
+            hard_fork_initiation: unit_interval_to_rat_or(
+                t.hard_fork_initiation,
+                pp.drep_voting_thresholds.hard_fork_initiation.clone(),
+            ),
+            pp_network_group: unit_interval_to_rat_or(
+                t.pp_network_group,
+                pp.drep_voting_thresholds.pp_network_group.clone(),
+            ),
+            pp_economic_group: unit_interval_to_rat_or(
+                t.pp_economic_group,
+                pp.drep_voting_thresholds.pp_economic_group.clone(),
+            ),
+            pp_technical_group: unit_interval_to_rat_or(
+                t.pp_technical_group,
+                pp.drep_voting_thresholds.pp_technical_group.clone(),
+            ),
+            pp_gov_group: unit_interval_to_rat_or(
+                t.pp_gov_group,
+                pp.drep_voting_thresholds.pp_gov_group.clone(),
+            ),
+            treasury_withdrawal: unit_interval_to_rat_or(
+                t.treasury_withdrawal,
+                pp.drep_voting_thresholds.treasury_withdrawal.clone(),
+            ),
+        }
+    }
+    if update.min_committee_size is .Some(v) { pp.committee_min_size = v }
+    if update.committee_term_limit is .Some(v) { pp.committee_max_term_length = v }
+    if update.gov_action_validity_period is .Some(v) { pp.gov_action_lifetime = v }
+    if update.gov_action_deposit is .Some(v) { pp.gov_action_deposit = v }
+    if update.drep_deposit is .Some(v) { pp.drep_deposit = v }
+    if update.drep_inactivity_period is .Some(v) { pp.drep_activity = v }
+    if update.minfee_refscript_coins_per_byte is .Some(v) {
+        pp.min_fee_ref_script_cost_per_byte =
+            nonneg_interval_to_rat_or(v, pp.min_fee_ref_script_cost_per_byte.clone())
+    }
+}
+
+/// Builds the live `aorta_plutus.CostModel` for `version` from `pp`, falling back
+/// to the canonical default cost model when `pp`'s parameter list for that version is empty.
+pub fn ProtocolParams.plutus_cost_model(
+    pp: ProtocolParams,
+    version: aorta_plutus.PlutusVersion,
+) -> aorta_plutus.CostModel fails { LedgerError } {
+    let raw: [i64] = match version {
+        .V1 => pp.cost_model_v1.view_of(),
+        .V2 => pp.cost_model_v2.view_of(),
+        .V3 => pp.cost_model_v3.view_of(),
+    }
+    if raw.is_empty() {
+        return aorta_plutus.CostModel.default_for(version)
+    }
+    try {
+        aorta_plutus.CostModel.from_params(version, raw)?
+    } catch {
+        _ => fail .PlutusFailure,
+    }
+}
+
+/// Lovelace supply accounting pots (`treasury + reserves + fee_pot + utxos + rewards + deposits == max_lovelace_supply`).
+@derive(Copy, Eq, Hash, Show)
+pub struct TreasuryState {
+    pub treasury: aorta_types.Coin,
+    pub reserves: aorta_types.Coin,
+    pub fee_pot: aorta_types.Coin,
+    pub max_lovelace_supply: u64,
+}
+
+/// Per-transaction UTxO undo record so chained spends inside one block rewind cleanly in reverse order.
+@derive(Eq)
+pub struct TxUtxoUndo {
+    pub spent: Vec<(LedgerUtxoKey, aorta_codec.TxOut)>,
+    pub created: Vec<LedgerUtxoKey>,
+}
+
+/// Snapshot of pre-epoch non-UTxO ledger state saved whenever a block crosses an epoch boundary.
+@derive(Eq)
+pub struct PreEpochSnapshot {
+    pub accounts: std.Map<aorta_codec.Credential, StakeAccount>,
+    pub pools: std.Map<aorta_types.PoolId, PoolRecord>,
+    pub dreps: std.Map<aorta_codec.Credential, DRepRecord>,
+    pub committee: CommitteeState,
+    pub constitution: aorta_codec.Constitution,
+    pub proposals: Vec<GovActionState>,
+    pub snapshots: StakeSnapshots,
+    pub pparams: ProtocolParams,
+    pub praos_params: aorta_consensus.PraosParams,
+    pub treasury: TreasuryState,
+    pub nonce_state: aorta_consensus.EpochNonceState,
+    pub current_epoch: aorta_types.EpochNo,
+}
+
+/// Complete undo delta for reversing one applied block (including any epoch rollover triggered by it).
+@derive(Eq)
+pub struct LedgerUndo {
+    pub point: aorta_types.Point,
+    pub prev_tip: aorta_types.Tip,
+    pub prev_epoch: aorta_types.EpochNo,
+    pub prev_nonce_state: aorta_consensus.EpochNonceState,
+    pub prev_treasury: TreasuryState,
+    pub tx_utxo_undos: Vec<TxUtxoUndo>,
+    pub prev_accounts: Vec<(aorta_codec.Credential, Option<StakeAccount>)>,
+    pub prev_pools: Vec<(aorta_types.PoolId, Option<PoolRecord>)>,
+    pub prev_dreps: Vec<(aorta_codec.Credential, Option<DRepRecord>)>,
+    pub prev_committee: Option<CommitteeState>,
+    pub prev_constitution: Option<aorta_codec.Constitution>,
+    pub prev_proposals: Option<Vec<GovActionState>>,
+    pub pre_epoch_snapshot: Option<PreEpochSnapshot>,
+}
+
+/// Complete in-memory Cardano Conway ledger state.
+@derive(Eq)
+pub struct LedgerState {
+    pub utxos: std.Map<LedgerUtxoKey, aorta_codec.TxOut>,
+    pub accounts: std.Map<aorta_codec.Credential, StakeAccount>,
+    pub pools: std.Map<aorta_types.PoolId, PoolRecord>,
+    pub dreps: std.Map<aorta_codec.Credential, DRepRecord>,
+    pub committee: CommitteeState,
+    pub constitution: aorta_codec.Constitution,
+    pub proposals: Vec<GovActionState>,
+    pub snapshots: StakeSnapshots,
+    pub pparams: ProtocolParams,
+    pub praos_params: aorta_consensus.PraosParams,
+    pub treasury: TreasuryState,
+    pub nonce_state: aorta_consensus.EpochNonceState,
+    pub tip: aorta_types.Tip,
+    pub current_epoch: aorta_types.EpochNo,
+    pub network_id: aorta_codec.NetworkId,
+    pub undo_stack: Vec<LedgerUndo>,
+}
+
+/// Decodes a Shelley genesis `initialFunds` address key (hex-encoded binary address bytes,
+/// falling back to raw UTF-8 bytes if not hex).
+priv fn decode_genesis_address(addr: str) -> Vec<u8> {
+    if addr.len() >= 2u64 && (addr.len() % 2u64) == 0u64 {
+        let decoded: Option<Vec<u8>> = try {
+            .Some(std.enc.hex_decode_vec(addr)?)
+        } catch {
+            std.Malformed { .. } => .None,
+        }
+        if decoded is .Some(v) {
+            return v
+        }
+    }
+    std.bytes.of_str(addr)
+}
+
+/// Constructs the initial `LedgerState` from parsed Shelley, Alonzo, and Conway genesis files.
+///
+/// Populates initial UTxOs from `shelley.initial_funds` (using Shelley's
+/// `Blake2b-256(address_bytes)` pseudo-TxId at output index `0`), initializes
+/// `reserves = max_lovelace_supply - sum(initial_funds)` so exact lovelace conservation
+/// holds from genesis, and loads initial committee, constitution, cost models, and nonces.
+pub fn LedgerState.from_geneses(
+    shelley: aorta_codec.ShelleyGenesis,
+    alonzo: aorta_codec.AlonzoGenesis,
+    conway: aorta_codec.ConwayGenesis,
+) -> LedgerState fails { LedgerError } {
+    let pparams = ProtocolParams.from_geneses(shelley, alonzo, conway)
+    let praos_params = aorta_consensus.PraosParams.from_shelley_genesis(shelley)
+
+    let utxos: std.Map<LedgerUtxoKey, aorta_codec.TxOut> = std.Map.new()
+    let initial_sum: u64 = 0u64
+    for fund in shelley.initial_funds {
+        let addr_bytes = decode_genesis_address(fund.address)
+        let tx_id = aorta_types.TxId { hash: blake2b_256_pure(addr_bytes.view_of()) }
+        let key = LedgerUtxoKey { tx_id, output_index: 0u64 }
+        let .Some(next_sum) = checked_add_u64(initial_sum, fund.coin.lovelace) else {
+            fail .ValueNotPreserved
+        }
+        initial_sum = next_sum
+        utxos.insert(
+            key,
+            aorta_codec.TxOut {
+                address: move addr_bytes,
+                value: aorta_codec.Value.lovelace(fund.coin.lovelace),
+                datum: .None,
+                script_ref: .None,
+                format: .Babbage,
+            },
+        )
+    }
+
+    let max_supply = shelley.max_lovelace_supply.lovelace
+    if initial_sum > max_supply {
+        fail .ValueNotPreserved
+    }
+    let reserves = aorta_types.Coin { lovelace: max_supply - initial_sum }
+
+    let comm_members: Vec<(aorta_codec.Credential, aorta_types.EpochNo)> =
+        Vec.with_capacity(conway.committee.members.len())
+    for m in conway.committee.members {
+        comm_members.push((m.cold_credential, m.expiry_epoch))
+    }
+    let committee = CommitteeState {
+        members: move comm_members,
+        hot_keys: Vec.new(),
+        resigned: Vec.new(),
+        quorum: conway.committee.threshold.clone(),
+    }
+
+    let init_nonce = aorta_consensus.Nonce.from_codec(shelley.protocol_params.extra_entropy)
+    let nonce_state = aorta_consensus.EpochNonceState.genesis(init_nonce)
+
+    LedgerState {
+        utxos,
+        accounts: std.Map.new(),
+        pools: std.Map.new(),
+        dreps: std.Map.new(),
+        committee,
+        constitution: conway.constitution.clone(),
+        proposals: Vec.new(),
+        snapshots: StakeSnapshots.empty(),
+        pparams,
+        praos_params,
+        treasury: TreasuryState {
+            treasury: aorta_types.Coin { lovelace: 0u64 },
+            reserves,
+            fee_pot: aorta_types.Coin { lovelace: 0u64 },
+            max_lovelace_supply: max_supply,
+        },
+        nonce_state,
+        tip: aorta_types.Tip {
+            point: .Origin,
+            block_no: aorta_types.BlockNo { raw: 0u64 },
+        },
+        current_epoch: aorta_types.EpochNo { raw: 0u64 },
+        network_id: shelley.network_id,
+        undo_stack: Vec.new(),
+    }
+}
+
+/// Returns total active stake in the `go` snapshot (single source of truth for
+/// `aorta_consensus` header verification and `aorta_forger` slot leadership).
+pub fn go_total_active_stake(state: LedgerState) -> u64 {
+    state.snapshots.go.total_active_stake
+}
+
+/// Builds `aorta_consensus.PoolConsensusInfo` for `pool_id` from the `go` stake snapshot
+/// and live operational certificate counter (single source of truth shared with
+/// `aorta_consensus` and `aorta_forger`).
+pub fn pool_consensus_info(
+    state: LedgerState,
+    pool_id: aorta_types.PoolId,
+) -> Option<aorta_consensus.PoolConsensusInfo> {
+    let .Some(vrf_key_hash) = pool_vrf_hash(state.snapshots.go, pool_id) else {
+        return .None
+    }
+    let stake = pool_stake(state.snapshots.go, pool_id)
+    let last_ocert_counter: Option<u64> = match state.pools.get_view(pool_id) {
+        .Some(rec) => rec.last_ocert_counter,
+        .None => .None,
+    }
+    .Some(aorta_consensus.PoolConsensusInfo {
+        pool_id,
+        vrf_key_hash,
+        stake,
+        last_ocert_counter,
+    })
+}
