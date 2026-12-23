@@ -1,0 +1,440 @@
+/// Ouroboros TxSubmission2 mini-protocol (NtN ID 4):
+/// typed state machine with unacked-window invariants and wire CBOR codec.
+namespace aorta_ouroboros
+
+/// TxSubmission2 CBOR message tags (note: tag 5 is unused in Ouroboros TxSubmission2).
+pub const TX_SUBMISSION_MSG_REQUEST_TX_IDS: u64 = 0u64
+pub const TX_SUBMISSION_MSG_REPLY_TX_IDS: u64 = 1u64
+pub const TX_SUBMISSION_MSG_REQUEST_TXS: u64 = 2u64
+pub const TX_SUBMISSION_MSG_REPLY_TXS: u64 = 3u64
+pub const TX_SUBMISSION_MSG_DONE: u64 = 4u64
+pub const TX_SUBMISSION_MSG_INIT: u64 = 6u64
+
+/// Reference Ouroboros `txSubmissionMaxUnacked` window size (`10`).
+pub const TX_SUBMISSION_DEFAULT_MAX_WINDOW: u16 = 10u16
+
+/// Hard-fork era-tagged transaction identifier on the wire: `[era_id, hash32]`.
+@derive(Copy, Eq, Hash)
+pub struct EraTxId {
+    pub era_id: u16,
+    pub tx_id: aorta_types.TxId,
+}
+
+/// One advertised `(EraTxId, tx_size_bytes)` pair in `MsgReplyTxIds`.
+@derive(Copy, Eq, Hash)
+pub struct TxIdAndSize {
+    pub era_tx_id: EraTxId,
+    pub size: u32,
+}
+
+/// One era-tagged transaction body carried in `MsgReplyTxs`: `[era_id, #6.24(body)]`.
+pub struct EraTxBody {
+    pub era_id: u16,
+    pub body: Vec<u8>,
+}
+
+impl std.Eq for EraTxBody {
+    fn eq(a: EraTxBody, b: EraTxBody) -> bool {
+        a.era_id == b.era_id && vec_u8_eq(a.body, b.body)
+    }
+}
+
+/// TxSubmission2 mini-protocol states tracking outstanding unacknowledged txids and requests.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum TxSubmissionState {
+    Init,
+    Idle { unacked: u16 },
+    TxIdsBlocking { unacked: u16, req: u16 },
+    TxIdsNonBlocking { unacked: u16, req: u16 },
+    Txs { unacked: u16, requested: u16 },
+    Done,
+}
+
+/// Returns which side holds agency in `state`.
+pub fn TxSubmissionState.agency(state: TxSubmissionState) -> Agency {
+    match state {
+        .Init | .TxIdsBlocking { .. } | .TxIdsNonBlocking { .. } | .Txs { .. } => .Client,
+        .Idle { .. } => .Server,
+        .Done => .Nobody,
+    }
+}
+
+/// TxSubmission2 mini-protocol wire messages.
+pub enum TxSubmissionMsg {
+    Init,
+    RequestTxIds { blocking: bool, ack: u16, req: u16 },
+    ReplyTxIds { tx_ids: Vec<TxIdAndSize> },
+    RequestTxs { tx_ids: Vec<EraTxId> },
+    ReplyTxs { txs: Vec<EraTxBody> },
+    Done,
+}
+
+impl std.Eq for TxSubmissionMsg {
+    fn eq(a: TxSubmissionMsg, b: TxSubmissionMsg) -> bool {
+        match a {
+            .Init => b is .Init,
+            .RequestTxIds { blocking: ab, ack: aa, req: ar } => {
+                let .RequestTxIds { blocking: bb, ack: ba, req: br } = b else { return false }
+                ab == bb && aa == ba && ar == br
+            }
+            .ReplyTxIds { tx_ids: ax } => {
+                let .ReplyTxIds { tx_ids: bx } = b else { return false }
+                if ax.len() != bx.len() { return false }
+                for i in 0u64..ax.len() {
+                    if ax[i] != bx[i] { return false }
+                }
+                true
+            }
+            .RequestTxs { tx_ids: ax } => {
+                let .RequestTxs { tx_ids: bx } = b else { return false }
+                if ax.len() != bx.len() { return false }
+                for i in 0u64..ax.len() {
+                    if ax[i] != bx[i] { return false }
+                }
+                true
+            }
+            .ReplyTxs { txs: ax } => {
+                let .ReplyTxs { txs: bx } = b else { return false }
+                if ax.len() != bx.len() { return false }
+                for i in 0u64..ax.len() {
+                    if !(ax[i] == bx[i]) { return false }
+                }
+                true
+            }
+            .Done => b is .Done,
+        }
+    }
+}
+
+/// Returns which side is allowed to transmit `msg`.
+pub fn TxSubmissionMsg.sender(msg: TxSubmissionMsg) -> Agency {
+    match msg {
+        .Init | .ReplyTxIds { .. } | .ReplyTxs { .. } | .Done => .Client,
+        .RequestTxIds { .. } | .RequestTxs { .. } => .Server,
+    }
+}
+
+/// Advances the TxSubmission2 state machine enforcing an explicit `max_window` bound.
+///
+/// Enforced Ouroboros Network Specification invariants:
+/// - `ack <= unacked`
+/// - `unacked - ack + req <= max_window`
+/// - Blocking `RequestTxIds` requires `req > 0` and `unacked - ack == 0`
+/// - Non-blocking `RequestTxIds` requires `unacked - ack > 0` and `(ack > 0 || req > 0)`
+/// - `ReplyTxIds` in `TxIdsBlocking` must be non-empty (`1 <= len <= req`)
+/// - `ReplyTxIds` in `TxIdsNonBlocking` allows `0 <= len <= req`
+/// - `MsgDone` is ONLY legal in `TxIdsBlocking`
+/// - `RequestTxs` requires `tx_ids.len() <= unacked`
+/// - `ReplyTxs` requires `txs.len() <= requested` and preserves `unacked`
+pub fn TxSubmissionState.step_with_window(
+    state: TxSubmissionState,
+    msg: TxSubmissionMsg,
+    max_window: u16,
+) -> TxSubmissionState fails { ProtocolError } {
+    match state {
+        .Init => match msg {
+            .Init => .Idle { unacked: 0u16 },
+            _ => fail ProtocolError.UnexpectedMessage,
+        },
+        .Idle { unacked } => match msg {
+            .RequestTxIds { blocking, ack, req } => {
+                if ack > unacked {
+                    fail ProtocolError.AckExceedsUnacked { ack, unacked }
+                }
+                let remaining: u16 = unacked - ack
+                if blocking {
+                    if req == 0u16 || remaining != 0u16 {
+                        fail ProtocolError.InvalidBlockingRequest
+                    }
+                    if req > max_window {
+                        fail ProtocolError.WindowExceeded {
+                            remaining,
+                            requested: req,
+                            max_window,
+                        }
+                    }
+                    .TxIdsBlocking { unacked: remaining, req }
+                } else {
+                    if remaining == 0u16 || (ack == 0u16 && req == 0u16) {
+                        fail ProtocolError.InvalidNonBlockingRequest
+                    }
+                    let total_after: u32 = remaining.to_u32() + req.to_u32()
+                    if total_after > max_window.to_u32() {
+                        fail ProtocolError.WindowExceeded {
+                            remaining,
+                            requested: req,
+                            max_window,
+                        }
+                    }
+                    .TxIdsNonBlocking { unacked: remaining, req }
+                }
+            }
+            .RequestTxs { tx_ids } => {
+                if tx_ids.len() > unacked.to_u64() {
+                    fail ProtocolError.RequestExceedsUnacked {
+                        requested: tx_ids.len(),
+                        unacked,
+                    }
+                }
+                .Txs {
+                    unacked,
+                    requested: tx_ids.len().to_u16(),
+                }
+            }
+            _ => fail ProtocolError.UnexpectedMessage,
+        },
+        .TxIdsBlocking { unacked, req } => match msg {
+            .ReplyTxIds { tx_ids } => {
+                let count: u64 = tx_ids.len()
+                if count == 0u64 {
+                    fail ProtocolError.EmptyBlockingReply
+                }
+                if count > req.to_u64() {
+                    fail ProtocolError.ReplyExceedsRequest { requested: req, received: count }
+                }
+                .Idle { unacked: unacked + count.to_u16() }
+            }
+            .Done => .Done,
+            _ => fail ProtocolError.UnexpectedMessage,
+        },
+        .TxIdsNonBlocking { unacked, req } => match msg {
+            .ReplyTxIds { tx_ids } => {
+                let count: u64 = tx_ids.len()
+                if count > req.to_u64() {
+                    fail ProtocolError.ReplyExceedsRequest { requested: req, received: count }
+                }
+                .Idle { unacked: unacked + count.to_u16() }
+            }
+            _ => fail ProtocolError.UnexpectedMessage,
+        },
+        .Txs { unacked, requested } => match msg {
+            .ReplyTxs { txs } => {
+                let count: u64 = txs.len()
+                if count > requested.to_u64() {
+                    fail ProtocolError.ReplyExceedsRequest { requested, received: count }
+                }
+                .Idle { unacked }
+            }
+            _ => fail ProtocolError.UnexpectedMessage,
+        },
+        .Done => fail ProtocolError.ProtocolTerminated,
+    }
+}
+
+/// Advances the TxSubmission2 state machine using `TX_SUBMISSION_DEFAULT_MAX_WINDOW` (`10`).
+pub fn TxSubmissionState.step(state: TxSubmissionState, msg: TxSubmissionMsg) -> TxSubmissionState fails { ProtocolError } {
+    state.step_with_window(msg, TX_SUBMISSION_DEFAULT_MAX_WINDOW)?
+}
+
+priv fn encode_era_tx_id_into(mut enc: cbor.Encoder, id: EraTxId) {
+    enc.array(2u64)
+    enc.u64(id.era_id.to_u64())
+    enc.bytes(id.tx_id.hash.bytes)
+}
+
+priv fn decode_era_tx_id_from(mut dec: cbor.Decoder, wire: [u8]) -> EraTxId fails { aorta_types.CodecError } {
+    let arr_len: Option<u64> = begin_msg_array(mut dec, wire)?
+    check_msg_array_len(arr_len, 2u64)?
+    let era_id: u16 = decode_u16(mut dec, wire)?
+    let hash: aorta_types.Hash32 = decode_hash32(mut dec, wire)?
+    finish_msg_array(mut dec, wire, arr_len)?
+    EraTxId {
+        era_id,
+        tx_id: aorta_types.TxId { hash },
+    }
+}
+
+priv fn encode_tx_id_and_size_into(mut enc: cbor.Encoder, item: TxIdAndSize) {
+    enc.array(2u64)
+    encode_era_tx_id_into(mut enc, item.era_tx_id)
+    enc.u64(item.size.to_u64())
+}
+
+priv fn decode_tx_id_and_size_from(mut dec: cbor.Decoder, wire: [u8]) -> TxIdAndSize fails { aorta_types.CodecError } {
+    let arr_len: Option<u64> = begin_msg_array(mut dec, wire)?
+    check_msg_array_len(arr_len, 2u64)?
+    let era_tx_id: EraTxId = decode_era_tx_id_from(mut dec, wire)?
+    let size: u32 = decode_u32(mut dec, wire)?
+    finish_msg_array(mut dec, wire, arr_len)?
+    TxIdAndSize { era_tx_id, size }
+}
+
+priv fn encode_era_tx_body_into(mut enc: cbor.Encoder, tx: EraTxBody) {
+    enc.array(2u64)
+    enc.u64(tx.era_id.to_u64())
+    encode_tag24_bytes(mut enc, tx.body.view_of())
+}
+
+priv fn decode_era_tx_body_from(mut dec: cbor.Decoder, wire: [u8]) -> EraTxBody fails { aorta_types.CodecError } {
+    let arr_len: Option<u64> = begin_msg_array(mut dec, wire)?
+    check_msg_array_len(arr_len, 2u64)?
+    let era_id: u16 = decode_u16(mut dec, wire)?
+    let body: Vec<u8> = decode_tag24_bytes(mut dec, wire)?
+    finish_msg_array(mut dec, wire, arr_len)?
+    EraTxBody { era_id, body }
+}
+
+/// Encodes a `TxSubmissionMsg` to Ouroboros CBOR wire bytes.
+/// Uses indefinite-length CBOR arrays for `ReplyTxIds`, `RequestTxs`, and `ReplyTxs` per spec.
+pub fn TxSubmissionMsg.encode_cbor(msg: TxSubmissionMsg) -> Vec<u8> {
+    let enc = cbor.Encoder.new()
+    match msg {
+        .RequestTxIds { blocking, ack, req } => {
+            enc.array(4u64)
+            enc.u64(TX_SUBMISSION_MSG_REQUEST_TX_IDS)
+            enc.bool(blocking)
+            enc.u64(ack.to_u64())
+            enc.u64(req.to_u64())
+        }
+        .ReplyTxIds { tx_ids } => {
+            enc.array(2u64)
+            enc.u64(TX_SUBMISSION_MSG_REPLY_TX_IDS)
+            enc.begin_array()
+            for i in 0u64..tx_ids.len() {
+                encode_tx_id_and_size_into(mut enc, tx_ids[i])
+            }
+            enc.end_indef()
+        }
+        .RequestTxs { tx_ids } => {
+            enc.array(2u64)
+            enc.u64(TX_SUBMISSION_MSG_REQUEST_TXS)
+            enc.begin_array()
+            for i in 0u64..tx_ids.len() {
+                encode_era_tx_id_into(mut enc, tx_ids[i])
+            }
+            enc.end_indef()
+        }
+        .ReplyTxs { txs } => {
+            enc.array(2u64)
+            enc.u64(TX_SUBMISSION_MSG_REPLY_TXS)
+            enc.begin_array()
+            for i in 0u64..txs.len() {
+                encode_era_tx_body_into(mut enc, txs[i])
+            }
+            enc.end_indef()
+        }
+        .Done => {
+            enc.array(1u64)
+            enc.u64(TX_SUBMISSION_MSG_DONE)
+        }
+        .Init => {
+            enc.array(1u64)
+            enc.u64(TX_SUBMISSION_MSG_INIT)
+        }
+    }
+    enc.finish()
+}
+
+/// Decodes a `TxSubmissionMsg` from Ouroboros CBOR wire bytes (accepting definite or indefinite lists).
+pub fn TxSubmissionMsg.decode_cbor(wire: [u8]) -> TxSubmissionMsg fails { aorta_types.CodecError } {
+    let dec = new_cbor_decoder(wire)?
+    let arr_len: Option<u64> = begin_msg_array(mut dec, wire)?
+    let tag: u64 = decode_u64(mut dec, wire)?
+    let msg: TxSubmissionMsg = if tag == TX_SUBMISSION_MSG_REQUEST_TX_IDS {
+        check_msg_array_len(arr_len, 4u64)?
+        let blocking: bool = decode_bool(mut dec, wire)?
+        let ack: u16 = decode_u16(mut dec, wire)?
+        let req: u16 = decode_u16(mut dec, wire)?
+        finish_msg_array(mut dec, wire, arr_len)?
+        TxSubmissionMsg.RequestTxIds { blocking, ack, req }
+    } else if tag == TX_SUBMISSION_MSG_REPLY_TX_IDS {
+        check_msg_array_len(arr_len, 2u64)?
+        let list_len: Option<u64> = begin_msg_array(mut dec, wire)?
+        let tx_ids: Vec<TxIdAndSize> = []
+        match list_len {
+            .Some(count) => {
+                if count > 65_535u64 {
+                    fail aorta_types.CodecError.MalformedCbor
+                }
+                for _ in 0u64..count {
+                    tx_ids.push(decode_tx_id_and_size_from(mut dec, wire)?)
+                }
+            }
+            .None => {
+                loop {
+                    let kind: cbor.Kind = try { dec.peek_kind(wire)? } catch { e => fail map_cbor_err(e) }
+                    if kind is .Break {
+                        try { dec.break_code(wire)? } catch { e => fail map_cbor_err(e) }
+                        break
+                    }
+                    if tx_ids.len() >= 65_535u64 {
+                        fail aorta_types.CodecError.MalformedCbor
+                    }
+                    tx_ids.push(decode_tx_id_and_size_from(mut dec, wire)?)
+                }
+            }
+        }
+        finish_msg_array(mut dec, wire, arr_len)?
+        TxSubmissionMsg.ReplyTxIds { tx_ids }
+    } else if tag == TX_SUBMISSION_MSG_REQUEST_TXS {
+        check_msg_array_len(arr_len, 2u64)?
+        let list_len: Option<u64> = begin_msg_array(mut dec, wire)?
+        let tx_ids: Vec<EraTxId> = []
+        match list_len {
+            .Some(count) => {
+                if count > 65_535u64 {
+                    fail aorta_types.CodecError.MalformedCbor
+                }
+                for _ in 0u64..count {
+                    tx_ids.push(decode_era_tx_id_from(mut dec, wire)?)
+                }
+            }
+            .None => {
+                loop {
+                    let kind: cbor.Kind = try { dec.peek_kind(wire)? } catch { e => fail map_cbor_err(e) }
+                    if kind is .Break {
+                        try { dec.break_code(wire)? } catch { e => fail map_cbor_err(e) }
+                        break
+                    }
+                    if tx_ids.len() >= 65_535u64 {
+                        fail aorta_types.CodecError.MalformedCbor
+                    }
+                    tx_ids.push(decode_era_tx_id_from(mut dec, wire)?)
+                }
+            }
+        }
+        finish_msg_array(mut dec, wire, arr_len)?
+        TxSubmissionMsg.RequestTxs { tx_ids }
+    } else if tag == TX_SUBMISSION_MSG_REPLY_TXS {
+        check_msg_array_len(arr_len, 2u64)?
+        let list_len: Option<u64> = begin_msg_array(mut dec, wire)?
+        let txs: Vec<EraTxBody> = []
+        match list_len {
+            .Some(count) => {
+                if count > 65_535u64 {
+                    fail aorta_types.CodecError.MalformedCbor
+                }
+                for _ in 0u64..count {
+                    txs.push(decode_era_tx_body_from(mut dec, wire)?)
+                }
+            }
+            .None => {
+                loop {
+                    let kind: cbor.Kind = try { dec.peek_kind(wire)? } catch { e => fail map_cbor_err(e) }
+                    if kind is .Break {
+                        try { dec.break_code(wire)? } catch { e => fail map_cbor_err(e) }
+                        break
+                    }
+                    if txs.len() >= 65_535u64 {
+                        fail aorta_types.CodecError.MalformedCbor
+                    }
+                    txs.push(decode_era_tx_body_from(mut dec, wire)?)
+                }
+            }
+        }
+        finish_msg_array(mut dec, wire, arr_len)?
+        TxSubmissionMsg.ReplyTxs { txs }
+    } else if tag == TX_SUBMISSION_MSG_DONE {
+        check_msg_array_len(arr_len, 1u64)?
+        finish_msg_array(mut dec, wire, arr_len)?
+        TxSubmissionMsg.Done
+    } else if tag == TX_SUBMISSION_MSG_INIT {
+        check_msg_array_len(arr_len, 1u64)?
+        finish_msg_array(mut dec, wire, arr_len)?
+        TxSubmissionMsg.Init
+    } else {
+        fail aorta_types.CodecError.MalformedCbor
+    }
+    expect_cbor_end(dec)?
+    msg
+}

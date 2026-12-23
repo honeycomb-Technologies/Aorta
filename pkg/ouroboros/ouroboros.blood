@@ -1,0 +1,239 @@
+/// `aorta_ouroboros`: pure Ouroboros multiplexer framing and typed NtN/NtC
+/// mini-protocol state machines and CBOR codecs.
+/// Zero capabilities, zero FFI, zero unsafe.
+namespace aorta_ouroboros
+
+/// Protocol agency: which peer is legally allowed to send the next message.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum Agency {
+    Client,
+    Server,
+    Nobody,
+}
+
+/// Errors raised by Ouroboros mini-protocol state-machine transitions.
+@derive(Copy, Eq, Show)
+pub enum ProtocolError {
+    /// Message is not legal in the current state (or violates agency).
+    UnexpectedMessage,
+    /// Protocol has already reached its terminal `Done` state.
+    ProtocolTerminated,
+    /// KeepAlive response cookie did not match the pending request cookie.
+    CookieMismatch { expected: u16, actual: u16 },
+    /// PeerSharing reply contained more peer addresses than requested.
+    TooManyPeers { requested: u8, received: u64 },
+    /// TxSubmission2 acknowledged more transaction IDs than are unacknowledged.
+    AckExceedsUnacked { ack: u16, unacked: u16 },
+    /// TxSubmission2 request exceeds the configured unacknowledged window.
+    WindowExceeded { remaining: u16, requested: u16, max_window: u16 },
+    /// TxSubmission2 blocking request had `req == 0` or left unacked txids > 0.
+    InvalidBlockingRequest,
+    /// TxSubmission2 non-blocking request left 0 unacked txids or had `ack == 0 && req == 0`.
+    InvalidNonBlockingRequest,
+    /// TxSubmission2 blocking reply returned an empty txid list.
+    EmptyBlockingReply,
+    /// TxSubmission2 reply contained more items than requested.
+    ReplyExceedsRequest { requested: u16, received: u64 },
+    /// TxSubmission2 `MsgRequestTxs` requested more tx bodies than unacked txids.
+    RequestExceedsUnacked { requested: u64, unacked: u16 },
+    /// LocalTxMonitor server reply did not match the in-flight query type.
+    QueryReplyMismatch,
+}
+
+/// Maps a `cbor.Error` into `aorta_types.CodecError`.
+priv fn map_cbor_err(err: cbor.Error) -> aorta_types.CodecError {
+    match err.fault {
+        cbor.Fault.UnexpectedEof => aorta_types.CodecError.Truncated,
+        cbor.Fault.TrailingBytes => aorta_types.CodecError.TrailingBytes,
+        _ => aorta_types.CodecError.MalformedCbor,
+    }
+}
+
+/// Creates a standard bounded CBOR decoder, rejecting empty slices as `.Truncated`.
+priv fn new_cbor_decoder(wire: [u8]) -> cbor.Decoder fails { aorta_types.CodecError } {
+    if wire.len == 0u64 {
+        fail aorta_types.CodecError.Truncated
+    }
+    try { cbor.Decoder.new(wire, cbor.Options.standard())? } catch { e => fail map_cbor_err(e) }
+}
+
+/// Verifies no trailing bytes remain in `dec`.
+priv fn expect_cbor_end(dec: cbor.Decoder) fails { aorta_types.CodecError } {
+    try { dec.expect_end()? } catch { _ => fail aorta_types.CodecError.TrailingBytes }
+}
+
+/// Begins decoding a message envelope array. Returns `.Some(len)` for definite arrays
+/// and `.None` for indefinite arrays (caller must finish with `finish_msg_array`).
+priv fn begin_msg_array(mut dec: cbor.Decoder, wire: [u8]) -> Option<u64> fails { aorta_types.CodecError } {
+    try { dec.array(wire)? } catch { e => fail map_cbor_err(e) }
+}
+
+/// Validates expected item count for definite arrays or consumes the CBOR break code for indefinite arrays.
+priv fn check_msg_array_len(arr_len: Option<u64>, expected: u64) fails { aorta_types.CodecError } {
+    if arr_len is .Some(n) && n != expected {
+        fail aorta_types.CodecError.MalformedCbor
+    }
+}
+
+/// Finishes an indefinite-length array envelope by consuming its trailing `0xff` break code.
+priv fn finish_msg_array(mut dec: cbor.Decoder, wire: [u8], arr_len: Option<u64>) fails { aorta_types.CodecError } {
+    if arr_len is .None {
+        try { dec.break_code(wire)? } catch { e => fail map_cbor_err(e) }
+    }
+}
+
+/// Decodes a CBOR unsigned integer (`u64`).
+priv fn decode_u64(mut dec: cbor.Decoder, wire: [u8]) -> u64 fails { aorta_types.CodecError } {
+    try { dec.u64(wire)? } catch { e => fail map_cbor_err(e) }
+}
+
+/// Decodes a CBOR unsigned integer checked to fit in `u8`.
+priv fn decode_u8(mut dec: cbor.Decoder, wire: [u8]) -> u8 fails { aorta_types.CodecError } {
+    let v: u64 = decode_u64(mut dec, wire)?
+    if v > 255u64 {
+        fail aorta_types.CodecError.MalformedCbor
+    }
+    v.to_u8()
+}
+
+/// Decodes a CBOR unsigned integer checked to fit in `u16`.
+priv fn decode_u16(mut dec: cbor.Decoder, wire: [u8]) -> u16 fails { aorta_types.CodecError } {
+    let v: u64 = decode_u64(mut dec, wire)?
+    if v > 65_535u64 {
+        fail aorta_types.CodecError.MalformedCbor
+    }
+    v.to_u16()
+}
+
+/// Decodes a CBOR unsigned integer checked to fit in `u32`.
+priv fn decode_u32(mut dec: cbor.Decoder, wire: [u8]) -> u32 fails { aorta_types.CodecError } {
+    let v: u64 = decode_u64(mut dec, wire)?
+    if v > 4_294_967_295u64 {
+        fail aorta_types.CodecError.MalformedCbor
+    }
+    v.to_u32()
+}
+
+/// Decodes a CBOR boolean.
+priv fn decode_bool(mut dec: cbor.Decoder, wire: [u8]) -> bool fails { aorta_types.CodecError } {
+    try { dec.bool(wire)? } catch { e => fail map_cbor_err(e) }
+}
+
+/// Decodes a CBOR UTF-8 text string.
+priv fn decode_text(mut dec: cbor.Decoder, wire: [u8]) -> str fails { aorta_types.CodecError } {
+    try { dec.text(wire)? } catch { e => fail map_cbor_err(e) }
+}
+
+/// Decodes a CBOR byte string into an owned `Vec<u8>`.
+priv fn decode_bytes(mut dec: cbor.Decoder, wire: [u8]) -> Vec<u8> fails { aorta_types.CodecError } {
+    try { dec.bytes(wire)? } catch { e => fail map_cbor_err(e) }
+}
+
+/// Decodes a 32-byte CBOR byte string into `aorta_types.Hash32`.
+priv fn decode_hash32(mut dec: cbor.Decoder, wire: [u8]) -> aorta_types.Hash32 fails { aorta_types.CodecError } {
+    let raw: Vec<u8> = decode_bytes(mut dec, wire)?
+    aorta_types.Hash32.from_slice(raw.view_of())?
+}
+
+/// Encodes a CBOR Tag 24 (`TAG_ENCODED_CBOR`) wrapped byte string.
+priv fn encode_tag24_bytes(mut enc: cbor.Encoder, payload: [u8]) {
+    enc.tag(cbor.TAG_ENCODED_CBOR)
+    enc.bytes(payload)
+}
+
+/// Decodes a CBOR Tag 24 (`TAG_ENCODED_CBOR`) wrapped byte string.
+priv fn decode_tag24_bytes(mut dec: cbor.Decoder, wire: [u8]) -> Vec<u8> fails { aorta_types.CodecError } {
+    let tag: u64 = try { dec.tag(wire)? } catch { e => fail map_cbor_err(e) }
+    if tag != cbor.TAG_ENCODED_CBOR {
+        fail aorta_types.CodecError.MalformedCbor
+    }
+    decode_bytes(mut dec, wire)?
+}
+
+/// Validates and copies one complete raw CBOR data item starting at `dec.at()`.
+priv fn read_raw_cbor_item(mut dec: cbor.Decoder, wire: [u8]) -> Vec<u8> fails { aorta_types.CodecError } {
+    let start: u64 = dec.at()
+    try { dec.skip(wire)? } catch { e => fail map_cbor_err(e) }
+    let end: u64 = dec.at()
+    copy_slice_to_vec(wire[start..end])
+}
+
+/// Copies a byte slice into an owned `Vec<u8>`.
+priv fn copy_slice_to_vec(src: [u8]) -> Vec<u8> {
+    let buf = std.bytes.Bytes.with_capacity(src.len)
+    buf.push_bytes(src)
+    buf.into_vec()
+}
+
+/// Bytewise equality for two owned `Vec<u8>` buffers.
+priv fn vec_u8_eq(a: Vec<u8>, b: Vec<u8>) -> bool {
+    std.bytes.eq(a.view_of(), b.view_of())
+}
+
+/// Encodes an `aorta_types.Point` directly into `enc` (`[]` for Origin, `[slot, hash32]` for Block).
+pub fn encode_point_into(mut enc: cbor.Encoder, p: aorta_types.Point) {
+    match p {
+        .Origin => {
+            enc.array(0u64)
+        }
+        .Block { slot, hash } => {
+            enc.array(2u64)
+            enc.u64(slot.raw)
+            enc.bytes(hash.bytes)
+        }
+    }
+}
+
+/// Decodes an `aorta_types.Point` from `dec` (definite `[]` or `[slot, hash32]`).
+pub fn decode_point_from(mut dec: cbor.Decoder, wire: [u8]) -> aorta_types.Point fails { aorta_types.CodecError } {
+    let arr_len: Option<u64> = try { dec.array(wire)? } catch { e => fail map_cbor_err(e) }
+    let .Some(n) = arr_len else { fail aorta_types.CodecError.MalformedCbor }
+    if n == 0u64 {
+        aorta_types.Point.Origin
+    } else if n == 2u64 {
+        let slot_raw: u64 = decode_u64(mut dec, wire)?
+        let hash_bytes: [u8] = try { dec.bytes_slice(wire)? } catch { e => fail map_cbor_err(e) }
+        let hash: aorta_types.Hash32 = aorta_types.Hash32.from_slice(hash_bytes)?
+        aorta_types.Point.Block {
+            slot: aorta_types.SlotNo { raw: slot_raw },
+            hash,
+        }
+    } else {
+        fail aorta_types.CodecError.MalformedCbor
+    }
+}
+
+/// Encodes an `aorta_types.Tip` directly into `enc` (`[Point, block_no]`).
+pub fn encode_tip_into(mut enc: cbor.Encoder, tip: aorta_types.Tip) {
+    enc.array(2u64)
+    encode_point_into(mut enc, tip.point)
+    enc.u64(tip.block_no.raw)
+}
+
+/// Decodes an `aorta_types.Tip` from `dec` (`[Point, block_no]`).
+pub fn decode_tip_from(mut dec: cbor.Decoder, wire: [u8]) -> aorta_types.Tip fails { aorta_types.CodecError } {
+    let arr_len: Option<u64> = begin_msg_array(mut dec, wire)?
+    check_msg_array_len(arr_len, 2u64)?
+    let point: aorta_types.Point = decode_point_from(mut dec, wire)?
+    let block_no_raw: u64 = decode_u64(mut dec, wire)?
+    finish_msg_array(mut dec, wire, arr_len)?
+    aorta_types.Tip {
+        point,
+        block_no: aorta_types.BlockNo { raw: block_no_raw },
+    }
+}
+
+/// Encodes an `aorta_types.Tip` to standalone CBOR bytes (`[Point, block_no]`).
+pub fn encode_tip_cbor(tip: aorta_types.Tip) -> Vec<u8> {
+    let enc = cbor.Encoder.new()
+    encode_tip_into(mut enc, tip)
+    enc.finish()
+}
+
+/// Decodes an `aorta_types.Tip` from standalone CBOR bytes (`[Point, block_no]`).
+pub fn decode_tip_cbor(wire: [u8]) -> aorta_types.Tip fails { aorta_types.CodecError } {
+    let dec = new_cbor_decoder(wire)?
+    let tip: aorta_types.Tip = decode_tip_from(mut dec, wire)?
+    expect_cbor_end(dec)?
+    tip
+}

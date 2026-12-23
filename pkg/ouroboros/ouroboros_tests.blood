@@ -1,0 +1,943 @@
+/// Unit tests for Ouroboros multiplexer framing and CBOR wire codecs across all 9 mini-protocols,
+/// including golden hex vectors cross-checked against `blinklabs-io/gouroboros`.
+namespace aorta_ouroboros
+
+priv fn hex_bytes(s: str) -> Vec<u8> {
+    let decoded: Result<Vec<u8>, std.Malformed> = try {
+        Result.Ok(std.enc.hex_decode_vec(s)?)
+    } catch {
+        err => Result.Err(err),
+    }
+    match decoded {
+        .Ok(v) => v,
+        .Err(_) => {
+            assert false
+            []
+        }
+    }
+}
+
+priv fn to_hex(v: [u8]) -> str {
+    std.enc.hex_str(v)
+}
+
+priv fn fill_hash32(fill: u8) -> aorta_types.Hash32 {
+    aorta_types.Hash32 { bytes: [fill; 32] }
+}
+
+priv fn prefix_hash32(b0: u8, b1: u8) -> aorta_types.Hash32 {
+    let raw: [u8; 32] = [0u8; 32]
+    raw[0] = b0
+    raw[1] = b1
+    aorta_types.Hash32 { bytes: raw }
+}
+
+// ============================================================================
+// 1. Multiplexer Framing Tests
+// ============================================================================
+
+test "MiniProtocolId constants, round-trip, NtN/NtC classification, and default ingress limits" {
+    let ids: [MiniProtocolId; 10] = [
+        .Handshake,
+        .ChainSync,
+        .BlockFetch,
+        .TxSubmission,
+        .LocalChainSync,
+        .LocalTxSubmission,
+        .LocalStateQuery,
+        .KeepAlive,
+        .LocalTxMonitor,
+        .PeerSharing,
+    ]
+    let wire_nums: [u16; 10] = [0u16, 2u16, 3u16, 4u16, 5u16, 6u16, 7u16, 8u16, 9u16, 10u16]
+    for i in 0u64..10u64 {
+        assert ids[i].to_u16() == wire_nums[i]
+        assert MiniProtocolId.from_u16(wire_nums[i]) == .Some(ids[i])
+    }
+    assert MiniProtocolId.from_u16(1u16) == .None
+    assert MiniProtocolId.from_u16(11u16) == .None
+    assert MiniProtocolId.from_u16(0x7fffu16) == .None
+
+    assert MiniProtocolId.Handshake.is_ntn() && MiniProtocolId.Handshake.is_ntc()
+    assert MiniProtocolId.ChainSync.is_ntn() && !MiniProtocolId.ChainSync.is_ntc()
+    assert MiniProtocolId.BlockFetch.is_ntn() && !MiniProtocolId.BlockFetch.is_ntc()
+    assert MiniProtocolId.TxSubmission.is_ntn() && !MiniProtocolId.TxSubmission.is_ntc()
+    assert MiniProtocolId.KeepAlive.is_ntn() && !MiniProtocolId.KeepAlive.is_ntc()
+    assert MiniProtocolId.PeerSharing.is_ntn() && !MiniProtocolId.PeerSharing.is_ntc()
+    assert !MiniProtocolId.LocalChainSync.is_ntn() && MiniProtocolId.LocalChainSync.is_ntc()
+    assert !MiniProtocolId.LocalTxSubmission.is_ntn() && MiniProtocolId.LocalTxSubmission.is_ntc()
+    assert !MiniProtocolId.LocalStateQuery.is_ntn() && MiniProtocolId.LocalStateQuery.is_ntc()
+    assert !MiniProtocolId.LocalTxMonitor.is_ntn() && MiniProtocolId.LocalTxMonitor.is_ntc()
+
+    assert MiniProtocolId.Handshake.default_ingress_limit() == 5_760u64
+    assert MiniProtocolId.ChainSync.default_ingress_limit() == 462_000u64
+    assert MiniProtocolId.BlockFetch.default_ingress_limit() == 23_068_694u64
+    assert MiniProtocolId.TxSubmission.default_ingress_limit() == 721_424u64
+    assert MiniProtocolId.KeepAlive.default_ingress_limit() == 65_535u64
+    assert MiniProtocolId.PeerSharing.default_ingress_limit() == 5_760u64
+    assert MiniProtocolId.LocalStateQuery.default_ingress_limit() == 16_777_216u64
+}
+
+test "MuxSegmenter handles single segment, exact 65535 boundary, multi-segment > 65535B, and empty rejection" {
+    let seg = MuxSegmenter.default()
+    assert seg.max_segment_size == aorta_types.MUX_MAX_PAYLOAD
+
+    // Reject zero segment size.
+    let bad_seg_size: Result<MuxSegmenter, MuxError> = try {
+        Result.Ok(MuxSegmenter.new(0u16)?)
+    } catch {
+        err => Result.Err(err),
+    }
+    assert bad_seg_size is .Err(.InvalidSegmentSize { size: 0u16 })
+
+    // Reject 0-byte payload.
+    let empty_payload: Vec<u8> = []
+    let rejected_empty: Result<Vec<MuxFrame>, MuxError> = try {
+        Result.Ok(seg.segment(.KeepAlive, .Initiator, 42u32, empty_payload.view_of())?)
+    } catch {
+        err => Result.Err(err),
+    }
+    assert rejected_empty is .Err(.EmptyPayload)
+
+    // Exact 65,535-byte boundary -> single segment.
+    let boundary_buf = std.bytes.Bytes.with_capacity(65_535u64)
+    for i in 0u64..65_535u64 {
+        boundary_buf.push_byte((i & 0xffu64).to_u8())
+    }
+    let boundary_frames = seg.segment(.BlockFetch, .Responder, 0x1122_3344u32, boundary_buf.view_of())?
+    assert boundary_frames.len() == 1u64
+    assert boundary_frames[0].header.payload_len == 65_535u16
+    assert boundary_frames[0].header.mode == .Responder
+    assert boundary_frames[0].header.protocol_id == PROTO_BLOCK_FETCH
+    assert std.bytes.eq(boundary_frames[0].payload.view_of(), boundary_buf.view_of())
+
+    // 140,000 bytes -> 3 segments: 65,535 + 65,535 + 8,930.
+    let large_buf = std.bytes.Bytes.with_capacity(140_000u64)
+    for i in 0u64..140_000u64 {
+        large_buf.push_byte(((i * 7u64 + 3u64) & 0xffu64).to_u8())
+    }
+    let wire = seg.segment_wire(.BlockFetch, .Responder, 99u32, large_buf.view_of())?
+    assert wire.len() == 140_000u64 + 3u64 * aorta_types.MUX_HEADER_LEN
+
+    let demux = MuxDemuxer.new()
+    let frames = demux.feed(wire.view_of())?
+    assert frames.len() == 3u64
+    assert frames[0].header.payload_len == 65_535u16
+    assert frames[1].header.payload_len == 65_535u16
+    assert frames[2].header.payload_len == 8_930u16
+    assert demux.pending_stream_bytes() == 0u64
+    let reassembled = demux.take_protocol_bytes(.BlockFetch, .Responder)
+    assert std.bytes.eq(reassembled.view_of(), large_buf.view_of())
+    assert demux.protocol_buffered_len(.BlockFetch, .Responder) == 0u64
+}
+
+test "MuxDemuxer reassembles 1-byte trickle, coalesced frames, and interleaved protocol streams" {
+    let seg = MuxSegmenter.new(5u16)?
+    let ka_msg = KeepAliveMsg.KeepAlive { cookie: 12345u16 }.encode_cbor()
+    let cs_msg = ChainSyncMsg.FindIntersect {
+        points: [
+            aorta_types.Point.Origin,
+            aorta_types.Point.Block {
+                slot: aorta_types.SlotNo { raw: 1_598_399u64 },
+                hash: fill_hash32(0x42u8),
+            },
+        ],
+    }.encode_cbor()
+    let bf_msg = BlockFetchMsg.Block { wrapped_block: [0x82u8, 0x06u8, 0x82u8, 0x01u8, 0x02u8] }.encode_cbor()
+
+    let ka_frames = seg.segment(.KeepAlive, .Initiator, 1u32, ka_msg.view_of())?
+    let cs_frames = seg.segment(.ChainSync, .Initiator, 2u32, cs_msg.view_of())?
+    let bf_frames = seg.segment(.BlockFetch, .Responder, 3u32, bf_msg.view_of())?
+    assert cs_frames.len() > 2u64
+    assert bf_frames.len() >= 2u64
+
+    // Interleave segments from 3 protocols into a single contiguous wire buffer.
+    let wire = std.bytes.Bytes.new()
+    cs_frames[0].encode(mut wire)?
+    ka_frames[0].encode(mut wire)?
+    bf_frames[0].encode(mut wire)?
+    for i in 1u64..cs_frames.len() {
+        cs_frames[i].encode(mut wire)?
+    }
+    for i in 1u64..bf_frames.len() {
+        bf_frames[i].encode(mut wire)?
+    }
+    let raw = wire.view_of()
+
+    // Feed 1 byte at a time to stress partial header & partial payload reassembly.
+    let demux = MuxDemuxer.new()
+    let total_frames: u64 = 0u64
+    for i in 0u64..raw.len {
+        let one: [u8] = raw[i..i + 1u64]
+        let out = demux.feed(one)?
+        total_frames += out.len()
+    }
+    assert total_frames == ka_frames.len() + cs_frames.len() + bf_frames.len()
+    assert demux.pending_stream_bytes() == 0u64
+
+    // Pop complete CBOR messages directly from per-protocol buffers.
+    let .Some(got_ka_wire) = demux.try_pop_cbor_message(.KeepAlive, .Initiator)? else {
+        assert false
+        return
+    }
+    assert KeepAliveMsg.decode_cbor(got_ka_wire.view_of())? == KeepAliveMsg.KeepAlive { cookie: 12345u16 }
+    assert demux.try_pop_cbor_message(.KeepAlive, .Initiator)? is .None
+
+    let .Some(got_cs_wire) = demux.try_pop_cbor_message(.ChainSync, .Initiator)? else {
+        assert false
+        return
+    }
+    assert std.bytes.eq(got_cs_wire.view_of(), cs_msg.view_of())
+
+    let .Some(got_bf_wire) = demux.try_pop_cbor_message(.BlockFetch, .Responder)? else {
+        assert false
+        return
+    }
+    assert BlockFetchMsg.decode_cbor(got_bf_wire.view_of())? == BlockFetchMsg.Block {
+        wrapped_block: [0x82u8, 0x06u8, 0x82u8, 0x01u8, 0x02u8],
+    }
+}
+
+test "MuxDemuxer enforces IngressLimitExceeded, mode/profile checks, and zero-payload rejection" {
+    // 1. Default Handshake limit is 5,760 bytes.
+    let demux = MuxDemuxer.new()
+    let seg = MuxSegmenter.default()
+    let chunk_3000 = std.bytes.Bytes.with_capacity(3_000u64)
+    for _ in 0u64..3_000u64 {
+        chunk_3000.push_byte(0xaau8)
+    }
+    let w1 = seg.segment_wire(.Handshake, .Initiator, 1u32, chunk_3000.view_of())?
+    let f1 = demux.feed(w1.view_of())?
+    assert f1.len() == 1u64
+    assert demux.protocol_buffered_len(.Handshake, .Initiator) == 3_000u64
+
+    // Second 3,000 bytes would take buffered to 6,000 > 5,760 -> IngressLimitExceeded.
+    let overflowed: Result<Vec<MuxFrame>, MuxError> = try {
+        Result.Ok(demux.feed(w1.view_of())?)
+    } catch {
+        err => Result.Err(err),
+    }
+    assert overflowed is .Err(.IngressLimitExceeded {
+        protocol_id: 0u16,
+        buffered: 3_000u64,
+        incoming: 3_000u64,
+        limit: 5_760u64,
+    })
+
+    // 2. Custom limit + draining restores ingress capacity.
+    let d2 = MuxDemuxer.new()
+    d2.set_ingress_limit(.KeepAlive, .Responder, 8u64)
+    let small = seg.segment_wire(.KeepAlive, .Responder, 2u32, [1u8, 2u8, 3u8, 4u8, 5u8])?
+    let _ = d2.feed(small.view_of())?
+    assert d2.protocol_buffered_len(.KeepAlive, .Responder) == 5u64
+    let drained = d2.take_protocol_bytes(.KeepAlive, .Responder)
+    assert drained.len() == 5u64
+    let _ = d2.feed(small.view_of())?
+    assert d2.protocol_buffered_len(.KeepAlive, .Responder) == 5u64
+
+    // 3. Zero-byte wire segment rejected.
+    let zero_hdr = aorta_types.MuxHeader {
+        timestamp: 0u32,
+        mode: .Initiator,
+        protocol_id: PROTO_KEEP_ALIVE,
+        payload_len: 0u16,
+    }
+    let zero_wire = std.bytes.Bytes.new()
+    zero_hdr.encode(mut zero_wire)?
+    let d_zero = MuxDemuxer.new()
+    let rejected_zero: Result<Vec<MuxFrame>, MuxError> = try {
+        Result.Ok(d_zero.feed(zero_wire.view_of())?)
+    } catch {
+        err => Result.Err(err),
+    }
+    assert rejected_zero is .Err(.EmptyPayload)
+
+    // 4. Profile and expected-mode validation.
+    let ntn_only = MuxDemuxer.with_config(1_024u16, .NodeToNode, .Some(.Initiator))?
+    let ntc_wire = seg.segment_wire(.LocalStateQuery, .Initiator, 1u32, [0x81u8, 0x07u8])?
+    let rejected_profile: Result<Vec<MuxFrame>, MuxError> = try {
+        Result.Ok(ntn_only.feed(ntc_wire.view_of())?)
+    } catch {
+        err => Result.Err(err),
+    }
+    assert rejected_profile is .Err(.UnknownProtocolId { protocol_id: 7u16 })
+
+    let ntn_resp_only = MuxDemuxer.with_config(1_024u16, .NodeToNode, .Some(.Initiator))?
+    let wrong_mode_wire = seg.segment_wire(.KeepAlive, .Responder, 1u32, [0x81u8, 0x02u8])?
+    let rejected_mode: Result<Vec<MuxFrame>, MuxError> = try {
+        Result.Ok(ntn_resp_only.feed(wrong_mode_wire.view_of())?)
+    } catch {
+        err => Result.Err(err),
+    }
+    assert rejected_mode is .Err(.UnexpectedMode { expected: .Initiator, actual: .Responder })
+
+    // 5. Oversized SDU rejected.
+    let small_sdu = MuxDemuxer.with_config(4u16, .Any, .None)?
+    let rejected_sdu: Result<Vec<MuxFrame>, MuxError> = try {
+        Result.Ok(small_sdu.feed(small.view_of())?)
+    } catch {
+        err => Result.Err(err),
+    }
+    assert rejected_sdu is .Err(.PayloadTooLarge { payload_len: 5u16, max_sdu_size: 4u16 })
+}
+
+// ============================================================================
+// 2. Handshake Golden Vectors & Negotiation Tests
+// ============================================================================
+
+test "Handshake CBOR matches gouroboros golden hex vectors and NtN v13/14 + NtC v16..20 codecs" {
+    // Golden vectors from gouroboros/protocol/handshake/messages_test.go
+    let propose_hex = "8200a4078202f4088202f4098202f40a8202f4"
+    let v7_data = hex_bytes("8202f4")
+    let propose_msg = HandshakeMsg.ProposeVersions {
+        versions: [
+            VersionEntry { version: 10u16, data_cbor: copy_slice_to_vec(v7_data.view_of()) },
+            VersionEntry { version: 7u16, data_cbor: copy_slice_to_vec(v7_data.view_of()) },
+            VersionEntry { version: 9u16, data_cbor: copy_slice_to_vec(v7_data.view_of()) },
+            VersionEntry { version: 8u16, data_cbor: copy_slice_to_vec(v7_data.view_of()) },
+        ],
+    }
+    let enc_propose = propose_msg.encode_cbor()
+    assert to_hex(enc_propose.view_of()) == propose_hex
+    let dec_propose = HandshakeMsg.decode_cbor(hex_bytes(propose_hex).view_of())?
+    assert to_hex(dec_propose.encode_cbor().view_of()) == propose_hex
+
+    let accept_hex = "83010a8202f4"
+    let accept_msg = HandshakeMsg.AcceptVersion { version: 10u16, data_cbor: v7_data }
+    assert to_hex(accept_msg.encode_cbor().view_of()) == accept_hex
+    assert HandshakeMsg.decode_cbor(hex_bytes(accept_hex).view_of())? == accept_msg
+
+    let refuse_mm_hex = "82028200840708090a"
+    let refuse_mm = HandshakeMsg.Refuse {
+        reason: .VersionMismatch { supported_versions: [7u16, 8u16, 9u16, 10u16] },
+    }
+    assert to_hex(refuse_mm.encode_cbor().view_of()) == refuse_mm_hex
+    assert HandshakeMsg.decode_cbor(hex_bytes(refuse_mm_hex).view_of())? == refuse_mm
+
+    let refuse_dec_hex = "820283010163666f6f"
+    let refuse_dec = HandshakeMsg.Refuse {
+        reason: .HandshakeDecodeError { version: 1u16, message: "foo" },
+    }
+    assert to_hex(refuse_dec.encode_cbor().view_of()) == refuse_dec_hex
+    assert HandshakeMsg.decode_cbor(hex_bytes(refuse_dec_hex).view_of())? == refuse_dec
+
+    let refuse_ref_hex = "820283020163666f6f"
+    let refuse_ref = HandshakeMsg.Refuse {
+        reason: .Refused { version: 1u16, message: "foo" },
+    }
+    assert to_hex(refuse_ref.encode_cbor().view_of()) == refuse_ref_hex
+    assert HandshakeMsg.decode_cbor(hex_bytes(refuse_ref_hex).view_of())? == refuse_ref
+
+    // NtN v13/v14 4-element version data: [networkMagic, initiatorOnly, peerSharing, query].
+    let ntn_data = NtnVersionData {
+        network_magic: aorta_types.MAINNET_MAGIC,
+        initiator_only_diffusion_mode: false,
+        peer_sharing: .Enabled,
+        query: false,
+    }
+    let ntn_wire = ntn_data.encode_cbor()
+    assert to_hex(ntn_wire.view_of()) == "841a2d964a09f401f4"
+    assert NtnVersionData.decode_cbor(ntn_wire.view_of())? == ntn_data
+
+    // NtN v13+ rejects peerSharing > 1 (v11/v12 mode 2 is invalid on v13+).
+    let bad_ps: Result<NtnVersionData, aorta_types.CodecError> = try {
+        Result.Ok(NtnVersionData.decode_cbor(hex_bytes("8402f402f4").view_of())?)
+    } catch {
+        err => Result.Err(err),
+    }
+    assert bad_ps is .Err(.MalformedCbor)
+
+    // NtC v16..v20 wire version numbers (0x8000 | 16..20 = 32784..32788) and 2-element version data.
+    assert NTC_V16 == 32_784u16 && ntc_wire_version(16u16) == NTC_V16
+    assert NTC_V20 == 32_788u16 && ntc_version_number(NTC_V20) == .Some(20u16)
+    assert !is_ntc_version(NTN_V14) && is_ntc_version(NTC_V16)
+    let ntc_data = NtcVersionData {
+        network_magic: aorta_types.MAINNET_MAGIC,
+        query: false,
+    }
+    let ntc_wire = ntc_data.encode_cbor()
+    assert to_hex(ntc_wire.view_of()) == "821a2d964a09f4"
+    assert NtcVersionData.decode_cbor(ntc_wire.view_of())? == ntc_data
+
+    // Duplicate version map keys must be rejected.
+    let dup_wire = hex_bytes("8200a20d8402f400f40d8402f400f4")
+    let rejected_dup: Result<HandshakeMsg, aorta_types.CodecError> = try {
+        Result.Ok(HandshakeMsg.decode_cbor(dup_wire.view_of())?)
+    } catch {
+        err => Result.Err(err),
+    }
+    assert rejected_dup is .Err(.MalformedCbor)
+}
+
+test "Handshake negotiate_ntn and negotiate_ntc select highest common version, handle query and refusals" {
+    let server_ntn_data = NtnVersionData {
+        network_magic: aorta_types.DEVNET_MAGIC,
+        initiator_only_diffusion_mode: false,
+        peer_sharing: .Enabled,
+        query: false,
+    }
+    let server_ntn = default_ntn_offers(server_ntn_data)
+
+    // 1. Client offers v13 (query=true) & v14 (query=false, initiatorOnly=true, peerSharing=Disabled):
+    // Highest common is v14 (query=false), so server accepts v14 with agreed data.
+    let client_v13 = NtnVersionData {
+        network_magic: aorta_types.DEVNET_MAGIC,
+        initiator_only_diffusion_mode: false,
+        peer_sharing: .Enabled,
+        query: true,
+    }
+    let client_v14 = NtnVersionData {
+        network_magic: aorta_types.DEVNET_MAGIC,
+        initiator_only_diffusion_mode: true,
+        peer_sharing: .Disabled,
+        query: false,
+    }
+    let prop_entries: Vec<VersionEntry> = [
+        VersionEntry { version: NTN_V13, data_cbor: client_v13.encode_cbor() },
+        VersionEntry { version: NTN_V14, data_cbor: client_v14.encode_cbor() },
+    ]
+    let out1 = negotiate_ntn(server_ntn.view_of(), prop_entries.view_of())
+    assert out1 is .Accepted { version: 14u16, .. }
+    if out1 is .Accepted { data, reply, .. } {
+        assert data.initiator_only_diffusion_mode == true
+        assert data.peer_sharing == .Disabled
+        assert data.query == false
+        assert HandshakeMsg.decode_cbor(reply.encode_cbor().view_of())? == reply
+    }
+
+    // 2. Query mode on highest common version -> MsgQueryReply.
+    let query_prop = propose_ntn([
+        NtnOfferedVersion {
+            version: NTN_V14,
+            data: NtnVersionData {
+                network_magic: aorta_types.DEVNET_MAGIC,
+                initiator_only_diffusion_mode: true,
+                peer_sharing: .Disabled,
+                query: true,
+            },
+        },
+    ])
+    let .ProposeVersions { versions: qv } = query_prop else {
+        assert false
+        return
+    }
+    let out2 = negotiate_ntn(server_ntn.view_of(), qv.view_of())
+    assert out2 is .QueryReplied { .. }
+    if out2 is .QueryReplied { reply } {
+        assert HandshakeMsg.decode_cbor(reply.encode_cbor().view_of())? == reply
+    }
+
+    // 3. Magic mismatch even with query=true -> Refused (matches gouroboros query_negotiation_test.go).
+    let bad_magic_entries: Vec<VersionEntry> = [
+        VersionEntry {
+            version: NTN_V14,
+            data_cbor: NtnVersionData {
+                network_magic: aorta_types.MAINNET_MAGIC,
+                initiator_only_diffusion_mode: false,
+                peer_sharing: .Disabled,
+                query: true,
+            }.encode_cbor(),
+        },
+    ]
+    let out3 = negotiate_ntn(server_ntn.view_of(), bad_magic_entries.view_of())
+    assert out3 is .Refused { reply: .Refuse { reason: .Refused { version: 14u16, .. } } }
+
+    // 4. Disjoint versions -> VersionMismatch with sorted supported versions [13, 14].
+    let disjoint_entries: Vec<VersionEntry> = [
+        VersionEntry { version: 15u16, data_cbor: hex_bytes("84182af400f4") },
+    ]
+    let out4 = negotiate_ntn(server_ntn.view_of(), disjoint_entries.view_of())
+    if out4 is .Refused { reply: .Refuse { reason: .VersionMismatch { supported_versions: sv } } } {
+        assert sv.len() == 2u64 && sv[0] == 13u16 && sv[1] == 14u16
+    } else {
+        assert false
+    }
+
+    // 5. NtC v16..v20 selects highest common version (NTC_V20 = 32788).
+    let server_ntc = default_ntc_offers(NtcVersionData {
+        network_magic: aorta_types.PREVIEW_MAGIC,
+        query: false,
+    })
+    let client_ntc = propose_ntc(default_ntc_offers(NtcVersionData {
+        network_magic: aorta_types.PREVIEW_MAGIC,
+        query: false,
+    }))
+    let .ProposeVersions { versions: cv } = client_ntc else {
+        assert false
+        return
+    }
+    let ntc_out = negotiate_ntc(server_ntc.view_of(), cv.view_of())
+    assert ntc_out is .Accepted { version: 32_788u16, .. }
+}
+
+// ============================================================================
+// 3. ChainSync Golden Vectors (NtN ID 2 & NtC ID 5)
+// ============================================================================
+
+test "ChainSync CBOR matches gouroboros golden hex vectors" {
+    assert to_hex(ChainSyncMsg.RequestNext.encode_cbor().view_of()) == "8100"
+    assert ChainSyncMsg.decode_cbor(hex_bytes("8100").view_of())? == ChainSyncMsg.RequestNext
+
+    assert to_hex(ChainSyncMsg.AwaitReply.encode_cbor().view_of()) == "8101"
+    assert ChainSyncMsg.decode_cbor(hex_bytes("8101").view_of())? == ChainSyncMsg.AwaitReply
+
+    assert to_hex(ChainSyncMsg.Done.encode_cbor().view_of()) == "8107"
+    assert ChainSyncMsg.decode_cbor(hex_bytes("8107").view_of())? == ChainSyncMsg.Done
+
+    let tip_hash = aorta_types.Hash32.from_slice(
+        hex_bytes("1979d7dd2c7211cb7ce393c83aceca09675ec7786741620676e16c3ad3ac8103").view_of(),
+    )?
+    let tip = aorta_types.Tip {
+        point: aorta_types.Point.Block {
+            slot: aorta_types.SlotNo { raw: 55_709_684u64 },
+            hash: tip_hash,
+        },
+        block_no: aorta_types.BlockNo { raw: 3_478_323u64 },
+    }
+
+    let rb_hex = "83038082821a03520ff458201979d7dd2c7211cb7ce393c83aceca09675ec7786741620676e16c3ad3ac81031a00351333"
+    let rb = ChainSyncMsg.RollBackward { point: .Origin, tip }
+    assert to_hex(rb.encode_cbor().view_of()) == rb_hex
+    assert ChainSyncMsg.decode_cbor(hex_bytes(rb_hex).view_of())? == rb
+
+    let fi_empty_hex = "820480"
+    let fi_empty = ChainSyncMsg.FindIntersect { points: [] }
+    assert to_hex(fi_empty.encode_cbor().view_of()) == fi_empty_hex
+    assert ChainSyncMsg.decode_cbor(hex_bytes(fi_empty_hex).view_of())? == fi_empty
+
+    let fi_origin_hex = "82048180"
+    let fi_origin = ChainSyncMsg.FindIntersect { points: [.Origin] }
+    assert to_hex(fi_origin.encode_cbor().view_of()) == fi_origin_hex
+    assert ChainSyncMsg.decode_cbor(hex_bytes(fi_origin_hex).view_of())? == fi_origin
+
+    let shelley_hash = aorta_types.Hash32.from_slice(
+        hex_bytes("7e16781b40ebf8b6da18f7b5e8ade855d6738095ef2f1c58c77e88b6e45997a4").view_of(),
+    )?
+    let fi_shelley_hex = "820481821a001863bf58207e16781b40ebf8b6da18f7b5e8ade855d6738095ef2f1c58c77e88b6e45997a4"
+    let fi_shelley = ChainSyncMsg.FindIntersect {
+        points: [
+            aorta_types.Point.Block {
+                slot: aorta_types.SlotNo { raw: 1_598_399u64 },
+                hash: shelley_hash,
+            },
+        ],
+    }
+    assert to_hex(fi_shelley.encode_cbor().view_of()) == fi_shelley_hex
+    assert ChainSyncMsg.decode_cbor(hex_bytes(fi_shelley_hex).view_of())? == fi_shelley
+
+    let if_hex = "83058082821a03520ff458201979d7dd2c7211cb7ce393c83aceca09675ec7786741620676e16c3ad3ac81031a00351333"
+    let if_msg = ChainSyncMsg.IntersectFound { point: .Origin, tip }
+    assert to_hex(if_msg.encode_cbor().view_of()) == if_hex
+    assert ChainSyncMsg.decode_cbor(hex_bytes(if_hex).view_of())? == if_msg
+
+    let inf_hex = "820682821a03520ff458201979d7dd2c7211cb7ce393c83aceca09675ec7786741620676e16c3ad3ac81031a00351333"
+    let inf_msg = ChainSyncMsg.IntersectNotFound { tip }
+    assert to_hex(inf_msg.encode_cbor().view_of()) == inf_hex
+    assert ChainSyncMsg.decode_cbor(hex_bytes(inf_hex).view_of())? == inf_msg
+
+    // MsgRollForward real Cardano testnet Byron EBB golden vector from gouroboros testdata.
+    let real_rf_hex = "830282008282001a0009e397d8185850851a4170cb17582096fceff972c2c06bd3bb5243c39215333be6d56aaf4823073dca31afe5038471582069bc32be98bb4567c0d60f571781e92c9f3100b119d03ff8886ad3f4e2a0eff78200810081a082821a035289e35820c89e652408ec269379751c8b2bf0137297bf9f5d0fb2e76e19acf63d783c3a661a003516f4"
+    let decoded_real_rf = ChainSyncMsg.decode_cbor(hex_bytes(real_rf_hex).view_of())?
+    assert to_hex(decoded_real_rf.encode_cbor().view_of()) == real_rf_hex
+    if decoded_real_rf is .RollForward { tip: rf_tip, payload_cbor: rf_raw } {
+        let expected_rf_hash = aorta_types.Hash32.from_slice(
+            hex_bytes("c89e652408ec269379751c8b2bf0137297bf9f5d0fb2e76e19acf63d783c3a66").view_of(),
+        )?
+        assert rf_tip.point == aorta_types.Point.Block {
+            slot: aorta_types.SlotNo { raw: 55_740_899u64 },
+            hash: expected_rf_hash,
+        }
+        assert rf_tip.block_no == aorta_types.BlockNo { raw: 3_479_284u64 }
+        assert rf_raw.len() > 80u64
+    } else {
+        assert false
+    }
+
+    // MsgRollForward synthetic round-trip preserving exact raw CBOR payload bytes.
+    let rf_payload = hex_bytes("8206d81844deadbeef")
+    let rf = ChainSyncMsg.RollForward { payload_cbor: rf_payload, tip }
+    let rf_wire = rf.encode_cbor()
+    assert ChainSyncMsg.decode_cbor(rf_wire.view_of())? == rf
+}
+
+// ============================================================================
+// 4. BlockFetch Golden Vectors (NtN ID 3)
+// ============================================================================
+
+test "BlockFetch CBOR matches gouroboros golden hex vectors" {
+    let req_hex = "830082187b58200101010101010101010101010101010101010101010101010101010101010101821901c858200909090909090909090909090909090909090909090909090909090909090909"
+    let req = BlockFetchMsg.RequestRange {
+        lower: aorta_types.Point.Block { slot: aorta_types.SlotNo { raw: 123u64 }, hash: fill_hash32(0x01u8) },
+        upper: aorta_types.Point.Block { slot: aorta_types.SlotNo { raw: 456u64 }, hash: fill_hash32(0x09u8) },
+    }
+    assert to_hex(req.encode_cbor().view_of()) == req_hex
+    assert BlockFetchMsg.decode_cbor(hex_bytes(req_hex).view_of())? == req
+
+    assert to_hex(BlockFetchMsg.ClientDone.encode_cbor().view_of()) == "8101"
+    assert BlockFetchMsg.decode_cbor(hex_bytes("8101").view_of())? == BlockFetchMsg.ClientDone
+
+    assert to_hex(BlockFetchMsg.StartBatch.encode_cbor().view_of()) == "8102"
+    assert BlockFetchMsg.decode_cbor(hex_bytes("8102").view_of())? == BlockFetchMsg.StartBatch
+
+    assert to_hex(BlockFetchMsg.NoBlocks.encode_cbor().view_of()) == "8103"
+    assert BlockFetchMsg.decode_cbor(hex_bytes("8103").view_of())? == BlockFetchMsg.NoBlocks
+
+    let blk_hex = "8204d818458206820102"
+    let blk = BlockFetchMsg.Block { wrapped_block: hex_bytes("8206820102") }
+    assert to_hex(blk.encode_cbor().view_of()) == blk_hex
+    assert BlockFetchMsg.decode_cbor(hex_bytes(blk_hex).view_of())? == blk
+
+    assert to_hex(BlockFetchMsg.BatchDone.encode_cbor().view_of()) == "8105"
+    assert BlockFetchMsg.decode_cbor(hex_bytes("8105").view_of())? == BlockFetchMsg.BatchDone
+}
+
+// ============================================================================
+// 5. TxSubmission2 Golden Vectors (NtN ID 4)
+// ============================================================================
+
+test "TxSubmission2 CBOR matches gouroboros golden hex vectors" {
+    let req_ids_hex = "8400f50a14"
+    let req_ids = TxSubmissionMsg.RequestTxIds { blocking: true, ack: 10u16, req: 20u16 }
+    assert to_hex(req_ids.encode_cbor().view_of()) == req_ids_hex
+    assert TxSubmissionMsg.decode_cbor(hex_bytes(req_ids_hex).view_of())? == req_ids
+
+    let reply_ids_hex = "82019f8282015820010200000000000000000000000000000000000000000000000000000000000018648282025820030400000000000000000000000000000000000000000000000000000000000018c8ff"
+    let reply_ids = TxSubmissionMsg.ReplyTxIds {
+        tx_ids: [
+            TxIdAndSize {
+                era_tx_id: EraTxId { era_id: 1u16, tx_id: aorta_types.TxId { hash: prefix_hash32(0x01u8, 0x02u8) } },
+                size: 100u32,
+            },
+            TxIdAndSize {
+                era_tx_id: EraTxId { era_id: 2u16, tx_id: aorta_types.TxId { hash: prefix_hash32(0x03u8, 0x04u8) } },
+                size: 200u32,
+            },
+        ],
+    }
+    assert to_hex(reply_ids.encode_cbor().view_of()) == reply_ids_hex
+    assert TxSubmissionMsg.decode_cbor(hex_bytes(reply_ids_hex).view_of())? == reply_ids
+
+    let req_txs_hex = "82029f820158200100000000000000000000000000000000000000000000000000000000000000820258200200000000000000000000000000000000000000000000000000000000000000ff"
+    let req_txs = TxSubmissionMsg.RequestTxs {
+        tx_ids: [
+            EraTxId { era_id: 1u16, tx_id: aorta_types.TxId { hash: prefix_hash32(0x01u8, 0x00u8) } },
+            EraTxId { era_id: 2u16, tx_id: aorta_types.TxId { hash: prefix_hash32(0x02u8, 0x00u8) } },
+        ],
+    }
+    assert to_hex(req_txs.encode_cbor().view_of()) == req_txs_hex
+    assert TxSubmissionMsg.decode_cbor(hex_bytes(req_txs_hex).view_of())? == req_txs
+
+    let reply_txs_hex = "82039f8201d818430102038202d81843040506ff"
+    let reply_txs = TxSubmissionMsg.ReplyTxs {
+        txs: [
+            EraTxBody { era_id: 1u16, body: [0x01u8, 0x02u8, 0x03u8] },
+            EraTxBody { era_id: 2u16, body: [0x04u8, 0x05u8, 0x06u8] },
+        ],
+    }
+    assert to_hex(reply_txs.encode_cbor().view_of()) == reply_txs_hex
+    assert TxSubmissionMsg.decode_cbor(hex_bytes(reply_txs_hex).view_of())? == reply_txs
+
+    assert to_hex(TxSubmissionMsg.Done.encode_cbor().view_of()) == "8104"
+    assert TxSubmissionMsg.decode_cbor(hex_bytes("8104").view_of())? == TxSubmissionMsg.Done
+
+    assert to_hex(TxSubmissionMsg.Init.encode_cbor().view_of()) == "8106"
+    assert TxSubmissionMsg.decode_cbor(hex_bytes("8106").view_of())? == TxSubmissionMsg.Init
+}
+
+// ============================================================================
+// 6. KeepAlive Golden Vectors (NtN ID 8)
+// ============================================================================
+
+test "KeepAlive CBOR matches gouroboros golden hex vectors" {
+    let ping = KeepAliveMsg.KeepAlive { cookie: 12_345u16 }
+    assert to_hex(ping.encode_cbor().view_of()) == "8200193039"
+    assert KeepAliveMsg.decode_cbor(hex_bytes("8200193039").view_of())? == ping
+
+    let pong = KeepAliveMsg.KeepAliveResponse { cookie: 12_345u16 }
+    assert to_hex(pong.encode_cbor().view_of()) == "8201193039"
+    assert KeepAliveMsg.decode_cbor(hex_bytes("8201193039").view_of())? == pong
+
+    assert to_hex(KeepAliveMsg.Done.encode_cbor().view_of()) == "8102"
+    assert KeepAliveMsg.decode_cbor(hex_bytes("8102").view_of())? == KeepAliveMsg.Done
+}
+
+// ============================================================================
+// 7. PeerSharing Golden Vectors (NtN ID 10)
+// ============================================================================
+
+test "PeerSharing CBOR matches gouroboros golden hex vectors (IPv4, IPv6 v13+, IPv6 legacy v11)" {
+    let req = PeerSharingMsg.ShareRequest { amount: 7u8 }
+    assert to_hex(req.encode_cbor().view_of()) == "820007"
+    assert PeerSharingMsg.decode_cbor(hex_bytes("820007").view_of())? == req
+
+    let share = PeerSharingMsg.SharePeers {
+        peers: [PeerAddress.IPv4 { addr: [1u8, 2u8, 3u8, 4u8], port: 3001u16 }],
+    }
+    assert to_hex(share.encode_cbor().view_of()) == "82018183001a04030201190bb9"
+    assert PeerSharingMsg.decode_cbor(hex_bytes("82018183001a04030201190bb9").view_of())? == share
+
+    let empty = PeerSharingMsg.SharePeers { peers: [] }
+    assert to_hex(empty.encode_cbor().view_of()) == "820180"
+    assert PeerSharingMsg.decode_cbor(hex_bytes("820180").view_of())? == empty
+    assert PeerSharingMsg.decode_cbor(hex_bytes("9f019fffff").view_of())? == empty
+
+    assert to_hex(PeerSharingMsg.Done.encode_cbor().view_of()) == "8102"
+    assert PeerSharingMsg.decode_cbor(hex_bytes("8102").view_of())? == PeerSharingMsg.Done
+
+    // Reference IPv4 and IPv6 PeerAddress vectors from TestPeerAddressReferenceEncoding.
+    let v4_loop = PeerAddress.IPv4 { addr: [127u8, 0u8, 0u8, 1u8], port: 3001u16 }
+    assert to_hex(v4_loop.encode_cbor().view_of()) == "83001a0100007f190bb9"
+    assert PeerAddress.decode_cbor(hex_bytes("83001a0100007f190bb9").view_of())? == v4_loop
+
+    let v6_loop = PeerAddress.IPv6 { words: [0u32, 0u32, 0u32, 1u32], port: 3001u16 }
+    assert to_hex(v6_loop.encode_cbor().view_of()) == "860100000001190bb9"
+    assert PeerAddress.decode_cbor(hex_bytes("860100000001190bb9").view_of())? == v6_loop
+
+    let v6_doc = PeerAddress.IPv6 { words: [0x2001_0db8u32, 0u32, 0u32, 1u32], port: 3001u16 }
+    assert to_hex(v6_doc.encode_cbor().view_of()) == "86011a20010db8000001190bb9"
+    assert PeerAddress.decode_cbor(hex_bytes("86011a20010db8000001190bb9").view_of())? == v6_doc
+
+    // Legacy v11 8-element IPv6 decodes cleanly to the same address.
+    assert PeerAddress.decode_cbor(hex_bytes("88011a20010db80000010000190bb9").view_of())? == v6_doc
+
+    let v6_distinct = PeerAddress.from_ipv6_bytes(
+        [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8, 16u8],
+        3001u16,
+    )
+    let v6_distinct_hex = "86011a010203041a050607081a090a0b0c1a0d0e0f10190bb9"
+    assert to_hex(v6_distinct.encode_cbor().view_of()) == v6_distinct_hex
+    assert PeerAddress.decode_cbor(hex_bytes(v6_distinct_hex).view_of())? == v6_distinct
+}
+
+// ============================================================================
+// 8. LocalTxSubmission Golden Vectors (NtC ID 6)
+// ============================================================================
+
+test "LocalTxSubmission CBOR matches gouroboros golden hex vectors" {
+    let submit_hex = "82008204d818468144deadbeef"
+    let submit = LocalTxSubmissionMsg.SubmitTx {
+        era_id: 4u16,
+        tx_cbor: hex_bytes("8144deadbeef"),
+    }
+    assert to_hex(submit.encode_cbor().view_of()) == submit_hex
+    assert LocalTxSubmissionMsg.decode_cbor(hex_bytes(submit_hex).view_of())? == submit
+
+    assert to_hex(LocalTxSubmissionMsg.AcceptTx.encode_cbor().view_of()) == "8101"
+    assert LocalTxSubmissionMsg.decode_cbor(hex_bytes("8101").view_of())? == LocalTxSubmissionMsg.AcceptTx
+
+    let reject_hex = "8202820204"
+    let reject = LocalTxSubmissionMsg.RejectTx { reason_cbor: hex_bytes("820204") }
+    assert to_hex(reject.encode_cbor().view_of()) == reject_hex
+    assert LocalTxSubmissionMsg.decode_cbor(hex_bytes(reject_hex).view_of())? == reject
+
+    assert to_hex(LocalTxSubmissionMsg.Done.encode_cbor().view_of()) == "8103"
+    assert LocalTxSubmissionMsg.decode_cbor(hex_bytes("8103").view_of())? == LocalTxSubmissionMsg.Done
+}
+
+// ============================================================================
+// 9. LocalStateQuery Golden Vectors (NtC ID 7)
+// ============================================================================
+
+test "LocalStateQuery CBOR matches gouroboros golden hex vectors for tags 0..11" {
+    let acq = LocalStateQueryMsg.Acquire { point: .Origin }
+    assert to_hex(acq.encode_cbor().view_of()) == "820080"
+    assert LocalStateQueryMsg.decode_cbor(hex_bytes("820080").view_of())? == acq
+
+    assert to_hex(LocalStateQueryMsg.Acquired.encode_cbor().view_of()) == "8101"
+    assert LocalStateQueryMsg.decode_cbor(hex_bytes("8101").view_of())? == LocalStateQueryMsg.Acquired
+
+    let fail_old = LocalStateQueryMsg.Failure { failure: .PointTooOld }
+    assert to_hex(fail_old.encode_cbor().view_of()) == "820200"
+    assert LocalStateQueryMsg.decode_cbor(hex_bytes("820200").view_of())? == fail_old
+
+    let fail_chain = LocalStateQueryMsg.Failure { failure: .PointNotOnChain }
+    assert to_hex(fail_chain.encode_cbor().view_of()) == "820201"
+    assert LocalStateQueryMsg.decode_cbor(hex_bytes("820201").view_of())? == fail_chain
+
+    let q_hex = "8203820082028101"
+    let q = LocalStateQueryMsg.Query { query_cbor: hex_bytes("820082028101") }
+    assert to_hex(q.encode_cbor().view_of()) == q_hex
+    assert LocalStateQueryMsg.decode_cbor(hex_bytes(q_hex).view_of())? == q
+
+    let res_hex = "820405"
+    let res = LocalStateQueryMsg.Result { result_cbor: [0x05u8] }
+    assert to_hex(res.encode_cbor().view_of()) == res_hex
+    assert LocalStateQueryMsg.decode_cbor(hex_bytes(res_hex).view_of())? == res
+
+    assert to_hex(LocalStateQueryMsg.Release.encode_cbor().view_of()) == "8105"
+    assert LocalStateQueryMsg.decode_cbor(hex_bytes("8105").view_of())? == LocalStateQueryMsg.Release
+
+    let re_acq = LocalStateQueryMsg.ReAcquire { point: .Origin }
+    assert to_hex(re_acq.encode_cbor().view_of()) == "820680"
+    assert LocalStateQueryMsg.decode_cbor(hex_bytes("820680").view_of())? == re_acq
+
+    assert to_hex(LocalStateQueryMsg.Done.encode_cbor().view_of()) == "8107"
+    assert LocalStateQueryMsg.decode_cbor(hex_bytes("8107").view_of())? == LocalStateQueryMsg.Done
+
+    assert to_hex(LocalStateQueryMsg.AcquireVolatileTip.encode_cbor().view_of()) == "8108"
+    assert LocalStateQueryMsg.decode_cbor(hex_bytes("8108").view_of())? == LocalStateQueryMsg.AcquireVolatileTip
+
+    assert to_hex(LocalStateQueryMsg.ReAcquireVolatileTip.encode_cbor().view_of()) == "8109"
+    assert LocalStateQueryMsg.decode_cbor(hex_bytes("8109").view_of())? == LocalStateQueryMsg.ReAcquireVolatileTip
+
+    assert to_hex(LocalStateQueryMsg.AcquireImmutableTip.encode_cbor().view_of()) == "810a"
+    assert LocalStateQueryMsg.decode_cbor(hex_bytes("810a").view_of())? == LocalStateQueryMsg.AcquireImmutableTip
+
+    assert to_hex(LocalStateQueryMsg.ReAcquireImmutableTip.encode_cbor().view_of()) == "810b"
+    assert LocalStateQueryMsg.decode_cbor(hex_bytes("810b").view_of())? == LocalStateQueryMsg.ReAcquireImmutableTip
+}
+
+// ============================================================================
+// 10. LocalTxMonitor Golden Vectors (NtC ID 9)
+// ============================================================================
+
+test "LocalTxMonitor CBOR matches gouroboros golden hex vectors for tags 0..12" {
+    assert to_hex(LocalTxMonitorMsg.Done.encode_cbor().view_of()) == "8100"
+    assert LocalTxMonitorMsg.decode_cbor(hex_bytes("8100").view_of())? == LocalTxMonitorMsg.Done
+
+    assert to_hex(LocalTxMonitorMsg.Acquire.encode_cbor().view_of()) == "8101"
+    assert to_hex(LocalTxMonitorMsg.await_acquire().encode_cbor().view_of()) == "8101"
+    assert LocalTxMonitorMsg.decode_cbor(hex_bytes("8101").view_of())? == LocalTxMonitorMsg.Acquire
+
+    let acq = LocalTxMonitorMsg.Acquired { slot: aorta_types.SlotNo { raw: 1234u64 } }
+    assert to_hex(acq.encode_cbor().view_of()) == "82021904d2"
+    assert LocalTxMonitorMsg.decode_cbor(hex_bytes("82021904d2").view_of())? == acq
+
+    assert to_hex(LocalTxMonitorMsg.Release.encode_cbor().view_of()) == "8103"
+    assert LocalTxMonitorMsg.decode_cbor(hex_bytes("8103").view_of())? == LocalTxMonitorMsg.Release
+
+    assert to_hex(LocalTxMonitorMsg.NextTx.encode_cbor().view_of()) == "8105"
+    assert LocalTxMonitorMsg.decode_cbor(hex_bytes("8105").view_of())? == LocalTxMonitorMsg.NextTx
+
+    let reply_none = LocalTxMonitorMsg.ReplyNextTx { tx: .None }
+    assert to_hex(reply_none.encode_cbor().view_of()) == "8106"
+    assert LocalTxMonitorMsg.decode_cbor(hex_bytes("8106").view_of())? == reply_none
+
+    let reply_some_hex = "82068205d81844deadbeef"
+    let reply_some = LocalTxMonitorMsg.ReplyNextTx {
+        tx: .Some(MonitoredTx { era_id: 5u8, tx_cbor: [0xdeu8, 0xadu8, 0xbeu8, 0xefu8] }),
+    }
+    assert to_hex(reply_some.encode_cbor().view_of()) == reply_some_hex
+    assert LocalTxMonitorMsg.decode_cbor(hex_bytes(reply_some_hex).view_of())? == reply_some
+
+    let has_tx_hex = "820782065820dededededededededededededededededededededededededededededededede"
+    let has_tx = LocalTxMonitorMsg.HasTx {
+        era_id: 6u8,
+        tx_id: aorta_types.TxId { hash: fill_hash32(0xdeu8) },
+    }
+    assert to_hex(has_tx.encode_cbor().view_of()) == has_tx_hex
+    assert LocalTxMonitorMsg.decode_cbor(hex_bytes(has_tx_hex).view_of())? == has_tx
+
+    // Untagged bare hash in MsgHasTx must be rejected (matches TestMsgHasTxRejectsUntaggedTransactionId).
+    let untagged_has_tx = hex_bytes("82075820dededededededededededededededededededededededededededededededede")
+    let rejected_untagged: Result<LocalTxMonitorMsg, aorta_types.CodecError> = try {
+        Result.Ok(LocalTxMonitorMsg.decode_cbor(untagged_has_tx.view_of())?)
+    } catch {
+        err => Result.Err(err),
+    }
+    assert rejected_untagged is .Err(.MalformedCbor)
+
+    let reply_has = LocalTxMonitorMsg.ReplyHasTx { present: true }
+    assert to_hex(reply_has.encode_cbor().view_of()) == "8208f5"
+    assert LocalTxMonitorMsg.decode_cbor(hex_bytes("8208f5").view_of())? == reply_has
+
+    assert to_hex(LocalTxMonitorMsg.GetSizes.encode_cbor().view_of()) == "8109"
+    assert LocalTxMonitorMsg.decode_cbor(hex_bytes("8109").view_of())? == LocalTxMonitorMsg.GetSizes
+
+    let sizes_hex = "820a831904d2190929190d80"
+    let sizes = LocalTxMonitorMsg.ReplyGetSizes {
+        sizes: MempoolSizes { capacity: 1234u32, size: 2345u32, num_txs: 3456u32 },
+    }
+    assert to_hex(sizes.encode_cbor().view_of()) == sizes_hex
+    assert LocalTxMonitorMsg.decode_cbor(hex_bytes(sizes_hex).view_of())? == sizes
+
+    assert to_hex(LocalTxMonitorMsg.GetMeasures.encode_cbor().view_of()) == "810b"
+    assert LocalTxMonitorMsg.decode_cbor(hex_bytes("810b").view_of())? == LocalTxMonitorMsg.GetMeasures
+
+    let measures1_hex = "830c02a1717472616e73616374696f6e5f62797465738218641903e8"
+    let measures1 = LocalTxMonitorMsg.ReplyGetMeasures {
+        tx_count: 2u32,
+        measures: [MempoolMeasure { name: MEASURE_TRANSACTION_BYTES, size: 100u64, capacity: 1000u64 }],
+    }
+    assert to_hex(measures1.encode_cbor().view_of()) == measures1_hex
+    assert LocalTxMonitorMsg.decode_cbor(hex_bytes(measures1_hex).view_of())? == measures1
+
+    // Full 4-measure node golden vector from TestMsgReplyGetMeasuresDecodesNodeMeasures.
+    let measures4_hex = "830c01a46f65785f756e6974735f6d656d6f7279821a0006e5af1a089544006e65785f756e6974735f7374657073821a087f60501b00000009502f9000777265666572656e63655f736372697074735f627974657382001a00200000717472616e73616374696f6e5f6279746573821910e11a0002c000"
+    let measures4 = LocalTxMonitorMsg.ReplyGetMeasures {
+        tx_count: 1u32,
+        measures: [
+            MempoolMeasure { name: MEASURE_EX_UNITS_MEMORY, size: 452_015u64, capacity: 144_000_000u64 },
+            MempoolMeasure { name: MEASURE_EX_UNITS_STEPS, size: 142_565_456u64, capacity: 40_000_000_000u64 },
+            MempoolMeasure { name: MEASURE_REFERENCE_SCRIPTS_BYTES, size: 0u64, capacity: 2_097_152u64 },
+            MempoolMeasure { name: MEASURE_TRANSACTION_BYTES, size: 4_321u64, capacity: 180_224u64 },
+        ],
+    }
+    assert to_hex(measures4.encode_cbor().view_of()) == measures4_hex
+    assert LocalTxMonitorMsg.decode_cbor(hex_bytes(measures4_hex).view_of())? == measures4
+}
+
+// ============================================================================
+// 11. Negative CBOR Wire Validation Tests
+// ============================================================================
+
+test "CBOR decoders reject truncated input, trailing bytes, unknown tags, bad Tag 24, and duplicate keys" {
+    // Truncated empty input -> CodecError.Truncated.
+    let empty: [u8] = []
+    let r_empty: Result<KeepAliveMsg, aorta_types.CodecError> = try {
+        Result.Ok(KeepAliveMsg.decode_cbor(empty)?)
+    } catch {
+        err => Result.Err(err),
+    }
+    assert r_empty is .Err(.Truncated)
+
+    // Trailing byte after valid message -> CodecError.TrailingBytes.
+    let r_trail: Result<KeepAliveMsg, aorta_types.CodecError> = try {
+        Result.Ok(KeepAliveMsg.decode_cbor(hex_bytes("810200").view_of())?)
+    } catch {
+        err => Result.Err(err),
+    }
+    assert r_trail is .Err(.TrailingBytes)
+
+    // Unknown message tags -> CodecError.MalformedCbor.
+    let r_unknown_cs: Result<ChainSyncMsg, aorta_types.CodecError> = try {
+        Result.Ok(ChainSyncMsg.decode_cbor(hex_bytes("811863").view_of())?)
+    } catch {
+        err => Result.Err(err),
+    }
+    assert r_unknown_cs is .Err(.MalformedCbor)
+
+    // BlockFetch MsgBlock with wrong CBOR tag (25 instead of 24) -> MalformedCbor.
+    let r_bad_tag: Result<BlockFetchMsg, aorta_types.CodecError> = try {
+        Result.Ok(BlockFetchMsg.decode_cbor(hex_bytes("8204d8194100").view_of())?)
+    } catch {
+        err => Result.Err(err),
+    }
+    assert r_bad_tag is .Err(.MalformedCbor)
+
+    // LocalStateQuery MsgFailure with invalid failure code 2 -> MalformedCbor.
+    let r_bad_fail: Result<LocalStateQueryMsg, aorta_types.CodecError> = try {
+        Result.Ok(LocalStateQueryMsg.decode_cbor(hex_bytes("820202").view_of())?)
+    } catch {
+        err => Result.Err(err),
+    }
+    assert r_bad_fail is .Err(.MalformedCbor)
+
+    // LocalTxMonitor MsgHasTx with 31-byte hash -> InvalidHashLength { expected: 32, actual: 31 }.
+    let short_hash_hex = "82078206581fdedededededededededededededededededededededededededededededede"
+    let r_short_hash: Result<LocalTxMonitorMsg, aorta_types.CodecError> = try {
+        Result.Ok(LocalTxMonitorMsg.decode_cbor(hex_bytes(short_hash_hex).view_of())?)
+    } catch {
+        err => Result.Err(err),
+    }
+    assert r_short_hash is .Err(.InvalidHashLength { expected: 32u64, actual: 31u64 })
+
+    // LocalTxMonitor MsgReplyGetMeasures with duplicate key -> MalformedCbor.
+    let dup_meas_hex = "830c01a261618201026161820102"
+    let r_dup_meas: Result<LocalTxMonitorMsg, aorta_types.CodecError> = try {
+        Result.Ok(LocalTxMonitorMsg.decode_cbor(hex_bytes(dup_meas_hex).view_of())?)
+    } catch {
+        err => Result.Err(err),
+    }
+    assert r_dup_meas is .Err(.MalformedCbor)
+}

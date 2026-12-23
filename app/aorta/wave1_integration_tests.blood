@@ -1,0 +1,401 @@
+/// Wave 1 end-to-end integration test across all 4 library packages:
+/// `aorta_types` + `aorta_crypto` + `aorta_codec` + `aorta_ouroboros`.
+///
+/// Proves a full Conway block forge -> Ouroboros Handshake + BlockFetch over
+/// TCP loopback -> MuxDemuxer -> Conway decode -> full cryptographic verification
+/// (4-section block body hash, OpCert cold signature, evolved linear Sum6KES
+/// header signature, Praos VRF draft-03 proof, and raw-wire TxId hash).
+namespace aorta
+
+priv fn encode_ocert_signable(hot_vkey: [u8; 32], seq_no: u64, kes_period: u64) -> [u8; 48] {
+    let buf = std.bytes.Bytes.with_capacity(48u64)
+    buf.push_bytes(hot_vkey)
+    buf.push_u64_be(seq_no)
+    buf.push_u64_be(kes_period)
+    let raw = buf.view_of()
+    let out: [u8; 48] = [0u8; 48]
+    for i in 0..48 {
+        out[i] = raw[i]
+    }
+    out
+}
+
+priv fn compute_block_body_hash(
+    raw_tx_bodies: [u8],
+    raw_tx_witnesses: [u8],
+    raw_aux_data: [u8],
+    raw_invalid_txs: [u8],
+) -> aorta_types.Hash32 needs { aorta_crypto.Sodium } fails { aorta_crypto.CryptoError } {
+    let h0 = aorta_crypto.blake2b_256(raw_tx_bodies)?
+    let h1 = aorta_crypto.blake2b_256(raw_tx_witnesses)?
+    let h2 = aorta_crypto.blake2b_256(raw_aux_data)?
+    let h3 = aorta_crypto.blake2b_256(raw_invalid_txs)?
+    let cat: [u8; 128] = [0u8; 128]
+    for i in 0..32 {
+        cat[i] = h0.bytes[i]
+        cat[32 + i] = h1.bytes[i]
+        cat[64 + i] = h2.bytes[i]
+        cat[96 + i] = h3.bytes[i]
+    }
+    aorta_crypto.blake2b_256(cat)?
+}
+
+priv fn send_mux_msg(
+    fd: std.os.Fd,
+    segmenter: aorta_ouroboros.MuxSegmenter,
+    proto: aorta_ouroboros.MiniProtocolId,
+    mode: aorta_types.MuxMode,
+    ts: u32,
+    payload: [u8],
+) needs { std.sys.Net } fails { std.sys.IoError, aorta_ouroboros.MuxError } {
+    let wire = segmenter.segment_wire(proto, mode, ts, payload)?
+    std.sys.Net.send(fd, wire.view_of())?
+}
+
+priv fn recv_cbor_msg(
+    fd: std.os.Fd,
+    mut demux: aorta_ouroboros.MuxDemuxer,
+    proto: aorta_ouroboros.MiniProtocolId,
+    mode: aorta_types.MuxMode,
+) -> Vec<u8> needs { std.sys.Net } fails { std.sys.IoError, aorta_ouroboros.MuxError, aorta_types.CodecError } {
+    let chunk = std.bytes.Bytes.with_capacity(4096u64)
+    while true {
+        match demux.try_pop_cbor_message(proto, mode)? {
+            .Some(msg) => return msg,
+            .None => {
+                chunk.clear()
+                let n = std.sys.Net.recv_upto(fd, mut chunk, 4096u64)?
+                assert n > 0u64
+                let _frames = demux.feed(chunk.view_of())?
+            }
+        }
+    }
+    Vec.new()
+}
+
+test "Conway block forged with crypto+codec transfers over Ouroboros TCP mux and verifies end-to-end" {
+    provide { aorta_crypto.Sodium, aorta_crypto.PraosVrf, std.sys.Net.Live } {
+        aorta_crypto.init()?
+
+        // 1. Key generation: cold pool key, VRF key, and linear Sum6KES key evolved to relative period 1
+        let cold_raw: [u8; 32] = [0x11u8; 32]
+        let cold_seed = aorta_crypto.SecretSeed.from_mut_bytes(mut cold_raw)
+        defer cold_seed.wipe()
+        let cold_pk = aorta_crypto.ed25519_public_key(cold_seed)?
+
+        let vrf_raw: [u8; 32] = [0x22u8; 32]
+        let vrf_seed = aorta_crypto.SecretSeed.from_mut_bytes(mut vrf_raw)
+        let (vrf_pk, vrf_sk) = aorta_crypto.vrf_keypair_from_seed(move vrf_seed)?
+        defer vrf_sk.wipe()
+
+        let kes_raw: [u8; 32] = [0x33u8; 32]
+        let kes_seed = aorta_crypto.SecretSeed.from_mut_bytes(mut kes_raw)
+        let kes_p0 = aorta_crypto.Sum6KesSecretKey.from_seed(move kes_seed)?
+        let .Some(kes_p1) = kes_p0.evolve()? else {
+            assert false
+            return ()
+        }
+        defer kes_p1.wipe()
+        let kes_pk = kes_p1.public_key()?
+        assert kes_p1.period() == aorta_types.KesPeriod { raw: 1u64 }
+
+        // 2. Sign OpCert starting at absolute KES period 10 (block forged at absolute KES period 11 => rel 1)
+        let ocert_start_period = aorta_types.KesPeriod { raw: 10u64 }
+        let ocert_seq: u64 = 7u64
+        let ocert_preimage = encode_ocert_signable(kes_pk.bytes, ocert_seq, ocert_start_period.raw)
+        let ocert_sig = aorta_crypto.ed25519_sign(cold_seed, ocert_preimage)?
+        let opcert = aorta_codec.OperationalCert {
+            hot_vkey: kes_pk.bytes,
+            sequence_number: ocert_seq,
+            kes_period: ocert_start_period,
+            cold_signature: ocert_sig.bytes,
+        }
+
+        // 3. Build a Conway transaction, serialize body sections, compute 4-hash block_body_hash
+        let tx_addr: Vec<u8> = [0x60u8, 0xaa, 0xbb, 0xcc, 0xdd]
+        let tx_body = aorta_codec.TxBody {
+            inputs: [
+                aorta_codec.TxInput {
+                    tx_id: aorta_types.TxId { hash: aorta_types.Hash32 { bytes: [0x44u8; 32] } },
+                    index: 0u64,
+                },
+            ],
+            outputs: [
+                aorta_codec.TxOut {
+                    address: tx_addr,
+                    value: aorta_codec.Value.lovelace(2_000_000u64),
+                    datum: .None,
+                    script_ref: .None,
+                    format: .Babbage,
+                },
+            ],
+            fee: aorta_types.Coin { lovelace: 180_000u64 },
+            ttl: .Some(aorta_types.SlotNo { raw: 1_500_000u64 }),
+            certs: [],
+            withdrawals: [],
+            auxiliary_data_hash: .None,
+            validity_interval_start: .None,
+            mint: [],
+            script_data_hash: .None,
+            collateral_inputs: [],
+            required_signers: [],
+            network_id: .Some(0u8),
+            collateral_return: .None,
+            total_collateral: .None,
+            reference_inputs: [],
+            voting_procedures: [],
+            proposal_procedures: [],
+            current_treasury_value: .None,
+            treasury_donation: .None,
+        }
+        let expected_tx_id = aorta_crypto.blake2b_256(tx_body.encode().view_of())?
+        let tx_sig = aorta_crypto.ed25519_sign(cold_seed, expected_tx_id.bytes)?
+        let tx_wit = aorta_codec.TxWitnessSet {
+            vkey_witnesses: [
+                aorta_codec.VkeyWitness {
+                    vkey: cold_pk.bytes,
+                    signature: tx_sig.bytes,
+                },
+            ],
+            native_scripts: [],
+            bootstrap_witnesses: [],
+            plutus_v1_scripts: [],
+            plutus_data: [],
+            redeemers: [],
+            plutus_v2_scripts: [],
+            plutus_v3_scripts: [],
+        }
+
+        let sections = aorta_codec.ConwayBlock.encode_body_sections(
+            [tx_body.clone()],
+            [tx_wit.clone()],
+            [],
+            [],
+        )
+        let body_hash = compute_block_body_hash(
+            sections.raw_tx_bodies.view_of(),
+            sections.raw_tx_witnesses.view_of(),
+            sections.raw_aux_data.view_of(),
+            sections.raw_invalid_txs.view_of(),
+        )?
+
+        // 4. Compute Praos VRF draft-03 proof over slot || epoch_nonce, forge HeaderBody, sign with Sum6KES
+        let vrf_input = b"slot-1425600-epoch-nonce-preview"
+        let vrf_proof = aorta_crypto.vrf03_prove(vrf_sk, vrf_input)?
+        let .Some(vrf_out) = aorta_crypto.vrf03_proof_to_hash(vrf_proof) else {
+            assert false
+            return ()
+        }
+        let header_body = aorta_codec.HeaderBody {
+            block_number: aorta_types.BlockNo { raw: 1u64 },
+            slot: aorta_types.SlotNo { raw: 1_425_600u64 },
+            prev_hash: .None,
+            issuer_vkey: cold_pk.bytes,
+            vrf_vkey: vrf_pk.bytes,
+            vrf_result: aorta_codec.VrfCert {
+                output: vrf_out.bytes,
+                proof: vrf_proof.bytes,
+            },
+            block_body_size: sections.total_size(),
+            block_body_hash: body_hash,
+            operational_cert: opcert,
+            protocol_version: aorta_types.ProtocolVersion { major: 10u64, minor: 0u64 },
+        }
+        let kes_sig = kes_p1.sign(header_body.encode().view_of())?
+        let forged_header = aorta_codec.Header.from_signed(move header_body, kes_sig.bytes)
+        let header_hash = aorta_crypto.blake2b_256(forged_header.raw_header.view_of())?
+        let block_point = aorta_types.Point.Block {
+            slot: aorta_types.SlotNo { raw: 1_425_600u64 },
+            hash: header_hash,
+        }
+
+        let forged_block = aorta_codec.ConwayBlock {
+            header: forged_header,
+            tx_bodies: [tx_body],
+            tx_witnesses: [tx_wit],
+            aux_data: [],
+            invalid_txs: [],
+            raw_tx_bodies: sections.raw_tx_bodies,
+            raw_tx_witnesses: sections.raw_tx_witnesses,
+            raw_aux_data: sections.raw_aux_data,
+            raw_invalid_txs: sections.raw_invalid_txs,
+        }
+        let envelope_wire = aorta_codec.EraBlockEnvelope {
+            era: .Conway,
+            is_ebb: false,
+            block_bytes: forged_block.encode_wire(),
+        }.encode()?
+
+        // 5. Transport over real TCP loopback using Ouroboros Handshake (NtN v14) + BlockFetch + Mux
+        let listener: std.os.Fd = std.sys.Net.listen(
+            std.sys.SocketAddr.localhost(0u16),
+            std.sys.ListenOptions { backlog: 4 },
+        )?
+        defer std.sys.Net.close_quiet(move listener)
+        let port: u16 = std.sys.Net.local_port(listener)?
+        let client_fd: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+        defer std.sys.Net.close_quiet(move client_fd)
+        let server_fd: std.os.Fd = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close_quiet(move server_fd)
+
+        let seg = aorta_ouroboros.MuxSegmenter.default()
+        let client_demux = aorta_ouroboros.MuxDemuxer.with_config(
+            aorta_types.MUX_MAX_PAYLOAD,
+            .NodeToNode,
+            .Some(.Responder),
+        )?
+        let server_demux = aorta_ouroboros.MuxDemuxer.with_config(
+            aorta_types.MUX_MAX_PAYLOAD,
+            .NodeToNode,
+            .Some(.Initiator),
+        )?
+
+        // Handshake: client proposes NtN v13..v14 on Preview magic, server negotiates v14
+        let ntn_data = aorta_ouroboros.NtnVersionData {
+            network_magic: aorta_types.PREVIEW_MAGIC,
+            initiator_only_diffusion_mode: false,
+            peer_sharing: .Enabled,
+            query: false,
+        }
+        let hs_client: aorta_ouroboros.HandshakeState = .Propose
+        let hs_server: aorta_ouroboros.HandshakeState = .Propose
+        let propose_msg = aorta_ouroboros.propose_ntn(aorta_ouroboros.default_ntn_offers(ntn_data))
+        hs_client = hs_client.step(propose_msg)?
+        send_mux_msg(client_fd, seg, .Handshake, .Initiator, 1u32, propose_msg.encode_cbor().view_of())?
+
+        let rx_propose = aorta_ouroboros.HandshakeMsg.decode_cbor(
+            recv_cbor_msg(server_fd, mut server_demux, .Handshake, .Initiator)?.view_of(),
+        )?
+        hs_server = hs_server.step(rx_propose)?
+        let .ProposeVersions { versions: proposed } = rx_propose else {
+            assert false
+            return ()
+        }
+        let neg = aorta_ouroboros.negotiate_ntn(
+            aorta_ouroboros.default_ntn_offers(ntn_data).view_of(),
+            proposed.view_of(),
+        )
+        let .Accepted { version, reply, .. } = neg else {
+            assert false
+            return ()
+        }
+        assert version == aorta_ouroboros.NTN_V14
+        hs_server = hs_server.step(reply)?
+        send_mux_msg(server_fd, seg, .Handshake, .Responder, 2u32, reply.encode_cbor().view_of())?
+
+        let rx_accept = aorta_ouroboros.HandshakeMsg.decode_cbor(
+            recv_cbor_msg(client_fd, mut client_demux, .Handshake, .Responder)?.view_of(),
+        )?
+        hs_client = hs_client.step(rx_accept)?
+        assert hs_client == .Done && hs_server == .Done
+
+        // BlockFetch: client requests forged block, server streams StartBatch -> Block -> BatchDone
+        let bf_client: aorta_ouroboros.BlockFetchState = .Idle
+        let bf_server: aorta_ouroboros.BlockFetchState = .Idle
+        let req_msg = aorta_ouroboros.BlockFetchMsg.RequestRange {
+            lower: block_point,
+            upper: block_point,
+        }
+        bf_client = bf_client.step(req_msg)?
+        send_mux_msg(client_fd, seg, .BlockFetch, .Initiator, 3u32, req_msg.encode_cbor().view_of())?
+
+        let rx_req = aorta_ouroboros.BlockFetchMsg.decode_cbor(
+            recv_cbor_msg(server_fd, mut server_demux, .BlockFetch, .Initiator)?.view_of(),
+        )?
+        bf_server = bf_server.step(rx_req)?
+
+        let start_msg = aorta_ouroboros.BlockFetchMsg.StartBatch
+        let blk_msg = aorta_ouroboros.BlockFetchMsg.Block { wrapped_block: envelope_wire }
+        let done_batch_msg = aorta_ouroboros.BlockFetchMsg.BatchDone
+        bf_server = bf_server.step(start_msg)?
+        bf_server = bf_server.step(blk_msg)?
+        bf_server = bf_server.step(done_batch_msg)?
+        send_mux_msg(server_fd, seg, .BlockFetch, .Responder, 4u32, start_msg.encode_cbor().view_of())?
+        send_mux_msg(server_fd, seg, .BlockFetch, .Responder, 5u32, blk_msg.encode_cbor().view_of())?
+        send_mux_msg(server_fd, seg, .BlockFetch, .Responder, 6u32, done_batch_msg.encode_cbor().view_of())?
+
+        let rx_start = aorta_ouroboros.BlockFetchMsg.decode_cbor(
+            recv_cbor_msg(client_fd, mut client_demux, .BlockFetch, .Responder)?.view_of(),
+        )?
+        bf_client = bf_client.step(rx_start)?
+        let rx_blk = aorta_ouroboros.BlockFetchMsg.decode_cbor(
+            recv_cbor_msg(client_fd, mut client_demux, .BlockFetch, .Responder)?.view_of(),
+        )?
+        bf_client = bf_client.step(rx_blk)?
+        let rx_done_batch = aorta_ouroboros.BlockFetchMsg.decode_cbor(
+            recv_cbor_msg(client_fd, mut client_demux, .BlockFetch, .Responder)?.view_of(),
+        )?
+        bf_client = bf_client.step(rx_done_batch)?
+        assert bf_client == .Idle && bf_server == .Idle
+
+        // 6. Receiver decodes Conway block and cryptographically verifies EVERY field from preserved wire bytes
+        let .Block { wrapped_block } = rx_blk else {
+            assert false
+            return ()
+        }
+        let rx_env = aorta_codec.EraBlockEnvelope.decode(wrapped_block.view_of())?
+        assert rx_env.era == .Conway && !rx_env.is_ebb
+        let rx_block = aorta_codec.ConwayBlock.decode(rx_env.block_bytes.view_of())?
+
+        // Verify header hash matches requested BlockFetch point
+        let rx_hdr_hash = aorta_crypto.blake2b_256(rx_block.header.raw_header.view_of())?
+        assert rx_hdr_hash == header_hash
+
+        // Verify 4-section block_body_hash from preserved raw CBOR wire slices
+        let rx_body_hash = compute_block_body_hash(
+            rx_block.raw_tx_bodies.view_of(),
+            rx_block.raw_tx_witnesses.view_of(),
+            rx_block.raw_aux_data.view_of(),
+            rx_block.raw_invalid_txs.view_of(),
+        )?
+        assert rx_body_hash == rx_block.header.body.block_body_hash
+
+        // Verify OperationalCert cold Ed25519 signature
+        let rx_oc = rx_block.header.body.operational_cert
+        let rx_oc_msg = encode_ocert_signable(rx_oc.hot_vkey, rx_oc.sequence_number, rx_oc.kes_period.raw)
+        assert aorta_crypto.ed25519_verify(
+            aorta_crypto.Ed25519PublicKey { bytes: rx_block.header.body.issuer_vkey },
+            rx_oc_msg,
+            aorta_crypto.Ed25519Signature { bytes: rx_oc.cold_signature },
+        ) == .Valid
+
+        // Verify Sum6KES header signature over preserved raw_body at relative KES period 1 (and reject period 0!)
+        let rx_kes_vk = aorta_crypto.Sum6KesPublicKey { bytes: rx_oc.hot_vkey }
+        let rx_kes_sig = aorta_crypto.Sum6KesSignature { bytes: rx_block.header.body_signature }
+        assert aorta_crypto.sum6_kes_verify(
+            rx_kes_vk,
+            aorta_types.KesPeriod { raw: 1u64 },
+            rx_block.header.raw_body.view_of(),
+            rx_kes_sig,
+        ) == .Valid
+        assert aorta_crypto.sum6_kes_verify(
+            rx_kes_vk,
+            aorta_types.KesPeriod { raw: 0u64 },
+            rx_block.header.raw_body.view_of(),
+            rx_kes_sig,
+        ) == .Invalid
+
+        // Verify Praos VRF draft-03 proof and output
+        let rx_vrf_out = aorta_crypto.vrf03_verify(
+            aorta_crypto.VrfPublicKey { bytes: rx_block.header.body.vrf_vkey },
+            aorta_crypto.Vrf03Proof { bytes: rx_block.header.body.vrf_result.proof },
+            vrf_input,
+        )
+        let .Some(verified_vrf) = rx_vrf_out else {
+            assert false
+            return ()
+        }
+        assert verified_vrf.bytes == rx_block.header.body.vrf_result.output
+
+        // Verify transaction ID from preserved raw TxBody wire bytes + witness Ed25519 signature
+        assert rx_block.tx_bodies.len() == 1u64 && rx_block.tx_witnesses.len() == 1u64
+        let rx_tx_id = aorta_crypto.blake2b_256(rx_block.tx_bodies[0].raw_bytes.view_of())?
+        assert rx_tx_id == expected_tx_id
+        let rx_wit = rx_block.tx_witnesses[0].vkey_witnesses[0]
+        assert aorta_crypto.ed25519_verify(
+            aorta_crypto.Ed25519PublicKey { bytes: rx_wit.vkey },
+            rx_tx_id.bytes,
+            aorta_crypto.Ed25519Signature { bytes: rx_wit.signature },
+        ) == .Valid
+    }
+}
