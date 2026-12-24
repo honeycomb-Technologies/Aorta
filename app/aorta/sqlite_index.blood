@@ -1,0 +1,245 @@
+/// Dingo-style embedded SQLite chain indexer powered by `rvcas/spatter` over
+/// Blood's pure-Blood `sql.sqlite` (`bsqlite`) WAL engine.
+///
+/// Stores indexed block headers, transaction hashes, and rollback counters in
+/// `<database-path>/index.sqlite` using compile-time typed `spatter.sqlite.Table`
+/// schemas with atomic block indexing and clean rollback rewinding.
+namespace aorta
+
+/// Indexed canonical block row stored in the SQLite `blocks` table.
+@derive(spatter.sqlite.Table, Eq, Show)
+@spatter.sqlite.Table(name: "blocks", strict: true)
+pub struct IndexedBlock {
+    @spatter.sqlite.Table(pk: true)
+    pub height: i64,
+    pub slot: i64,
+    pub epoch: i64,
+    @spatter.sqlite.Table(unique: true)
+    pub hash: str,
+    pub prev_hash: str,
+    pub tx_count: i64,
+    pub forged: bool,
+    pub adopted_unix_ms: i64,
+}
+
+/// Indexed transaction row stored in the SQLite `txs` table.
+@derive(spatter.sqlite.Table, Eq, Show)
+@spatter.sqlite.Table(name: "txs", strict: true)
+pub struct IndexedTx {
+    @spatter.sqlite.Table(pk: true)
+    pub tx_hash: str,
+    pub block_height: i64,
+    pub slot: i64,
+    pub tx_index: i64,
+}
+
+/// Key-value metadata row stored in the SQLite `meta` table (e.g. `rollbacks`, `tip_height`).
+@derive(spatter.sqlite.Table, Eq, Show)
+@spatter.sqlite.Table(name: "meta", strict: true, without_rowid: true)
+pub struct IndexMeta {
+    @spatter.sqlite.Table(pk: true)
+    pub k: str,
+    pub v: str,
+}
+
+/// Cached counters summarizing the live SQLite index state.
+@derive(Copy, Eq, Show)
+pub struct SqliteIndexStats {
+    pub enabled: bool,
+    pub blocks: u64,
+    pub txs: u64,
+    pub rollbacks: u64,
+    pub tip_height: u64,
+    pub tip_slot: u64,
+}
+
+/// Returns disabled zeroed index stats.
+pub fn SqliteIndexStats.disabled() -> SqliteIndexStats {
+    SqliteIndexStats {
+        enabled: false,
+        blocks: 0u64,
+        txs: 0u64,
+        rollbacks: 0u64,
+        tip_height: 0u64,
+        tip_slot: 0u64,
+    }
+}
+
+/// Canonical filesystem path for the embedded SQLite index inside `database_path`.
+pub fn sqlite_index_file_path(database_path: str) -> str {
+    "${database_path}/index.sqlite"
+}
+
+/// Creates the `blocks`, `txs`, and `meta` tables and secondary indexes if absent.
+pub fn sqlite_index_init() needs { sql.Db } fails { sql.Error } {
+    let _ = sql.exec(IndexedBlock.create_table_sql(), [])?
+    let _ = sql.exec(IndexedTx.create_table_sql(), [])?
+    let _ = sql.exec(IndexMeta.create_table_sql(), [])?
+    let _ = sql.exec("CREATE INDEX IF NOT EXISTS idx_blocks_slot ON blocks(slot)", [])?
+    let _ = sql.exec("CREATE INDEX IF NOT EXISTS idx_txs_block_height ON txs(block_height)", [])?
+}
+
+priv fn meta_get_i64(key: str) -> i64 needs { sql.Db } fails { sql.Error } {
+    let m = IndexMeta.cols()
+    let row_opt = spatter.select(IndexMeta.table())
+        .filter(m.k.eq(key))
+        .first()?
+    let .Some(row) = row_opt else { return 0i64 }
+    let parsed: Result<i64, std.Overflow> = try {
+        Result.Ok(std.text.parse_i64(row.v)?)
+    } catch {
+        std.Malformed => return 0i64,
+        err => Result.Err(err),
+    }
+    match parsed {
+        .Ok(n) => n,
+        .Err(_) => 0i64,
+    }
+}
+
+priv fn meta_set_str(key: str, val: str) needs { sql.Db } fails { sql.Error } {
+    let _ = spatter.insert(IndexMeta.table())
+        .or_replace()
+        .values(.{ k: key.clone(), v: val.clone() })
+        .exec()?
+}
+
+/// Reads current row counts and tip metadata from the active SQLite index.
+pub fn sqlite_index_stats() -> SqliteIndexStats needs { sql.Db } fails { sql.Error } {
+    let b = IndexedBlock.cols()
+    let blocks_i64: i64 = sql.scalar<i64>("SELECT COUNT(*) FROM blocks", [])?
+    let txs_i64: i64 = sql.scalar<i64>("SELECT COUNT(*) FROM txs", [])?
+    let rb_i64: i64 = meta_get_i64("rollbacks")?
+    let top_opt = spatter.select(IndexedBlock.table())
+        .order(b.height.desc())
+        .first()?
+    let (tip_h, tip_s): (u64, u64) = match top_opt {
+        .Some(row) => (
+            if row.height > 0i64 { row.height.to_u64() } else { 0u64 },
+            if row.slot > 0i64 { row.slot.to_u64() } else { 0u64 },
+        ),
+        .None => (0u64, 0u64),
+    }
+    SqliteIndexStats {
+        enabled: true,
+        blocks: if blocks_i64 > 0i64 { blocks_i64.to_u64() } else { 0u64 },
+        txs: if txs_i64 > 0i64 { txs_i64.to_u64() } else { 0u64 },
+        rollbacks: if rb_i64 > 0i64 { rb_i64.to_u64() } else { 0u64 },
+        tip_height: tip_h,
+        tip_slot: tip_s,
+    }
+}
+
+/// Atomically upserts one canonical block and all of its transaction hashes inside
+/// a single SQLite transaction.
+pub fn sqlite_index_record_block(
+    height: u64,
+    slot: u64,
+    epoch: u64,
+    hash_hex: str,
+    prev_hash_hex: str,
+    tx_hashes: [str],
+    forged: bool,
+    adopted_unix_ms: u64,
+) needs { sql.Db } fails { sql.Error } {
+    let h_i64: i64 = height.to_i64()
+    let s_i64: i64 = slot.to_i64()
+    let e_i64: i64 = epoch.to_i64()
+    let tx_cnt: i64 = tx_hashes.len().to_i64()
+    let ts_i64: i64 = adopted_unix_ms.to_i64()
+
+    sql.tx_write(|tx| {
+        provide { sql.InTx(tx.id()) } {
+            let t = IndexedTx.cols()
+            // Delete any stale tx rows replaced at this height (e.g. fork replacement).
+            let _ = spatter.delete(IndexedTx.table())
+                .filter(t.block_height.eq(h_i64))
+                .exec()?
+            let _ = spatter.insert(IndexedBlock.table())
+                .or_replace()
+                .values(.{
+                    height: .Some(h_i64),
+                    slot: s_i64,
+                    epoch: e_i64,
+                    hash: hash_hex.clone(),
+                    prev_hash: prev_hash_hex.clone(),
+                    tx_count: tx_cnt,
+                    forged,
+                    adopted_unix_ms: ts_i64,
+                })
+                .exec()?
+            for i in 0u64..tx_hashes.len() {
+                let _ = spatter.insert(IndexedTx.table())
+                    .or_replace()
+                    .values(.{
+                        tx_hash: tx_hashes[i].clone(),
+                        block_height: h_i64,
+                        slot: s_i64,
+                        tx_index: i.to_i64(),
+                    })
+                    .exec()?
+            }
+            meta_set_str("tip_height", "${height}")?
+            meta_set_str("tip_slot", "${slot}")?
+        }
+    })?
+}
+
+/// Atomically rewinds the SQLite index to `target_height`, deleting every indexed
+/// block and transaction above `target_height` and incrementing `meta['rollbacks']`.
+pub fn sqlite_index_rewind_to_height(target_height: u64) -> u64 needs { sql.Db } fails { sql.Error } {
+    let target_i64: i64 = target_height.to_i64()
+    let b = IndexedBlock.cols()
+    let t = IndexedTx.cols()
+    sql.tx_write(|tx| {
+        provide { sql.InTx(tx.id()) } {
+            let _ = spatter.delete(IndexedTx.table())
+                .filter(t.block_height.gt(target_i64))
+                .exec()?
+            let deleted: i64 = spatter.delete(IndexedBlock.table())
+                .filter(b.height.gt(target_i64))
+                .exec()?
+            if deleted > 0i64 {
+                let prev_rb: i64 = meta_get_i64("rollbacks")?
+                meta_set_str("rollbacks", "${prev_rb + 1i64}")?
+            }
+            meta_set_str("tip_height", "${target_height}")?
+            if deleted > 0i64 { deleted.to_u64() } else { 0u64 }
+        }
+    })?
+}
+
+/// Looks up an indexed block by its lowercase hex header hash.
+priv fn sqlite_index_find_block_by_hash(hash_hex: str) -> Option<IndexedBlock> needs { sql.Db } fails { sql.Error } {
+    let b = IndexedBlock.cols()
+    spatter.select(IndexedBlock.table())
+        .filter(b.hash.eq(hash_hex))
+        .first()?
+}
+
+/// Looks up an indexed transaction by its lowercase hex TxId.
+priv fn sqlite_index_find_tx(tx_hash: str) -> Option<IndexedTx> needs { sql.Db } fails { sql.Error } {
+    let t = IndexedTx.cols()
+    spatter.select(IndexedTx.table())
+        .filter(t.tx_hash.eq(tx_hash))
+        .first()?
+}
+
+/// Returns up to `limit` most recent indexed blocks in descending height order.
+priv fn sqlite_index_recent_blocks(limit: u64) -> Vec<IndexedBlock> needs { sql.Db } fails { sql.Error } {
+    let b = IndexedBlock.cols()
+    spatter.select(IndexedBlock.table())
+        .order(b.height.desc())
+        .limit(limit)
+        .all()?
+}
+
+/// Syncs `NodeMetrics` atomics from a `SqliteIndexStats` snapshot.
+pub fn sync_metrics_from_index_stats(metrics: std.sync.Shared<NodeMetrics>, stats: SqliteIndexStats) {
+    metrics.with(|m| {
+        m.index_enabled.store(if stats.enabled { 1u64 } else { 0u64 }, .Relaxed)
+        m.index_blocks.store(stats.blocks, .Relaxed)
+        m.index_txs.store(stats.txs, .Relaxed)
+        m.index_rollbacks.store(stats.rollbacks, .Relaxed)
+    })
+}

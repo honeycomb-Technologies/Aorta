@@ -331,6 +331,141 @@ pub fn MuxBearer.connect_tcp(
     }
 }
 
+/// Dials a remote NtN TCP peer non-blockingly in full-duplex (`InitiatorAndResponder`)
+/// mode (`demuxer.expected_mode = .None`, initially `tx_mode = .Initiator`, `rx_mode = .Responder`).
+/// Call `swap_modes` around Responder-side mini-protocol turns so both directions share one socket.
+pub fn MuxBearer.connect_tcp_duplex(
+    addr: std.sys.SocketAddr,
+    timeout_ns: Option<u64>,
+) -> MuxBearer
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { NetError }
+{
+    let b = MuxBearer.connect_tcp(addr, timeout_ns)?
+    b.demuxer.expected_mode = .None
+    b
+}
+
+/// Flips `b.tx_mode` and `b.rx_mode` in place so a full-duplex bearer can run
+/// Responder-side session turns (reading peer `.Initiator` frames and replying `.Responder`)
+/// and flip back to Initiator-side turns on the exact same TCP connection.
+pub fn MuxBearer.swap_modes(mut b: MuxBearer) {
+    let prev_tx = b.tx_mode
+    b.tx_mode = b.rx_mode
+    b.rx_mode = prev_tx
+}
+
+/// Restores `b` to Initiator-client orientation (`tx_mode = .Initiator, rx_mode = .Responder`).
+pub fn MuxBearer.set_initiator_modes(mut b: MuxBearer) {
+    b.tx_mode = .Initiator
+    b.rx_mode = .Responder
+}
+
+/// Restores `b` to Responder-server orientation (`tx_mode = .Responder, rx_mode = .Initiator`).
+pub fn MuxBearer.set_responder_modes(mut b: MuxBearer) {
+    b.tx_mode = .Responder
+    b.rx_mode = .Initiator
+}
+
+/// Returns how many reassembled payload bytes are currently buffered for `(proto, mode)`.
+pub fn MuxBearer.buffered_len_mode(
+    b: MuxBearer,
+    proto: aorta_ouroboros.MiniProtocolId,
+    mode: aorta_types.MuxMode,
+) -> u64 {
+    b.demuxer.protocol_buffered_len(proto, mode)
+}
+
+/// Non-blockingly pops one complete CBOR message for `(proto, mode)` if already buffered.
+pub fn MuxBearer.try_pop_cbor_mode(
+    mut b: MuxBearer,
+    proto: aorta_ouroboros.MiniProtocolId,
+    mode: aorta_types.MuxMode,
+) -> Option<Vec<u8>> fails { NetError } {
+    try {
+        b.demuxer.try_pop_cbor_message(proto, mode)?
+    } catch {
+        err => fail NetError.CodecError { err },
+    }
+}
+
+priv fn find_buffered_duplex(
+    b: MuxBearer,
+    protos: [aorta_ouroboros.MiniProtocolId],
+) -> Option<(aorta_ouroboros.MiniProtocolId, aorta_types.MuxMode)> {
+    // Prioritize Responder frames (replies to our outbound client requests) first.
+    for p in protos {
+        if b.demuxer.protocol_buffered_len(p, .Responder) > 0u64 {
+            return .Some((p, .Responder))
+        }
+    }
+    for p in protos {
+        if b.demuxer.protocol_buffered_len(p, .Initiator) > 0u64 {
+            return .Some((p, .Initiator))
+        }
+    }
+    .None
+}
+
+/// Polls a full-duplex bearer until any `(proto, mode)` in `protos` x `{Responder, Initiator}`
+/// has buffered inbound bytes, enabling single-socket `InitiatorAndResponder` multiplexing.
+pub fn MuxBearer.wait_ready_duplex(
+    mut b: MuxBearer,
+    protos: [aorta_ouroboros.MiniProtocolId],
+    timeout_ns: Option<u64>,
+) -> (aorta_ouroboros.MiniProtocolId, aorta_types.MuxMode)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { NetError }
+{
+    if protos.is_empty() {
+        fail NetError.MuxError { err: .UnknownProtocolId { protocol_id: 0u16 } }
+    }
+    for p in protos {
+        validate_profile_proto(b.profile, p)?
+    }
+    if find_buffered_duplex(b, protos) is .Some(ready) {
+        return ready
+    }
+
+    let deadline_opt: Option<u64> = deadline_from_timeout(timeout_ns)
+    let chunk: std.bytes.Bytes = std.bytes.Bytes.with_capacity(BEARER_READ_CHUNK)
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(4u64)
+
+    loop {
+        chunk.clear()
+        let read_res: Result<u64, std.sys.IoError> = try {
+            Result.Ok(std.sys.Net.recv_upto(b.fd, mut chunk, BEARER_READ_CHUNK)?)
+        } catch {
+            e => Result.Err(e),
+        }
+        match read_res {
+            .Ok(n) => {
+                if n == 0u64 {
+                    fail NetError.ConnectionClosed
+                }
+                let _frames = try {
+                    b.demuxer.feed(chunk.view_of())?
+                } catch {
+                    err => fail NetError.MuxError { err },
+                }
+                if find_buffered_duplex(b, protos) is .Some(ready) {
+                    return ready
+                }
+            }
+            .Err(err) => {
+                if err.is_interrupted() {
+                    continue
+                }
+                if err.kind is .WouldBlock {
+                    let _ev: std.sys.PollEvent = wait_poller_event(mut b.poller, mut events, deadline_opt)?
+                } else {
+                    fail NetError.IoError { err }
+                }
+            }
+        }
+    }
+}
+
 /// Wraps an accepted inbound TCP socket as an NtN Responder `MuxBearer`
 /// (`profile = .NodeToNode`, `tx_mode = .Responder`, `rx_mode = .Initiator`).
 pub fn MuxBearer.from_tcp_accepted(move fd: std.os.Fd) -> MuxBearer
