@@ -347,6 +347,112 @@ priv fn wire_code_to_key_error(code: u64) -> KeyError {
     }
 }
 
+priv const AGENT_IO_TIMEOUT_NS: u64 = 5_000_000_000u64
+
+/// Waits for `fd` to become readable/writable within `timeout_ns` using `std.sys.Poll`.
+priv fn wait_agent_fd(
+    fd: std.os.Fd,
+    want_write: bool,
+    deadline_ns: u64,
+) needs { std.sys.Poll, std.sys.Clock } fails { KeyError } {
+    let poller = try {
+        std.sys.Poll.open()?
+    } catch {
+        _ => fail .IoError,
+    }
+    let interest = if want_write {
+        std.sys.Interest.of(.Writable)
+    } else {
+        std.sys.Interest.of(.Readable)
+    }
+    let reg_res: Result<(), std.sys.IoError> = try {
+        std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: 1u64 }, interest)?
+        Result.Ok(())
+    } catch {
+        e => Result.Err(e),
+    }
+    if reg_res is .Err(_) {
+        let _c = try { std.sys.Poll.close(mut poller)? }
+        fail .IoError
+    }
+    defer {
+        let _d = try { std.sys.Poll.deregister_fd(mut poller, fd.borrow())? }
+        let _c = try { std.sys.Poll.close(mut poller)? }
+    }
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(2u64)
+    loop {
+        let now = std.sys.Clock.now()
+        if now >= deadline_ns {
+            fail .IoError
+        }
+        let wait_ns = deadline_ns - now
+        let wr: Result<u64, std.sys.IoError> = try {
+            Result.Ok(std.sys.Poll.wait(mut poller, mut events, .Some(wait_ns))?)
+        } catch {
+            e => Result.Err(e),
+        }
+        match wr {
+            .Ok(n) => {
+                if n > 0u64 {
+                    return ()
+                }
+                if poller.was_interrupted() {
+                    continue
+                }
+                fail .IoError
+            },
+            .Err(err) => {
+                if err.is_interrupted() {
+                    continue
+                }
+                fail .IoError
+            },
+        }
+    }
+}
+
+/// Writes one length-prefixed frame `[len_be: u32][payload]` to `fd` with a socket deadline.
+priv fn write_agent_frame_timeout(
+    fd: std.os.Fd,
+    payload: [u8],
+    deadline_ns: Option<u64>,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { KeyError } {
+    if payload.is_empty() || payload.len() > MAX_AGENT_FRAME_BYTES {
+        fail .AgentProtocolError
+    }
+    let frame = std.bytes.Bytes.with_capacity(4u64 + payload.len())
+    frame.push_u32_be(payload.len().to_u32())
+    frame.push_bytes(payload)
+    let total: u64 = frame.len()
+    let offset: u64 = 0u64
+    while offset < total {
+        let sr: Result<u64, std.sys.IoError> = try {
+            Result.Ok(std.sys.Net.send_from(fd, frame, offset)?)
+        } catch {
+            e => Result.Err(e),
+        }
+        match sr {
+            .Ok(n) => {
+                if n == 0u64 {
+                    fail .IoError
+                }
+                offset += n
+            },
+            .Err(err) => {
+                if err.is_interrupted() {
+                    continue
+                }
+                if err.kind is .WouldBlock {
+                    let .Some(dl) = deadline_ns else { continue }
+                    wait_agent_fd(fd, true, dl)?
+                } else {
+                    fail .IoError
+                }
+            },
+        }
+    }
+}
+
 /// Writes one length-prefixed frame `[len_be: u32][payload]` to `fd`.
 priv fn write_agent_frame(
     fd: std.os.Fd,
@@ -363,6 +469,47 @@ priv fn write_agent_frame(
     } catch {
         _ => fail .IoError,
     }
+}
+
+/// Reads exact `want` bytes from `fd` into `buf` with an optional poll deadline.
+priv fn read_exact_or_clean_eof_timeout(
+    fd: std.os.Fd,
+    mut buf: std.bytes.Bytes,
+    want: u64,
+    allow_initial_eof: bool,
+    deadline_ns: Option<u64>,
+) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { KeyError } {
+    let start_len = buf.len()
+    while buf.len() - start_len < want {
+        let rem = want - (buf.len() - start_len)
+        let rr: Result<u64, std.sys.IoError> = try {
+            Result.Ok(std.sys.Net.recv_upto(fd, mut buf, rem)?)
+        } catch {
+            e => Result.Err(e),
+        }
+        match rr {
+            .Ok(n) => {
+                if n == 0u64 {
+                    if allow_initial_eof && buf.len() == start_len {
+                        return false
+                    }
+                    fail .AgentProtocolError
+                }
+            },
+            .Err(err) => {
+                if err.is_interrupted() {
+                    continue
+                }
+                if err.kind is .WouldBlock {
+                    let .Some(dl) = deadline_ns else { continue }
+                    wait_agent_fd(fd, false, dl)?
+                } else {
+                    fail .IoError
+                }
+            },
+        }
+    }
+    true
 }
 
 /// Reads exact `want` bytes from `fd` into `buf`. Returns `false` only on clean EOF at byte 0;
@@ -389,6 +536,30 @@ priv fn read_exact_or_clean_eof(
         }
     }
     true
+}
+
+/// Reads one length-prefixed frame `[len_be: u32][payload]` from `fd` with a poll deadline.
+priv fn read_agent_frame_timeout(
+    fd: std.os.Fd,
+    allow_clean_eof: bool,
+    deadline_ns: Option<u64>,
+) -> Option<Vec<u8>> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { KeyError } {
+    let hdr = std.bytes.Bytes.with_capacity(4u64)
+    let got_hdr = read_exact_or_clean_eof_timeout(fd, mut hdr, 4u64, allow_clean_eof, deadline_ns)?
+    if !got_hdr {
+        return .None
+    }
+    let r = std.bytes.Reader.new(hdr.view_of())
+    let .Some(len_u32) = r.u32_be() else {
+        fail .AgentProtocolError
+    }
+    let payload_len: u64 = len_u32.to_u64()
+    if payload_len == 0u64 || payload_len > MAX_AGENT_FRAME_BYTES {
+        fail .AgentProtocolError
+    }
+    let body = std.bytes.Bytes.with_capacity(payload_len)
+    let _ = read_exact_or_clean_eof_timeout(fd, mut body, payload_len, false, deadline_ns)?
+    .Some(std.bytes.Bytes.into_vec(move body))
 }
 
 /// Reads one length-prefixed frame `[len_be: u32][payload]` from `fd`.
@@ -617,11 +788,13 @@ priv fn handle_agent_request(
 /// Accepts and serves one client connection on `srv`.
 ///
 /// Immediately checks `srv.policy.verify_fd(conn)` via kernel `SO_PEERCRED` before reading
-/// any frame. Handles one or more request frames on that connection until clean EOF or
-/// `Shutdown`, returning the live linear `KesAgentServer` alongside `ServeOutcome`.
+/// any frame. When `--allowed-uid` differs from the daemon's own effective UID, the daemon's
+/// own UID is permitted strictly for `AgentRequest.Shutdown` (clean SIGINT/SIGTERM teardown).
+/// Enforces a per-request socket deadline (`AGENT_IO_TIMEOUT_NS`) so stalled clients cannot
+/// wedge the accept loop.
 pub fn KesAgentServer.serve_one(
     move srv: KesAgentServer,
-) -> (KesAgentServer, ServeOutcome) needs { std.sys.Unix, std.sys.Net, aorta_crypto.Sodium } fails { KeyError } {
+) -> (KesAgentServer, ServeOutcome) needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, aorta_crypto.Sodium } fails { KeyError } {
     let conn_res: Result<std.os.Fd, KeyError> = try {
         .Ok(std.sys.Unix.accept(srv.listener)?)
     } catch {
@@ -633,19 +806,46 @@ pub fn KesAgentServer.serve_one(
     }
     defer std.sys.Net.close_quiet(move conn)
 
-    let peer_res: Result<std.os.UnixPeer, KeyError> = try {
+    let peer_check: Result<std.os.UnixPeer, KeyError> = try {
         .Ok(srv.policy.verify_fd(conn)?)
     } catch {
         e => .Err(e),
     }
-    if peer_res is .Err(_) {
-        return (move srv, .PeerRejected)
+    let shutdown_only: bool = match peer_check {
+        .Ok(_) => false,
+        .Err(_) => {
+            // Allow same-UID local control strictly for clean `Shutdown` when `--allowed-uid` != euid.
+            let self_peer_res: Result<std.os.UnixPeer, KeyError> = try {
+                .Ok(std.sys.Unix.peer(conn)?)
+            } catch {
+                _ => .Err(.PeerAuthFailed),
+            }
+            let self_uid_ok: bool = match self_peer_res {
+                .Ok(peer) => std.os.current_euid() == .Some(peer.uid()),
+                .Err(_) => false,
+            }
+            if !self_uid_ok {
+                return (move srv, .PeerRejected)
+            }
+            true
+        },
+    }
+
+    let nb_res: Result<(), std.sys.IoError> = try {
+        std.sys.Net.set_nonblocking(conn, true)?
+        Result.Ok(())
+    } catch {
+        e => Result.Err(e),
+    }
+    if nb_res is .Err(_) {
+        return (move srv, .AcceptFailed)
     }
 
     let cur = move srv
     loop {
+        let deadline_opt: Option<u64> = .Some(std.sys.Clock.now() + AGENT_IO_TIMEOUT_NS)
         let frame_res: Result<Option<Vec<u8>>, KeyError> = try {
-            .Ok(read_agent_frame(conn, true)?)
+            .Ok(read_agent_frame_timeout(conn, true, deadline_opt)?)
         } catch {
             e => .Err(e),
         }
@@ -666,7 +866,7 @@ pub fn KesAgentServer.serve_one(
                 let (code, message) = key_error_to_wire_code(err)
                 let err_wire = AgentResponse.Error { code, message }.encode()
                 let reply_res: Result<(), KeyError> = try {
-                    write_agent_frame(conn, err_wire.view_of())?
+                    write_agent_frame_timeout(conn, err_wire.view_of(), deadline_opt)?
                     .Ok(())
                 } catch {
                     write_err => .Err(write_err),
@@ -678,12 +878,16 @@ pub fn KesAgentServer.serve_one(
             }
         }
 
+        if shutdown_only && !(req is .Shutdown) {
+            return (move cur, .PeerRejected)
+        }
+
         let (next_srv, resp, should_shutdown) = handle_agent_request(move cur, req)?
         cur = move next_srv
 
         let resp_wire = resp.encode()
         let write_res: Result<(), KeyError> = try {
-            write_agent_frame(conn, resp_wire.view_of())?
+            write_agent_frame_timeout(conn, resp_wire.view_of(), deadline_opt)?
             .Ok(())
         } catch {
             write_err => .Err(write_err),
@@ -700,7 +904,7 @@ pub fn KesAgentServer.serve_one(
 /// Runs `serve_one` repeatedly until a client sends `Shutdown` or the listener fails.
 pub fn KesAgentServer.serve_until_shutdown(
     move srv: KesAgentServer,
-) -> KesAgentServer needs { std.sys.Unix, std.sys.Net, aorta_crypto.Sodium } fails { KeyError } {
+) -> KesAgentServer needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, aorta_crypto.Sodium } fails { KeyError } {
     let cur = move srv
     loop {
         let (next_srv, outcome) = cur.serve_one()?

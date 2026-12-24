@@ -519,19 +519,47 @@ pub fn validate_certs_withdrawals_gov(
         }
     }
 
-    // 3. Validate governance proposals.
+    // 3. Validate governance proposals (deposit, reward account, guardrails, prev_action_id, pvCanFollow).
     for prop in body.proposal_procedures {
         if prop.deposit != state.pparams.gov_action_deposit {
             fail .ValueNotPreserved
         }
         let _ = validate_reward_account_net(prop.reward_account.view_of(), expected_net)?
         match prop.gov_action {
-            .TreasuryWithdrawals { withdrawals, .. } => {
+            .ParameterChange { prev_action_id, policy_hash, .. } => {
+                if policy_hash != state.constitution.guardrails_script_hash {
+                    fail .GovActionNotFound
+                }
+                if !is_valid_prev_gov_action_id(state, prev_action_id, 0u8) {
+                    fail .GovActionNotFound
+                }
+            },
+            .HardForkInitiation { prev_action_id, protocol_version } => {
+                if !is_valid_prev_gov_action_id(state, prev_action_id, 1u8) {
+                    fail .GovActionNotFound
+                }
+                let base_pv = prev_hard_fork_protocol_version(state, prev_action_id)
+                if !pv_can_follow(base_pv, protocol_version) {
+                    fail .GovActionNotFound
+                }
+            },
+            .TreasuryWithdrawals { withdrawals, policy_hash } => {
+                if policy_hash != state.constitution.guardrails_script_hash {
+                    fail .GovActionNotFound
+                }
                 for tw in withdrawals {
                     let _ = validate_reward_account_net(tw.reward_account.view_of(), expected_net)?
                 }
             },
-            .UpdateCommittee { members_to_add, .. } => {
+            .NoConfidence { prev_action_id } => {
+                if !is_valid_prev_gov_action_id(state, prev_action_id, 2u8) {
+                    fail .GovActionNotFound
+                }
+            },
+            .UpdateCommittee { prev_action_id, members_to_add, .. } => {
+                if !is_valid_prev_gov_action_id(state, prev_action_id, 2u8) {
+                    fail .GovActionNotFound
+                }
                 let max_term = add_u64_checked(
                     state.current_epoch.raw,
                     state.pparams.committee_max_term_length.raw,
@@ -542,12 +570,17 @@ pub fn validate_certs_withdrawals_gov(
                     }
                 }
             },
-            _ => {},
+            .NewConstitution { prev_action_id, .. } => {
+                if !is_valid_prev_gov_action_id(state, prev_action_id, 3u8) {
+                    fail .GovActionNotFound
+                }
+            },
+            .InfoAction => {},
         }
         total_deposits = add_u64_checked(total_deposits, prop.deposit.lovelace)?
     }
 
-    // 4. Validate governance voting procedures.
+    // 4. Validate governance voting procedures (including DisallowedVoters per CIP-1694).
     for vv in body.voting_procedures {
         match vv.voter {
             .CommitteeKeyHash(kh) => {
@@ -577,7 +610,10 @@ pub fn validate_certs_withdrawals_gov(
             },
         }
         for gv in vv.votes {
-            if !has_proposal(state.proposals.view_of(), gv.action_id) {
+            let .Some(gas) = find_proposal(state.proposals.view_of(), gv.action_id) else {
+                fail .GovActionNotFound
+            }
+            if !is_voter_allowed_for_action(vv.voter, gas.proposal.gov_action) {
                 fail .GovActionNotFound
             }
         }
@@ -592,6 +628,110 @@ pub fn validate_certs_withdrawals_gov(
         total_deposits,
         total_refunds,
         total_withdrawals,
+    }
+}
+
+priv fn find_proposal(proposals: [GovActionState], id: aorta_codec.GovActionId) -> Option<GovActionState> {
+    for p in proposals {
+        if p.id == id {
+            return .Some(p.clone())
+        }
+    }
+    .None
+}
+
+/// Purpose bucket for `prev_action_id` chain checks:
+/// `0 = ParamChange`, `1 = HardFork`, `2 = Committee/NoConfidence`, `3 = Constitution`.
+priv fn gov_action_purpose(action: aorta_codec.GovAction) -> Option<u8> {
+    match action {
+        .ParameterChange { .. } => .Some(0u8),
+        .HardForkInitiation { .. } => .Some(1u8),
+        .NoConfidence { .. } | .UpdateCommittee { .. } => .Some(2u8),
+        .NewConstitution { .. } => .Some(3u8),
+        .TreasuryWithdrawals { .. } | .InfoAction => .None,
+    }
+}
+
+priv fn is_valid_prev_gov_action_id(
+    state: LedgerState,
+    prev_opt: Option<aorta_codec.GovActionId>,
+    purpose: u8,
+) -> bool {
+    let enacted_root: Option<aorta_codec.GovActionId> = match purpose {
+        0u8 => state.last_gov_param_change,
+        1u8 => state.last_gov_hard_fork,
+        2u8 => state.last_gov_committee,
+        3u8 => state.last_gov_constitution,
+        _ => .None,
+    }
+    match prev_opt {
+        .None => enacted_root.is_none(),
+        .Some(prev_id) => {
+            if enacted_root == .Some(prev_id) {
+                return true
+            }
+            match find_proposal(state.proposals.view_of(), prev_id) {
+                .Some(gas) => gov_action_purpose(gas.proposal.gov_action) == .Some(purpose),
+                .None => false,
+            }
+        },
+    }
+}
+
+priv fn prev_hard_fork_protocol_version(
+    state: LedgerState,
+    prev_opt: Option<aorta_codec.GovActionId>,
+) -> aorta_types.ProtocolVersion {
+    if prev_opt is .Some(prev_id) {
+        if find_proposal(state.proposals.view_of(), prev_id) is .Some(gas) {
+            if gas.proposal.gov_action is .HardForkInitiation { protocol_version, .. } {
+                return protocol_version
+            }
+        }
+    }
+    state.pparams.protocol_version
+}
+
+/// Conway `Cardano.Ledger.BaseTypes.pvCanFollow`: either minor bump `(maj, min+1)` or major bump `(maj+1, 0)`.
+pub fn pv_can_follow(
+    cur: aorta_types.ProtocolVersion,
+    next: aorta_types.ProtocolVersion,
+) -> bool {
+    (next.major == cur.major && next.minor == cur.minor + 1u64)
+        || (next.major == cur.major + 1u64 && next.minor == 0u64)
+}
+
+priv fn has_security_ppu_field(u: aorta_codec.ProtocolParamUpdate) -> bool {
+    u.minfee_a.is_some()
+        || u.minfee_b.is_some()
+        || u.max_block_body_size.is_some()
+        || u.max_tx_size.is_some()
+        || u.max_block_header_size.is_some()
+        || u.max_value_size.is_some()
+        || u.ada_per_utxo_byte.is_some()
+        || u.gov_action_deposit.is_some()
+        || u.minfee_refscript_coins_per_byte.is_some()
+        || u.max_tx_ex_units.is_some()
+        || u.max_block_ex_units.is_some()
+        || u.max_collateral_inputs.is_some()
+}
+
+/// Enforces CIP-1694 `DisallowedVoters` eligibility table.
+priv fn is_voter_allowed_for_action(
+    voter: aorta_codec.Voter,
+    action: aorta_codec.GovAction,
+) -> bool {
+    match voter {
+        .CommitteeKeyHash(_) | .CommitteeScriptHash(_) => match action {
+            .NoConfidence { .. } | .UpdateCommittee { .. } => false,
+            _ => true,
+        },
+        .DRepKeyHash(_) | .DRepScriptHash(_) => true,
+        .StakePool(_) => match action {
+            .NewConstitution { .. } | .TreasuryWithdrawals { .. } => false,
+            .ParameterChange { update, .. } => has_security_ppu_field(update),
+            _ => true,
+        },
     }
 }
 
@@ -716,12 +856,18 @@ priv fn apply_certs_withdrawals_gov_inner(
                         blocks_minted_in_epoch: 0u64,
                         deposit: state.pparams.pool_deposit,
                     },
-                    .Some(existing) => PoolRecord {
-                        params: params.clone(),
-                        retiring_epoch: .None,
-                        last_ocert_counter: existing.last_ocert_counter,
-                        blocks_minted_in_epoch: existing.blocks_minted_in_epoch,
-                        deposit: existing.deposit,
+                    .Some(existing) => {
+                        // Per Shelley/Conway ledger rules, pool re-registration updates take effect
+                        // at the next epoch boundary via `futureStakePoolParams`, while immediately
+                        // clearing any scheduled retirement.
+                        state.future_pool_params.insert(params.operator, params.clone())
+                        PoolRecord {
+                            params: existing.params,
+                            retiring_epoch: .None,
+                            last_ocert_counter: existing.last_ocert_counter,
+                            blocks_minted_in_epoch: existing.blocks_minted_in_epoch,
+                            deposit: existing.deposit,
+                        }
                     },
                 }
                 state.pools.insert(params.operator, move rec)
@@ -912,8 +1058,32 @@ priv fn apply_certs_withdrawals_gov_inner(
         }
     }
 
-    // 3. Apply governance proposals.
+    // 3. Apply governance proposals (and flush CIP-1694 `numDormantEpochs` into active DReps).
     if !body.proposal_procedures.is_empty() {
+        if state.num_dormant_epochs > 0u64 {
+            let ext = state.num_dormant_epochs
+            let drep_keys: Vec<aorta_codec.Credential> = Vec.with_capacity(state.dreps.len())
+            state.dreps.for_each(|c: aorta_codec.Credential, _rec: DRepRecord| {
+                drep_keys.push(c)
+            })
+            for dc in drep_keys {
+                if state.dreps.get_cloned(dc) is .Some(rec) {
+                    if record_undo {
+                        record_undo_drep(mut undo, state.dreps, dc)
+                    }
+                    state_put_drep(
+                        mut state,
+                        dc,
+                        DRepRecord {
+                            deposit: rec.deposit,
+                            expiry_epoch: aorta_types.EpochNo { raw: rec.expiry_epoch.raw + ext },
+                            anchor: rec.anchor,
+                        },
+                    )
+                }
+            }
+            state.num_dormant_epochs = 0u64
+        }
         if record_undo && undo.prev_proposals is .None {
             undo.prev_proposals = .Some(state.proposals.clone())
         }

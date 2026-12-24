@@ -106,7 +106,7 @@ Supply pool credentials with `0o600` file permissions (either direct local key f
   --log-format json
 ```
 
-For isolated KES signing, start `aorta kes-agent` with `--socket-path`, `--shelley-kes-key`, and `--shelley-operational-certificate`, then pass `--kes-agent-socket` and `--pool-cold-vkey` instead of `--shelley-kes-key`.
+For isolated KES signing, start `aorta kes-agent` with `--socket-path`, `--shelley-kes-key`, `--shelley-operational-certificate`, optional `--pool-cold-vkey`, and optional `--allowed-uid` (plus `--log-level` / `--log-format`), then pass `--kes-agent-socket` and `--pool-cold-vkey` to `aorta run` instead of `--shelley-kes-key`.
 
 Send `SIGHUP` to reload credentials and `topology.json` atomically without restarting the node.
 

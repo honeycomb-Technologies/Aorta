@@ -676,6 +676,51 @@ priv fn run_ntn_tcp_server(
 // Multiplexed NtC Unix Socket Server
 // ============================================================================
 
+priv fn wrap_tag24_cbor(raw: [u8]) -> Vec<u8> {
+    let enc = cbor.Encoder.with_capacity(raw.len() + 8u64)
+    enc.tag(24u64)
+    enc.bytes(raw)
+    enc.finish()
+}
+
+priv fn push_ntc_chainsync_step(
+    mut bearer: aorta_net.MuxBearer,
+    mut lcs_srv: aorta_net.ChainSyncServerSession,
+    cmd_sink: std.sync.Sink<NodeCommand>,
+    mut lcs_cursor: aorta_types.Point,
+    mut lcs_awaiting: bool,
+) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let .Some(reply) = rpc_next_header(cmd_sink, lcs_cursor) else { return false }
+    let s_res: Result<(), aorta_net.NetError> = try {
+        match move reply.step {
+            .RollForward { hfc_header_cbor, next_point, tip } => {
+                let blk_payload: Vec<u8> = match rpc_block_range(cmd_sink, next_point, next_point) {
+                    .Some(blks) if !blks.is_empty() => wrap_tag24_cbor(blks[0u64].view_of()),
+                    _ => wrap_tag24_cbor(hfc_header_cbor.view_of()),
+                }
+                lcs_cursor = next_point
+                lcs_awaiting = false
+                lcs_srv.send_roll_forward(mut bearer, move blk_payload, tip)?
+            }
+            .RollBackward { point, tip } => {
+                lcs_cursor = point
+                lcs_awaiting = false
+                lcs_srv.send_roll_backward(mut bearer, point, tip)?
+            }
+            .AtTip { .. } => {
+                if !lcs_awaiting {
+                    lcs_awaiting = true
+                    lcs_srv.send_await_reply(mut bearer)?
+                }
+            }
+        }
+        Result.Ok(())
+    } catch {
+        err => Result.Err(err),
+    }
+    s_res is .Ok(())
+}
+
 priv fn handle_ntc_connection(
     move fd: std.os.Fd,
     magic: aorta_types.NetworkMagic,
@@ -713,12 +758,19 @@ priv fn handle_ntc_connection(
     let lsq_srv = aorta_net.LocalStateQueryServerSession.new().with_timeout(.Some(RUNTIME_RPC_TIMEOUT_NS))
     let ltm_srv = aorta_net.LocalTxMonitorServerSession.new().with_timeout(.Some(RUNTIME_RPC_TIMEOUT_NS))
     let lcs_cursor: aorta_types.Point = .Origin
+    let lcs_awaiting: bool = false
     let ltm_snap: Option<MempoolSnapReply> = .None
     let ltm_idx: u64 = 0u64
 
     while shutdown_flag.load(.Relaxed) == 0u64 {
+        if lcs_awaiting {
+            if !push_ntc_chainsync_step(mut bearer, mut lcs_srv, cmd_sink, mut lcs_cursor, mut lcs_awaiting) {
+                break
+            }
+        }
+        let poll_ns: u64 = if lcs_awaiting { 100_000_000u64 } else { RUNTIME_NET_STEP_NS }
         let ready_res: Result<aorta_ouroboros.MiniProtocolId, aorta_net.NetError> = try {
-            Result.Ok(bearer.wait_ready_proto(protos, .Some(RUNTIME_NET_STEP_NS))?)
+            Result.Ok(bearer.wait_ready_proto(protos, .Some(poll_ns))?)
         } catch {
             err => Result.Err(err),
         }
@@ -765,8 +817,28 @@ priv fn handle_ntc_connection(
                 }
                 let .Ok(req) = req_res else { break }
                 match move req {
-                    .Acquire { .. } | .AcquireVolatileTip | .AcquireImmutableTip |
-                    .ReAcquire { .. } | .ReAcquireVolatileTip | .ReAcquireImmutableTip => {
+                    .Acquire { point } | .ReAcquire { point } => {
+                        let ok: bool = match point {
+                            .Origin => true,
+                            .Block { .. } => match rpc_find_intersect(cmd_sink, [point]) {
+                                .Some(rep) => rep.found == .Some(point),
+                                .None => false,
+                            },
+                        }
+                        let s_res: Result<(), aorta_net.NetError> = try {
+                            if ok {
+                                lsq_srv.send_acquired(mut bearer)?
+                            } else {
+                                lsq_srv.send_failure(mut bearer, .PointNotOnChain)?
+                            }
+                            Result.Ok(())
+                        } catch {
+                            err => Result.Err(err),
+                        }
+                        if s_res is .Err(_) { break }
+                    }
+                    .AcquireVolatileTip | .AcquireImmutableTip |
+                    .ReAcquireVolatileTip | .ReAcquireImmutableTip => {
                         let s_res: Result<(), aorta_net.NetError> = try {
                             lsq_srv.send_acquired(mut bearer)?
                             Result.Ok(())
@@ -908,24 +980,9 @@ priv fn handle_ntc_connection(
                         if s_res is .Err(_) { break }
                     }
                     .RequestNext => {
-                        let .Some(reply) = rpc_next_header(cmd_sink, lcs_cursor) else { break }
-                        let s_res: Result<(), aorta_net.NetError> = try {
-                            match move reply.step {
-                                .RollForward { hfc_header_cbor, next_point, tip } => {
-                                    lcs_cursor = next_point
-                                    lcs_srv.send_roll_forward(mut bearer, move hfc_header_cbor, tip)?
-                                }
-                                .RollBackward { point, tip } => {
-                                    lcs_cursor = point
-                                    lcs_srv.send_roll_backward(mut bearer, point, tip)?
-                                }
-                                .AtTip { .. } => lcs_srv.send_await_reply(mut bearer)?,
-                            }
-                            Result.Ok(())
-                        } catch {
-                            err => Result.Err(err),
+                        if !push_ntc_chainsync_step(mut bearer, mut lcs_srv, cmd_sink, mut lcs_cursor, mut lcs_awaiting) {
+                            break
                         }
-                        if s_res is .Err(_) { break }
                     }
                     .Done => break,
                 }
@@ -1043,9 +1100,9 @@ priv fn run_ntc_unix_server(
 // ============================================================================
 
 @derive(Eq)
-priv struct PeerSessionReport {
-    pub peer: aorta_net.PeerEndpoint,
-    pub was_healthy: bool,
+priv enum PeerSessionEvent {
+    Connected { peer: aorta_net.PeerEndpoint },
+    Finished { peer: aorta_net.PeerEndpoint, was_healthy: bool },
 }
 
 priv fn sleep_interruptible(total_ms: u64, shutdown_flag: std.sync.Atomic<u64>) needs { std.sys.Clock } {
@@ -1395,8 +1452,10 @@ priv fn step_tx_submission_server(
 }
 
 priv fn sync_one_peer_session(
+    peer: aorta_net.PeerEndpoint,
     addr: std.sys.SocketAddr,
     magic: aorta_types.NetworkMagic,
+    event_sink: std.sync.Sink<PeerSessionEvent>,
     cmd_sink: std.sync.Sink<NodeCommand>,
     metrics: std.sync.Shared<NodeMetrics>,
     shutdown_flag: std.sync.Atomic<u64>,
@@ -1425,6 +1484,8 @@ priv fn sync_one_peer_session(
     }
     let .Ok(negotiated) = hs_res else { return false }
     let is_duplex: bool = !negotiated.data.initiator_only_diffusion_mode
+    // Promote Cold -> Warm -> Hot only after TCP connect + NtN handshake succeed.
+    let _ = event_sink.try_send(.Connected { peer: peer.clone() })
 
     metrics.with(|m| { let _ = m.connected_peers.fetch_add(1u64, .Relaxed) })
     defer metrics.with(|m| { let _ = m.connected_peers.fetch_sub(1u64, .Relaxed) })
@@ -1675,7 +1736,7 @@ priv fn wait_ready_ignore_timeout(
 
 priv fn run_outbound_peer_worker(
     dial_ch: std.sync.Channel<aorta_net.PeerEndpoint>,
-    done_sink: std.sync.Sink<PeerSessionReport>,
+    done_sink: std.sync.Sink<PeerSessionEvent>,
     magic: aorta_types.NetworkMagic,
     cmd_sink: std.sync.Sink<NodeCommand>,
     metrics: std.sync.Shared<NodeMetrics>,
@@ -1685,10 +1746,10 @@ priv fn run_outbound_peer_worker(
         match dial_ch.recv_timeout(RUNTIME_POLL_STEP_NS) {
             .Ok(peer) => {
                 let was_healthy: bool = match resolve_peer_socket_addr(peer.address, peer.port) {
-                    .Some(addr) => sync_one_peer_session(addr, magic, cmd_sink, metrics, shutdown_flag),
+                    .Some(addr) => sync_one_peer_session(peer, addr, magic, done_sink, cmd_sink, metrics, shutdown_flag),
                     .None => false,
                 }
-                let _ = done_sink.try_send(PeerSessionReport { peer: peer.clone(), was_healthy })
+                let _ = done_sink.try_send(.Finished { peer: peer.clone(), was_healthy })
             }
             .Err(.Timeout) => continue,
             .Err(.Closed) => break,
@@ -1729,34 +1790,25 @@ priv fn demote_peer_cold(
 }
 
 priv fn dispatch_peer_dial(
-    mut gov: aorta_net.PeerGovernor,
     mut cm: aorta_net.ConnManager,
     dial_sink: std.sync.Sink<aorta_net.PeerEndpoint>,
     ep: aorta_net.PeerEndpoint,
-    from_cold: bool,
 ) {
     let r_res: Result<(), aorta_net.NetError> = try {
         cm.reserve_outbound(ep)?
         Result.Ok(())
     } catch { err => Result.Err(err) }
     if r_res is .Ok(_) {
-        let _e1: Result<(), aorta_net.NetError> = try {
-            cm.establish_outbound(ep)?
-            Result.Ok(())
-        } catch { err => Result.Err(err) }
-        if from_cold {
-            let _pw: Result<(), aorta_net.NetError> = try {
-                gov.record_promoted_warm(ep)?
-                Result.Ok(())
-            } catch { err => Result.Err(err) }
-        }
-        let _ph: Result<(), aorta_net.NetError> = try {
-            gov.record_promoted_hot(ep)?
-            Result.Ok(())
-        } catch { err => Result.Err(err) }
         match dial_sink.try_send(ep.clone()) {
             .Ok(()) => {},
-            .Err(_) => demote_peer_cold(mut gov, mut cm, ep),
+            .Err(_) => {
+                let _c: Result<(), aorta_net.NetError> = try {
+                    cm.begin_terminating(ep)?
+                    cm.finish_terminating(ep)?
+                    cm.reap_terminated(ep)?
+                    Result.Ok(())
+                } catch { err => Result.Err(err) }
+            },
         }
     }
 }
@@ -1781,7 +1833,7 @@ priv fn run_peer_governor_loop(
 
     let dial_ch = std.sync.Channel.new<aorta_net.PeerEndpoint>(16u64)
     let dial_sink = dial_ch.sink()
-    let done_ch = std.sync.Channel.new<PeerSessionReport>(32u64)
+    let done_ch = std.sync.Channel.new<PeerSessionEvent>(32u64)
     let done_sink = done_ch.sink()
 
     let last_topo_refresh_ns: u64 = std.sys.Clock.now()
@@ -1827,14 +1879,28 @@ priv fn run_peer_governor_loop(
         while shutdown_flag.load(.Relaxed) == 0u64 {
             let now_ns: u64 = std.sys.Clock.now()
 
-            // Drain finished outbound sessions and update PeerGovernor + ConnManager.
+            // Drain peer connect/finish events and update PeerGovernor + ConnManager.
             loop {
                 match done_ch.try_recv() {
-                    .Ok(rep) => {
-                        demote_peer_cold(mut gov, mut cm, rep.peer)
-                        if !rep.was_healthy {
+                    .Ok(.Connected { peer }) => {
+                        let _e1: Result<(), aorta_net.NetError> = try {
+                            cm.establish_outbound(peer)?
+                            Result.Ok(())
+                        } catch { err => Result.Err(err) }
+                        let _pw: Result<(), aorta_net.NetError> = try {
+                            gov.record_promoted_warm(peer)?
+                            Result.Ok(())
+                        } catch { err => Result.Err(err) }
+                        let _ph: Result<(), aorta_net.NetError> = try {
+                            gov.record_promoted_hot(peer)?
+                            Result.Ok(())
+                        } catch { err => Result.Err(err) }
+                    }
+                    .Ok(.Finished { peer, was_healthy }) => {
+                        demote_peer_cold(mut gov, mut cm, peer)
+                        if !was_healthy {
                             let _df: Result<(), aorta_net.NetError> = try {
-                                gov.record_connect_failure(rep.peer, now_ns)?
+                                gov.record_connect_failure(peer, now_ns)?
                                 Result.Ok(())
                             } catch { err => Result.Err(err) }
                         }
@@ -1856,8 +1922,8 @@ priv fn run_peer_governor_loop(
             let actions = gov.step(now_ns)
             for act in actions {
                 match act {
-                    .PromoteColdToWarm(ep) => dispatch_peer_dial(mut gov, mut cm, dial_sink, ep, true),
-                    .PromoteWarmToHot(ep) => dispatch_peer_dial(mut gov, mut cm, dial_sink, ep, false),
+                    .PromoteColdToWarm(ep) => dispatch_peer_dial(mut cm, dial_sink, ep),
+                    .PromoteWarmToHot(ep) => dispatch_peer_dial(mut cm, dial_sink, ep),
                     .ForgetColdPeer(ep) => {
                         let _f: Result<(), aorta_net.NetError> = try {
                             gov.record_forget_cold(ep)?
@@ -2397,7 +2463,8 @@ pub fn run_node_with_shutdown(
                         }
                     }
                     let st1 = sqlite_index_stats()?
-                    sync_metrics_from_index_stats(active_core.metrics, st1)
+                    let cached_idx_stats: SqliteIndexStats = st1
+                    sync_metrics_from_index_stats(active_core.metrics, cached_idx_stats)
                     active_core.logger.info(
                         "index",
                         "opened embedded spatter SQLite index",
@@ -2482,10 +2549,19 @@ pub fn run_node_with_shutdown(
                                                 }
                                                 if w_res is .Err(werr) {
                                                     active_core.logger.warn("index", "SQLite block write failed", [kv_str("error", "${werr}")])
+                                                } else if rolled_back > 0u64 {
+                                                    if (try { sqlite_index_stats()? }) is .Ok(st) {
+                                                        cached_idx_stats = st
+                                                    }
+                                                } else {
+                                                    if block_no.raw > cached_idx_stats.tip_height {
+                                                        cached_idx_stats.blocks += 1u64
+                                                        cached_idx_stats.tip_height = block_no.raw
+                                                        cached_idx_stats.tip_slot = slot.raw
+                                                    }
+                                                    cached_idx_stats.txs += tx_hashes.len()
                                                 }
-                                                if (try { sqlite_index_stats()? }) is .Ok(st) {
-                                                    sync_metrics_from_index_stats(active_core.metrics, st)
-                                                }
+                                                sync_metrics_from_index_stats(active_core.metrics, cached_idx_stats)
                                             }
                                             .Rejected { reason } => {
                                                 active_core.logger.warn("chain", "rejected inbound block", [kv_str("reason", reason)])
@@ -2517,10 +2593,15 @@ pub fn run_node_with_shutdown(
                                                 }
                                                 if w_res is .Err(werr) {
                                                     nc.logger.warn("index", "SQLite forged block write failed", [kv_str("error", "${werr}")])
+                                                } else {
+                                                    if block_no.raw > cached_idx_stats.tip_height {
+                                                        cached_idx_stats.blocks += 1u64
+                                                        cached_idx_stats.tip_height = block_no.raw
+                                                        cached_idx_stats.tip_slot = fslot.raw
+                                                    }
+                                                    cached_idx_stats.txs += tx_hashes.len()
                                                 }
-                                                if (try { sqlite_index_stats()? }) is .Ok(st) {
-                                                    sync_metrics_from_index_stats(nc.metrics, st)
-                                                }
+                                                sync_metrics_from_index_stats(nc.metrics, cached_idx_stats)
                                             }
                                             .ForgeSkipped { slot: skipped_slot, reason } => {
                                                 nc.logger.debug(

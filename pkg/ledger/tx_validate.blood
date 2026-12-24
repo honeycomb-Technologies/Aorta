@@ -344,11 +344,118 @@ pub fn eval_native_script(
 // MultiAsset & Output Checks
 // ============================================================================
 
+priv fn read_raw_array_elem_lens(
+    mut dec: cbor.Decoder,
+    body_raw: [u8],
+    mut out: Vec<u64>,
+) fails { cbor.Error } {
+    match dec.array(body_raw)? {
+        .Some(m) => {
+            for _ in 0u64..m {
+                let s = dec.at()
+                dec.skip(body_raw)?
+                out.push(dec.at() - s)
+            }
+        },
+        .None => {
+            loop {
+                if dec.peek_kind(body_raw)? is .Break {
+                    dec.break_code(body_raw)?
+                    break
+                }
+                let s = dec.at()
+                dec.skip(body_raw)?
+                out.push(dec.at() - s)
+            }
+        },
+    }
+}
+
+/// Extracts the exact original CBOR byte length of every `TxOut` in `body.raw_bytes` key `1`.
+priv fn raw_output_wire_lens(body_raw: [u8]) -> Vec<u64> {
+    let out: Vec<u64> = Vec.new()
+    if body_raw.is_empty() {
+        return out
+    }
+    let _ = (try {
+        let dec = cbor.Decoder.new(body_raw, cbor.Options.standard())?
+        match dec.map(body_raw)? {
+            .Some(n) => {
+                for _ in 0u64..n {
+                    let k = dec.u64(body_raw)?
+                    if k == 1u64 {
+                        read_raw_array_elem_lens(mut dec, body_raw, mut out)?
+                        break
+                    }
+                    dec.skip(body_raw)?
+                }
+            },
+            .None => {
+                loop {
+                    if dec.peek_kind(body_raw)? is .Break {
+                        dec.break_code(body_raw)?
+                        break
+                    }
+                    let k = dec.u64(body_raw)?
+                    if k == 1u64 {
+                        read_raw_array_elem_lens(mut dec, body_raw, mut out)?
+                        break
+                    }
+                    dec.skip(body_raw)?
+                }
+            },
+        }
+    }).ok()
+    out
+}
+
+/// Extracts the exact original CBOR byte length of a single map entry `target_key` in `body.raw_bytes`.
+priv fn raw_body_field_wire_len(body_raw: [u8], target_key: u64) -> Option<u64> {
+    if body_raw.is_empty() {
+        return .None
+    }
+    let found: Option<u64> = .None
+    let _ = (try {
+        let dec = cbor.Decoder.new(body_raw, cbor.Options.standard())?
+        match dec.map(body_raw)? {
+            .Some(n) => {
+                for _ in 0u64..n {
+                    let k = dec.u64(body_raw)?
+                    let s = dec.at()
+                    dec.skip(body_raw)?
+                    if k == target_key {
+                        found = .Some(dec.at() - s)
+                        break
+                    }
+                }
+            },
+            .None => {
+                loop {
+                    if dec.peek_kind(body_raw)? is .Break {
+                        dec.break_code(body_raw)?
+                        break
+                    }
+                    let k = dec.u64(body_raw)?
+                    let s = dec.at()
+                    dec.skip(body_raw)?
+                    if k == target_key {
+                        found = .Some(dec.at() - s)
+                        break
+                    }
+                }
+            },
+        }
+    }).ok()
+    found
+}
+
 /// Validates min-UTxO, value CBOR size, and output address network ID for a single `TxOut`.
+/// Uses `orig_wire_len` (when present) to match Cardano's exact original wire-bytes sizing.
 priv fn validate_output(
     tx_out: aorta_codec.TxOut,
     pp: ProtocolParams,
     expected_net: u8,
+    orig_wire_len: Option<u64>,
 ) fails { LedgerError } {
     let info = parse_address(tx_out.address.view_of())?
     if info.is_reward {
@@ -363,8 +470,11 @@ priv fn validate_output(
     if val_cbor.len() > pp.max_value_size {
         fail .ValueSizeExceeded
     }
-    let out_cbor = tx_out.encode()
-    let .Some(total_bytes) = checked_add_u64(UTXO_ENTRY_OVERHEAD_BYTES, out_cbor.len()) else {
+    let out_len: u64 = match orig_wire_len {
+        .Some(l) => l,
+        .None => tx_out.encode().len(),
+    }
+    let .Some(total_bytes) = checked_add_u64(UTXO_ENTRY_OVERHEAD_BYTES, out_len) else {
         fail .OutputBelowMinUtxo
     }
     let .Some(min_ada) = checked_mul_u64(total_bytes, pp.coins_per_utxo_byte.lovelace) else {
@@ -557,9 +667,15 @@ pub fn validate_tx_phase1(
         },
     )
 
-    // 6. Validate outputs (min-UTxO, value size, network ID).
-    for out in body.outputs {
-        validate_output(out, pp, expected_net)?
+    // 6. Validate outputs (min-UTxO against original wire bytes, value size, network ID).
+    let out_wire_lens = raw_output_wire_lens(body.raw_bytes.view_of())
+    for i in 0u64..body.outputs.len() {
+        let orig_len: Option<u64> = if i < out_wire_lens.len() {
+            .Some(out_wire_lens[i])
+        } else {
+            .None
+        }
+        validate_output(body.outputs[i], pp, expected_net, orig_len)?
     }
 
     // 7. Declared redeemer ExUnits sum and tx ExUnits ceiling.
@@ -1028,7 +1144,8 @@ pub fn validate_tx_phase1(
                 net_collateral = col_ada
             },
             .Some(col_ret) => {
-                validate_output(col_ret, pp, expected_net)?
+                let col_ret_len = raw_body_field_wire_len(body.raw_bytes.view_of(), 16u64)
+                validate_output(col_ret, pp, expected_net, col_ret_len)?
                 add_multi_asset(mut col_ma, col_ret.value.multi_asset.view_of(), true)
                 if !all_asset_balances_zero(col_ma) {
                     fail .CollateralContainsNonAda
@@ -1071,6 +1188,9 @@ pub fn validate_tx_phase1(
         }
     }
 
+    // 17. Verify `script_data_hash` (`Alonzo.TxWits.hashScriptIntegrity`) when declared on the tx.
+    verify_script_data_hash(body, wits, plutus_invocations.view_of(), pp)?
+
     Phase1Outcome {
         tx_id,
         sorted_inputs: move spent_pairs,
@@ -1085,6 +1205,136 @@ pub fn validate_tx_phase1(
 // ============================================================================
 // Plutus V1 / V2 / V3 ScriptContext Construction & Phase-2 Evaluation
 // ============================================================================
+
+/// Encodes a Plutus `Language` cost-model view matching `Cardano.Ledger.Alonzo.PParams.getLanguageView`
+/// and `encodeLangViews` (preserving the PlutusV1 double-CBOR-bagging and indefinite array quirk).
+priv fn encode_lang_views(
+    pp: ProtocolParams,
+    used_v1: bool,
+    used_v2: bool,
+    used_v3: bool,
+) -> Vec<u8> {
+    let count: u64 = (if used_v1 { 1u64 } else { 0u64 })
+        + (if used_v2 { 1u64 } else { 0u64 })
+        + (if used_v3 { 1u64 } else { 0u64 })
+    let enc = cbor.Encoder.new()
+    enc.map(count)
+    // Shortlex key order: V2 (`0x01`), V3 (`0x02`), then V1 (`0x41 0x00`).
+    if used_v2 {
+        enc.u64(1u64)
+        enc.array(pp.cost_model_v2.len())
+        for v in pp.cost_model_v2 {
+            enc.i64(v)
+        }
+    }
+    if used_v3 {
+        enc.u64(2u64)
+        enc.array(pp.cost_model_v3.len())
+        for v in pp.cost_model_v3 {
+            enc.i64(v)
+        }
+    }
+    if used_v1 {
+        let key_inner = cbor.Encoder.new()
+        key_inner.u64(0u64)
+        enc.bytes(key_inner.finish().view_of())
+
+        let cm_inner = cbor.Encoder.new()
+        cm_inner.raw([0x9fu8])
+        for v in pp.cost_model_v1 {
+            cm_inner.i64(v)
+        }
+        cm_inner.raw([0xffu8])
+        enc.bytes(cm_inner.finish().view_of())
+    }
+    enc.finish()
+}
+
+/// Computes `script_data_hash = blake2b_256(redeemers || datums || lang_views)` per
+/// `Cardano.Ledger.Alonzo.TxWits.hashScriptIntegrity`.
+priv fn compute_script_data_hash(
+    wits: aorta_codec.TxWitnessSet,
+    invocations: [PlutusInvocation],
+    pp: ProtocolParams,
+) -> Option<aorta_types.Hash32> {
+    let used_v1: bool = false
+    let used_v2: bool = false
+    let used_v3: bool = false
+    for inv in invocations {
+        match inv.version {
+            .V1 => used_v1 = true,
+            .V2 => used_v2 = true,
+            .V3 => used_v3 = true,
+        }
+    }
+    let has_redeemers: bool = wits.raw_redeemers.is_some() || !wits.redeemers.is_empty()
+    let has_datums: bool = wits.raw_plutus_data.is_some() || !wits.plutus_data.is_empty()
+    let has_langs: bool = used_v1 || used_v2 || used_v3
+    if !has_redeemers && !has_datums && !has_langs {
+        return .None
+    }
+    let buf = std.bytes.Bytes.new()
+    if wits.raw_redeemers is .Some(raw_r) {
+        buf.push_bytes(raw_r.view_of())
+    } else if !wits.redeemers.is_empty() {
+        let re = cbor.Encoder.new()
+        if wits.redeemers_as_map {
+            re.map(wits.redeemers.len())
+            for r in wits.redeemers {
+                re.array(2u64)
+                re.u64(r.tag.to_u64())
+                re.u64(r.index)
+                re.array(2u64)
+                re.raw(r.data.view_of())
+                r.ex_units.encode_into(mut re)
+            }
+        } else {
+            re.array(wits.redeemers.len())
+            for r in wits.redeemers {
+                re.array(4u64)
+                re.u64(r.tag.to_u64())
+                re.u64(r.index)
+                re.raw(r.data.view_of())
+                r.ex_units.encode_into(mut re)
+            }
+        }
+        buf.push_bytes(re.finish().view_of())
+    } else {
+        buf.push_byte(if wits.redeemers_as_map { 0xa0u8 } else { 0x80u8 })
+    }
+    if wits.raw_plutus_data is .Some(raw_d) {
+        buf.push_bytes(raw_d.view_of())
+    } else if !wits.plutus_data.is_empty() {
+        let de = cbor.Encoder.new()
+        de.array(wits.plutus_data.len())
+        for d in wits.plutus_data {
+            de.raw(d.view_of())
+        }
+        buf.push_bytes(de.finish().view_of())
+    }
+    let lv = encode_lang_views(pp, used_v1, used_v2, used_v3)
+    buf.push_bytes(lv.view_of())
+    .Some(blake2b_256_pure(buf.view_of()))
+}
+
+priv fn verify_script_data_hash(
+    body: aorta_codec.TxBody,
+    wits: aorta_codec.TxWitnessSet,
+    invocations: [PlutusInvocation],
+    pp: ProtocolParams,
+) fails { LedgerError } {
+    if body.script_data_hash is .Some(declared) {
+        let expected_opt = compute_script_data_hash(wits, invocations, pp)
+        match expected_opt {
+            .Some(expected) => {
+                if declared != expected {
+                    fail .PlutusFailure
+                }
+            },
+            .None => fail .PlutusFailure,
+        }
+    }
+}
 
 priv fn pd_constr(tag: u64, move fields: Vec<aorta_plutus.PlutusData>) -> aorta_plutus.PlutusData {
     .Constr { tag, fields: move fields }
@@ -1295,26 +1545,60 @@ priv fn slot_to_posix_ms_bigint(
     std.bigint.BigInt.from_i64(system_start_ms).add(offset)
 }
 
-priv fn pd_valid_range(
+priv fn slot_to_posix_ms_with_byron(
+    slot: aorta_types.SlotNo,
+    system_start_ms: i64,
+    slot_length_ms: u64,
+    shelley_start_slot: u64,
+    byron_slot_length_ms: u64,
+) -> std.bigint.BigInt {
+    let offset = if shelley_start_slot > 0u64 && slot.raw >= shelley_start_slot {
+        let byron_ms = std.bigint.BigInt.from_u64(shelley_start_slot)
+            .mul(std.bigint.BigInt.from_u64(byron_slot_length_ms))
+        let shelley_ms = std.bigint.BigInt.from_u64(slot.raw - shelley_start_slot)
+            .mul(std.bigint.BigInt.from_u64(slot_length_ms))
+        byron_ms.add(shelley_ms)
+    } else if shelley_start_slot > 0u64 {
+        std.bigint.BigInt.from_u64(slot.raw)
+            .mul(std.bigint.BigInt.from_u64(byron_slot_length_ms))
+    } else {
+        std.bigint.BigInt.from_u64(slot.raw)
+            .mul(std.bigint.BigInt.from_u64(slot_length_ms))
+    }
+    std.bigint.BigInt.from_i64(system_start_ms).add(offset)
+}
+
+priv fn pd_valid_range_with_byron(
     start: Option<aorta_types.SlotNo>,
     ttl: Option<aorta_types.SlotNo>,
     system_start_ms: i64,
     slot_length_ms: u64,
+    shelley_start_slot: u64,
+    byron_slot_length_ms: u64,
 ) -> aorta_plutus.PlutusData {
     let lower_ext = match start {
-        .Some(s) => pd_constr(1u64, [.Integer(slot_to_posix_ms_bigint(s, system_start_ms, slot_length_ms))]),
+        .Some(s) => pd_constr(1u64, [.Integer(slot_to_posix_ms_with_byron(s, system_start_ms, slot_length_ms, shelley_start_slot, byron_slot_length_ms))]),
         .None => pd_constr(0u64, Vec.new()),
     }
     let lower_bound = pd_constr(0u64, [move lower_ext, pd_bool(true)])
     let (upper_ext, upper_closed): (aorta_plutus.PlutusData, bool) = match ttl {
         .Some(t) => (
-            pd_constr(1u64, [.Integer(slot_to_posix_ms_bigint(t, system_start_ms, slot_length_ms))]),
+            pd_constr(1u64, [.Integer(slot_to_posix_ms_with_byron(t, system_start_ms, slot_length_ms, shelley_start_slot, byron_slot_length_ms))]),
             false,
         ),
         .None => (pd_constr(2u64, Vec.new()), true),
     }
     let upper_bound = pd_constr(0u64, [move upper_ext, pd_bool(upper_closed)])
     pd_constr(0u64, [move lower_bound, move upper_bound])
+}
+
+priv fn pd_valid_range(
+    start: Option<aorta_types.SlotNo>,
+    ttl: Option<aorta_types.SlotNo>,
+    system_start_ms: i64,
+    slot_length_ms: u64,
+) -> aorta_plutus.PlutusData {
+    pd_valid_range_with_byron(start, ttl, system_start_ms, slot_length_ms, 0u64, 20_000u64)
 }
 
 priv fn pd_drep(d: aorta_codec.DRep) -> aorta_plutus.PlutusData {
@@ -1447,15 +1731,94 @@ priv fn pd_opt_script_hash(opt: Option<aorta_types.ScriptHash>) -> aorta_plutus.
     }
 }
 
+priv fn pd_unit_interval_pair(u: aorta_codec.UnitInterval) -> aorta_plutus.PlutusData {
+    pd_unit_interval(u)
+}
+
+priv fn pd_nonneg_interval(u: aorta_codec.NonnegativeInterval) -> aorta_plutus.PlutusData {
+    .List([pd_int_u64(u.numerator), pd_int_u64(u.denominator)])
+}
+
+priv fn pd_ex_units(ex: aorta_codec.ExUnits) -> aorta_plutus.PlutusData {
+    .List([pd_int_u64(ex.mem), pd_int_u64(ex.steps)])
+}
+
+/// Encodes Conway `ProtocolParamUpdate` as a `PlutusData.Map` of `(param_tag => param_data)`
+/// matching `Cardano.Ledger.Conway.PParams.toPlutusData`.
+priv fn pd_ppu_map(u: aorta_codec.ProtocolParamUpdate) -> aorta_plutus.PlutusData {
+    let m: Vec<(aorta_plutus.PlutusData, aorta_plutus.PlutusData)> = Vec.new()
+    if u.minfee_a is .Some(v) { m.push((pd_int_u64(0u64), pd_int_u64(v.lovelace))) }
+    if u.minfee_b is .Some(v) { m.push((pd_int_u64(1u64), pd_int_u64(v.lovelace))) }
+    if u.max_block_body_size is .Some(v) { m.push((pd_int_u64(2u64), pd_int_u64(v))) }
+    if u.max_tx_size is .Some(v) { m.push((pd_int_u64(3u64), pd_int_u64(v))) }
+    if u.max_block_header_size is .Some(v) { m.push((pd_int_u64(4u64), pd_int_u64(v))) }
+    if u.key_deposit is .Some(v) { m.push((pd_int_u64(5u64), pd_int_u64(v.lovelace))) }
+    if u.pool_deposit is .Some(v) { m.push((pd_int_u64(6u64), pd_int_u64(v.lovelace))) }
+    if u.maximum_epoch is .Some(v) { m.push((pd_int_u64(7u64), pd_int_u64(v.raw))) }
+    if u.n_opt is .Some(v) { m.push((pd_int_u64(8u64), pd_int_u64(v))) }
+    if u.pool_pledge_influence is .Some(v) { m.push((pd_int_u64(9u64), pd_nonneg_interval(v))) }
+    if u.expansion_rate is .Some(v) { m.push((pd_int_u64(10u64), pd_unit_interval_pair(v))) }
+    if u.treasury_growth_rate is .Some(v) { m.push((pd_int_u64(11u64), pd_unit_interval_pair(v))) }
+    if u.min_pool_cost is .Some(v) { m.push((pd_int_u64(16u64), pd_int_u64(v.lovelace))) }
+    if u.ada_per_utxo_byte is .Some(v) { m.push((pd_int_u64(17u64), pd_int_u64(v.lovelace))) }
+    if u.cost_models is .Some(cms) {
+        let cm_map: Vec<(aorta_plutus.PlutusData, aorta_plutus.PlutusData)> = Vec.with_capacity(cms.len())
+        for cm in cms {
+            let vals: Vec<aorta_plutus.PlutusData> = Vec.with_capacity(cm.values.len())
+            for x in cm.values {
+                vals.push(pd_int_i64(x))
+            }
+            cm_map.push((pd_int_u64(cm.language.to_u64()), .List(move vals)))
+        }
+        m.push((pd_int_u64(18u64), .Map(move cm_map)))
+    }
+    if u.execution_costs is .Some(ec) {
+        m.push((pd_int_u64(19u64), .List([pd_nonneg_interval(ec.mem_price), pd_nonneg_interval(ec.step_price)])))
+    }
+    if u.max_tx_ex_units is .Some(v) { m.push((pd_int_u64(20u64), pd_ex_units(v))) }
+    if u.max_block_ex_units is .Some(v) { m.push((pd_int_u64(21u64), pd_ex_units(v))) }
+    if u.max_value_size is .Some(v) { m.push((pd_int_u64(22u64), pd_int_u64(v))) }
+    if u.collateral_percentage is .Some(v) { m.push((pd_int_u64(23u64), pd_int_u64(v))) }
+    if u.max_collateral_inputs is .Some(v) { m.push((pd_int_u64(24u64), pd_int_u64(v))) }
+    if u.pool_voting_thresholds is .Some(t) {
+        m.push((pd_int_u64(25u64), .List([
+            pd_unit_interval_pair(t.motion_no_confidence),
+            pd_unit_interval_pair(t.committee_normal),
+            pd_unit_interval_pair(t.committee_no_confidence),
+            pd_unit_interval_pair(t.hard_fork_initiation),
+            pd_unit_interval_pair(t.pp_security_group),
+        ])))
+    }
+    if u.drep_voting_thresholds is .Some(t) {
+        m.push((pd_int_u64(26u64), .List([
+            pd_unit_interval_pair(t.motion_no_confidence),
+            pd_unit_interval_pair(t.committee_normal),
+            pd_unit_interval_pair(t.committee_no_confidence),
+            pd_unit_interval_pair(t.update_to_constitution),
+            pd_unit_interval_pair(t.hard_fork_initiation),
+            pd_unit_interval_pair(t.pp_network_group),
+            pd_unit_interval_pair(t.pp_economic_group),
+            pd_unit_interval_pair(t.pp_technical_group),
+            pd_unit_interval_pair(t.pp_gov_group),
+            pd_unit_interval_pair(t.treasury_withdrawal),
+        ])))
+    }
+    if u.min_committee_size is .Some(v) { m.push((pd_int_u64(27u64), pd_int_u64(v))) }
+    if u.committee_term_limit is .Some(v) { m.push((pd_int_u64(28u64), pd_int_u64(v.raw))) }
+    if u.gov_action_validity_period is .Some(v) { m.push((pd_int_u64(29u64), pd_int_u64(v.raw))) }
+    if u.gov_action_deposit is .Some(v) { m.push((pd_int_u64(30u64), pd_int_u64(v.lovelace))) }
+    if u.drep_deposit is .Some(v) { m.push((pd_int_u64(31u64), pd_int_u64(v.lovelace))) }
+    if u.drep_inactivity_period is .Some(v) { m.push((pd_int_u64(32u64), pd_int_u64(v.raw))) }
+    if u.minfee_refscript_coins_per_byte is .Some(v) { m.push((pd_int_u64(33u64), pd_nonneg_interval(v))) }
+    .Map(move m)
+}
+
 priv fn pd_gov_action_v3(action: aorta_codec.GovAction) -> aorta_plutus.PlutusData {
     match action {
         .ParameterChange { prev_action_id, update, policy_hash } => {
-            let u_enc = cbor.Encoder.new()
-            update.encode_into(mut u_enc)
-            let u_bytes = u_enc.finish()
             pd_constr(0u64, [
                 pd_opt_gov_action_id(prev_action_id),
-                pd_bytes(u_bytes.view_of()),
+                pd_ppu_map(update),
                 pd_opt_script_hash(policy_hash),
             ])
         },
@@ -1603,6 +1966,8 @@ priv fn build_tx_info(
     version: aorta_plutus.PlutusVersion,
     system_start_ms: i64,
     slot_length_ms: u64,
+    shelley_start_slot: u64 = 0u64,
+    byron_slot_length_ms: u64 = 20_000u64,
 ) -> aorta_plutus.PlutusData fails { LedgerError } {
     let body = tx.body
     let wits = tx.witness_set
@@ -1651,11 +2016,13 @@ priv fn build_tx_info(
         }
     }
 
-    let valid_range_pd = pd_valid_range(
+    let valid_range_pd = pd_valid_range_with_byron(
         body.validity_interval_start,
         body.ttl,
         system_start_ms,
         slot_length_ms,
+        shelley_start_slot,
+        byron_slot_length_ms,
     )
 
     let sorted_sigs = body.required_signers.clone()
@@ -1928,6 +2295,8 @@ pub fn validate_tx_phase2(
             inv.version,
             state.system_start_ms,
             state.slot_length_ms,
+            state.shelley_start_slot,
+            state.byron_slot_length_ms,
         )?
         let cost_model = state.pparams.plutus_cost_model(inv.version)?
         let budget = aorta_plutus.ExBudget {
@@ -2077,7 +2446,7 @@ pub fn diagnose_block_phase2_failure(
                     _ => fail LedgerError.PlutusFailure,
                 }
                 let opt_datum = resolve_spending_datum(inv.spending_output, tx.witness_set.plutus_data.view_of())?
-                let tx_info = build_tx_info(tx, phase1, inv.version, sim.system_start_ms, sim.slot_length_ms)?
+                let tx_info = build_tx_info(tx, phase1, inv.version, sim.system_start_ms, sim.slot_length_ms, sim.shelley_start_slot, sim.byron_slot_length_ms)?
                 let cost_model = sim.pparams.plutus_cost_model(inv.version)?
                 let budget = aorta_plutus.ExBudget {
                     cpu: red.ex_units.steps.to_i64(),
