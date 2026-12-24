@@ -588,6 +588,7 @@ priv fn load_or_create_stake_keys(
 priv fn update_pool_info_json(
     keys_dir: str,
     network_id: u8,
+    magic: aorta_types.NetworkMagic,
     pool_id: aorta_types.PoolId,
     payment_bech: str,
     stake_kh: aorta_types.Hash28,
@@ -597,7 +598,15 @@ priv fn update_pool_info_json(
     let info_path = "${keys_dir}/pool_info.json"
     let base_addr_path = "${keys_dir}/base.addr"
     let pool_bech = aorta_keys.bech32_encode_pool_id(pool_id)
-    let net_name: str = if network_id == 0u8 { "preview" } else { "mainnet" }
+    let net_name: str = if network_id != 0u8 {
+        "mainnet"
+    } else if magic.raw == aorta_types.PREVIEW_MAGIC.raw {
+        "preview"
+    } else if magic.raw == aorta_types.PREPROD_MAGIC.raw {
+        "preprod"
+    } else {
+        "testnet"
+    }
     let opcert_seq: str = "0"
     let opcert_start: str = "0"
     let opcert_expiry: str = "0"
@@ -715,6 +724,227 @@ priv fn sign_vkey_witness(
     }
 }
 
+priv fn build_pool_reg_candidate(
+    inputs: [aorta_codec.TxInput],
+    base_addr: [u8],
+    certs: [aorta_codec.Certificate],
+    pp: LiveProtocolParams,
+    ttl_slot: u64,
+    total_in: u64,
+    total_deposits: u64,
+    fee: u64,
+    sig_count: u64,
+) -> Result<(aorta_codec.TxBody, u64, u64, u64), str> {
+    if total_in <= total_deposits || fee >= total_in - total_deposits {
+        return .Err("insufficient ADA (${total_in}) after deposits (${total_deposits}) and fee (${fee})")
+    }
+    let change: u64 = total_in - total_deposits - fee
+    let out = aorta_codec.TxOut {
+        address: {
+            let v: Vec<u8> = Vec.with_capacity(base_addr.len())
+            for b in base_addr {
+                v.push(b)
+            }
+            v
+        },
+        value: aorta_codec.Value.lovelace(change),
+        datum: .None,
+        script_ref: .None,
+        format: .Babbage,
+    }
+    let out_cbor_len = out.encode().len()
+    let min_utxo = (160u64 + out_cbor_len) * pp.coins_per_utxo_byte
+    if change < min_utxo {
+        return .Err("change (${change}) below min-UTxO (${min_utxo})")
+    }
+    let in_vec: Vec<aorta_codec.TxInput> = Vec.with_capacity(inputs.len())
+    for inp in inputs {
+        in_vec.push(inp)
+    }
+    let cert_vec: Vec<aorta_codec.Certificate> = Vec.with_capacity(certs.len())
+    for c in certs {
+        cert_vec.push(c.clone())
+    }
+    let body = aorta_codec.TxBody {
+        inputs: in_vec,
+        outputs: [out],
+        fee: aorta_types.Coin { lovelace: fee },
+        ttl: .Some(aorta_types.SlotNo { raw: ttl_slot }),
+        certs: cert_vec,
+        network_id: .Some(pp.network_id),
+    }
+    let dummy_ws: Vec<aorta_codec.VkeyWitness> = Vec.with_capacity(sig_count)
+    for _ in 0u64..sig_count {
+        dummy_ws.push(aorta_codec.VkeyWitness { vkey: [0u8; 32], signature: [0u8; 64] })
+    }
+    let dummy_tx = aorta_codec.ConwayTx {
+        body: body.clone(),
+        witness_set: aorta_codec.TxWitnessSet { vkey_witnesses: dummy_ws },
+        is_valid: true,
+    }
+    let tx_byte_len = dummy_tx.encode().len()
+    if tx_byte_len > pp.max_tx_size {
+        return .Err("tx size (${tx_byte_len}) exceeds max_tx_size (${pp.max_tx_size})")
+    }
+    let req_fee: u64 = pp.min_fee_a * tx_byte_len + pp.min_fee_b
+    .Ok((move body, change, tx_byte_len, req_fee))
+}
+
+/// Result of greedy coin selection and Conway linear-fee convergence.
+pub struct BuiltPoolRegBody {
+    pub selected: Vec<LiveUtxoEntry>,
+    pub body: aorta_codec.TxBody,
+    pub fee: u64,
+    pub change: u64,
+    pub tx_byte_len: u64,
+}
+
+/// Selects pure-ADA UTxOs (largest first) and converges on a valid Conway linear fee
+/// guaranteed to satisfy `fee >= min_fee_a * tx_byte_len + min_fee_b` even when `change`
+/// straddles a CBOR integer-width boundary (e.g. `u32::MAX` lovelace).
+pub fn select_utxos_and_build_pool_reg_body(
+    utxos: [LiveUtxoEntry],
+    base_addr: [u8],
+    certs: [aorta_codec.Certificate],
+    pp: LiveProtocolParams,
+    ttl_slot: u64,
+    total_deposits: u64,
+    sig_count: u64,
+) -> BuiltPoolRegBody fails { NodeError } {
+    if utxos.is_empty() {
+        fail NodeError.InvalidState { message: "no pure-ADA UTxOs available" }
+    }
+    let selected: Vec<LiveUtxoEntry> = Vec.new()
+    let used: Vec<bool> = Vec.with_capacity(utxos.len())
+    for _ in 0u64..utxos.len() {
+        used.push(false)
+    }
+    let total_in: u64 = 0u64
+    let last_err: str = "no pure-ADA UTxOs available"
+
+    while true {
+        // Pick the largest unused pure-ADA UTxO.
+        let best_idx: Option<u64> = .None
+        let best_val: u64 = 0u64
+        for i in 0u64..utxos.len() {
+            if !used[i] && utxos[i].lovelace > best_val {
+                best_val = utxos[i].lovelace
+                best_idx = .Some(i)
+            }
+        }
+        let .Some(idx) = best_idx else {
+            fail NodeError.InvalidState { message: last_err }
+        }
+        used[idx] = true
+        total_in = total_in + utxos[idx].lovelace
+        selected.push(utxos[idx])
+
+        let inputs: Vec<aorta_codec.TxInput> = Vec.with_capacity(selected.len())
+        for u in selected.view_of() {
+            inputs.push(aorta_codec.TxInput { tx_id: u.tx_id, index: u.output_index })
+        }
+
+        // Fast-skip when we cannot yet exceed deposits + base fee.
+        if total_in <= total_deposits + pp.min_fee_b {
+            last_err = "insufficient ADA (${total_in} lovelace) for deposits (${total_deposits}) + fee + min-UTxO"
+            continue
+        }
+
+        let fee: u64 = if pp.min_fee_b > 0u64 { pp.min_fee_b } else { 200_000u64 }
+        let converged: Option<(aorta_codec.TxBody, u64, u64, u64)> = .None
+        let attempt_err: Option<str> = .None
+        let last_req_fee: u64 = fee
+
+        for _ in 0u64..10u64 {
+            match build_pool_reg_candidate(
+                inputs.view_of(),
+                base_addr,
+                certs,
+                pp,
+                ttl_slot,
+                total_in,
+                total_deposits,
+                fee,
+                sig_count,
+            ) {
+                .Err(msg) => {
+                    attempt_err = .Some(msg)
+                    break
+                }
+                .Ok((body, change, tx_byte_len, req_fee)) => {
+                    last_req_fee = req_fee
+                    if fee == req_fee {
+                        converged = .Some((move body, fee, change, tx_byte_len))
+                        break
+                    }
+                    fee = req_fee
+                }
+            }
+        }
+
+        // If `change` or `fee` oscillated across a CBOR integer-width boundary (e.g. u32::MAX),
+        // deterministically ratchet upward to the smallest valid fee >= req_fee.
+        if converged is .None && attempt_err is .None {
+            let safe_fee: u64 = if last_req_fee > fee { last_req_fee } else { fee }
+            for _ in 0u64..4u64 {
+                match build_pool_reg_candidate(
+                    inputs.view_of(),
+                    base_addr,
+                    certs,
+                    pp,
+                    ttl_slot,
+                    total_in,
+                    total_deposits,
+                    safe_fee,
+                    sig_count,
+                ) {
+                    .Err(msg) => {
+                        attempt_err = .Some(msg)
+                        break
+                    }
+                    .Ok((body, change, tx_byte_len, req_fee)) => {
+                        if safe_fee >= req_fee {
+                            converged = .Some((move body, safe_fee, change, tx_byte_len))
+                            break
+                        }
+                        safe_fee = req_fee
+                    }
+                }
+            }
+            if converged is .None && attempt_err is .None {
+                attempt_err = .Some("fee convergence failed to satisfy min_fee")
+            }
+        }
+
+        match move converged {
+            .Some((body, final_fee, change, tx_byte_len)) => {
+                return BuiltPoolRegBody {
+                    selected: move selected,
+                    body: move body,
+                    fee: final_fee,
+                    change,
+                    tx_byte_len,
+                }
+            }
+            .None => {
+                match attempt_err {
+                    .Some(msg) => {
+                        // Do not keep adding inputs if the transaction itself already exceeds max_tx_size.
+                        if msg.starts_with("tx size") {
+                            fail NodeError.InvalidState { message: msg }
+                        }
+                        last_err = msg
+                    }
+                    .None => {
+                        last_err = "failed to construct tx body"
+                    }
+                }
+            }
+        }
+    }
+    fail NodeError.InvalidState { message: last_err }
+}
+
 /// Builds, signs, verifies locally, optionally persists, and submits a Conway
 /// stake-pool registration (+ stake-account registration & delegation) transaction.
 pub fn run_register_pool(args: RegisterPoolArgs) -> str
@@ -783,7 +1013,11 @@ pub fn run_register_pool(args: RegisterPoolArgs) -> str
     let pay_kh = aorta_crypto.blake2b_224(pay_vk.bytes)
 
     // 2. Connect to running node via NtC and query live protocol params first.
-    let timeout_ns: u64 = args.timeout_ms * 1_000_000u64
+    let timeout_ns: u64 = if args.timeout_ms > (18_446_744_073_709u64) {
+        18_446_744_073_709_000_000u64
+    } else {
+        args.timeout_ms * 1_000_000u64
+    }
     let bearer: aorta_net.MuxBearer = try {
         aorta_net.MuxBearer.connect_unix(args.socket_path)?
     } catch {
@@ -822,7 +1056,7 @@ pub fn run_register_pool(args: RegisterPoolArgs) -> str
     let base_bech = try { aorta_keys.bech32_encode(addr_hrp, base_addr.view_of())? } catch { err => fail NodeError.Key { err } }
     let stake_bech = try { aorta_keys.bech32_encode(stake_hrp, reward_addr.view_of())? } catch { err => fail NodeError.Key { err } }
 
-    update_pool_info_json(args.keys_dir, pp.network_id, pool_id, ent_bech, stake_kh, stake_bech, base_bech)?
+    update_pool_info_json(args.keys_dir, pp.network_id, args.magic, pool_id, ent_bech, stake_kh, stake_bech, base_bech)?
 
     // 4. Query live UTxOs (both enterprise & base addresses), pool status, and stake account.
     let ent_utxos_raw = ntc_single_query(mut bearer, mut lsq, "${LOCAL_QUERY_UTXOS_PREFIX}${encode_hex_bytes(ent_addr.view_of())}")?
@@ -879,33 +1113,7 @@ pub fn run_register_pool(args: RegisterPoolArgs) -> str
         fail NodeError.InvalidState { message: "cost ${cost_lovelace} is below live min_pool_cost ${pp.min_pool_cost}" }
     }
 
-    // 5. Select pure-ADA UTxOs greedily (largest first) covering deposits + fee + min_utxo.
-    let target_needed: u64 = total_deposits + 2_000_000u64
-    let selected: Vec<LiveUtxoEntry> = Vec.new()
-    let used: Vec<bool> = Vec.with_capacity(utxos.len())
-    for _ in 0u64..utxos.len() {
-        used.push(false)
-    }
-    let total_in: u64 = 0u64
-    while total_in < target_needed {
-        let best_idx: Option<u64> = .None
-        let best_val: u64 = 0u64
-        for i in 0u64..utxos.len() {
-            if !used[i] && utxos[i].lovelace > best_val {
-                best_val = utxos[i].lovelace
-                best_idx = .Some(i)
-            }
-        }
-        let .Some(idx) = best_idx else { break }
-        used[idx] = true
-        total_in = total_in + utxos[idx].lovelace
-        selected.push(utxos[idx])
-    }
-    if total_in < total_deposits + 1_500_000u64 {
-        fail NodeError.InvalidState { message: "insufficient ADA (${total_in} lovelace) for deposits (${total_deposits}) + fee + min-UTxO" }
-    }
-
-    // 6. Construct Conway certificates.
+    // 5. Construct Conway certificates.
     let certs: Vec<aorta_codec.Certificate> = Vec.new()
     let margin = try {
         aorta_codec.UnitInterval.new(args.margin_num, args.margin_den)?
@@ -937,10 +1145,6 @@ pub fn run_register_pool(args: RegisterPoolArgs) -> str
         })
     }
 
-    let inputs: Vec<aorta_codec.TxInput> = Vec.with_capacity(selected.len())
-    for u in selected {
-        inputs.push(aorta_codec.TxInput { tx_id: u.tx_id, index: u.output_index })
-    }
     let ttl_slot: u64 = pp.tip_slot + args.ttl_offset
 
     // Count unique required signers (payment, stake, cold).
@@ -950,62 +1154,22 @@ pub fn run_register_pool(args: RegisterPoolArgs) -> str
     let need_cold_sig: bool = !vkey_eq(cold_vk, pay_vk) && !vkey_eq(cold_vk, stake_vk)
     if need_cold_sig { sig_count = sig_count + 1u64 }
 
-    // 7. Iteratively converge on exact minimal Conway linear fee.
-    let fee: u64 = 200_000u64
-    let change: u64 = 0u64
-    let final_body_opt: Option<aorta_codec.TxBody> = .None
-    let tx_byte_len: u64 = 0u64
-    for _ in 0u64..10u64 {
-        if total_in <= total_deposits + fee {
-            fail NodeError.InvalidState { message: "insufficient ADA (${total_in}) after deposits (${total_deposits}) and fee (${fee})" }
-        }
-        change = total_in - total_deposits - fee
-        let out = aorta_codec.TxOut {
-            address: base_addr.clone(),
-            value: aorta_codec.Value.lovelace(change),
-            datum: .None,
-            script_ref: .None,
-            format: .Babbage,
-        }
-        let out_cbor_len = out.encode().len()
-        let min_utxo = (160u64 + out_cbor_len) * pp.coins_per_utxo_byte
-        if change < min_utxo {
-            fail NodeError.InvalidState { message: "change (${change}) below min-UTxO (${min_utxo})" }
-        }
-        let body = aorta_codec.TxBody {
-            inputs: inputs.clone(),
-            outputs: [out],
-            fee: aorta_types.Coin { lovelace: fee },
-            ttl: .Some(aorta_types.SlotNo { raw: ttl_slot }),
-            certs: certs.clone(),
-            network_id: .Some(pp.network_id),
-        }
-        let dummy_ws: Vec<aorta_codec.VkeyWitness> = Vec.with_capacity(sig_count)
-        for _ in 0u64..sig_count {
-            dummy_ws.push(aorta_codec.VkeyWitness { vkey: [0u8; 32], signature: [0u8; 64] })
-        }
-        let dummy_tx = aorta_codec.ConwayTx {
-            body: body.clone(),
-            witness_set: aorta_codec.TxWitnessSet { vkey_witnesses: dummy_ws },
-            is_valid: true,
-        }
-        tx_byte_len = dummy_tx.encode().len()
-        if tx_byte_len > pp.max_tx_size {
-            fail NodeError.InvalidState { message: "tx size (${tx_byte_len}) exceeds max_tx_size (${pp.max_tx_size})" }
-        }
-        let req_fee: u64 = pp.min_fee_a * tx_byte_len + pp.min_fee_b
-        if fee == req_fee {
-            final_body_opt = .Some(move body)
-            break
-        }
-        fee = req_fee
-        final_body_opt = .Some(move body)
-    }
-    let .Some(tx_body) = move final_body_opt else {
-        fail NodeError.InvalidState { message: "failed to construct tx body" }
-    }
+    // 6. Select pure-ADA UTxOs and converge on a valid Conway linear fee.
+    let built = select_utxos_and_build_pool_reg_body(
+        utxos.view_of(),
+        base_addr.view_of(),
+        certs.view_of(),
+        pp,
+        ttl_slot,
+        total_deposits,
+        sig_count,
+    )?
+    let selected = move built.selected
+    let tx_body = move built.body
+    let fee = built.fee
+    let change = built.change
 
-    // 8. Sign tx_body hash with payment, stake, and cold keys.
+    // 7. Sign tx_body hash with payment, stake, and cold keys.
     let body_cbor = tx_body.encode()
     let tx_id_hash = aorta_crypto.blake2b_256(body_cbor.view_of())
     let wits: Vec<aorta_codec.VkeyWitness> = Vec.with_capacity(sig_count)
