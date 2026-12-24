@@ -1,8 +1,10 @@
-/// Lightweight non-blocking HTTP/1.1 Prometheus `/metrics`, `/healthz`, and `/readyz`
-/// server for the Aorta node.
+/// Lightweight non-blocking HTTP/1.1 operator dashboard (`/`), JSON status
+/// (`/api/status`), Prometheus `/metrics`, `/healthz`, and `/readyz` server for
+/// the Aorta node.
 ///
-/// Reads only lock-free `NodeMetrics` atomics and polls its listener with a short
-/// bounded timeout so graceful shutdown completes promptly without hanging sockets.
+/// Reads only lock-free `NodeMetrics` atomics (plus on-demand `/proc/self` for
+/// `/api/status`) and polls its listener with a short bounded timeout so
+/// graceful shutdown completes promptly without hanging sockets.
 namespace aorta
 
 priv const HTTP_MAX_REQUEST_BYTES: u64 = 4_096u64
@@ -10,6 +12,8 @@ priv const HTTP_POLL_STEP_NS: u64 = 100_000_000u64
 priv const HTTP_READ_TIMEOUT_NS: u64 = 2_000_000_000u64
 priv const HTTP_LISTENER_TOKEN: std.sys.Token = std.sys.Token { raw: 91u64 }
 priv const HTTP_CONN_TOKEN: std.sys.Token = std.sys.Token { raw: 92u64 }
+priv const LINUX_PAGE_SIZE_BYTES: u64 = 4_096u64
+priv const LINUX_CLK_TCK: u64 = 100u64
 
 /// Parsed minimal HTTP/1.1 request line (`METHOD TARGET`).
 @derive(Eq, Show)
@@ -70,30 +74,162 @@ pub fn parse_http_request_line(raw: [u8]) -> Option<HttpRequestLine> {
     .Some(HttpRequestLine { method, path })
 }
 
+priv fn parse_ascii_u64_slice(raw: [u8], start: u64, end: u64) -> Option<u64> {
+    if start >= end || end > raw.len() {
+        return .None
+    }
+    let acc: u64 = 0u64
+    for i in start..end {
+        let b: u8 = raw[i]
+        if b < 0x30u8 || b > 0x39u8 {
+            return .None
+        }
+        let d: u64 = (b - 0x30u8).to_u64()
+        if acc > (18_446_744_073_709_551_615u64 - d) / 10u64 {
+            return .None
+        }
+        acc = acc * 10u64 + d
+    }
+    .Some(acc)
+}
+
+priv fn split_ascii_ws_ranges(raw: [u8], from: u64) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = Vec.new()
+    let i: u64 = from
+    let n: u64 = raw.len()
+    while i < n {
+        while i < n && (raw[i] == 0x20u8 || raw[i] == 0x09u8 || raw[i] == 0x0au8 || raw[i] == 0x0du8) {
+            i += 1u64
+        }
+        if i >= n {
+            break
+        }
+        let start: u64 = i
+        while i < n && raw[i] != 0x20u8 && raw[i] != 0x09u8 && raw[i] != 0x0au8 && raw[i] != 0x0du8 {
+            i += 1u64
+        }
+        out.push((start, i))
+    }
+    out
+}
+
+priv fn read_linux_self_telemetry() -> ProcessTelemetry needs { std.sys.Fs, std.sys.Clock } {
+    let wall_ns: i64 = std.sys.Clock.wall().ns
+    let now_ms: u64 = if wall_ns > 0i64 {
+        (wall_ns / 1_000_000i64).to_u64()
+    } else {
+        0u64
+    }
+    let rss_bytes: u64 = 0u64
+    let shared_bytes: u64 = 0u64
+    let cpu_ticks: u64 = 0u64
+    let threads: u64 = 0u64
+
+    let statm_res: Result<Vec<u8>, std.sys.IoError> = try {
+        Result.Ok(std.sys.Fs.read("/proc/self/statm")?)
+    } catch {
+        err => Result.Err(err),
+    }
+    if statm_res is .Ok(statm_raw) {
+        let toks = split_ascii_ws_ranges(statm_raw.view_of(), 0u64)
+        if toks.len() >= 3u64 {
+            if parse_ascii_u64_slice(statm_raw.view_of(), toks[1].0, toks[1].1) is .Some(res_pages) {
+                rss_bytes = res_pages * LINUX_PAGE_SIZE_BYTES
+            }
+            if parse_ascii_u64_slice(statm_raw.view_of(), toks[2].0, toks[2].1) is .Some(shr_pages) {
+                shared_bytes = shr_pages * LINUX_PAGE_SIZE_BYTES
+            }
+        }
+    }
+
+    let stat_res: Result<Vec<u8>, std.sys.IoError> = try {
+        Result.Ok(std.sys.Fs.read("/proc/self/stat")?)
+    } catch {
+        err => Result.Err(err),
+    }
+    if stat_res is .Ok(stat_raw) {
+        let raw_view: [u8] = stat_raw.view_of()
+        let last_rparen: Option<u64> = .None
+        for i in 0u64..raw_view.len() {
+            if raw_view[i] == 0x29u8 {
+                last_rparen = .Some(i)
+            }
+        }
+        if last_rparen is .Some(rp) {
+            let toks = split_ascii_ws_ranges(raw_view, rp + 1u64)
+            if toks.len() > 17u64 {
+                let utime: u64 = match parse_ascii_u64_slice(raw_view, toks[11].0, toks[11].1) {
+                    .Some(v) => v,
+                    .None => 0u64,
+                }
+                let stime: u64 = match parse_ascii_u64_slice(raw_view, toks[12].0, toks[12].1) {
+                    .Some(v) => v,
+                    .None => 0u64,
+                }
+                cpu_ticks = utime + stime
+                if parse_ascii_u64_slice(raw_view, toks[17].0, toks[17].1) is .Some(th) {
+                    threads = th
+                }
+            }
+        }
+    }
+
+    ProcessTelemetry {
+        rss_bytes,
+        shared_bytes,
+        cpu_ticks,
+        clk_tck: LINUX_CLK_TCK,
+        threads,
+        server_unix_ms: now_ms,
+    }
+}
+
 /// Formats a complete HTTP/1.1 response with `Content-Length` and `Connection: close`.
 pub fn build_http_response(status: str, content_type: str, body: str) -> str {
     let body_len: u64 = std.bytes.of_str(body).len()
     "HTTP/1.1 ${status}\r\nContent-Type: ${content_type}\r\nContent-Length: ${body_len}\r\nConnection: close\r\n\r\n${body}"
 }
 
-/// Routes a parsed HTTP request against a lock-free `MetricsSnapshot`.
-pub fn route_metrics_http(req: Option<HttpRequestLine>, snap: MetricsSnapshot) -> str {
+/// Formats an HTTP/1.1 response with `Cache-Control: no-store` and optional `HEAD` omission.
+pub fn build_http_response_no_cache(status: str, content_type: str, body: str, is_head: bool) -> str {
+    let body_len: u64 = std.bytes.of_str(body).len()
+    if is_head {
+        return "HTTP/1.1 ${status}\r\nContent-Type: ${content_type}\r\nCache-Control: no-store\r\nContent-Length: ${body_len}\r\nConnection: close\r\n\r\n"
+    }
+    "HTTP/1.1 ${status}\r\nContent-Type: ${content_type}\r\nCache-Control: no-store\r\nContent-Length: ${body_len}\r\nConnection: close\r\n\r\n${body}"
+}
+
+/// Routes a parsed HTTP request against a lock-free `MetricsSnapshot` and OS `ProcessTelemetry`.
+pub fn route_metrics_http_with_proc(
+    req: Option<HttpRequestLine>,
+    snap: MetricsSnapshot,
+    proc_stats: ProcessTelemetry,
+) -> str {
     let .Some(r) = req else {
         return build_http_response("400 Bad Request", "text/plain; charset=utf-8", "bad request\n")
     }
     if r.method != "GET" && r.method != "HEAD" {
         return build_http_response("405 Method Not Allowed", "text/plain; charset=utf-8", "method not allowed\n")
     }
+    let is_head: bool = r.method == "HEAD"
+    if r.path == "/" || r.path == "/dashboard" {
+        let html: str = render_dashboard_html()
+        return build_http_response_no_cache("200 OK", "text/html; charset=utf-8", html, is_head)
+    }
+    if r.path == "/api/status" {
+        let body: str = snap.render_status_json(proc_stats)
+        return build_http_response_no_cache("200 OK", "application/json; charset=utf-8", body, is_head)
+    }
     if r.path == "/metrics" {
         let body: str = snap.render_prometheus()
-        if r.method == "HEAD" {
+        if is_head {
             let body_len: u64 = std.bytes.of_str(body).len()
             return "HTTP/1.1 200 OK\r\nContent-Type: text/plain; version=0.0.4; charset=utf-8\r\nContent-Length: ${body_len}\r\nConnection: close\r\n\r\n"
         }
         return build_http_response("200 OK", "text/plain; version=0.0.4; charset=utf-8", body)
     }
     if r.path == "/healthz" {
-        return build_http_response("200 OK", "application/json", snap.render_health_json())
+        return build_http_response_no_cache("200 OK", "application/json", snap.render_health_json(), is_head)
     }
     if r.path == "/readyz" {
         let code: str = if snap.up == 1u64 && snap.syncing == 0u64 {
@@ -101,9 +237,14 @@ pub fn route_metrics_http(req: Option<HttpRequestLine>, snap: MetricsSnapshot) -
         } else {
             "503 Service Unavailable"
         }
-        return build_http_response(code, "application/json", snap.render_health_json())
+        return build_http_response_no_cache(code, "application/json", snap.render_health_json(), is_head)
     }
     build_http_response("404 Not Found", "text/plain; charset=utf-8", "not found\n")
+}
+
+/// Routes a parsed HTTP request against a lock-free `MetricsSnapshot`.
+pub fn route_metrics_http(req: Option<HttpRequestLine>, snap: MetricsSnapshot) -> str {
+    route_metrics_http_with_proc(req, snap, ProcessTelemetry.empty())
 }
 
 priv fn has_http_header_end(buf: [u8]) -> bool {
@@ -127,7 +268,7 @@ priv fn has_http_header_end(buf: [u8]) -> bool {
 priv fn serve_one_http_conn(
     move fd: std.os.Fd,
     metrics: std.sync.Shared<NodeMetrics>,
-) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs } {
     defer std.sys.Net.close_quiet(move fd)
     let nb_res: Result<(), std.sys.IoError> = try {
         std.sys.Net.set_nonblocking(fd, true)?
@@ -213,7 +354,16 @@ priv fn serve_one_http_conn(
 
     let req = parse_http_request_line(req_bytes.view_of())
     let snap: MetricsSnapshot = metrics.with(|m| m.snapshot())
-    let resp: str = route_metrics_http(req, snap)
+    let needs_proc: bool = match req {
+        .Some(r) => r.path == "/api/status",
+        .None => false,
+    }
+    let proc_stats: ProcessTelemetry = if needs_proc {
+        read_linux_self_telemetry()
+    } else {
+        ProcessTelemetry.empty()
+    }
+    let resp: str = route_metrics_http_with_proc(req, snap, proc_stats)
     let resp_bytes: std.bytes.Bytes = std.bytes.Bytes.from_vec(std.bytes.of_str(resp))
     let total: u64 = resp_bytes.len()
     let off: u64 = 0u64
@@ -243,13 +393,13 @@ priv fn serve_one_http_conn(
     }
 }
 
-/// Runs the non-blocking HTTP Prometheus/health loop on `listener` until
-/// `shutdown_flag` becomes non-zero. Closes `listener` before returning.
+/// Runs the non-blocking HTTP dashboard, status, Prometheus, and health loop on
+/// `listener` until `shutdown_flag` becomes non-zero. Closes `listener` before returning.
 pub fn run_metrics_http_server(
     move listener: std.os.Fd,
     metrics: std.sync.Shared<NodeMetrics>,
     shutdown_flag: std.sync.Atomic<u64>,
-) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs } {
     defer std.sys.Net.close_quiet(move listener)
     let nb_res: Result<(), std.sys.IoError> = try {
         std.sys.Net.set_nonblocking(listener, true)?
