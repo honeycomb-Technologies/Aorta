@@ -12,13 +12,68 @@
 ///   verified chunks are skipped on restart/retry.
 namespace aorta_mithril
 
-/// Abstract HTTP(S) GET capability for Mithril aggregator and CDN artifact downloads.
+/// Abstract HTTP(S) GET and streaming ancillary download capability for Mithril aggregator
+/// and CDN artifacts.
 pub shareable service MithrilHttp {
     fn get(url: str, max_bytes: u64) -> Vec<u8> fails { MithrilError };
+    fn get_ancillary_stream(
+        url: str,
+        max_compressed_bytes: u64,
+    ) -> ExtractedAncillaryBundle fails { MithrilError };
+}
+
+priv const ANCILLARY_STREAM_READ_CHUNK: u64 = 65_536u64
+
+/// Opens a streaming HTTP(S) GET response following up to 5 HTTPS-only redirects.
+priv fn open_stream_with_redirects(
+    url: str,
+    max_bytes: u64,
+) -> (str, http.OpenedResponse) needs { http.Client } fails { MithrilError } {
+    let cur_url: str = url.clone()
+    let hops: u32 = 0u32
+    loop {
+        let timeout = http.ClientTimeout {
+            connect_ms: 15_000u64,
+            headers_ms: 30_000u64,
+            idle_ms: 30_000u64,
+            total_ms: 600_000u64,
+        }
+        let req = http.ClientRequest.get(cur_url)
+            .with_max_response_bytes(max_bytes)
+            .with_timeout(timeout)
+        let opened: http.OpenedResponse = try {
+            http.Client.open(req)?
+        } catch {
+            err => fail MithrilError.Transport { url: cur_url.clone(), message: "${err}" },
+        }
+        if http.is_redirect(opened.status) {
+            let loc_opt: Option<str> = opened.header("location")
+            opened.close_quiet()
+            if hops >= 5u32 {
+                fail MithrilError.Transport { url: cur_url.clone(), message: "too many redirects" }
+            }
+            let .Some(loc) = loc_opt else {
+                fail MithrilError.Transport { url: cur_url.clone(), message: "redirect missing Location header" }
+            }
+            if cur_url.starts_with("https://") && !loc.starts_with("https://") {
+                fail MithrilError.Transport { url: cur_url.clone(), message: "refused HTTPS downgrade redirect to '${loc}'" }
+            }
+            cur_url = loc
+            hops += 1u32
+            continue
+        }
+        if opened.status < 200u16 || opened.status >= 300u16 {
+            let status: u16 = opened.status
+            opened.close_quiet()
+            fail MithrilError.HttpStatus { url: cur_url.clone(), status }
+        }
+        return (cur_url, move opened)
+    }
 }
 
 /// Live `MithrilHttp` provider delegating to an enclosing `http.Client` layer
-/// with redirect handling and bounded per-phase timeouts.
+/// with redirect handling, bounded per-phase timeouts, and early-stop streaming for
+/// ancillary archives (stopping before the 673 MB..2.5 GB UTxO-HD `tables` entry).
 pub layer MithrilHttpOverClient: MithrilHttp needs { http.Client } {
     fn get(url: str, max_bytes: u64) -> Vec<u8> fails { MithrilError } {
         let timeout = http.ClientTimeout {
@@ -44,6 +99,43 @@ pub layer MithrilHttpOverClient: MithrilHttp needs { http.Client } {
             fail MithrilError.HttpStatus { url: url.clone(), status: resp.status }
         }
         resp.body
+    }
+
+    fn get_ancillary_stream(
+        url: str,
+        max_compressed_bytes: u64,
+    ) -> ExtractedAncillaryBundle fails { MithrilError } {
+        let (final_url, opened) = open_stream_with_redirects(url, max_compressed_bytes)?
+        let (_, _, body) = opened.into_parts()
+        defer body.close_quiet()
+
+        let ex = AncillaryStreamExtractor.new()
+        let total_read: u64 = 0u64
+        let reached_eof: bool = false
+
+        loop {
+            let chunk: http.ClientBodyChunk = try {
+                http.Client.read_body(mut body, ANCILLARY_STREAM_READ_CHUNK)?
+            } catch {
+                err => fail MithrilError.Transport { url: final_url.clone(), message: "${err}" },
+            }
+            if !chunk.data.is_empty() {
+                if chunk.data.len() > max_compressed_bytes || total_read > max_compressed_bytes - chunk.data.len() {
+                    fail MithrilError.ArchiveError {
+                        message: "ancillary stream exceeded max compressed prefix ${max_compressed_bytes} bytes",
+                    }
+                }
+                total_read += chunk.data.len()
+                if ex.push_compressed(chunk.data.view_of())? {
+                    break
+                }
+            }
+            if chunk.done {
+                reached_eof = true
+                break
+            }
+        }
+        ex.finish(reached_eof)?
     }
 }
 
@@ -281,6 +373,10 @@ pub fn resolve_chunk_range(selection: ChunkSelection, last_chunk: u64) -> (u64, 
     }
 }
 
+/// Maximum number of extra immutable chunks walked backward from `range_start` when
+/// aligning to an ancillary ledger snapshot tip that lies slightly behind `range_start`.
+priv const MAX_BACKWARD_ALIGN_CHUNKS: u64 = 8u64
+
 priv fn resolve_immutable_template(snapshot: CardanoDatabaseSnapshot) -> str fails { MithrilError } {
     for loc in snapshot.immutable_locations {
         match loc {
@@ -294,9 +390,166 @@ priv fn resolve_immutable_template(snapshot: CardanoDatabaseSnapshot) -> str fai
     fail MithrilError.MissingLocation { artifact: "immutables" }
 }
 
+priv fn resolve_ancillary_url(snapshot: CardanoDatabaseSnapshot) -> Option<str> {
+    for loc in snapshot.ancillary_locations {
+        match loc {
+            .CloudStorage { uri, compression } => {
+                if compression == "zstandard" {
+                    return .Some(uri.clone())
+                }
+            }
+        }
+    }
+    .None
+}
+
 priv fn format_chunk_url(template: str, chunk_id: u64) -> str {
     let padded: str = format_zero_padded_u64(chunk_id, 5u64)
     template.replace("{immutable_file_number}", padded)
+}
+
+priv struct LoadedChunkResult {
+    chunk_id: u64,
+    downloaded: bool,
+    blocks: Vec<VerifiedChunkBlock>,
+}
+
+priv fn load_or_download_verified_chunk(
+    imm_raw_dir: str,
+    cid: u64,
+    digests: std.Map<str, str>,
+    uri_template: str,
+) -> LoadedChunkResult needs {
+    MithrilHttp,
+    std.sys.Fs,
+    aorta_crypto.Sodium,
+} fails { MithrilError } {
+    let f_chunk: str = immutable_file_name(cid, "chunk")
+    let f_primary: str = immutable_file_name(cid, "primary")
+    let f_secondary: str = immutable_file_name(cid, "secondary")
+
+    let .Some(exp_chunk) = digests.get_cloned(f_chunk) else {
+        fail MithrilError.MissingImmutableDigest { file_name: f_chunk }
+    }
+    let .Some(exp_primary) = digests.get_cloned(f_primary) else {
+        fail MithrilError.MissingImmutableDigest { file_name: f_primary }
+    }
+    let .Some(exp_secondary) = digests.get_cloned(f_secondary) else {
+        fail MithrilError.MissingImmutableDigest { file_name: f_secondary }
+    }
+
+    let downloaded: bool = false
+    let trio: ExtractedImmutableTrio = match check_existing_verified_trio(
+        imm_raw_dir,
+        cid,
+        exp_chunk,
+        exp_primary,
+        exp_secondary,
+    )? {
+        .Some(existing) => existing,
+        .None => {
+            let url: str = format_chunk_url(uri_template, cid)
+            let compressed: Vec<u8> = MithrilHttp.get(url, MAX_IMMUTABLE_TAR_BYTES)?
+            let extracted: ExtractedImmutableTrio = extract_immutable_trio_tar_zst(cid, compressed.view_of())?
+            // Verify all 3 SHA-256 digests BEFORE committing any file to disk.
+            verify_file_sha256(f_chunk, extracted.chunk_bytes.view_of(), exp_chunk)?
+            verify_file_sha256(f_primary, extracted.primary_bytes.view_of(), exp_primary)?
+            verify_file_sha256(f_secondary, extracted.secondary_bytes.view_of(), exp_secondary)?
+
+            fs_write_atomic(std.path.join(imm_raw_dir, f_chunk), extracted.chunk_bytes.view_of())?
+            fs_write_atomic(std.path.join(imm_raw_dir, f_primary), extracted.primary_bytes.view_of())?
+            fs_write_atomic(std.path.join(imm_raw_dir, f_secondary), extracted.secondary_bytes.view_of())?
+            downloaded = true
+            extracted
+        }
+    }
+
+    let blocks: Vec<VerifiedChunkBlock> = parse_and_verify_chunk_blocks(
+        cid,
+        trio.chunk_bytes.view_of(),
+        trio.secondary_bytes.view_of(),
+    )?
+    LoadedChunkResult {
+        chunk_id: cid,
+        downloaded,
+        blocks,
+    }
+}
+
+priv fn chunk_covers_snapshot_tip(
+    blocks: [VerifiedChunkBlock],
+    snap_tip_slot: u64,
+    snap_tip_hash: aorta_types.Hash32,
+) -> bool {
+    if blocks.is_empty() {
+        return false
+    }
+    if blocks[0u64].prev_hash == .Some(snap_tip_hash) {
+        return true
+    }
+    for b in blocks {
+        if b.entry.header_hash == snap_tip_hash {
+            return true
+        }
+        if b.entry.slot_or_ebb <= snap_tip_slot && b.prev_hash == .Some(snap_tip_hash) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn extract_ancillary_trailing_trio(
+    files: [(str, Vec<u8>)],
+    trailing_cid: u64,
+) -> Option<ExtractedImmutableTrio> {
+    let want_c: str = "immutable/${immutable_file_name(trailing_cid, "chunk")}"
+    let want_p: str = "immutable/${immutable_file_name(trailing_cid, "primary")}"
+    let want_s: str = "immutable/${immutable_file_name(trailing_cid, "secondary")}"
+    let c_opt: Option<Vec<u8>> = .None
+    let p_opt: Option<Vec<u8>> = .None
+    let s_opt: Option<Vec<u8>> = .None
+    for pair in files {
+        if pair.0 == want_c {
+            c_opt = .Some(pair.1.clone())
+        } else if pair.0 == want_p {
+            p_opt = .Some(pair.1.clone())
+        } else if pair.0 == want_s {
+            s_opt = .Some(pair.1.clone())
+        }
+    }
+    match (move c_opt, move p_opt, move s_opt) {
+        (.Some(cb), .Some(pb), .Some(sb)) => .Some(ExtractedImmutableTrio {
+            chunk_id: trailing_cid,
+            chunk_bytes: cb,
+            primary_bytes: pb,
+            secondary_bytes: sb,
+        }),
+        _ => .None,
+    }
+}
+
+priv fn try_reuse_cached_consensus_snapshot(
+    database_path: str,
+    expected_snapshot_hash: str,
+    expected_avk_fp: str,
+) -> Option<ConsensusLedgerSnapshot> needs { std.sys.Fs, aorta_crypto.Sodium } {
+    let loaded_res: Result<Option<ConsensusLedgerSnapshot>, MithrilError> = try {
+        Result.Ok(load_consensus_snapshot(database_path)?)
+    } catch {
+        err => Result.Err(err),
+    }
+    match move loaded_res {
+        .Ok(.Some(snap)) => {
+            if snap.snapshot_hash == expected_snapshot_hash
+                && snap.ancillary_vkey_fingerprint == expected_avk_fp
+            {
+                .Some(move snap)
+            } else {
+                .None
+            }
+        }
+        _ => .None,
+    }
 }
 
 priv fn fs_ensure_dir(path: str) needs { std.sys.Fs } fails { MithrilError } {
@@ -422,7 +675,7 @@ pub fn bootstrap_cardano_db(
     let (digests, digest_count) = fetch_and_verify_digests(snapshot, chain.tip_certificate)?
     let fp: str = config.genesis_vkey.fingerprint()?
 
-    let (range_start, range_end) = resolve_chunk_range(
+    let (requested_start, range_end) = resolve_chunk_range(
         config.chunk_selection,
         snapshot.beacon.immutable_file_number,
     )?
@@ -433,6 +686,62 @@ pub fn bootstrap_cardano_db(
     fs_ensure_dir(database_path)?
     fs_ensure_dir(mithril_dir)?
     fs_ensure_dir(imm_raw_dir)?
+
+    // Optional Mithril ancillary ledger snapshot verification (streaming, early-stopping
+    // prior to UTxO-HD `tables`, Ed25519 manifest-verified, and cached idempotently).
+    let consensus_snap_opt: Option<ConsensusLedgerSnapshot> = .None
+    let ancillary_reused: bool = false
+    let ancillary_compressed_bytes_read: u64 = 0u64
+    let ancillary_trailing_trio: Option<ExtractedImmutableTrio> = .None
+
+    if config.ancillary_vkey is .Some(avk) {
+        if resolve_ancillary_url(snapshot) is .Some(anc_url) {
+            let avk_fp: str = avk.fingerprint()?
+            match try_reuse_cached_consensus_snapshot(database_path, snapshot.hash, avk_fp) {
+                .Some(cached) => {
+                    consensus_snap_opt = .Some(move cached)
+                    ancillary_reused = true
+                }
+                .None => {
+                    let bundle: ExtractedAncillaryBundle = MithrilHttp.get_ancillary_stream(
+                        anc_url,
+                        MAX_ANCILLARY_COMPRESSED_BYTES,
+                    )?
+                    ancillary_compressed_bytes_read = bundle.compressed_bytes_read
+                    let (_manifest, state_sha) = verify_extracted_ancillary_bundle(bundle, avk)?
+                    let parsed_snap: ConsensusLedgerSnapshot = parse_cardano_ext_ledger_state(
+                        bundle.state_bytes.view_of(),
+                        AncillarySnapshotMeta {
+                            snapshot_hash: snapshot.hash.clone(),
+                            ancillary_vkey_fingerprint: avk_fp.clone(),
+                            state_file_path: bundle.state_path.clone(),
+                            state_file_sha256: state_sha.clone(),
+                        },
+                    )?
+                    save_consensus_snapshot(database_path, parsed_snap)?
+                    if range_end == snapshot.beacon.immutable_file_number {
+                        let trailing_cid: u64 = snapshot.beacon.immutable_file_number + 1u64
+                        if extract_ancillary_trailing_trio(bundle.immutable_files.view_of(), trailing_cid) is .Some(trio) {
+                            fs_write_atomic(
+                                std.path.join(imm_raw_dir, immutable_file_name(trailing_cid, "chunk")),
+                                trio.chunk_bytes.view_of(),
+                            )?
+                            fs_write_atomic(
+                                std.path.join(imm_raw_dir, immutable_file_name(trailing_cid, "primary")),
+                                trio.primary_bytes.view_of(),
+                            )?
+                            fs_write_atomic(
+                                std.path.join(imm_raw_dir, immutable_file_name(trailing_cid, "secondary")),
+                                trio.secondary_bytes.view_of(),
+                            )?
+                            ancillary_trailing_trio = .Some(move trio)
+                        }
+                    }
+                    consensus_snap_opt = .Some(move parsed_snap)
+                }
+            }
+        }
+    }
 
     let imm_db_opt: Option<aorta_storage.ImmutableDb> = if config.import_chaindb {
         let a_imm_dir: str = std.path.join(database_path, "immutable")
@@ -451,6 +760,56 @@ pub fn bootstrap_cardano_db(
         .None
     }
 
+    // Load `requested_start` first; if an ancillary ledger snapshot is active and its tip
+    // precedes `requested_start`, walk backward (up to `MAX_BACKWARD_ALIGN_CHUNKS`) so the
+    // verified immutable chunks bridge seamlessly from `consensus_snap.tip_hash`.
+    let range_start: u64 = requested_start
+    let aligned_prefix_rev: Vec<LoadedChunkResult> = Vec.new()
+    let start_loaded: LoadedChunkResult = load_or_download_verified_chunk(
+        imm_raw_dir,
+        requested_start,
+        digests,
+        uri_template,
+    )?
+    if consensus_snap_opt is .Some(csnap) {
+        let covered: bool = chunk_covers_snapshot_tip(
+            start_loaded.blocks.view_of(),
+            csnap.tip_slot,
+            csnap.tip_hash,
+        )
+        let first_slot_after_snap: bool = !start_loaded.blocks.is_empty()
+            && start_loaded.blocks[0u64].entry.slot_or_ebb > csnap.tip_slot
+        aligned_prefix_rev.push(move start_loaded)
+        if !covered && first_slot_after_snap {
+            let steps: u64 = 0u64
+            let cur_cid: u64 = requested_start
+            while cur_cid > 0u64 && steps < MAX_BACKWARD_ALIGN_CHUNKS {
+                cur_cid -= 1u64
+                steps += 1u64
+                let prev_loaded: LoadedChunkResult = load_or_download_verified_chunk(
+                    imm_raw_dir,
+                    cur_cid,
+                    digests,
+                    uri_template,
+                )?
+                range_start = cur_cid
+                let now_covered: bool = chunk_covers_snapshot_tip(
+                    prev_loaded.blocks.view_of(),
+                    csnap.tip_slot,
+                    csnap.tip_hash,
+                )
+                let still_after: bool = !prev_loaded.blocks.is_empty()
+                    && prev_loaded.blocks[0u64].entry.slot_or_ebb > csnap.tip_slot
+                aligned_prefix_rev.push(move prev_loaded)
+                if now_covered || !still_after {
+                    break
+                }
+            }
+        }
+    } else {
+        aligned_prefix_rev.push(move start_loaded)
+    }
+
     let chunks_downloaded: u64 = 0u64
     let chunks_reused: u64 = 0u64
     let files_verified: u64 = 0u64
@@ -459,56 +818,18 @@ pub fn bootstrap_cardano_db(
     let last_verified_slot: Option<u64> = .None
     let last_verified_hash_hex: Option<str> = .None
 
-    for cid in range_start..(range_end + 1u64) {
-        let f_chunk: str = immutable_file_name(cid, "chunk")
-        let f_primary: str = immutable_file_name(cid, "primary")
-        let f_secondary: str = immutable_file_name(cid, "secondary")
-
-        let .Some(exp_chunk) = digests.get_cloned(f_chunk) else {
-            fail MithrilError.MissingImmutableDigest { file_name: f_chunk }
-        }
-        let .Some(exp_primary) = digests.get_cloned(f_primary) else {
-            fail MithrilError.MissingImmutableDigest { file_name: f_primary }
-        }
-        let .Some(exp_secondary) = digests.get_cloned(f_secondary) else {
-            fail MithrilError.MissingImmutableDigest { file_name: f_secondary }
-        }
-
-        let trio: ExtractedImmutableTrio = match check_existing_verified_trio(
-            imm_raw_dir,
-            cid,
-            exp_chunk,
-            exp_primary,
-            exp_secondary,
-        )? {
-            .Some(existing) => {
-                chunks_reused += 1u64
-                existing
-            }
-            .None => {
-                let url: str = format_chunk_url(uri_template, cid)
-                let compressed: Vec<u8> = MithrilHttp.get(url, MAX_IMMUTABLE_TAR_BYTES)?
-                let extracted: ExtractedImmutableTrio = extract_immutable_trio_tar_zst(cid, compressed.view_of())?
-                // Verify all 3 SHA-256 digests BEFORE committing any file to disk.
-                verify_file_sha256(f_chunk, extracted.chunk_bytes.view_of(), exp_chunk)?
-                verify_file_sha256(f_primary, extracted.primary_bytes.view_of(), exp_primary)?
-                verify_file_sha256(f_secondary, extracted.secondary_bytes.view_of(), exp_secondary)?
-
-                fs_write_atomic(std.path.join(imm_raw_dir, f_chunk), extracted.chunk_bytes.view_of())?
-                fs_write_atomic(std.path.join(imm_raw_dir, f_primary), extracted.primary_bytes.view_of())?
-                fs_write_atomic(std.path.join(imm_raw_dir, f_secondary), extracted.secondary_bytes.view_of())?
-                chunks_downloaded += 1u64
-                extracted
-            }
+    // Process already-loaded prefix chunks in ascending chunk_id order, then `(requested_start+1)..=range_end`.
+    let rev_i: u64 = aligned_prefix_rev.len()
+    while rev_i > 0u64 {
+        rev_i -= 1u64
+        let loaded = aligned_prefix_rev[rev_i]
+        if loaded.downloaded {
+            chunks_downloaded += 1u64
+        } else {
+            chunks_reused += 1u64
         }
         files_verified += 3u64
-
-        let verified_blocks: Vec<VerifiedChunkBlock> = parse_and_verify_chunk_blocks(
-            cid,
-            trio.chunk_bytes.view_of(),
-            trio.secondary_bytes.view_of(),
-        )?
-        for blk in verified_blocks {
+        for blk in loaded.blocks {
             blocks_verified += 1u64
             last_verified_slot = .Some(blk.entry.slot_or_ebb)
             last_verified_hash_hex = .Some(blk.entry.header_hash.hex())
@@ -533,6 +854,104 @@ pub fn bootstrap_cardano_db(
         }
     }
 
+    for cid in (requested_start + 1u64)..(range_end + 1u64) {
+        let loaded: LoadedChunkResult = load_or_download_verified_chunk(
+            imm_raw_dir,
+            cid,
+            digests,
+            uri_template,
+        )?
+        if loaded.downloaded {
+            chunks_downloaded += 1u64
+        } else {
+            chunks_reused += 1u64
+        }
+        files_verified += 3u64
+        for blk in loaded.blocks {
+            blocks_verified += 1u64
+            last_verified_slot = .Some(blk.entry.slot_or_ebb)
+            last_verified_hash_hex = .Some(blk.entry.header_hash.hex())
+            match move imm_db_opt {
+                .Some(imm_db) => {
+                    if !imm_db.has_hash(blk.entry.header_hash) {
+                        if blk.to_stored_block() is .Some(sb) {
+                            try {
+                                imm_db.append_block(sb)?
+                            } catch {
+                                err => fail MithrilError.Storage { err },
+                            }
+                            conway_blocks_imported += 1u64
+                        }
+                    }
+                    imm_db_opt = .Some(imm_db)
+                }
+                .None => {
+                    imm_db_opt = .None
+                }
+            }
+        }
+    }
+
+    // Also verify & import any manifest-signed trailing immutable chunk from the ancillary
+    // archive (e.g. `30418.{chunk,primary,secondary}` directly following `beacon` `30417`).
+    if ancillary_trailing_trio is .Some(trio) {
+        files_verified += 3u64
+        let trailing_blocks: Vec<VerifiedChunkBlock> = parse_and_verify_chunk_blocks(
+            trio.chunk_id,
+            trio.chunk_bytes.view_of(),
+            trio.secondary_bytes.view_of(),
+        )?
+        for blk in trailing_blocks {
+            blocks_verified += 1u64
+            last_verified_slot = .Some(blk.entry.slot_or_ebb)
+            last_verified_hash_hex = .Some(blk.entry.header_hash.hex())
+            match move imm_db_opt {
+                .Some(imm_db) => {
+                    if !imm_db.has_hash(blk.entry.header_hash) {
+                        if blk.to_stored_block() is .Some(sb) {
+                            try {
+                                imm_db.append_block(sb)?
+                            } catch {
+                                err => fail MithrilError.Storage { err },
+                            }
+                            conway_blocks_imported += 1u64
+                        }
+                    }
+                    imm_db_opt = .Some(imm_db)
+                }
+                .None => {
+                    imm_db_opt = .None
+                }
+            }
+        }
+    }
+
+    let anc_verified: bool = consensus_snap_opt is .Some(_)
+    let anc_slot: Option<u64> = match consensus_snap_opt {
+        .Some(cs) => .Some(cs.tip_slot),
+        .None => .None,
+    }
+    let anc_bno: Option<u64> = match consensus_snap_opt {
+        .Some(cs) => .Some(cs.tip_block_no),
+        .None => .None,
+    }
+    let anc_ep: Option<u64> = match consensus_snap_opt {
+        .Some(cs) => .Some(cs.epoch),
+        .None => .None,
+    }
+    let anc_hash: Option<str> = match consensus_snap_opt {
+        .Some(cs) => .Some(cs.tip_hash.hex()),
+        .None => .None,
+    }
+    let anc_pools: u64 = match consensus_snap_opt {
+        .Some(cs) => cs.current_go_pools.len(),
+        .None => 0u64,
+    }
+    let anc_pv: Option<str> = match consensus_snap_opt {
+        .Some(cs) => .Some("${cs.protocol_version.major}.${cs.protocol_version.minor}"),
+        .None => .None,
+    }
+
     let state = MithrilBootstrapState {
         snapshot_hash: snapshot.hash.clone(),
         epoch: snapshot.beacon.epoch,
@@ -549,6 +968,13 @@ pub fn bootstrap_cardano_db(
         conway_blocks_imported,
         last_verified_slot,
         last_verified_hash_hex: last_verified_hash_hex.clone(),
+        ancillary_verified: anc_verified,
+        ancillary_ledger_slot: anc_slot,
+        ancillary_ledger_block_no: anc_bno,
+        ancillary_ledger_epoch: anc_ep,
+        ancillary_ledger_hash_hex: anc_hash.clone(),
+        ancillary_go_pools: anc_pools,
+        ancillary_protocol_version: anc_pv.clone(),
     }
     let state_json: str = encode_bootstrap_state_json(state)
     fs_write_atomic(std.path.join(mithril_dir, "state.json"), std.bytes.of_str(state_json).view_of())?
@@ -579,5 +1005,14 @@ pub fn bootstrap_cardano_db(
         last_verified_slot,
         last_verified_hash_hex,
         mithril_dir,
+        ancillary_verified: anc_verified,
+        ancillary_reused,
+        ancillary_compressed_bytes_read,
+        ancillary_ledger_slot: anc_slot,
+        ancillary_ledger_block_no: anc_bno,
+        ancillary_ledger_epoch: anc_ep,
+        ancillary_ledger_hash_hex: anc_hash,
+        ancillary_go_pools: anc_pools,
+        ancillary_protocol_version: anc_pv,
     }
 }

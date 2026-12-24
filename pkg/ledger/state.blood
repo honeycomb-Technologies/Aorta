@@ -578,6 +578,44 @@ pub struct LedgerUndo {
     pub pre_epoch_snapshot: Option<PreEpochSnapshot>,
 }
 
+/// Operating mode of `LedgerState`:
+/// - `Full`: complete UTxO + certificates + governance + Praos consensus.
+/// - `ConsensusSnapshot`: hydrated from a verified Cardano Mithril ancillary
+///   `ExtLedgerState` without UTxO-HD `tables`; enforces complete 10-step Praos
+///   header consensus, 4-section body hash/size, `ocertCounters`, exact Praos
+///   nonce evolution, and `Mark -> Set -> Go` epoch rotation, while skipping
+///   UTxO-dependent transaction execution and preserving preloaded stake snapshots
+///   across epoch rollovers instead of zeroing them against an empty UTxO set.
+@derive(Copy, Eq, Hash, Show)
+pub enum LedgerMode {
+    Full,
+    ConsensusSnapshot,
+}
+
+/// Consensus-relevant snapshot fields extracted from a verified Cardano `ExtLedgerState`
+/// (`ledger/<slot>/state`) to hydrate `LedgerState` into `LedgerMode.ConsensusSnapshot`.
+@derive(Eq)
+pub struct ConsensusSnapshotSeed {
+    pub epoch: aorta_types.EpochNo,
+    pub tip: aorta_types.Tip,
+    pub nonce_state: aorta_consensus.EpochNonceState,
+    pub current_go: StakeSnapshot,
+    pub next_set: StakeSnapshot,
+    pub ocert_counters: Vec<(aorta_types.PoolId, u64)>,
+    pub protocol_version: aorta_types.ProtocolVersion,
+    pub max_block_body_size: u64,
+    pub max_tx_size: u64,
+    pub max_block_header_size: u64,
+    pub min_fee_a: aorta_types.Coin,
+    pub min_fee_b: aorta_types.Coin,
+    pub coins_per_utxo_byte: aorta_types.Coin,
+    pub max_tx_ex_units: aorta_codec.ExUnits,
+    pub max_block_ex_units: aorta_codec.ExUnits,
+    pub max_value_size: u64,
+    pub collateral_percentage: u64,
+    pub max_collateral_inputs: u64,
+}
+
 /// Complete in-memory Cardano Conway ledger state.
 @derive(Eq)
 pub struct LedgerState {
@@ -597,6 +635,7 @@ pub struct LedgerState {
     pub current_epoch: aorta_types.EpochNo,
     pub network_id: aorta_codec.NetworkId,
     pub undo_stack: Vec<LedgerUndo>,
+    pub mode: LedgerMode = .Full,
 }
 
 /// Decodes a Shelley genesis `initialFunds` address key (hex-encoded binary address bytes,
@@ -727,4 +766,125 @@ pub fn pool_consensus_info(
         stake,
         last_ocert_counter,
     })
+}
+
+priv fn snapshot_placeholder_pool_params(
+    pool_id: aorta_types.PoolId,
+    vrf_keyhash: aorta_types.VrfKeyHash,
+) -> aorta_codec.PoolParams {
+    aorta_codec.PoolParams {
+        operator: pool_id,
+        vrf_keyhash,
+        pledge: aorta_types.Coin { lovelace: 0u64 },
+        cost: aorta_types.Coin { lovelace: 0u64 },
+        margin: aorta_codec.UnitInterval { numerator: 0u64, denominator: 1u64 },
+        reward_account: Vec.new(),
+        pool_owners: Vec.new(),
+        relays: Vec.new(),
+        pool_metadata: .None,
+    }
+}
+
+/// Hydrates `state` into `LedgerMode.ConsensusSnapshot` from a verified Cardano
+/// `ExtLedgerState` consensus seed (without UTxO-HD `tables`):
+/// - Installs exact `tip`, `current_epoch`, and all five Praos nonces (`nonce_state`).
+/// - Installs `current_go` (`NES[5]` `PoolDistr`) as `snapshots.go` and `next_set`
+///   (`SnapShots.Mark`) as both `snapshots.set` and `snapshots.mark` so crossing into
+///   epoch `E + 1` promotes exact live stake into `go`.
+/// - Populates `pools` with every known pool's registered VRF key hash and live
+///   `ocertCounters` watermark from `PolyPraosState`.
+/// - Updates both `pparams` and `praos_params` (`protocol_version`, `max_block_body_size`,
+///   `max_header_size`, fee/ex-unit parameters) from live `CurPParams`.
+pub fn LedgerState.hydrate_consensus_snapshot(
+    mut state: LedgerState,
+    seed: ConsensusSnapshotSeed,
+) {
+    state.mode = .ConsensusSnapshot
+    state.utxos = std.Map.new()
+    state.accounts = std.Map.new()
+    state.pools = std.Map.new()
+    state.dreps = std.Map.new()
+    state.proposals = Vec.new()
+    state.undo_stack = Vec.new()
+
+    state.tip = seed.tip
+    state.current_epoch = seed.epoch
+    state.nonce_state = seed.nonce_state.clone()
+
+    let oc_map: std.Map<aorta_types.PoolId, u64> = std.Map.new()
+    for pair in seed.ocert_counters {
+        oc_map.insert(pair.0, pair.1)
+    }
+
+    // Seed every pool from `next_set` first, then `current_go` (current epoch VRF takes
+    // precedence for the active epoch), then any remaining pool present only in `ocert_counters`.
+    for pair in seed.next_set.pool_vrf_hashes {
+        let pid = pair.0
+        let vrf_kh = pair.1
+        state.pools.insert(
+            pid,
+            PoolRecord {
+                params: snapshot_placeholder_pool_params(pid, vrf_kh),
+                retiring_epoch: .None,
+                last_ocert_counter: oc_map.get_cloned(pid),
+                blocks_minted_in_epoch: 0u64,
+                deposit: aorta_types.Coin { lovelace: 0u64 },
+            },
+        )
+    }
+    for pair in seed.current_go.pool_vrf_hashes {
+        let pid = pair.0
+        let vrf_kh = pair.1
+        state.pools.insert(
+            pid,
+            PoolRecord {
+                params: snapshot_placeholder_pool_params(pid, vrf_kh),
+                retiring_epoch: .None,
+                last_ocert_counter: oc_map.get_cloned(pid),
+                blocks_minted_in_epoch: 0u64,
+                deposit: aorta_types.Coin { lovelace: 0u64 },
+            },
+        )
+    }
+    for pair in seed.ocert_counters {
+        let pid = pair.0
+        let seq = pair.1
+        if !state.pools.contains(pid) {
+            state.pools.insert(
+                pid,
+                PoolRecord {
+                    params: snapshot_placeholder_pool_params(
+                        pid,
+                        aorta_types.VrfKeyHash { hash: aorta_types.Hash32 { bytes: [0u8; 32] } },
+                    ),
+                    retiring_epoch: .None,
+                    last_ocert_counter: .Some(seq),
+                    blocks_minted_in_epoch: 0u64,
+                    deposit: aorta_types.Coin { lovelace: 0u64 },
+                },
+            )
+        }
+    }
+
+    state.snapshots = StakeSnapshots {
+        mark: seed.next_set.clone(),
+        set: seed.next_set.clone(),
+        go: seed.current_go.clone(),
+    }
+
+    state.pparams.protocol_version = seed.protocol_version
+    state.pparams.max_block_body_size = seed.max_block_body_size
+    state.pparams.max_tx_size = seed.max_tx_size
+    state.pparams.max_block_header_size = seed.max_block_header_size
+    state.pparams.min_fee_a = seed.min_fee_a
+    state.pparams.min_fee_b = seed.min_fee_b
+    state.pparams.coins_per_utxo_byte = seed.coins_per_utxo_byte
+    state.pparams.max_tx_ex_units = seed.max_tx_ex_units
+    state.pparams.max_block_ex_units = seed.max_block_ex_units
+    state.pparams.max_value_size = seed.max_value_size
+    state.pparams.collateral_percentage = seed.collateral_percentage
+    state.pparams.max_collateral_inputs = seed.max_collateral_inputs
+
+    state.praos_params.max_block_body_size = seed.max_block_body_size
+    state.praos_params.max_header_size = seed.max_block_header_size
 }

@@ -1,0 +1,1514 @@
+/// Mithril v2 ancillary artifact verification, streaming `.ancillary.tar.zst` extraction,
+/// Cardano `ExtLedgerState` (`ledger/<slot>/state`) CBOR decoding, and compact checksummed
+/// `consensus_snapshot.cbor` persistence.
+///
+/// Cryptographic security model:
+/// 1. `ancillary_manifest.json` carries a `data` map (`relative_path -> sha256_hex`) signed
+///    by the Mithril aggregator's Ed25519 ancillary key over:
+///    `SHA-256(for (path, hash) in sorted_by_path(data): path.utf8 || hash.utf8)`.
+/// 2. Every extracted non-`tables` file (`ledger/<slot>/state`, optional `meta`, and any
+///    trailing `immutable/{N}.{chunk,primary,secondary}`) is SHA-256 verified against the
+///    signed manifest BEFORE parsing or writing to disk.
+/// 3. The 673 MB..2.5 GB UTxO-HD `ledger/<slot>/tables` file is skipped without RAM
+///    buffering; streaming stops immediately once the manifest and all non-`tables` entries
+///    complete.
+/// 4. The extracted `ConsensusLedgerSnapshot` (~150 KB) is persisted atomically under
+///    `<db>/mithril/consensus_snapshot.cbor` with a 4-byte magic, version byte, and trailing
+///    SHA-256 integrity digest so any on-disk corruption is detected and self-healed.
+namespace aorta_mithril
+
+/// Magic header for Aorta's compact cached consensus snapshot (`"ACLS"` + version `1`).
+priv const CONSENSUS_SNAPSHOT_MAGIC_0: u8 = 0x41u8 // 'A'
+priv const CONSENSUS_SNAPSHOT_MAGIC_1: u8 = 0x43u8 // 'C'
+priv const CONSENSUS_SNAPSHOT_MAGIC_2: u8 = 0x4cu8 // 'L'
+priv const CONSENSUS_SNAPSHOT_MAGIC_3: u8 = 0x53u8 // 'S'
+priv const CONSENSUS_SNAPSHOT_VERSION: u8 = 1u8
+
+/// Maximum buffered size for `ancillary_manifest.json` (1 MiB).
+priv const MAX_ANCILLARY_MANIFEST_BYTES: u64 = 1_048_576u64
+
+/// Maximum buffered size for `ledger/<slot>/meta` (64 KiB).
+priv const MAX_ANCILLARY_META_BYTES: u64 = 65_536u64
+
+/// Maximum buffered size for one ancillary immutable file (128 MiB).
+priv const MAX_ANCILLARY_IMMUTABLE_FILE_BYTES: u64 = 134_217_728u64
+
+/// Maximum decompressed bytes pushed per `zstd.Decoder.push_bounded` step (256 KiB).
+priv const ZSTD_STREAM_STEP_OUT: u64 = 262_144u64
+
+/// Filename of the cached compact consensus snapshot under `<database-path>/mithril/`.
+pub const CONSENSUS_SNAPSHOT_FILE_NAME: str = "consensus_snapshot.cbor"
+
+// ============================================================================
+// 1. `ancillary_manifest.json` Parsing & Ed25519 Signature Verification
+// ============================================================================
+
+priv fn compare_str_lex(a: str, b: str) -> std.Ordering {
+    let ba: [u8] = std.bytes.of_str(a).view_of()
+    let bb: [u8] = std.bytes.of_str(b).view_of()
+    let n: u64 = if ba.len() < bb.len() { ba.len() } else { bb.len() }
+    for i in 0u64..n {
+        if ba[i] < bb[i] {
+            return .Less
+        }
+        if ba[i] > bb[i] {
+            return .Greater
+        }
+    }
+    if ba.len() < bb.len() {
+        .Less
+    } else if ba.len() > bb.len() {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
+priv fn is_safe_manifest_path(p: str) -> bool {
+    if p.is_empty() || p.starts_with("/") || p.contains("..") || p.contains("\\") {
+        return false
+    }
+    true
+}
+
+/// Parses Mithril's `ancillary_manifest.json` (`{"data": {...}, "signature": "<hex64>"}`),
+/// sorting `data` entries lexicographically by UTF-8 path (matching upstream Rust `BTreeMap`).
+pub fn parse_ancillary_manifest_json(raw: [u8]) -> AncillaryManifest fails { MithrilError } {
+    let c = std.json.Cursor.new(raw)
+    let data_c = json_field(c, "data", "ancillary_manifest")?
+    let entries: Vec<(str, str)> = Vec.new()
+    loop {
+        let .Some(field) = json_next_field(mut data_c, "ancillary_manifest.data")? else { break }
+        let path: str = try {
+            std.text.from_utf8_slice(field.key_raw)?
+        } catch {
+            std.Malformed { .. } => fail MithrilError.MalformedJson {
+                context: "ancillary_manifest.data",
+                message: "non-utf8 path key",
+            },
+        }
+        if !is_safe_manifest_path(path) {
+            fail MithrilError.MalformedJson {
+                context: "ancillary_manifest.data",
+                message: "unsafe path '${path}'",
+            }
+        }
+        let digest: str = json_str(field.value, "ancillary_manifest.data.${path}")?
+        if digest.len() != 64u64 {
+            fail MithrilError.MalformedJson {
+                context: "ancillary_manifest.data.${path}",
+                message: "expected 64-char sha256 hex digest",
+            }
+        }
+        let _ = decode_hex_strict(digest, "ancillary_manifest.data.${path}")?
+        entries.push((path, digest))
+    }
+    if entries.is_empty() {
+        fail MithrilError.MalformedJson {
+            context: "ancillary_manifest.data",
+            message: "empty manifest data map",
+        }
+    }
+    entries.sort_by(|a: (str, str), b: (str, str)| -> std.Ordering {
+        compare_str_lex(a.0, b.0)
+    })
+
+    let sig_hex: str = json_field_str(c, "signature", "ancillary_manifest")?
+    let sig_vec: Vec<u8> = decode_hex_strict(sig_hex, "ancillary_manifest.signature")?
+    if sig_vec.len() != 64u64 {
+        fail MithrilError.AncillarySignatureInvalid {
+            reason: "signature must be 64 bytes, got ${sig_vec.len()}",
+        }
+    }
+    let sig_bytes: [u8; 64] = [0u8; 64]
+    for i in 0u64..64u64 {
+        sig_bytes[i] = sig_vec[i]
+    }
+    AncillaryManifest {
+        data: entries,
+        signature: aorta_crypto.Ed25519Signature { bytes: sig_bytes },
+    }
+}
+
+/// Computes `AncillaryFilesManifest::compute_hash()`:
+/// `SHA-256(for (path, hash) in sorted_data: path.utf8 || hash.utf8)`.
+pub fn compute_ancillary_manifest_digest(
+    manifest: AncillaryManifest,
+) -> aorta_types.Hash32 needs { aorta_crypto.Sodium } fails { MithrilError } {
+    let sorted: Vec<(str, str)> = manifest.data.clone()
+    sorted.sort_by(|a: (str, str), b: (str, str)| -> std.Ordering {
+        compare_str_lex(a.0, b.0)
+    })
+    let buf = std.bytes.Bytes.with_capacity(512u64)
+    for pair in sorted {
+        buf.push_str(pair.0)
+        buf.push_str(pair.1)
+    }
+    try {
+        aorta_crypto.sha256(buf.view_of())?
+    } catch {
+        err => fail MithrilError.Crypto { err },
+    }
+}
+
+/// Verifies `manifest`'s Ed25519 signature over `compute_ancillary_manifest_digest(manifest)`
+/// against the trusted `AncillaryVerificationKey`.
+pub fn verify_ancillary_manifest(
+    manifest: AncillaryManifest,
+    avk: AncillaryVerificationKey,
+) needs { aorta_crypto.Sodium } fails { MithrilError } {
+    let digest: aorta_types.Hash32 = compute_ancillary_manifest_digest(manifest)?
+    if !(aorta_crypto.ed25519_verify(avk.ed25519, digest.bytes, manifest.signature) is .Valid) {
+        fail MithrilError.AncillarySignatureInvalid {
+            reason: "Ed25519 signature over ancillary_manifest.json digest failed verification",
+        }
+    }
+}
+
+/// Looks up the signed expected SHA-256 hex digest for `rel_path` in `manifest`.
+pub fn AncillaryManifest.lookup_digest(manifest: AncillaryManifest, rel_path: str) -> Option<str> {
+    for pair in manifest.data {
+        if pair.0 == rel_path {
+            return .Some(pair.1.clone())
+        }
+    }
+    .None
+}
+
+// ============================================================================
+// 2. Streaming `.ancillary.tar.zst` Extractor (Skips UTxO-HD `tables`)
+// ============================================================================
+
+priv enum AncillaryEntryTarget {
+    Ignore,
+    Manifest,
+    State { path: str },
+    Meta { path: str },
+    Immutable { path: str },
+}
+
+priv fn is_ledger_state_path(clean: str) -> bool {
+    clean.starts_with("ledger/") && clean.ends_with("/state")
+}
+
+priv fn is_ledger_meta_path(clean: str) -> bool {
+    clean.starts_with("ledger/") && clean.ends_with("/meta")
+}
+
+priv fn is_ledger_tables_path(clean: str) -> bool {
+    clean.starts_with("ledger/") && clean.ends_with("/tables")
+}
+
+priv fn is_ancillary_immutable_path(clean: str) -> bool {
+    clean.starts_with("immutable/")
+        && (clean.ends_with(".chunk")
+            || clean.ends_with(".primary")
+            || clean.ends_with(".secondary"))
+}
+
+priv fn classify_ancillary_entry(raw_path: str) -> AncillaryEntryTarget {
+    let clean: str = strip_leading_dotslash(raw_path)
+    if clean == "ancillary_manifest.json" {
+        .Manifest
+    } else if is_ledger_state_path(clean) {
+        .State { path: clean }
+    } else if is_ledger_meta_path(clean) {
+        .Meta { path: clean }
+    } else if is_ancillary_immutable_path(clean) {
+        .Immutable { path: clean }
+    } else {
+        .Ignore
+    }
+}
+
+priv fn is_required_non_tables_manifest_path(p: str) -> bool {
+    !is_ledger_tables_path(p)
+        && (is_ledger_state_path(p) || is_ledger_meta_path(p) || is_ancillary_immutable_path(p))
+}
+
+/// Incremental streaming extractor for Mithril `.ancillary.tar.zst` archives.
+///
+/// Decompresses Zstandard chunks on the fly into `tar.Reader`, buffers only
+/// `ancillary_manifest.json`, `ledger/<slot>/state`, optional `ledger/<slot>/meta`,
+/// and any `immutable/*` trio files, completely drops `ledger/<slot>/tables` bytes
+/// with zero RAM accumulation, and signals `is_ready_to_stop()` as soon as every
+/// required non-`tables` manifest entry finishes streaming.
+pub struct AncillaryStreamExtractor {
+    priv dec: std.compress.zstd.Decoder,
+    priv reader: tar.Reader,
+    priv active: AncillaryEntryTarget,
+    priv active_buf: Vec<u8>,
+    priv manifest_raw: Option<Vec<u8>>,
+    priv parsed_manifest: Option<AncillaryManifest>,
+    priv state_path: Option<str>,
+    priv state_bytes: Option<Vec<u8>>,
+    priv meta_path: Option<str>,
+    priv meta_bytes: Option<Vec<u8>>,
+    priv immutable_files: Vec<(str, Vec<u8>)>,
+    priv completed_paths: std.Set<str>,
+    priv compressed_bytes_read: u64,
+    priv tar_finished: bool,
+    priv ready_to_stop: bool,
+}
+
+/// Creates a fresh streaming extractor for `.ancillary.tar.zst`.
+pub fn AncillaryStreamExtractor.new() -> AncillaryStreamExtractor {
+    let zopts = std.compress.zstd.DecodeOptions {
+        max_out: MAX_ANCILLARY_STREAM_OUT_BYTES,
+        max_window: 33_554_432u64,
+        reject_large_window: false,
+    }
+    AncillaryStreamExtractor {
+        dec: std.compress.zstd.Decoder.with_options(zopts),
+        reader: tar.Reader.with_options(tar.Options.extract()),
+        active: .Ignore,
+        active_buf: Vec.new(),
+        manifest_raw: .None,
+        parsed_manifest: .None,
+        state_path: .None,
+        state_bytes: .None,
+        meta_path: .None,
+        meta_bytes: .None,
+        immutable_files: Vec.new(),
+        completed_paths: std.Set.new(),
+        compressed_bytes_read: 0u64,
+        tar_finished: false,
+        ready_to_stop: false,
+    }
+}
+
+/// Returns `true` once `ancillary_manifest.json` and every non-`tables` file listed in it
+/// have finished streaming, allowing the caller to abort the HTTP download before `tables`.
+pub fn AncillaryStreamExtractor.is_ready_to_stop(ex: AncillaryStreamExtractor) -> bool {
+    ex.ready_to_stop || ex.tar_finished
+}
+
+/// Total compressed bytes fed into `ex` so far.
+pub fn AncillaryStreamExtractor.compressed_bytes_read(ex: AncillaryStreamExtractor) -> u64 {
+    ex.compressed_bytes_read
+}
+
+priv fn check_all_required_completed(ex: AncillaryStreamExtractor) -> bool {
+    let .Some(manifest) = ex.parsed_manifest else { return false }
+    if ex.state_bytes is .None {
+        return false
+    }
+    for pair in manifest.data {
+        if is_required_non_tables_manifest_path(pair.0) && !ex.completed_paths.contains(pair.0) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn append_bounded_slice(
+    mut dst: Vec<u8>,
+    src: [u8],
+    max_len: u64,
+    label: str,
+) fails { MithrilError } {
+    if src.len() > max_len || dst.len() > max_len - src.len() {
+        fail MithrilError.ArchiveError {
+            message: "ancillary entry '${label}' exceeds max size ${max_len}",
+        }
+    }
+    for i in 0u64..src.len() {
+        dst.push(src[i])
+    }
+}
+
+priv fn AncillaryStreamExtractor.drain_tar(
+    mut ex: AncillaryStreamExtractor,
+) fails { MithrilError } {
+    loop {
+        if ex.ready_to_stop || ex.tar_finished {
+            break
+        }
+        let step: tar.Step = try {
+            ex.reader.next()?
+        } catch {
+            err => fail MithrilError.ArchiveError { message: "ancillary tar error: ${err}" },
+        }
+        match step {
+            .NeedMore => break,
+            .End => {
+                ex.tar_finished = true
+                break
+            }
+            .Entry { header } => {
+                ex.active_buf = Vec.new()
+                if header.kind == .Directory {
+                    ex.active = .Ignore
+                } else if header.kind == .Regular {
+                    ex.active = classify_ancillary_entry(header.path)
+                } else {
+                    fail MithrilError.ArchiveError {
+                        message: "forbidden non-regular tar entry '${header.path}' in ancillary archive",
+                    }
+                }
+            }
+            .Data { at, len } => {
+                if ex.active is .Ignore {
+                    let _ = ex.reader.skip_data()
+                } else {
+                    let buf: [u8] = ex.reader.buffer()
+                    let slice: [u8] = buf[at..(at + len)]
+                    match ex.active {
+                        .Manifest => append_bounded_slice(mut ex.active_buf, slice, MAX_ANCILLARY_MANIFEST_BYTES, "ancillary_manifest.json")?,
+                        .State { path } => append_bounded_slice(mut ex.active_buf, slice, MAX_ANCILLARY_STATE_BYTES, path)?,
+                        .Meta { path } => append_bounded_slice(mut ex.active_buf, slice, MAX_ANCILLARY_META_BYTES, path)?,
+                        .Immutable { path } => append_bounded_slice(mut ex.active_buf, slice, MAX_ANCILLARY_IMMUTABLE_FILE_BYTES, path)?,
+                        .Ignore => {},
+                    }
+                }
+            }
+            .EntryEnd => {
+                let finished_target: AncillaryEntryTarget = std.mem.replace(mut ex.active, .Ignore)
+                let finished_buf: Vec<u8> = std.mem.replace(mut ex.active_buf, Vec.new())
+                match move finished_target {
+                    .Ignore => {},
+                    .Manifest => {
+                        if ex.manifest_raw is .Some(_) {
+                            fail MithrilError.ArchiveError {
+                                message: "duplicate ancillary_manifest.json in ancillary archive",
+                            }
+                        }
+                        let parsed = parse_ancillary_manifest_json(finished_buf.view_of())?
+                        ex.manifest_raw = .Some(move finished_buf)
+                        ex.parsed_manifest = .Some(move parsed)
+                    }
+                    .State { path } => {
+                        if ex.state_bytes is .Some(_) {
+                            fail MithrilError.ArchiveError {
+                                message: "duplicate ledger state file '${path}' in ancillary archive",
+                            }
+                        }
+                        let _ = ex.completed_paths.insert(path.clone())
+                        ex.state_path = .Some(path)
+                        ex.state_bytes = .Some(move finished_buf)
+                    }
+                    .Meta { path } => {
+                        let _ = ex.completed_paths.insert(path.clone())
+                        ex.meta_path = .Some(path)
+                        ex.meta_bytes = .Some(move finished_buf)
+                    }
+                    .Immutable { path } => {
+                        let _ = ex.completed_paths.insert(path.clone())
+                        ex.immutable_files.push((path, move finished_buf))
+                    }
+                }
+                if check_all_required_completed(ex) {
+                    ex.ready_to_stop = true
+                    break
+                }
+            }
+        }
+    }
+}
+
+/// Feeds one compressed `.tar.zst` chunk into `ex`, returning `true` when extraction can
+/// stop early (all non-`tables` files listed in `ancillary_manifest.json` are complete).
+pub fn AncillaryStreamExtractor.push_compressed(
+    mut ex: AncillaryStreamExtractor,
+    chunk: [u8],
+) -> bool fails { MithrilError } {
+    if ex.is_ready_to_stop() {
+        return true
+    }
+    ex.compressed_bytes_read += chunk.len()
+    let in_pos: u64 = 0u64
+    let plain: Vec<u8> = Vec.with_capacity(ZSTD_STREAM_STEP_OUT)
+    while in_pos < chunk.len() && !ex.is_ready_to_stop() {
+        plain.clear()
+        let (consumed, produced): (u64, u64) = try {
+            ex.dec.push_bounded(chunk[in_pos..chunk.len()], ZSTD_STREAM_STEP_OUT, mut plain)?
+        } catch {
+            err => fail MithrilError.ArchiveError { message: "ancillary zstd stream error: ${err}" },
+        }
+        in_pos += consumed
+        if produced > 0u64 {
+            ex.reader.push(plain.view_of())
+            ex.drain_tar()?
+        }
+        if consumed == 0u64 && produced == 0u64 {
+            break
+        }
+    }
+    ex.is_ready_to_stop()
+}
+
+/// Finalizes extraction (flushing remaining zstd/tar state if the stream reached EOF rather
+/// than stopping early before `tables`) and returns the extracted non-`tables` bundle.
+pub fn AncillaryStreamExtractor.finish(
+    mut ex: AncillaryStreamExtractor,
+    reached_eof: bool,
+) -> ExtractedAncillaryBundle fails { MithrilError } {
+    let stopped_early: bool = ex.ready_to_stop && !ex.tar_finished
+    if reached_eof && !ex.ready_to_stop && !ex.tar_finished {
+        let plain: Vec<u8> = Vec.new()
+        let produced: u64 = try {
+            ex.dec.finish_reuse(mut plain)?
+        } catch {
+            err => fail MithrilError.ArchiveError { message: "ancillary zstd finish error: ${err}" },
+        }
+        if produced > 0u64 {
+            ex.reader.push(plain.view_of())
+        }
+        ex.reader.finish()
+        ex.drain_tar()?
+    }
+
+    let .Some(manifest_raw) = std.mem.replace(mut ex.manifest_raw, .None) else {
+        fail MithrilError.ArchiveError { message: "ancillary archive missing ancillary_manifest.json" }
+    }
+    let .Some(state_path) = std.mem.replace(mut ex.state_path, .None) else {
+        fail MithrilError.ArchiveError { message: "ancillary archive missing ledger/<slot>/state" }
+    }
+    let .Some(state_bytes) = std.mem.replace(mut ex.state_bytes, .None) else {
+        fail MithrilError.ArchiveError { message: "ancillary archive missing ledger/<slot>/state bytes" }
+    }
+    let meta_path: Option<str> = std.mem.replace(mut ex.meta_path, .None)
+    let meta_bytes: Option<Vec<u8>> = std.mem.replace(mut ex.meta_bytes, .None)
+    let immutable_files: Vec<(str, Vec<u8>)> = std.mem.replace(mut ex.immutable_files, Vec.new())
+
+    ExtractedAncillaryBundle {
+        manifest_raw,
+        state_path,
+        state_bytes,
+        meta_path,
+        meta_bytes,
+        immutable_files,
+        compressed_bytes_read: ex.compressed_bytes_read,
+        stopped_before_tables: stopped_early,
+    }
+}
+
+/// Streams an in-memory `.ancillary.tar.zst` byte slice in bounded chunks through
+/// `AncillaryStreamExtractor` (reused by deterministic offline tests and fixtures).
+pub fn extract_ancillary_from_compressed_bytes(
+    compressed: [u8],
+    chunk_size: u64,
+) -> ExtractedAncillaryBundle fails { MithrilError } {
+    let step: u64 = if chunk_size == 0u64 { 65_536u64 } else { chunk_size }
+    let ex = AncillaryStreamExtractor.new()
+    let pos: u64 = 0u64
+    let stopped: bool = false
+    while pos < compressed.len() {
+        let end: u64 = if compressed.len() - pos < step { compressed.len() } else { pos + step }
+        if ex.push_compressed(compressed[pos..end])? {
+            stopped = true
+            break
+        }
+        pos = end
+    }
+    ex.finish(!stopped)?
+}
+
+/// Cryptographically verifies every file in `bundle` against `ancillary_manifest.json`
+/// and `avk` (`Ed25519` manifest signature + `SHA-256` of `state`, optional `meta`, and
+/// every `immutable/*` listed in the signed manifest). Returns `(manifest, state_sha256_hex)`.
+pub fn verify_extracted_ancillary_bundle(
+    bundle: ExtractedAncillaryBundle,
+    avk: AncillaryVerificationKey,
+) -> (AncillaryManifest, str) needs { aorta_crypto.Sodium } fails { MithrilError } {
+    let manifest: AncillaryManifest = parse_ancillary_manifest_json(bundle.manifest_raw.view_of())?
+    verify_ancillary_manifest(manifest, avk)?
+
+    let .Some(exp_state_sha) = manifest.lookup_digest(bundle.state_path) else {
+        fail MithrilError.AncillaryLedgerStateError {
+            reason: "ledger state path '${bundle.state_path}' absent from signed ancillary_manifest.json",
+        }
+    }
+    verify_file_sha256(bundle.state_path, bundle.state_bytes.view_of(), exp_state_sha)?
+
+    if bundle.meta_path is .Some(mpath) && bundle.meta_bytes is .Some(mbytes) {
+        let .Some(exp_meta_sha) = manifest.lookup_digest(mpath) else {
+            fail MithrilError.AncillaryLedgerStateError {
+                reason: "meta path '${mpath}' absent from signed ancillary_manifest.json",
+            }
+        }
+        verify_file_sha256(mpath, mbytes.view_of(), exp_meta_sha)?
+    }
+
+    // Verify every immutable file extracted AND ensure no manifest-signed immutable file is missing.
+    let verified_imm: std.Set<str> = std.Set.new()
+    for pair in bundle.immutable_files {
+        let .Some(exp_sha) = manifest.lookup_digest(pair.0) else {
+            fail MithrilError.AncillaryLedgerStateError {
+                reason: "immutable file '${pair.0}' absent from signed ancillary_manifest.json",
+            }
+        }
+        verify_file_sha256(pair.0, pair.1.view_of(), exp_sha)?
+        let _ = verified_imm.insert(pair.0.clone())
+    }
+    for pair in manifest.data {
+        if is_ancillary_immutable_path(pair.0) && !verified_imm.contains(pair.0) {
+            fail MithrilError.AncillaryLedgerStateError {
+                reason: "manifest-signed immutable file '${pair.0}' missing from ancillary archive",
+            }
+        }
+    }
+
+    (manifest, exp_state_sha)
+}
+
+// ============================================================================
+// 3. Cardano `ExtLedgerState` (`ledger/<slot>/state`) Structural CBOR Parser
+// ============================================================================
+
+priv fn ext_cbor_options(allow_trailing: bool) -> cbor.Options {
+    cbor.Options {
+        max_bytes: 1_073_741_824u64,
+        max_depth: 128u64,
+        max_items: 1_000_000_000u64,
+        max_string_bytes: 67_108_864u64,
+        allow_indefinite: true,
+        require_canonical: false,
+        require_sorted_keys: false,
+        reject_duplicate_keys: false,
+        allow_trailing,
+    }
+}
+
+priv fn cbor_err(ctx: str, err: cbor.Error) -> MithrilError {
+    MithrilError.AncillaryLedgerStateError {
+        reason: "${ctx} at byte ${err.at}",
+    }
+}
+
+priv fn cbor_new(data: [u8], ctx: str) -> cbor.Decoder fails { MithrilError } {
+    try {
+        cbor.Decoder.new(data, ext_cbor_options(false))?
+    } catch {
+        err => fail cbor_err(ctx, err),
+    }
+}
+
+priv fn cbor_u64(mut dec: cbor.Decoder, data: [u8], ctx: str) -> u64 fails { MithrilError } {
+    try {
+        dec.u64(data)?
+    } catch {
+        err => fail cbor_err(ctx, err),
+    }
+}
+
+priv fn cbor_array(mut dec: cbor.Decoder, data: [u8], ctx: str) -> Option<u64> fails { MithrilError } {
+    try {
+        dec.array(data)?
+    } catch {
+        err => fail cbor_err(ctx, err),
+    }
+}
+
+priv fn cbor_map(mut dec: cbor.Decoder, data: [u8], ctx: str) -> Option<u64> fails { MithrilError } {
+    try {
+        dec.map(data)?
+    } catch {
+        err => fail cbor_err(ctx, err),
+    }
+}
+
+priv fn cbor_skip(mut dec: cbor.Decoder, data: [u8], ctx: str) fails { MithrilError } {
+    try {
+        dec.skip(data)?
+    } catch {
+        err => fail cbor_err(ctx, err),
+    }
+}
+
+priv fn cbor_at_break(dec: cbor.Decoder, data: [u8]) -> bool {
+    let at: u64 = dec.at()
+    at < data.len() && data[at] == 0xffu8
+}
+
+priv fn cbor_break(mut dec: cbor.Decoder, data: [u8], ctx: str) fails { MithrilError } {
+    try {
+        dec.break_code(data)?
+    } catch {
+        err => fail cbor_err(ctx, err),
+    }
+}
+
+priv fn cbor_bytes_28(mut dec: cbor.Decoder, data: [u8], ctx: str) -> aorta_types.Hash28 fails { MithrilError } {
+    let sl: [u8] = try {
+        dec.bytes_slice(data)?
+    } catch {
+        err => fail cbor_err(ctx, err),
+    }
+    if sl.len() != 28u64 {
+        fail MithrilError.AncillaryLedgerStateError {
+            reason: "${ctx}: expected 28-byte hash, got ${sl.len()}",
+        }
+    }
+    let out: [u8; 28] = [0u8; 28]
+    for i in 0u64..28u64 {
+        out[i] = sl[i]
+    }
+    aorta_types.Hash28 { bytes: out }
+}
+
+priv fn cbor_bytes_32(mut dec: cbor.Decoder, data: [u8], ctx: str) -> aorta_types.Hash32 fails { MithrilError } {
+    let sl: [u8] = try {
+        dec.bytes_slice(data)?
+    } catch {
+        err => fail cbor_err(ctx, err),
+    }
+    if sl.len() != 32u64 {
+        fail MithrilError.AncillaryLedgerStateError {
+            reason: "${ctx}: expected 32-byte hash, got ${sl.len()}",
+        }
+    }
+    let out: [u8; 32] = [0u8; 32]
+    for i in 0u64..32u64 {
+        out[i] = sl[i]
+    }
+    aorta_types.Hash32 { bytes: out }
+}
+
+/// Records `(start, end)` byte offsets of every item in a definite or indefinite CBOR array.
+priv fn cbor_read_array_spans(
+    mut dec: cbor.Decoder,
+    data: [u8],
+    ctx: str,
+) -> Vec<(u64, u64)> fails { MithrilError } {
+    let len_opt: Option<u64> = cbor_array(mut dec, data, ctx)?
+    let out: Vec<(u64, u64)> = match len_opt {
+        .Some(n) => Vec.with_capacity(n),
+        .None => Vec.new(),
+    }
+    match len_opt {
+        .Some(n) => {
+            for _ in 0u64..n {
+                let s: u64 = dec.at()
+                cbor_skip(mut dec, data, ctx)?
+                let e: u64 = dec.at()
+                out.push((s, e))
+            }
+        }
+        .None => {
+            while !cbor_at_break(dec, data) {
+                let s: u64 = dec.at()
+                cbor_skip(mut dec, data, ctx)?
+                let e: u64 = dec.at()
+                out.push((s, e))
+            }
+            cbor_break(mut dec, data, ctx)?
+        }
+    }
+    out
+}
+
+priv fn cbor_skip_array_tail(
+    mut dec: cbor.Decoder,
+    data: [u8],
+    len_opt: Option<u64>,
+    already_read: u64,
+    ctx: str,
+) fails { MithrilError } {
+    match len_opt {
+        .Some(n) => {
+            if n < already_read {
+                fail MithrilError.AncillaryLedgerStateError {
+                    reason: "${ctx}: array length ${n} smaller than required ${already_read}",
+                }
+            }
+            for _ in already_read..n {
+                cbor_skip(mut dec, data, ctx)?
+            }
+        }
+        .None => {
+            while !cbor_at_break(dec, data) {
+                cbor_skip(mut dec, data, ctx)?
+            }
+            cbor_break(mut dec, data, ctx)?
+        }
+    }
+}
+
+/// Decodes a Cardano CBOR `Nonce`: `[0]` -> `Neutral`, `[1, bytes(32)]` -> `Hash`.
+priv fn parse_cardano_nonce(
+    mut dec: cbor.Decoder,
+    data: [u8],
+    ctx: str,
+) -> aorta_consensus.Nonce fails { MithrilError } {
+    let len_opt: Option<u64> = cbor_array(mut dec, data, ctx)?
+    let tag: u64 = cbor_u64(mut dec, data, "${ctx}.tag")?
+    if tag == 0u64 {
+        cbor_skip_array_tail(mut dec, data, len_opt, 1u64, ctx)?
+        .Neutral
+    } else if tag == 1u64 {
+        let h: aorta_types.Hash32 = cbor_bytes_32(mut dec, data, "${ctx}.hash")?
+        cbor_skip_array_tail(mut dec, data, len_opt, 2u64, ctx)?
+        .Hash(h)
+    } else {
+        fail MithrilError.AncillaryLedgerStateError {
+            reason: "${ctx}: unexpected nonce tag ${tag}",
+        }
+    }
+}
+
+priv struct ParsedCurPParams {
+    min_fee_a: u64,
+    min_fee_b: u64,
+    max_block_body_size: u64,
+    max_tx_size: u64,
+    max_block_header_size: u64,
+    protocol_version: aorta_types.ProtocolVersion,
+    coins_per_utxo_byte: u64,
+    max_tx_ex_units: aorta_codec.ExUnits,
+    max_block_ex_units: aorta_codec.ExUnits,
+    max_value_size: u64,
+    collateral_percentage: u64,
+    max_collateral_inputs: u64,
+}
+
+priv fn parse_ex_units_pair(
+    mut dec: cbor.Decoder,
+    data: [u8],
+    ctx: str,
+) -> aorta_codec.ExUnits fails { MithrilError } {
+    let len_opt: Option<u64> = cbor_array(mut dec, data, ctx)?
+    let mem: u64 = cbor_u64(mut dec, data, "${ctx}.mem")?
+    let steps: u64 = cbor_u64(mut dec, data, "${ctx}.steps")?
+    cbor_skip_array_tail(mut dec, data, len_opt, 2u64, ctx)?
+    aorta_codec.ExUnits { mem, steps }
+}
+
+/// Parses Conway `CurPParams` (`GovState[3]`, 31-field CBOR array).
+priv fn parse_cur_pparams(slice: [u8]) -> ParsedCurPParams fails { MithrilError } {
+    let dec = cbor_new(slice, "CurPParams")?
+    let spans: Vec<(u64, u64)> = cbor_read_array_spans(mut dec, slice, "CurPParams")?
+    if spans.len() < 22u64 {
+        fail MithrilError.AncillaryLedgerStateError {
+            reason: "CurPParams array too short (${spans.len()}, expected >= 22)",
+        }
+    }
+
+    let d0 = cbor_new(slice[spans[0u64].0..spans[0u64].1], "CurPParams.minFeeA")?
+    let min_fee_a: u64 = cbor_u64(mut d0, slice[spans[0u64].0..spans[0u64].1], "CurPParams.minFeeA")?
+
+    let d1 = cbor_new(slice[spans[1u64].0..spans[1u64].1], "CurPParams.minFeeB")?
+    let min_fee_b: u64 = cbor_u64(mut d1, slice[spans[1u64].0..spans[1u64].1], "CurPParams.minFeeB")?
+
+    let d2 = cbor_new(slice[spans[2u64].0..spans[2u64].1], "CurPParams.maxBlockBodySize")?
+    let max_block_body_size: u64 = cbor_u64(mut d2, slice[spans[2u64].0..spans[2u64].1], "CurPParams.maxBlockBodySize")?
+
+    let d3 = cbor_new(slice[spans[3u64].0..spans[3u64].1], "CurPParams.maxTxSize")?
+    let max_tx_size: u64 = cbor_u64(mut d3, slice[spans[3u64].0..spans[3u64].1], "CurPParams.maxTxSize")?
+
+    let d4 = cbor_new(slice[spans[4u64].0..spans[4u64].1], "CurPParams.maxBlockHeaderSize")?
+    let max_block_header_size: u64 = cbor_u64(mut d4, slice[spans[4u64].0..spans[4u64].1], "CurPParams.maxBlockHeaderSize")?
+
+    let pv_slice: [u8] = slice[spans[12u64].0..spans[12u64].1]
+    let dpv = cbor_new(pv_slice, "CurPParams.protocolVersion")?
+    let pv_len: Option<u64> = cbor_array(mut dpv, pv_slice, "CurPParams.protocolVersion")?
+    let pv_major: u64 = cbor_u64(mut dpv, pv_slice, "CurPParams.protocolVersion.major")?
+    let pv_minor: u64 = cbor_u64(mut dpv, pv_slice, "CurPParams.protocolVersion.minor")?
+    cbor_skip_array_tail(mut dpv, pv_slice, pv_len, 2u64, "CurPParams.protocolVersion")?
+
+    let d14 = cbor_new(slice[spans[14u64].0..spans[14u64].1], "CurPParams.coinsPerUTxOByte")?
+    let coins_per_utxo_byte: u64 = cbor_u64(mut d14, slice[spans[14u64].0..spans[14u64].1], "CurPParams.coinsPerUTxOByte")?
+
+    let tx_eu_slice: [u8] = slice[spans[17u64].0..spans[17u64].1]
+    let d17 = cbor_new(tx_eu_slice, "CurPParams.maxTxExUnits")?
+    let max_tx_ex_units: aorta_codec.ExUnits = parse_ex_units_pair(mut d17, tx_eu_slice, "CurPParams.maxTxExUnits")?
+
+    let blk_eu_slice: [u8] = slice[spans[18u64].0..spans[18u64].1]
+    let d18 = cbor_new(blk_eu_slice, "CurPParams.maxBlockExUnits")?
+    let max_block_ex_units: aorta_codec.ExUnits = parse_ex_units_pair(mut d18, blk_eu_slice, "CurPParams.maxBlockExUnits")?
+
+    let d19 = cbor_new(slice[spans[19u64].0..spans[19u64].1], "CurPParams.maxValueSize")?
+    let max_value_size: u64 = cbor_u64(mut d19, slice[spans[19u64].0..spans[19u64].1], "CurPParams.maxValueSize")?
+
+    let d20 = cbor_new(slice[spans[20u64].0..spans[20u64].1], "CurPParams.collateralPercentage")?
+    let collateral_percentage: u64 = cbor_u64(mut d20, slice[spans[20u64].0..spans[20u64].1], "CurPParams.collateralPercentage")?
+
+    let d21 = cbor_new(slice[spans[21u64].0..spans[21u64].1], "CurPParams.maxCollateralInputs")?
+    let max_collateral_inputs: u64 = cbor_u64(mut d21, slice[spans[21u64].0..spans[21u64].1], "CurPParams.maxCollateralInputs")?
+
+    ParsedCurPParams {
+        min_fee_a,
+        min_fee_b,
+        max_block_body_size,
+        max_tx_size,
+        max_block_header_size,
+        protocol_version: aorta_types.ProtocolVersion { major: pv_major, minor: pv_minor },
+        coins_per_utxo_byte,
+        max_tx_ex_units,
+        max_block_ex_units,
+        max_value_size,
+        collateral_percentage,
+        max_collateral_inputs,
+    }
+}
+
+/// Parses `NES[5]` (`PoolDistr = [Map<PoolId(28B), [ratio, stake_u64, vrf_hash(32B)]>, total_u64]`).
+priv fn parse_pool_distr(slice: [u8]) -> (Vec<ConsensusSnapshotPoolEntry>, u64) fails { MithrilError } {
+    let dec = cbor_new(slice, "PoolDistr")?
+    let top_len: Option<u64> = cbor_array(mut dec, slice, "PoolDistr")?
+    let map_len: Option<u64> = cbor_map(mut dec, slice, "PoolDistr.pools")?
+    let entries: Vec<ConsensusSnapshotPoolEntry> = match map_len {
+        .Some(n) => Vec.with_capacity(n),
+        .None => Vec.new(),
+    }
+    let idx: u64 = 0u64
+    loop {
+        match map_len {
+            .Some(n) => {
+                if idx >= n {
+                    break
+                }
+            }
+            .None => {
+                if cbor_at_break(dec, slice) {
+                    cbor_break(mut dec, slice, "PoolDistr.pools")?
+                    break
+                }
+            }
+        }
+        let pid_hash: aorta_types.Hash28 = cbor_bytes_28(mut dec, slice, "PoolDistr.pool_id")?
+        let val_len: Option<u64> = cbor_array(mut dec, slice, "PoolDistr.entry")?
+        cbor_skip(mut dec, slice, "PoolDistr.entry.ratio")?
+        let stake: u64 = cbor_u64(mut dec, slice, "PoolDistr.entry.stake")?
+        let vrf_hash: aorta_types.Hash32 = cbor_bytes_32(mut dec, slice, "PoolDistr.entry.vrf")?
+        cbor_skip_array_tail(mut dec, slice, val_len, 3u64, "PoolDistr.entry")?
+        entries.push(ConsensusSnapshotPoolEntry {
+            pool_id: aorta_types.PoolId { hash: pid_hash },
+            stake,
+            vrf_key_hash: aorta_types.VrfKeyHash { hash: vrf_hash },
+        })
+        idx += 1u64
+    }
+    let total_stake: u64 = cbor_u64(mut dec, slice, "PoolDistr.total_stake")?
+    cbor_skip_array_tail(mut dec, slice, top_len, 2u64, "PoolDistr")?
+    (entries, total_stake)
+}
+
+/// Parses `SnapShots.Mark[0][1]` (`Map<PoolId(28B), [stake_u64, ratio, owners, pledge, vrf_hash(32B), ...]>`),
+/// which becomes next epoch `E + 1`'s active block-production `PoolDistr` upon epoch rollover.
+priv fn parse_mark_pool_snapshots(slice: [u8]) -> (Vec<ConsensusSnapshotPoolEntry>, u64) fails { MithrilError } {
+    let dec = cbor_new(slice, "SnapShot.Mark.pools")?
+    let map_len: Option<u64> = cbor_map(mut dec, slice, "SnapShot.Mark.pools")?
+    let entries: Vec<ConsensusSnapshotPoolEntry> = match map_len {
+        .Some(n) => Vec.with_capacity(n),
+        .None => Vec.new(),
+    }
+    let total: u64 = 0u64
+    let idx: u64 = 0u64
+    loop {
+        match map_len {
+            .Some(n) => {
+                if idx >= n {
+                    break
+                }
+            }
+            .None => {
+                if cbor_at_break(dec, slice) {
+                    cbor_break(mut dec, slice, "SnapShot.Mark.pools")?
+                    break
+                }
+            }
+        }
+        let pid_hash: aorta_types.Hash28 = cbor_bytes_28(mut dec, slice, "Mark.pool_id")?
+        let val_len: Option<u64> = cbor_array(mut dec, slice, "Mark.pool_entry")?
+        let stake: u64 = cbor_u64(mut dec, slice, "Mark.pool_entry.stake")?
+        cbor_skip(mut dec, slice, "Mark.pool_entry.ratio")?
+        cbor_skip(mut dec, slice, "Mark.pool_entry.owners")?
+        cbor_skip(mut dec, slice, "Mark.pool_entry.pledge")?
+        let vrf_hash: aorta_types.Hash32 = cbor_bytes_32(mut dec, slice, "Mark.pool_entry.vrf")?
+        cbor_skip_array_tail(mut dec, slice, val_len, 5u64, "Mark.pool_entry")?
+        total += stake
+        entries.push(ConsensusSnapshotPoolEntry {
+            pool_id: aorta_types.PoolId { hash: pid_hash },
+            stake,
+            vrf_key_hash: aorta_types.VrfKeyHash { hash: vrf_hash },
+        })
+        idx += 1u64
+    }
+    (entries, total)
+}
+
+priv struct ParsedPraosState {
+    ocert_counters: Vec<(aorta_types.PoolId, u64)>,
+    evolving_nonce: aorta_consensus.Nonce,
+    candidate_nonce: aorta_consensus.Nonce,
+    epoch_nonce: aorta_consensus.Nonce,
+    lab_nonce: aorta_consensus.Nonce,
+    last_epoch_block_nonce: aorta_consensus.Nonce,
+}
+
+/// Parses `PolyPraosState` supporting both `cardano-node 11.x` (8 fields with `previousEpochNonce`)
+/// and `cardano-node 10.x` (7 fields without `previousEpochNonce`).
+priv fn parse_poly_praos_state(slice: [u8]) -> ParsedPraosState fails { MithrilError } {
+    let dec = cbor_new(slice, "PolyPraosState")?
+    let spans: Vec<(u64, u64)> = cbor_read_array_spans(mut dec, slice, "PolyPraosState")?
+    if spans.len() != 7u64 && spans.len() != 8u64 {
+        fail MithrilError.AncillaryLedgerStateError {
+            reason: "PolyPraosState expected 7 or 8 fields, got ${spans.len()}",
+        }
+    }
+
+    // [1] ocertCounters: Map<PoolId(28B), u64>
+    let oc_slice: [u8] = slice[spans[1u64].0..spans[1u64].1]
+    let doc = cbor_new(oc_slice, "PolyPraosState.ocertCounters")?
+    let oc_len: Option<u64> = cbor_map(mut doc, oc_slice, "PolyPraosState.ocertCounters")?
+    let ocert_counters: Vec<(aorta_types.PoolId, u64)> = match oc_len {
+        .Some(n) => Vec.with_capacity(n),
+        .None => Vec.new(),
+    }
+    let idx: u64 = 0u64
+    loop {
+        match oc_len {
+            .Some(n) => {
+                if idx >= n {
+                    break
+                }
+            }
+            .None => {
+                if cbor_at_break(doc, oc_slice) {
+                    cbor_break(mut doc, oc_slice, "PolyPraosState.ocertCounters")?
+                    break
+                }
+            }
+        }
+        let pid_hash: aorta_types.Hash28 = cbor_bytes_28(mut doc, oc_slice, "ocertCounters.pool_id")?
+        let seq: u64 = cbor_u64(mut doc, oc_slice, "ocertCounters.seq")?
+        ocert_counters.push((aorta_types.PoolId { hash: pid_hash }, seq))
+        idx += 1u64
+    }
+
+    let d_ev = cbor_new(slice[spans[2u64].0..spans[2u64].1], "PolyPraosState.evolvingNonce")?
+    let evolving_nonce = parse_cardano_nonce(mut d_ev, slice[spans[2u64].0..spans[2u64].1], "evolvingNonce")?
+
+    let d_cand = cbor_new(slice[spans[3u64].0..spans[3u64].1], "PolyPraosState.candidateNonce")?
+    let candidate_nonce = parse_cardano_nonce(mut d_cand, slice[spans[3u64].0..spans[3u64].1], "candidateNonce")?
+
+    let d_ep = cbor_new(slice[spans[4u64].0..spans[4u64].1], "PolyPraosState.epochNonce")?
+    let epoch_nonce = parse_cardano_nonce(mut d_ep, slice[spans[4u64].0..spans[4u64].1], "epochNonce")?
+
+    let lab_idx: u64 = if spans.len() == 8u64 { 6u64 } else { 5u64 }
+    let lebn_idx: u64 = if spans.len() == 8u64 { 7u64 } else { 6u64 }
+
+    let d_lab = cbor_new(slice[spans[lab_idx].0..spans[lab_idx].1], "PolyPraosState.labNonce")?
+    let lab_nonce = parse_cardano_nonce(mut d_lab, slice[spans[lab_idx].0..spans[lab_idx].1], "labNonce")?
+
+    let d_lebn = cbor_new(slice[spans[lebn_idx].0..spans[lebn_idx].1], "PolyPraosState.lastEpochBlockNonce")?
+    let last_epoch_block_nonce = parse_cardano_nonce(mut d_lebn, slice[spans[lebn_idx].0..spans[lebn_idx].1], "lastEpochBlockNonce")?
+
+    ParsedPraosState {
+        ocert_counters,
+        evolving_nonce,
+        candidate_nonce,
+        epoch_nonce,
+        lab_nonce,
+        last_epoch_block_nonce,
+    }
+}
+
+/// Structurally parses a Cardano `cardano-node` Conway `ExtLedgerState` CBOR file
+/// (`ledger/<slot>/state`) into a compact `ConsensusLedgerSnapshot`, cross-checking
+/// `ShelleyLedgerState.Tip` against `HeaderState.Tip`.
+pub fn parse_cardano_ext_ledger_state(
+    raw: [u8],
+    meta: AncillarySnapshotMeta,
+) -> ConsensusLedgerSnapshot fails { MithrilError } {
+    // Top: [version, [HardForkLedgerState, HeaderState, ...]]
+    let d_top = cbor_new(raw, "ExtLedgerState")?
+    let top_spans = cbor_read_array_spans(mut d_top, raw, "ExtLedgerState")?
+    if top_spans.len() != 2u64 {
+        fail MithrilError.AncillaryLedgerStateError {
+            reason: "ExtLedgerState top expected 2 elements, got ${top_spans.len()}",
+        }
+    }
+    let ext_slice: [u8] = raw[top_spans[1u64].0..top_spans[1u64].1]
+    let d_ext = cbor_new(ext_slice, "ExtLedgerState.inner")?
+    let ext_spans = cbor_read_array_spans(mut d_ext, ext_slice, "ExtLedgerState.inner")?
+    if ext_spans.len() < 2u64 {
+        fail MithrilError.AncillaryLedgerStateError {
+            reason: "ExtLedgerState inner expected >= 2 elements, got ${ext_spans.len()}",
+        }
+    }
+
+    // 1. HardForkLedgerState = ext_spans[0]: locate the active Conway era (largest era span).
+    let hfls_slice: [u8] = ext_slice[ext_spans[0u64].0..ext_spans[0u64].1]
+    let d_hfls = cbor_new(hfls_slice, "HardForkLedgerState")?
+    let era_spans = cbor_read_array_spans(mut d_hfls, hfls_slice, "HardForkLedgerState")?
+    if era_spans.is_empty() {
+        fail MithrilError.AncillaryLedgerStateError { reason: "HardForkLedgerState has 0 eras" }
+    }
+    let active_era_idx: u64 = 0u64
+    let active_era_size: u64 = 0u64
+    for i in 0u64..era_spans.len() {
+        let sz: u64 = era_spans[i].1 - era_spans[i].0
+        if sz > active_era_size {
+            active_era_size = sz
+            active_era_idx = i
+        }
+    }
+
+    // Active era: [Bound, [ver, [Tip, NES, Transition]]]
+    let era_slice: [u8] = hfls_slice[era_spans[active_era_idx].0..era_spans[active_era_idx].1]
+    let d_era = cbor_new(era_slice, "ActiveEraState")?
+    let era_pair = cbor_read_array_spans(mut d_era, era_slice, "ActiveEraState")?
+    if era_pair.len() != 2u64 {
+        fail MithrilError.AncillaryLedgerStateError { reason: "ActiveEraState expected [Bound, VersionedState]" }
+    }
+    let sls_ver_slice: [u8] = era_slice[era_pair[1u64].0..era_pair[1u64].1]
+    let d_slsv = cbor_new(sls_ver_slice, "VersionedShelleyLedgerState")?
+    let sls_ver_spans = cbor_read_array_spans(mut d_slsv, sls_ver_slice, "VersionedShelleyLedgerState")?
+    if sls_ver_spans.len() != 2u64 {
+        fail MithrilError.AncillaryLedgerStateError { reason: "VersionedShelleyLedgerState expected 2 elements" }
+    }
+    let sls_slice: [u8] = sls_ver_slice[sls_ver_spans[1u64].0..sls_ver_spans[1u64].1]
+    let d_sls = cbor_new(sls_slice, "ShelleyLedgerState")?
+    let sls_spans = cbor_read_array_spans(mut d_sls, sls_slice, "ShelleyLedgerState")?
+    if sls_spans.len() < 2u64 {
+        fail MithrilError.AncillaryLedgerStateError { reason: "ShelleyLedgerState expected >= 2 elements" }
+    }
+
+    // SLS Tip: [[slot, block_no, hash32]]
+    let tip_slice: [u8] = sls_slice[sls_spans[0u64].0..sls_spans[0u64].1]
+    let d_tip = cbor_new(tip_slice, "SLS.Tip")?
+    let tip_outer = cbor_array(mut d_tip, tip_slice, "SLS.Tip")?
+    if tip_outer is .Some(n) && n != 1u64 {
+        fail MithrilError.AncillaryLedgerStateError { reason: "SLS.Tip must be non-Origin [1 element]" }
+    }
+    let tip_inner = cbor_array(mut d_tip, tip_slice, "SLS.Tip.inner")?
+    let tip_slot: u64 = cbor_u64(mut d_tip, tip_slice, "SLS.Tip.slot")?
+    let tip_block_no: u64 = cbor_u64(mut d_tip, tip_slice, "SLS.Tip.block_no")?
+    let tip_hash: aorta_types.Hash32 = cbor_bytes_32(mut d_tip, tip_slice, "SLS.Tip.hash")?
+    cbor_skip_array_tail(mut d_tip, tip_slice, tip_inner, 3u64, "SLS.Tip.inner")?
+    cbor_skip_array_tail(mut d_tip, tip_slice, tip_outer, 1u64, "SLS.Tip")?
+
+    // NewEpochState = sls_spans[1]: [nesEL, nesBprev, nesBcur, EpochState, nesRu, nesPd, ...]
+    let nes_slice: [u8] = sls_slice[sls_spans[1u64].0..sls_spans[1u64].1]
+    let d_nes = cbor_new(nes_slice, "NewEpochState")?
+    let nes_spans = cbor_read_array_spans(mut d_nes, nes_slice, "NewEpochState")?
+    if nes_spans.len() < 6u64 {
+        fail MithrilError.AncillaryLedgerStateError { reason: "NewEpochState expected >= 6 fields" }
+    }
+    let d_el = cbor_new(nes_slice[nes_spans[0u64].0..nes_spans[0u64].1], "NES.nesEL")?
+    let epoch: u64 = cbor_u64(mut d_el, nes_slice[nes_spans[0u64].0..nes_spans[0u64].1], "NES.nesEL")?
+
+    // EpochState = nes_spans[3]: [AccountState, LedgerState, SnapShots, NonMyopic]
+    let es_slice: [u8] = nes_slice[nes_spans[3u64].0..nes_spans[3u64].1]
+    let d_es = cbor_new(es_slice, "EpochState")?
+    let es_spans = cbor_read_array_spans(mut d_es, es_slice, "EpochState")?
+    if es_spans.len() < 3u64 {
+        fail MithrilError.AncillaryLedgerStateError { reason: "EpochState expected >= 3 fields" }
+    }
+
+    // LedgerState = es_spans[1]: [CertState, UTxOState] -> UTxOState[3] = GovState -> GovState[3] = CurPParams
+    let ls_slice: [u8] = es_slice[es_spans[1u64].0..es_spans[1u64].1]
+    let d_ls = cbor_new(ls_slice, "LedgerState")?
+    let ls_spans = cbor_read_array_spans(mut d_ls, ls_slice, "LedgerState")?
+    if ls_spans.len() < 2u64 {
+        fail MithrilError.AncillaryLedgerStateError { reason: "LedgerState expected 2 fields" }
+    }
+    let utxo_st_slice: [u8] = ls_slice[ls_spans[1u64].0..ls_spans[1u64].1]
+    let d_ust = cbor_new(utxo_st_slice, "UTxOState")?
+    let ust_spans = cbor_read_array_spans(mut d_ust, utxo_st_slice, "UTxOState")?
+    if ust_spans.len() < 4u64 {
+        fail MithrilError.AncillaryLedgerStateError { reason: "UTxOState expected >= 4 fields" }
+    }
+    let gov_slice: [u8] = utxo_st_slice[ust_spans[3u64].0..ust_spans[3u64].1]
+    let d_gov = cbor_new(gov_slice, "GovState")?
+    let gov_spans = cbor_read_array_spans(mut d_gov, gov_slice, "GovState")?
+    if gov_spans.len() < 4u64 {
+        fail MithrilError.AncillaryLedgerStateError { reason: "GovState expected >= 4 fields" }
+    }
+    let cur_pp: ParsedCurPParams = parse_cur_pparams(gov_slice[gov_spans[3u64].0..gov_spans[3u64].1])?
+
+    // SnapShots = es_spans[2]: [Mark, Set, Go, Fee] -> Mark[0][1] = Map<PoolId, PoolSnapShot>
+    let ss_slice: [u8] = es_slice[es_spans[2u64].0..es_spans[2u64].1]
+    let d_ss = cbor_new(ss_slice, "SnapShots")?
+    let ss_spans = cbor_read_array_spans(mut d_ss, ss_slice, "SnapShots")?
+    if ss_spans.is_empty() {
+        fail MithrilError.AncillaryLedgerStateError { reason: "SnapShots empty" }
+    }
+    let mark_slice: [u8] = ss_slice[ss_spans[0u64].0..ss_spans[0u64].1]
+    let d_mark = cbor_new(mark_slice, "SnapShots.Mark")?
+    let mark_spans = cbor_read_array_spans(mut d_mark, mark_slice, "SnapShots.Mark")?
+    if mark_spans.is_empty() {
+        fail MithrilError.AncillaryLedgerStateError { reason: "SnapShots.Mark empty" }
+    }
+    let mark_inner_slice: [u8] = mark_slice[mark_spans[0u64].0..mark_spans[0u64].1]
+    let d_mi = cbor_new(mark_inner_slice, "SnapShots.Mark[0]")?
+    let mi_spans = cbor_read_array_spans(mut d_mi, mark_inner_slice, "SnapShots.Mark[0]")?
+    if mi_spans.len() < 2u64 {
+        fail MithrilError.AncillaryLedgerStateError { reason: "SnapShots.Mark[0] expected 2 elements" }
+    }
+    let (next_set_pools, next_set_total_stake) =
+        parse_mark_pool_snapshots(mark_inner_slice[mi_spans[1u64].0..mi_spans[1u64].1])?
+
+    // PoolDistr = nes_spans[5]
+    let (current_go_pools, current_go_total_stake) =
+        parse_pool_distr(nes_slice[nes_spans[5u64].0..nes_spans[5u64].1])?
+
+    // 2. HeaderState = ext_spans[1]: [HeaderStateTip, HardForkChainDepState]
+    let hs_slice: [u8] = ext_slice[ext_spans[1u64].0..ext_spans[1u64].1]
+    let d_hs = cbor_new(hs_slice, "HeaderState")?
+    let hs_spans = cbor_read_array_spans(mut d_hs, hs_slice, "HeaderState")?
+    if hs_spans.len() < 2u64 {
+        fail MithrilError.AncillaryLedgerStateError { reason: "HeaderState expected 2 elements" }
+    }
+
+    // Cross-check HeaderState.Tip == SLS.Tip: [[era_idx, [slot, hash32, block_no]]]
+    let hstip_slice: [u8] = hs_slice[hs_spans[0u64].0..hs_spans[0u64].1]
+    let d_hst = cbor_new(hstip_slice, "HeaderState.Tip")?
+    let hst_outer = cbor_array(mut d_hst, hstip_slice, "HeaderState.Tip")?
+    let hst_mid = cbor_array(mut d_hst, hstip_slice, "HeaderState.Tip.era")?
+    let _hs_era: u64 = cbor_u64(mut d_hst, hstip_slice, "HeaderState.Tip.era_idx")?
+    let hst_in = cbor_array(mut d_hst, hstip_slice, "HeaderState.Tip.ann")?
+    let hs_slot: u64 = cbor_u64(mut d_hst, hstip_slice, "HeaderState.Tip.slot")?
+    let hs_hash: aorta_types.Hash32 = cbor_bytes_32(mut d_hst, hstip_slice, "HeaderState.Tip.hash")?
+    let hs_bno: u64 = cbor_u64(mut d_hst, hstip_slice, "HeaderState.Tip.block_no")?
+    cbor_skip_array_tail(mut d_hst, hstip_slice, hst_in, 3u64, "HeaderState.Tip.ann")?
+    cbor_skip_array_tail(mut d_hst, hstip_slice, hst_mid, 2u64, "HeaderState.Tip.era")?
+    cbor_skip_array_tail(mut d_hst, hstip_slice, hst_outer, 1u64, "HeaderState.Tip")?
+
+    if hs_slot != tip_slot || hs_bno != tip_block_no || hs_hash != tip_hash {
+        fail MithrilError.AncillaryLedgerStateError {
+            reason: "HeaderState.Tip (${hs_slot}/${hs_bno}) disagrees with ShelleyLedgerState.Tip (${tip_slot}/${tip_block_no})",
+        }
+    }
+
+    // HardForkChainDepState = hs_spans[1] -> active_era_idx -> [Bound, [ver, PolyPraosState]]
+    let hfcds_slice: [u8] = hs_slice[hs_spans[1u64].0..hs_spans[1u64].1]
+    let d_cds = cbor_new(hfcds_slice, "HardForkChainDepState")?
+    let cds_spans = cbor_read_array_spans(mut d_cds, hfcds_slice, "HardForkChainDepState")?
+    if active_era_idx >= cds_spans.len() {
+        fail MithrilError.AncillaryLedgerStateError {
+            reason: "HardForkChainDepState missing active era index ${active_era_idx}",
+        }
+    }
+    let cds_era_slice: [u8] = hfcds_slice[cds_spans[active_era_idx].0..cds_spans[active_era_idx].1]
+    let d_cdse = cbor_new(cds_era_slice, "ChainDepState.era")?
+    let cdse_pair = cbor_read_array_spans(mut d_cdse, cds_era_slice, "ChainDepState.era")?
+    if cdse_pair.len() != 2u64 {
+        fail MithrilError.AncillaryLedgerStateError { reason: "ChainDepState.era expected 2 elements" }
+    }
+    let cdsv_slice: [u8] = cds_era_slice[cdse_pair[1u64].0..cdse_pair[1u64].1]
+    let d_cdsv = cbor_new(cdsv_slice, "ChainDepState.versioned")?
+    let cdsv_spans = cbor_read_array_spans(mut d_cdsv, cdsv_slice, "ChainDepState.versioned")?
+    if cdsv_spans.len() != 2u64 {
+        fail MithrilError.AncillaryLedgerStateError { reason: "ChainDepState.versioned expected 2 elements" }
+    }
+    let praos: ParsedPraosState =
+        parse_poly_praos_state(cdsv_slice[cdsv_spans[1u64].0..cdsv_spans[1u64].1])?
+
+    ConsensusLedgerSnapshot {
+        snapshot_hash: meta.snapshot_hash.clone(),
+        ancillary_vkey_fingerprint: meta.ancillary_vkey_fingerprint.clone(),
+        state_file_path: meta.state_file_path.clone(),
+        state_file_sha256: meta.state_file_sha256.clone(),
+        epoch,
+        tip_slot,
+        tip_block_no,
+        tip_hash,
+        epoch_nonce: praos.epoch_nonce,
+        evolving_nonce: praos.evolving_nonce,
+        candidate_nonce: praos.candidate_nonce,
+        last_epoch_block_nonce: praos.last_epoch_block_nonce,
+        lab_nonce: praos.lab_nonce,
+        current_go_total_stake,
+        current_go_pools,
+        next_set_total_stake,
+        next_set_pools,
+        ocert_counters: praos.ocert_counters,
+        protocol_version: cur_pp.protocol_version,
+        max_block_body_size: cur_pp.max_block_body_size,
+        max_tx_size: cur_pp.max_tx_size,
+        max_block_header_size: cur_pp.max_block_header_size,
+        min_fee_a: cur_pp.min_fee_a,
+        min_fee_b: cur_pp.min_fee_b,
+        coins_per_utxo_byte: cur_pp.coins_per_utxo_byte,
+        max_tx_ex_units: cur_pp.max_tx_ex_units,
+        max_block_ex_units: cur_pp.max_block_ex_units,
+        max_value_size: cur_pp.max_value_size,
+        collateral_percentage: cur_pp.collateral_percentage,
+        max_collateral_inputs: cur_pp.max_collateral_inputs,
+    }
+}
+
+// ============================================================================
+// 4. Compact Checksummed `consensus_snapshot.cbor` Persistence Codec
+// ============================================================================
+
+priv fn encode_nonce_cbor(mut enc: cbor.Encoder, n: aorta_consensus.Nonce) {
+    match n {
+        .Neutral => {
+            enc.array(1u64)
+            enc.u64(0u64)
+        }
+        .Hash(h) => {
+            enc.array(2u64)
+            enc.u64(1u64)
+            enc.bytes(h.bytes)
+        }
+    }
+}
+
+priv fn encode_pool_entries_cbor(mut enc: cbor.Encoder, entries: [ConsensusSnapshotPoolEntry]) {
+    enc.array(entries.len())
+    for e in entries {
+        enc.array(3u64)
+        enc.bytes(e.pool_id.hash.bytes)
+        enc.u64(e.stake)
+        enc.bytes(e.vrf_key_hash.hash.bytes)
+    }
+}
+
+priv fn decode_pool_entries_cbor(
+    mut dec: cbor.Decoder,
+    data: [u8],
+    ctx: str,
+) -> Vec<ConsensusSnapshotPoolEntry> fails { MithrilError } {
+    let .Some(n) = cbor_array(mut dec, data, ctx)? else {
+        fail MithrilError.AncillaryLedgerStateError { reason: "${ctx}: expected definite array" }
+    }
+    let out: Vec<ConsensusSnapshotPoolEntry> = Vec.with_capacity(n)
+    for _ in 0u64..n {
+        let .Some(en) = cbor_array(mut dec, data, "${ctx}[]")? else {
+            fail MithrilError.AncillaryLedgerStateError { reason: "${ctx}[]: expected definite array" }
+        }
+        if en != 3u64 {
+            fail MithrilError.AncillaryLedgerStateError { reason: "${ctx}[]: expected 3 elements" }
+        }
+        let pid_h = cbor_bytes_28(mut dec, data, "${ctx}[].pool_id")?
+        let stake = cbor_u64(mut dec, data, "${ctx}[].stake")?
+        let vrf_h = cbor_bytes_32(mut dec, data, "${ctx}[].vrf")?
+        out.push(ConsensusSnapshotPoolEntry {
+            pool_id: aorta_types.PoolId { hash: pid_h },
+            stake,
+            vrf_key_hash: aorta_types.VrfKeyHash { hash: vrf_h },
+        })
+    }
+    out
+}
+
+/// Encodes `snap` into Aorta's compact checksummed binary format:
+/// `"ACLS" || 0x01 || cbor_payload || SHA-256(prefix || cbor_payload)`.
+pub fn encode_consensus_snapshot_cbor(
+    snap: ConsensusLedgerSnapshot,
+) -> Vec<u8> needs { aorta_crypto.Sodium } fails { MithrilError } {
+    let enc = cbor.Encoder.new()
+    enc.array(29u64)
+    enc.text(snap.snapshot_hash)
+    enc.text(snap.ancillary_vkey_fingerprint)
+    enc.text(snap.state_file_path)
+    enc.text(snap.state_file_sha256)
+    enc.u64(snap.epoch)
+    enc.u64(snap.tip_slot)
+    enc.u64(snap.tip_block_no)
+    enc.bytes(snap.tip_hash.bytes)
+    encode_nonce_cbor(mut enc, snap.epoch_nonce)
+    encode_nonce_cbor(mut enc, snap.evolving_nonce)
+    encode_nonce_cbor(mut enc, snap.candidate_nonce)
+    encode_nonce_cbor(mut enc, snap.last_epoch_block_nonce)
+    encode_nonce_cbor(mut enc, snap.lab_nonce)
+    enc.u64(snap.current_go_total_stake)
+    encode_pool_entries_cbor(mut enc, snap.current_go_pools.view_of())
+    enc.u64(snap.next_set_total_stake)
+    encode_pool_entries_cbor(mut enc, snap.next_set_pools.view_of())
+    enc.array(snap.ocert_counters.len())
+    for oc in snap.ocert_counters {
+        enc.array(2u64)
+        enc.bytes(oc.0.hash.bytes)
+        enc.u64(oc.1)
+    }
+    enc.u64(snap.protocol_version.major)
+    enc.u64(snap.protocol_version.minor)
+    enc.u64(snap.max_block_body_size)
+    enc.u64(snap.max_tx_size)
+    enc.u64(snap.max_block_header_size)
+    enc.u64(snap.min_fee_a)
+    enc.u64(snap.min_fee_b)
+    enc.u64(snap.coins_per_utxo_byte)
+    enc.array(4u64)
+    enc.u64(snap.max_tx_ex_units.mem)
+    enc.u64(snap.max_tx_ex_units.steps)
+    enc.u64(snap.max_block_ex_units.mem)
+    enc.u64(snap.max_block_ex_units.steps)
+    enc.u64(snap.max_value_size)
+    enc.array(2u64)
+    enc.u64(snap.collateral_percentage)
+    enc.u64(snap.max_collateral_inputs)
+    let payload: Vec<u8> = enc.finish()
+
+    let out = std.bytes.Bytes.with_capacity(5u64 + payload.len() + 32u64)
+    out.push_byte(CONSENSUS_SNAPSHOT_MAGIC_0)
+    out.push_byte(CONSENSUS_SNAPSHOT_MAGIC_1)
+    out.push_byte(CONSENSUS_SNAPSHOT_MAGIC_2)
+    out.push_byte(CONSENSUS_SNAPSHOT_MAGIC_3)
+    out.push_byte(CONSENSUS_SNAPSHOT_VERSION)
+    out.push_bytes(payload.view_of())
+    let digest: aorta_types.Hash32 = try {
+        aorta_crypto.sha256(out.view_of())?
+    } catch {
+        err => fail MithrilError.Crypto { err },
+    }
+    out.push_bytes(digest.bytes)
+    out.into_vec()
+}
+
+/// Verifies magic, version, and trailing SHA-256 checksum, then decodes a cached
+/// `ConsensusLedgerSnapshot`.
+pub fn decode_consensus_snapshot_cbor(
+    raw: [u8],
+) -> ConsensusLedgerSnapshot needs { aorta_crypto.Sodium } fails { MithrilError } {
+    if raw.len() < 38u64 {
+        fail MithrilError.AncillaryLedgerStateError { reason: "consensus_snapshot.cbor truncated" }
+    }
+    if raw[0u64] != CONSENSUS_SNAPSHOT_MAGIC_0
+        || raw[1u64] != CONSENSUS_SNAPSHOT_MAGIC_1
+        || raw[2u64] != CONSENSUS_SNAPSHOT_MAGIC_2
+        || raw[3u64] != CONSENSUS_SNAPSHOT_MAGIC_3
+        || raw[4u64] != CONSENSUS_SNAPSHOT_VERSION
+    {
+        fail MithrilError.AncillaryLedgerStateError { reason: "consensus_snapshot.cbor bad magic or version" }
+    }
+    let body_end: u64 = raw.len() - 32u64
+    let actual: aorta_types.Hash32 = try {
+        aorta_crypto.sha256(raw[0u64..body_end])?
+    } catch {
+        err => fail MithrilError.Crypto { err },
+    }
+    for i in 0u64..32u64 {
+        if actual.bytes[i] != raw[body_end + i] {
+            fail MithrilError.AncillaryLedgerStateError {
+                reason: "consensus_snapshot.cbor SHA-256 integrity checksum mismatch",
+            }
+        }
+    }
+
+    let payload: [u8] = raw[5u64..body_end]
+    let dec = cbor_new(payload, "ConsensusLedgerSnapshot")?
+    let .Some(top_n) = cbor_array(mut dec, payload, "ConsensusLedgerSnapshot")? else {
+        fail MithrilError.AncillaryLedgerStateError { reason: "expected definite top array" }
+    }
+    if top_n != 29u64 {
+        fail MithrilError.AncillaryLedgerStateError { reason: "expected 29 top fields, got ${top_n}" }
+    }
+    let snapshot_hash: str = try { dec.text(payload)? } catch { err => fail cbor_err("snapshot_hash", err) }
+    let ancillary_vkey_fingerprint: str = try { dec.text(payload)? } catch { err => fail cbor_err("avk_fp", err) }
+    let state_file_path: str = try { dec.text(payload)? } catch { err => fail cbor_err("state_path", err) }
+    let state_file_sha256: str = try { dec.text(payload)? } catch { err => fail cbor_err("state_sha256", err) }
+    let epoch: u64 = cbor_u64(mut dec, payload, "epoch")?
+    let tip_slot: u64 = cbor_u64(mut dec, payload, "tip_slot")?
+    let tip_block_no: u64 = cbor_u64(mut dec, payload, "tip_block_no")?
+    let tip_hash: aorta_types.Hash32 = cbor_bytes_32(mut dec, payload, "tip_hash")?
+    let epoch_nonce = parse_cardano_nonce(mut dec, payload, "epoch_nonce")?
+    let evolving_nonce = parse_cardano_nonce(mut dec, payload, "evolving_nonce")?
+    let candidate_nonce = parse_cardano_nonce(mut dec, payload, "candidate_nonce")?
+    let last_epoch_block_nonce = parse_cardano_nonce(mut dec, payload, "last_epoch_block_nonce")?
+    let lab_nonce = parse_cardano_nonce(mut dec, payload, "lab_nonce")?
+    let current_go_total_stake: u64 = cbor_u64(mut dec, payload, "current_go_total_stake")?
+    let current_go_pools = decode_pool_entries_cbor(mut dec, payload, "current_go_pools")?
+    let next_set_total_stake: u64 = cbor_u64(mut dec, payload, "next_set_total_stake")?
+    let next_set_pools = decode_pool_entries_cbor(mut dec, payload, "next_set_pools")?
+
+    let .Some(oc_n) = cbor_array(mut dec, payload, "ocert_counters")? else {
+        fail MithrilError.AncillaryLedgerStateError { reason: "ocert_counters expected definite array" }
+    }
+    let ocert_counters: Vec<(aorta_types.PoolId, u64)> = Vec.with_capacity(oc_n)
+    for _ in 0u64..oc_n {
+        let .Some(en) = cbor_array(mut dec, payload, "ocert_counters[]")? else {
+            fail MithrilError.AncillaryLedgerStateError { reason: "ocert_counters[] expected definite array" }
+        }
+        if en != 2u64 {
+            fail MithrilError.AncillaryLedgerStateError { reason: "ocert_counters[] expected 2 elements" }
+        }
+        let pid_h = cbor_bytes_28(mut dec, payload, "ocert_counters[].pool_id")?
+        let seq = cbor_u64(mut dec, payload, "ocert_counters[].seq")?
+        ocert_counters.push((aorta_types.PoolId { hash: pid_h }, seq))
+    }
+
+    let pv_major: u64 = cbor_u64(mut dec, payload, "pv_major")?
+    let pv_minor: u64 = cbor_u64(mut dec, payload, "pv_minor")?
+    let max_block_body_size: u64 = cbor_u64(mut dec, payload, "max_block_body_size")?
+    let max_tx_size: u64 = cbor_u64(mut dec, payload, "max_tx_size")?
+    let max_block_header_size: u64 = cbor_u64(mut dec, payload, "max_block_header_size")?
+    let min_fee_a: u64 = cbor_u64(mut dec, payload, "min_fee_a")?
+    let min_fee_b: u64 = cbor_u64(mut dec, payload, "min_fee_b")?
+    let coins_per_utxo_byte: u64 = cbor_u64(mut dec, payload, "coins_per_utxo_byte")?
+
+    let .Some(eu_n) = cbor_array(mut dec, payload, "ex_units")? else {
+        fail MithrilError.AncillaryLedgerStateError { reason: "ex_units expected definite array" }
+    }
+    if eu_n != 4u64 {
+        fail MithrilError.AncillaryLedgerStateError { reason: "ex_units expected 4 elements" }
+    }
+    let tx_mem = cbor_u64(mut dec, payload, "tx_mem")?
+    let tx_steps = cbor_u64(mut dec, payload, "tx_steps")?
+    let blk_mem = cbor_u64(mut dec, payload, "blk_mem")?
+    let blk_steps = cbor_u64(mut dec, payload, "blk_steps")?
+
+    let max_value_size: u64 = cbor_u64(mut dec, payload, "max_value_size")?
+    let .Some(col_n) = cbor_array(mut dec, payload, "collateral")? else {
+        fail MithrilError.AncillaryLedgerStateError { reason: "collateral expected definite array" }
+    }
+    if col_n != 2u64 {
+        fail MithrilError.AncillaryLedgerStateError { reason: "collateral expected 2 elements" }
+    }
+    let collateral_percentage = cbor_u64(mut dec, payload, "collateral_percentage")?
+    let max_collateral_inputs = cbor_u64(mut dec, payload, "max_collateral_inputs")?
+    try {
+        dec.expect_end()?
+    } catch {
+        err => fail cbor_err("ConsensusLedgerSnapshot.end", err),
+    }
+
+    ConsensusLedgerSnapshot {
+        snapshot_hash,
+        ancillary_vkey_fingerprint,
+        state_file_path,
+        state_file_sha256,
+        epoch,
+        tip_slot,
+        tip_block_no,
+        tip_hash,
+        epoch_nonce,
+        evolving_nonce,
+        candidate_nonce,
+        last_epoch_block_nonce,
+        lab_nonce,
+        current_go_total_stake,
+        current_go_pools,
+        next_set_total_stake,
+        next_set_pools,
+        ocert_counters,
+        protocol_version: aorta_types.ProtocolVersion { major: pv_major, minor: pv_minor },
+        max_block_body_size,
+        max_tx_size,
+        max_block_header_size,
+        min_fee_a,
+        min_fee_b,
+        coins_per_utxo_byte,
+        max_tx_ex_units: aorta_codec.ExUnits { mem: tx_mem, steps: tx_steps },
+        max_block_ex_units: aorta_codec.ExUnits { mem: blk_mem, steps: blk_steps },
+        max_value_size,
+        collateral_percentage,
+        max_collateral_inputs,
+    }
+}
+
+/// Loads and verifies `<database-path>/mithril/consensus_snapshot.cbor` if present.
+pub fn load_consensus_snapshot(
+    database_path: str,
+) -> Option<ConsensusLedgerSnapshot> needs { std.sys.Fs, aorta_crypto.Sodium } fails { MithrilError } {
+    let p: str = std.path.join(std.path.join(database_path, "mithril"), CONSENSUS_SNAPSHOT_FILE_NAME)
+    let .Some(raw) = fs_read_if_exists(p)? else { return .None }
+    .Some(decode_consensus_snapshot_cbor(raw.view_of())?)
+}
+
+/// Atomically persists `<database-path>/mithril/consensus_snapshot.cbor`.
+pub fn save_consensus_snapshot(
+    database_path: str,
+    snap: ConsensusLedgerSnapshot,
+) needs { std.sys.Fs, aorta_crypto.Sodium } fails { MithrilError } {
+    let mithril_dir: str = std.path.join(database_path, "mithril")
+    fs_ensure_dir(mithril_dir)?
+    let encoded: Vec<u8> = encode_consensus_snapshot_cbor(snap)?
+    fs_write_atomic(std.path.join(mithril_dir, CONSENSUS_SNAPSHOT_FILE_NAME), encoded.view_of())?
+}

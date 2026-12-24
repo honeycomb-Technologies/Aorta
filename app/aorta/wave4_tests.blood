@@ -1034,12 +1034,14 @@ test "Mithril CLI subcommands and run --mithril-bootstrap flags validate strictl
     let .Mithril { args: .Bootstrap { database_path: bp, spec: bs } } = cmd_boot else { assert false; return }
     assert bp == "/tmp/db"
     assert bs.chunk_selection == .Recent { count: 3u64 }
+    assert bs.ancillary_vkey == .Hex { value: aorta_mithril.MithrilNetwork.Mainnet.default_ancillary_vkey_hex() }
     assert !bs.import_chaindb
 
     let cmd_range = parse_cli_args([
         "mithril", "bootstrap",
         "--aggregator-url", "https://custom.agg.test/aggregator",
         "--genesis-vkey-file", "/etc/mithril/genesis.vkey",
+        "--ancillary-vkey-file", "/etc/mithril/ancillary.vkey",
         "--database-path", "/tmp/db2",
         "--from-chunk", "10",
         "--to-chunk", "12",
@@ -1047,8 +1049,18 @@ test "Mithril CLI subcommands and run --mithril-bootstrap flags validate strictl
     let .Mithril { args: .Bootstrap { spec: rs, .. } } = cmd_range else { assert false; return }
     assert rs.aggregator_url == "https://custom.agg.test/aggregator"
     assert rs.genesis_vkey == .File { path: "/etc/mithril/genesis.vkey" }
+    assert rs.ancillary_vkey == .File { path: "/etc/mithril/ancillary.vkey" }
     assert rs.chunk_selection == .Range { start: 10u64, end: 12u64 }
     assert rs.import_chaindb
+
+    let cmd_no_anc = parse_cli_args([
+        "mithril", "bootstrap",
+        "--network", "preview",
+        "--no-ancillary",
+        "--database-path", "/tmp/db-noanc",
+    ])?
+    let .Mithril { args: .Bootstrap { spec: nas, .. } } = cmd_no_anc else { assert false; return }
+    assert nas.ancillary_vkey == .Disabled
 
     let cmd_run = parse_cli_args([
         "run",
@@ -1061,8 +1073,32 @@ test "Mithril CLI subcommands and run --mithril-bootstrap flags validate strictl
     ])?
     let .Run { args: rargs } = cmd_run else { assert false; return }
     let .Some(rmb) = rargs.mithril_bootstrap else { assert false; return }
+    assert rmb.ancillary_vkey == .Hex { value: aorta_mithril.MithrilNetwork.Preview.default_ancillary_vkey_hex() }
     assert rmb.chunk_selection == .Recent { count: 2u64 }
     assert rmb.import_chaindb
+
+    // Reject conflicting ancillary flags
+    let bad_anc_conflict: Result<CliCommand, CliError> = try {
+        Result.Ok(parse_cli_args([
+            "mithril", "bootstrap",
+            "--network", "preview",
+            "--database-path", "/tmp/db",
+            "--no-ancillary",
+            "--ancillary-vkey", "deadbeef",
+        ])?)
+    } catch { err => Result.Err(err) }
+    assert bad_anc_conflict is .Err(.ConflictingFlags { .. })
+
+    let bad_run_anc_orphan: Result<CliCommand, CliError> = try {
+        Result.Ok(parse_cli_args([
+            "run",
+            "--config", "c.json",
+            "--topology", "t.json",
+            "--database-path", "/tmp/db",
+            "--mithril-no-ancillary",
+        ])?)
+    } catch { err => Result.Err(err) }
+    assert bad_run_anc_orphan is .Err(.ConflictingFlags { .. })
 
     // Reject conflicting flags and missing `--mithril-bootstrap`
     let bad_conflict: Result<CliCommand, CliError> = try {
@@ -1488,5 +1524,266 @@ test "Devnet bootstrap pools persist active stake and forge valid Conway blocks 
         assert core.ledger.current_epoch.raw >= 5u64
         assert aorta_ledger.total_lovelace_in_ledger(core.ledger) == max_supply
         core.close()
+    }
+}
+
+test "MithrilConsensusSnapshot hydrates from consensus_snapshot.cbor, enforces full 10-step Praos, forges PV-11 blocks across epoch rollover, builds exponential locators, and recovers on restart" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.Clock.Live,
+        std.sys.SystemProcess,
+        std.sys.Net.Live,
+        std.sys.Unix.Live,
+        std.sys.Dns.Live,
+        std.sys.Poll.Live,
+        std.sys.SystemEnv,
+        std.sys.SystemStdio,
+        aorta_crypto.Sodium,
+        aorta_crypto.PraosVrf,
+        aorta_crypto.Secp256k1,
+        aorta_crypto.Bls12381,
+    } {
+        aorta_crypto.init()?
+        let td = std.r#test.TempDir.with_prefix("aorta_mithril_cons_snap")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dev_root = std.r#test.TempDir.join(td, "devnet")?
+
+        // 1. Initialize a 2-pool devnet (epoch_length = 20 slots) and advance to build real Conway blocks.
+        let dev = run_devnet_init(DevnetInitArgs {
+            out_dir: dev_root,
+            pools: 2u64,
+            magic: aorta_types.DEVNET_MAGIC,
+            slot_length_ms: 100u64,
+            epoch_length: 20u64,
+            slots_per_kes_period: 10u64,
+            base_port: 39750u16,
+        })?
+        let p0 = dev.pools[0].clone()
+        let p1 = dev.pools[1].clone()
+
+        let m_gen = std.sync.Shared.new(NodeMetrics.new(true))
+        defer m_gen.release()
+        let gen_args = RunArgs {
+            config_path: p0.config_path.clone(),
+            topology_path: p0.topology_path.clone(),
+            database_path: p0.db_path.clone(),
+            socket_path: .None,
+            host_addr: "127.0.0.1",
+            port: 0u16,
+            credentials: .LocalFiles {
+                paths: aorta_keys.KeyPaths {
+                    vrf_skey_path: p0.vrf_skey_path.clone(),
+                    kes_skey_path: p0.kes_skey_path.clone(),
+                    opcert_path: p0.opcert_path.clone(),
+                },
+            },
+            metrics_addr: .None,
+            log_level: .Error,
+            log_format: .Json,
+            validate_db: true,
+            max_slots: .None,
+            slot_length_ms: .Some(100u64),
+            system_start_now: true,
+            disable_peer_sync: true,
+        }
+        let gen_core = NodeCore.open(gen_args, m_gen.share(), NodeLogger.new(.Error, .Json))?
+        // Simulate Preview PV 11.0 and 90112 maxBlockBodySize on the producer chain.
+        gen_core.ledger.pparams.protocol_version = aorta_types.ProtocolVersion { major: 11u64, minor: 0u64 }
+        gen_core.ledger.pparams.max_block_body_size = 90_112u64
+        gen_core.ledger.praos_params.max_block_body_size = 90_112u64
+
+        // Forge 2 blocks in epoch 0 (`b0` = snapshot tip, `b1` = post-snapshot immutable block).
+        let b0_wire: Option<Vec<u8>> = .None
+        let b1_wire: Option<Vec<u8>> = .None
+        let snap_ledger_opt: Option<aorta_ledger.LedgerState> = .None
+        for s in 1u64..18u64 {
+            let (next_core, out) = gen_core.on_slot_tick(aorta_types.SlotNo { raw: s })
+            gen_core = move next_core
+            if out is .ForgedAndAdopted { .. } {
+                let last_hash = gen_core.canonical_chain[gen_core.canonical_chain.len() - 1u64].hash
+                let wire = gen_core.volatile_envelopes.get_cloned(last_hash)
+                if b0_wire is .None {
+                    b0_wire = wire
+                    snap_ledger_opt = .Some(gen_core.ledger.clone())
+                } else if b1_wire is .None {
+                    b1_wire = wire
+                    break
+                }
+            }
+        }
+        let .Some(snap_ledger) = snap_ledger_opt else { assert false; gen_core.close(); return }
+        let .Some(b1_raw) = b1_wire else { assert false; gen_core.close(); return }
+        let .Block { slot: snap_slot, hash: snap_hash } = snap_ledger.tip.point else {
+            assert false
+            gen_core.close()
+            return
+        }
+        let snap_block_no = snap_ledger.tip.block_no.raw
+
+        // Verify genesis chain_locator_points ends with Origin.
+        let gen_locs = gen_core.chain_locator_points()
+        assert gen_locs.len() >= 2u64
+        assert gen_locs[gen_locs.len() - 1u64] == .Origin
+
+        // Extract ConsensusLedgerSnapshot at `b0` (with pool0 + pool1 in both `go` and `next_set`!).
+        let go_pools: Vec<aorta_mithril.ConsensusSnapshotPoolEntry> = Vec.new()
+        for entry in snap_ledger.snapshots.go.pool_stakes {
+            let (pid, stk) = entry
+            let vrf_kh = match aorta_ledger.pool_vrf_hash(snap_ledger.snapshots.go, pid) {
+                .Some(v) => v,
+                .None => aorta_types.VrfKeyHash { hash: aorta_types.Hash32 { bytes: [0u8; 32] } },
+            }
+            go_pools.push(aorta_mithril.ConsensusSnapshotPoolEntry { pool_id: pid, stake: stk, vrf_key_hash: vrf_kh })
+        }
+        let next_pools: Vec<aorta_mithril.ConsensusSnapshotPoolEntry> = Vec.new()
+        for entry in snap_ledger.snapshots.go.pool_stakes {
+            let (pid, stk) = entry
+            let vrf_kh = match aorta_ledger.pool_vrf_hash(snap_ledger.snapshots.go, pid) {
+                .Some(v) => v,
+                .None => aorta_types.VrfKeyHash { hash: aorta_types.Hash32 { bytes: [0u8; 32] } },
+            }
+            next_pools.push(aorta_mithril.ConsensusSnapshotPoolEntry { pool_id: pid, stake: stk, vrf_key_hash: vrf_kh })
+        }
+        let ocert_ctrs: Vec<(aorta_types.PoolId, u64)> = Vec.new()
+        for kv in snap_ledger.pools.entries() {
+            if kv.1.last_ocert_counter is .Some(seq) {
+                ocert_ctrs.push((kv.0, seq))
+            }
+        }
+        let csnap = aorta_mithril.ConsensusLedgerSnapshot {
+            snapshot_hash: "snap-preview-pv11-test",
+            ancillary_vkey_fingerprint: "avk-fp-test",
+            state_file_path: "ledger/${snap_slot.raw}/state",
+            state_file_sha256: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            epoch: snap_ledger.current_epoch.raw,
+            tip_slot: snap_slot.raw,
+            tip_block_no: snap_block_no,
+            tip_hash: snap_hash,
+            epoch_nonce: snap_ledger.nonce_state.epoch_nonce,
+            evolving_nonce: snap_ledger.nonce_state.evolving_nonce,
+            candidate_nonce: snap_ledger.nonce_state.candidate_nonce,
+            last_epoch_block_nonce: snap_ledger.nonce_state.prev_epoch_last_block_nonce,
+            lab_nonce: snap_ledger.nonce_state.last_applied_block_nonce,
+            current_go_total_stake: snap_ledger.snapshots.go.total_active_stake,
+            current_go_pools: go_pools,
+            next_set_total_stake: snap_ledger.snapshots.go.total_active_stake,
+            next_set_pools: next_pools,
+            ocert_counters: ocert_ctrs,
+            protocol_version: aorta_types.ProtocolVersion { major: 11u64, minor: 0u64 },
+            max_block_body_size: 90_112u64,
+            max_tx_size: 16_384u64,
+            max_block_header_size: 1_100u64,
+            min_fee_a: 44u64,
+            min_fee_b: 155_381u64,
+            coins_per_utxo_byte: 4_310u64,
+            max_tx_ex_units: aorta_codec.ExUnits { mem: 16_500_000u64, steps: 10_000_000_000u64 },
+            max_block_ex_units: aorta_codec.ExUnits { mem: 72_000_000u64, steps: 20_000_000_000u64 },
+            max_value_size: 5_000u64,
+            collateral_percentage: 150u64,
+            max_collateral_inputs: 3u64,
+        }
+        gen_core.close()
+
+        // 2. Seed a brand-new DB containing ONLY post-snapshot immutable block `b1` + `consensus_snapshot.cbor`!
+        let snap_db = std.r#test.TempDir.join(td, "snap-bp-db")?
+        std.sys.Fs.make_dir_all(snap_db)?
+        aorta_mithril.save_consensus_snapshot(snap_db, csnap)?
+        let imm_dir = std.path.join(snap_db, "immutable")
+        let imm_db = aorta_storage.ImmutableDb.open(
+            imm_dir,
+            aorta_storage.ChainDbConfig.default_config().slots_per_chunk,
+        )?
+        let sb1 = stored_block_from_envelope(b1_raw)?
+        imm_db.append_block(sb1)?
+
+        // 3. Boot `NodeCore` with Pool 1's real keys in `MithrilConsensusSnapshot` mode!
+        let m_snap = std.sync.Shared.new(NodeMetrics.new(true))
+        defer m_snap.release()
+        let snap_args = RunArgs {
+            config_path: p1.config_path.clone(),
+            topology_path: p1.topology_path.clone(),
+            database_path: snap_db.clone(),
+            socket_path: .None,
+            host_addr: "127.0.0.1",
+            port: 0u16,
+            credentials: .LocalFiles {
+                paths: aorta_keys.KeyPaths {
+                    vrf_skey_path: p1.vrf_skey_path.clone(),
+                    kes_skey_path: p1.kes_skey_path.clone(),
+                    opcert_path: p1.opcert_path.clone(),
+                },
+            },
+            metrics_addr: .None,
+            log_level: .Error,
+            log_format: .Json,
+            validate_db: true,
+            max_slots: .None,
+            slot_length_ms: .Some(100u64),
+            system_start_now: true,
+            disable_peer_sync: true,
+        }
+        let core = NodeCore.open(snap_args, m_snap.share(), NodeLogger.new(.Error, .Json))?
+        assert core.state_mode is .MithrilConsensusSnapshot {
+            protocol_version: aorta_types.ProtocolVersion { major: 11u64, minor: 0u64 },
+            ..
+        }
+        assert core.ledger.mode == .ConsensusSnapshot
+        assert core.ledger.pparams.protocol_version == aorta_types.ProtocolVersion { major: 11u64, minor: 0u64 }
+        assert core.ledger.praos_params.max_block_body_size == 90_112u64
+        // `b1` was replayed on top of `b0`, so tip is `b1` (`snap_block_no + 1`).
+        assert core.ledger.tip.block_no.raw == snap_block_no + 1u64
+
+        // Non-genesis Mithril chain_locator_points must NOT include `.Origin`.
+        let snap_locs = core.chain_locator_points()
+        assert !snap_locs.is_empty()
+        for pt in snap_locs {
+            assert pt is .Block { .. }
+        }
+
+        // Tx submission must be cleanly refused (no UTxO tables).
+        assert core.on_submit_tx(6u16, [0x80u8]) is .Err(_)
+
+        // 4. Forge real PV-11 Conway blocks in epoch 0 AND across the epoch 0 -> 1 rollover!
+        let forged_ep0: u64 = 0u64
+        let forged_ep1: u64 = 0u64
+        let forged_wires: Vec<Vec<u8>> = Vec.new()
+        let start_slot: u64 = match core.ledger.tip.point {
+            .Block { slot, .. } => slot.raw + 1u64,
+            .Origin => 1u64,
+        }
+        for s in start_slot..40u64 {
+            let (next_core, out) = core.on_slot_tick(aorta_types.SlotNo { raw: s })
+            core = move next_core
+            if out is .ForgedAndAdopted { slot: fs, header_hash: fh, tx_count, .. } {
+                assert tx_count == 0u64
+                if core.volatile_envelopes.get_cloned(fh) is .Some(env_raw) {
+                    forged_wires.push(env_raw)
+                }
+                if fs.raw < 20u64 {
+                    forged_ep0 += 1u64
+                } else {
+                    forged_ep1 += 1u64
+                }
+            }
+        }
+        let tip_before_restart = core.ledger.tip
+        core.close()
+
+        assert forged_ep0 + forged_ep1 >= 2u64
+        assert forged_ep1 >= 1u64
+        assert forged_wires.len() == forged_ep0 + forged_ep1
+        for env_raw in forged_wires {
+            let dec_env = aorta_codec.EraBlockEnvelope.decode(env_raw.view_of())?
+            let dec_blk = aorta_codec.ConwayBlock.decode(dec_env.block_bytes.view_of())?
+            assert dec_blk.header.body.protocol_version == aorta_types.ProtocolVersion { major: 11u64, minor: 0u64 }
+        }
+
+        // 5. Restart on the same DB -> must recover both immutable `b1` and all forged volatile blocks!
+        let m_rec = std.sync.Shared.new(NodeMetrics.new(true))
+        defer m_rec.release()
+        let rec = NodeCore.open(snap_args, m_rec.share(), NodeLogger.new(.Error, .Json))?
+        assert rec.state_mode is .MithrilConsensusSnapshot { .. }
+        assert rec.ledger.tip == tip_before_restart
+        rec.close()
     }
 }
