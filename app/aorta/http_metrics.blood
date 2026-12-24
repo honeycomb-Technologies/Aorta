@@ -8,10 +8,12 @@
 namespace aorta
 
 priv const HTTP_MAX_REQUEST_BYTES: u64 = 4_096u64
-priv const HTTP_POLL_STEP_NS: u64 = 100_000_000u64
+priv const HTTP_POLL_STEP_NS: u64 = 50_000_000u64
 priv const HTTP_READ_TIMEOUT_NS: u64 = 2_000_000_000u64
+priv const HTTP_SEND_TIMEOUT_NS: u64 = 4_000_000_000u64
+priv const HTTP_MAX_CONNS: u64 = 32u64
 priv const HTTP_LISTENER_TOKEN: std.sys.Token = std.sys.Token { raw: 91u64 }
-priv const HTTP_CONN_TOKEN: std.sys.Token = std.sys.Token { raw: 92u64 }
+priv const HTTP_CONN_TOKEN_BASE: u64 = 1_000u64
 priv const LINUX_PAGE_SIZE_BYTES: u64 = 4_096u64
 priv const LINUX_CLK_TCK: u64 = 100u64
 
@@ -265,63 +267,70 @@ priv fn has_http_header_end(buf: [u8]) -> bool {
     false
 }
 
-priv fn serve_one_http_conn(
-    move fd: std.os.Fd,
+@derive(Copy, Eq)
+priv enum HttpConnPhase {
+    Reading,
+    Writing,
+}
+
+priv linear struct HttpConn {
+    pub id: u64,
+    pub fd: std.os.Fd,
+    pub phase: HttpConnPhase,
+    pub deadline_ns: u64,
+    pub req_bytes: Vec<u8>,
+    pub resp_bytes: std.bytes.Bytes,
+    pub send_off: u64,
+}
+
+priv fn HttpConn.close_quiet(
+    move c: HttpConn,
+    mut poller: std.sys.Poller,
+) needs { std.sys.Net, std.sys.Poll } {
+    let HttpConn { fd, .. } = move c
+    let dereg: Result<(), std.sys.IoError> = try {
+        std.sys.Poll.deregister_fd(mut poller, fd.borrow())?
+        Result.Ok(())
+    } catch {
+        err => Result.Err(err),
+    }
+    let _ = dereg is .Ok(_)
+    std.sys.Net.close_quiet(move fd)
+}
+
+priv fn step_http_conn_read(
+    mut c: HttpConn,
+    mut poller: std.sys.Poller,
     metrics: std.sync.Shared<NodeMetrics>,
-) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs } {
-    defer std.sys.Net.close_quiet(move fd)
-    let nb_res: Result<(), std.sys.IoError> = try {
-        std.sys.Net.set_nonblocking(fd, true)?
-        Result.Ok(())
-    } catch {
-        err => Result.Err(err),
+    mut chunk: std.bytes.Bytes,
+    now_ns: u64,
+) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs } {
+    if now_ns >= c.deadline_ns {
+        return false
     }
-    if nb_res is .Err(_) {
-        return ()
-    }
-    let poller_res: Result<std.sys.Poller, std.sys.IoError> = try {
-        Result.Ok(std.sys.Poll.open()?)
-    } catch {
-        err => Result.Err(err),
-    }
-    let .Ok(poller) = poller_res else { return () }
-    defer {
-        let _c: Result<(), std.sys.IoError> = try {
-            std.sys.Poll.close(mut poller)?
-            Result.Ok(())
-        } catch {
-            err => Result.Err(err),
+    let closed: bool = false
+    loop {
+        if c.req_bytes.len() >= HTTP_MAX_REQUEST_BYTES || has_http_header_end(c.req_bytes.view_of()) {
+            break
         }
-        let _ = _c is .Ok(_)
-    }
-    let reg_res: Result<(), std.sys.IoError> = try {
-        std.sys.Poll.register_fd(mut poller, fd.borrow(), HTTP_CONN_TOKEN, std.sys.Interest.of(.Readable))?
-        Result.Ok(())
-    } catch {
-        err => Result.Err(err),
-    }
-    if reg_res is .Err(_) {
-        return ()
-    }
-
-    let deadline_ns: u64 = std.sys.Clock.now() + HTTP_READ_TIMEOUT_NS
-    let req_bytes: Vec<u8> = Vec.with_capacity(512u64)
-    let chunk: std.bytes.Bytes = std.bytes.Bytes.with_capacity(512u64)
-    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(4u64)
-
-    while req_bytes.len() < HTTP_MAX_REQUEST_BYTES && !has_http_header_end(req_bytes.view_of()) {
         chunk.clear()
         let rd: Result<u64, std.sys.IoError> = try {
-            Result.Ok(std.sys.Net.recv_upto(fd, mut chunk, 512u64)?)
+            Result.Ok(std.sys.Net.recv_upto(c.fd, mut chunk, 512u64)?)
         } catch {
             err => Result.Err(err),
         }
         match rd {
-            .Ok(0u64) => break,
+            .Ok(0u64) => {
+                if c.req_bytes.is_empty() {
+                    return false
+                }
+                closed = true
+                break
+            }
             .Ok(_) => {
                 for b in chunk.view_of() {
-                    if req_bytes.len() < HTTP_MAX_REQUEST_BYTES {
-                        req_bytes.push(b)
+                    if c.req_bytes.len() < HTTP_MAX_REQUEST_BYTES {
+                        c.req_bytes.push(b)
                     }
                 }
             }
@@ -330,29 +339,14 @@ priv fn serve_one_http_conn(
                     continue
                 }
                 if err.kind is .WouldBlock {
-                    let now_ns: u64 = std.sys.Clock.now()
-                    if now_ns >= deadline_ns {
-                        break
-                    }
-                    let rem_ns: u64 = deadline_ns - now_ns
-                    let wait_ns: u64 = if rem_ns > HTTP_POLL_STEP_NS { HTTP_POLL_STEP_NS } else { rem_ns }
-                    events.clear()
-                    let wr: Result<u64, std.sys.IoError> = try {
-                        Result.Ok(std.sys.Poll.wait(mut poller, mut events, .Some(wait_ns))?)
-                    } catch {
-                        pe => Result.Err(pe),
-                    }
-                    if wr is .Err(_) {
-                        break
-                    }
-                } else {
-                    break
+                    return true
                 }
+                return false
             }
         }
     }
-
-    let req = parse_http_request_line(req_bytes.view_of())
+    let _ = closed
+    let req = parse_http_request_line(c.req_bytes.view_of())
     let snap: MetricsSnapshot = metrics.with(|m| m.snapshot())
     let needs_proc: bool = match req {
         .Some(r) => r.path == "/api/status",
@@ -364,37 +358,54 @@ priv fn serve_one_http_conn(
         ProcessTelemetry.empty()
     }
     let resp: str = route_metrics_http_with_proc(req, snap, proc_stats)
-    let resp_bytes: std.bytes.Bytes = std.bytes.Bytes.from_vec(std.bytes.of_str(resp))
-    let total: u64 = resp_bytes.len()
-    let off: u64 = 0u64
-    while off < total {
+    c.resp_bytes = std.bytes.Bytes.from_vec(std.bytes.of_str(resp))
+    c.send_off = 0u64
+    c.phase = .Writing
+    c.deadline_ns = std.sys.Clock.now() + HTTP_SEND_TIMEOUT_NS
+    let tok = std.sys.Token { raw: HTTP_CONN_TOKEN_BASE + c.id }
+    let mod_res: Result<(), std.sys.IoError> = try {
+        std.sys.Poll.modify_fd(mut poller, c.fd.borrow(), tok, std.sys.Interest.of(.Writable))?
+        Result.Ok(())
+    } catch {
+        err => Result.Err(err),
+    }
+    if mod_res is .Err(_) {
+        return false
+    }
+    step_http_conn_write(mut c, std.sys.Clock.now())
+}
+
+priv fn step_http_conn_write(mut c: HttpConn, now_ns: u64) -> bool needs { std.sys.Net } {
+    if now_ns >= c.deadline_ns {
+        return false
+    }
+    let total: u64 = c.resp_bytes.len()
+    while c.send_off < total {
         let wr: Result<u64, std.sys.IoError> = try {
-            Result.Ok(std.sys.Net.send_from(fd, resp_bytes, off)?)
+            Result.Ok(std.sys.Net.send_from(c.fd, c.resp_bytes, c.send_off)?)
         } catch {
             err => Result.Err(err),
         }
         match wr {
-            .Ok(0u64) => break,
-            .Ok(n) => off += n,
+            .Ok(0u64) => return false,
+            .Ok(n) => c.send_off += n,
             .Err(err) => {
                 if err.is_interrupted() {
                     continue
                 }
                 if err.kind is .WouldBlock {
-                    if std.sys.Clock.now() >= deadline_ns {
-                        break
-                    }
-                    std.time.sleep(std.time.millis(2i64))
-                } else {
-                    break
+                    return true
                 }
+                return false
             }
         }
     }
+    false
 }
 
-/// Runs the non-blocking HTTP dashboard, status, Prometheus, and health loop on
-/// `listener` until `shutdown_flag` becomes non-zero. Closes `listener` before returning.
+/// Runs the non-blocking, poll-multiplexed HTTP dashboard, status, Prometheus, and
+/// health server on `listener` until `shutdown_flag` becomes non-zero. Closes
+/// `listener` and all active client sockets before returning.
 pub fn run_metrics_http_server(
     move listener: std.os.Fd,
     metrics: std.sync.Shared<NodeMetrics>,
@@ -435,7 +446,12 @@ pub fn run_metrics_http_server(
         return ()
     }
 
-    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(8u64)
+    let conns: std.sync.Channel<HttpConn> = std.sync.Channel.new<HttpConn>(HTTP_MAX_CONNS)
+    let conn_count: u64 = 0u64
+    let next_id: u64 = 1u64
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(32u64)
+    let read_chunk: std.bytes.Bytes = std.bytes.Bytes.with_capacity(512u64)
+
     while shutdown_flag.load(.Relaxed) == 0u64 {
         events.clear()
         let pr: Result<u64, std.sys.IoError> = try {
@@ -443,28 +459,134 @@ pub fn run_metrics_http_server(
         } catch {
             err => Result.Err(err),
         }
-        if pr is .Err(_) {
-            continue
+        let now_ns: u64 = std.sys.Clock.now()
+
+        let accept_ready: bool = false
+        if pr is .Ok(_) {
+            for ev in events {
+                if ev.token.raw == HTTP_LISTENER_TOKEN.raw {
+                    accept_ready = true
+                }
+            }
         }
-        // Drain all ready incoming connections.
-        loop {
-            if shutdown_flag.load(.Relaxed) != 0u64 {
-                break
-            }
-            let acc: Result<std.os.Fd, std.sys.IoError> = try {
-                Result.Ok(std.sys.Net.accept_nonblocking(listener)?)
-            } catch {
-                err => Result.Err(err),
-            }
-            match move acc {
-                .Ok(conn_fd) => serve_one_http_conn(move conn_fd, metrics),
-                .Err(err) => {
-                    if err.is_interrupted() {
-                        continue
+
+        // Advance ready connections first so slow/idle sockets never block fast ones.
+        if conn_count > 0u64 {
+            let scan_n: u64 = conn_count
+            let next_count: u64 = 0u64
+            for _ in 0u64..scan_n {
+                let recv_res = conns.try_recv()
+                let .Ok(c) = move recv_res else { break }
+                let tok_raw: u64 = HTTP_CONN_TOKEN_BASE + c.id
+                let is_ready: bool = false
+                let has_err: bool = false
+                if pr is .Ok(_) {
+                    for ev in events {
+                        if ev.token.raw == tok_raw {
+                            if ev.error {
+                                has_err = true
+                            }
+                            if (c.phase == .Reading && (ev.readable || ev.hangup))
+                                || (c.phase == .Writing && ev.writable)
+                            {
+                                is_ready = true
+                            }
+                        }
                     }
+                }
+                let alive: bool = if has_err || now_ns >= c.deadline_ns {
+                    false
+                } else if is_ready {
+                    match c.phase {
+                        .Reading => step_http_conn_read(mut c, mut poller, metrics, mut read_chunk, now_ns),
+                        .Writing => step_http_conn_write(mut c, now_ns),
+                    }
+                } else {
+                    true
+                }
+                if alive {
+                    match conns.try_send(move c) {
+                        .Ok(()) => next_count += 1u64,
+                        .Err(.Full { item }) => item.close_quiet(mut poller),
+                        .Err(.Closed { item }) => item.close_quiet(mut poller),
+                    }
+                } else {
+                    c.close_quiet(mut poller)
+                }
+            }
+            conn_count = next_count
+        }
+
+        // Drain all ready incoming connections up to `HTTP_MAX_CONNS`.
+        if accept_ready {
+            loop {
+                if shutdown_flag.load(.Relaxed) != 0u64 {
                     break
+                }
+                let acc: Result<std.os.Fd, std.sys.IoError> = try {
+                    Result.Ok(std.sys.Net.accept_nonblocking(listener)?)
+                } catch {
+                    err => Result.Err(err),
+                }
+                match move acc {
+                    .Ok(conn_fd) => {
+                        if conn_count >= HTTP_MAX_CONNS {
+                            std.sys.Net.close_quiet(move conn_fd)
+                            continue
+                        }
+                        let cnb: Result<(), std.sys.IoError> = try {
+                            std.sys.Net.set_nonblocking(conn_fd, true)?
+                            Result.Ok(())
+                        } catch {
+                            err => Result.Err(err),
+                        }
+                        if cnb is .Err(_) {
+                            std.sys.Net.close_quiet(move conn_fd)
+                            continue
+                        }
+                        let cid: u64 = next_id
+                        next_id = if next_id == 0xffff_ffffu64 { 1u64 } else { next_id + 1u64 }
+                        let tok = std.sys.Token { raw: HTTP_CONN_TOKEN_BASE + cid }
+                        let rreg: Result<(), std.sys.IoError> = try {
+                            std.sys.Poll.register_fd(mut poller, conn_fd.borrow(), tok, std.sys.Interest.of(.Readable))?
+                            Result.Ok(())
+                        } catch {
+                            err => Result.Err(err),
+                        }
+                        if rreg is .Err(_) {
+                            std.sys.Net.close_quiet(move conn_fd)
+                            continue
+                        }
+                        let c = HttpConn {
+                            id: cid,
+                            fd: move conn_fd,
+                            phase: .Reading,
+                            deadline_ns: std.sys.Clock.now() + HTTP_READ_TIMEOUT_NS,
+                            req_bytes: Vec.with_capacity(512u64),
+                            resp_bytes: std.bytes.Bytes.new(),
+                            send_off: 0u64,
+                        }
+                        let keep: bool = step_http_conn_read(mut c, mut poller, metrics, mut read_chunk, std.sys.Clock.now())
+                        if keep {
+                            match conns.try_send(move c) {
+                                .Ok(()) => conn_count += 1u64,
+                                .Err(.Full { item }) => item.close_quiet(mut poller),
+                                .Err(.Closed { item }) => item.close_quiet(mut poller),
+                            }
+                        } else {
+                            c.close_quiet(mut poller)
+                        }
+                    }
+                    .Err(err) => {
+                        if err.is_interrupted() {
+                            continue
+                        }
+                        break
+                    }
                 }
             }
         }
     }
+
+    std.sync.Channel.close_drain(move conns, |move c| c.close_quiet(mut poller))
 }
