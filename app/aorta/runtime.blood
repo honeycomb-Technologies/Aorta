@@ -95,6 +95,9 @@ pub linear enum NodeCommand {
     GetTopology {
         reply: std.sync.Sink<aorta_net.TopologyConfig>,
     },
+    GetLedgerPeers {
+        reply: std.sync.Sink<Vec<aorta_net.PeerEndpoint>>,
+    },
     HotReload,
     Shutdown,
 }
@@ -113,6 +116,7 @@ pub fn NodeCommand.drop_quiet(move cmd: NodeCommand) {
         .GetLocatorPoints { reply } => std.sync.Sink.release(move reply),
         .PeerRollBackward { reply, .. } => std.sync.Sink.release(move reply),
         .GetTopology { reply } => std.sync.Sink.release(move reply),
+        .GetLedgerPeers { reply } => std.sync.Sink.release(move reply),
         .HotReload => {},
         .Shutdown => {},
     }
@@ -269,6 +273,19 @@ priv fn rpc_get_topology(sink: std.sync.Sink<NodeCommand>) -> Option<aorta_net.T
     }
 }
 
+priv fn rpc_get_ledger_peers(sink: std.sync.Sink<NodeCommand>) -> Option<Vec<aorta_net.PeerEndpoint>> {
+    let ch = std.sync.Channel.new<Vec<aorta_net.PeerEndpoint>>(1u64)
+    defer std.sync.Channel.release(move ch)
+    let r_sink = ch.sink()
+    if !send_cmd_quiet(sink, .GetLedgerPeers { reply: move r_sink }) {
+        return .None
+    }
+    match ch.recv_timeout(RUNTIME_RPC_TIMEOUT_NS) {
+        .Ok(v) => .Some(v),
+        .Err(_) => .None,
+    }
+}
+
 priv fn push_unique_peer(mut out: Vec<aorta_net.PeerEndpoint>, address: str, port: u16) {
     let ep = aorta_net.PeerEndpoint.new(address, port)
     let dup = for existing in out {
@@ -298,6 +315,56 @@ pub fn extract_topology_peers(topo: aorta_net.TopologyConfig) -> Vec<aorta_net.P
         for ap in grp.access_points {
             push_unique_peer(mut out, ap.address, ap.port)
         }
+    }
+    out
+}
+
+/// Expands DNS hostnames in `topo` to sibling IP addresses (skipping `addrs[0]`,
+/// which is dialed via the root hostname entry), ordering IPv4 siblings before IPv6.
+pub fn expand_topology_dns_peers(topo: aorta_net.TopologyConfig) -> Vec<aorta_net.PeerEndpoint> needs { std.sys.Dns } {
+    let v4_out: Vec<aorta_net.PeerEndpoint> = Vec.new()
+    let v6_out: Vec<aorta_net.PeerEndpoint> = Vec.new()
+    let roots = extract_topology_peers(topo)
+    for ep in roots {
+        let ip_res: Result<std.sys.SocketAddr, std.Malformed> = try {
+            Result.Ok(std.sys.SocketAddr.parse_ip(ep.address, ep.port)?)
+        } catch {
+            err => Result.Err(err),
+        }
+        if ip_res is .Ok(_) {
+            continue
+        }
+        let dns_res: Result<Vec<str>, std.sys.DnsError> = try {
+            Result.Ok(std.sys.Dns.resolve(ep.address)?)
+        } catch {
+            err => Result.Err(err),
+        }
+        let .Ok(hosts) = dns_res else { continue }
+        let addrs_res: Result<Vec<std.sys.SocketAddr>, std.Malformed> = try {
+            Result.Ok(std.sys.SocketAddr.from_dns(hosts, ep.port)?)
+        } catch {
+            err => Result.Err(err),
+        }
+        let .Ok(addrs) = addrs_res else { continue }
+        if addrs.len() <= 1u64 {
+            continue
+        }
+        for i in 1u64..addrs.len() {
+            let sib = aorta_net.PeerEndpoint.from_socket_addr(addrs[i])
+            let is_v6: bool = sib.address.contains(":")
+            if is_v6 {
+                push_unique_peer(mut v6_out, sib.address, sib.port)
+            } else {
+                push_unique_peer(mut v4_out, sib.address, sib.port)
+            }
+        }
+    }
+    let out: Vec<aorta_net.PeerEndpoint> = Vec.with_capacity(v4_out.len() + v6_out.len())
+    for ep in v4_out {
+        out.push(ep.clone())
+    }
+    for ep in v6_out {
+        out.push(ep.clone())
     }
     out
 }
@@ -390,43 +457,59 @@ priv fn handle_ntn_connection(
     let tx_srv = aorta_net.TxSubmissionServerSession.new().with_timeout(.Some(RUNTIME_RPC_TIMEOUT_NS))
     let cs_cursor: aorta_types.Point = .Origin
     let cs_awaiting: bool = false
+    let is_block_puller: bool = false
+    let last_await_seq: u64 = 0u64
+    let last_await_check_ns: u64 = 0u64
+    defer {
+        if is_block_puller {
+            metrics.with(|m| { let _ = m.peer_pullers.fetch_sub(1u64, .Relaxed) })
+        }
+    }
 
     while shutdown_flag.load(.Relaxed) == 0u64 {
-        // If ChainSync previously sent AwaitReply, poll for a new block or rollback before blocking on socket.
+        // If ChainSync previously sent AwaitReply, gate RPC checks on tip/rollback sequence change (or 500ms fallback).
         if cs_awaiting {
-            if rpc_next_header(cmd_sink, cs_cursor) is .Some(reply) {
-                match move reply.step {
-                    .RollForward { hfc_header_cbor, next_point, tip } => {
-                        let s_res: Result<(), aorta_net.NetError> = try {
-                            cs_srv.send_roll_forward(mut bearer, move hfc_header_cbor, tip)?
-                            Result.Ok(())
-                        } catch {
-                            err => Result.Err(err),
+            let cur_seq: u64 = metrics.with(|m| m.recent_seq.load(.Acquire) + m.rollbacks_total.load(.Acquire))
+            let now_ns: u64 = std.sys.Clock.now()
+            if cur_seq != last_await_seq || (now_ns >= last_await_check_ns && (now_ns - last_await_check_ns) >= 500_000_000u64) {
+                last_await_check_ns = now_ns
+                if rpc_next_header(cmd_sink, cs_cursor) is .Some(reply) {
+                    match move reply.step {
+                        .RollForward { hfc_header_cbor, next_point, tip } => {
+                            let s_res: Result<(), aorta_net.NetError> = try {
+                                cs_srv.send_roll_forward(mut bearer, move hfc_header_cbor, tip)?
+                                Result.Ok(())
+                            } catch {
+                                err => Result.Err(err),
+                            }
+                            if s_res is .Err(_) { break }
+                            cs_cursor = next_point
+                            cs_awaiting = false
+                            continue
                         }
-                        if s_res is .Err(_) { break }
-                        cs_cursor = next_point
-                        cs_awaiting = false
-                        continue
-                    }
-                    .RollBackward { point, tip } => {
-                        let s_res: Result<(), aorta_net.NetError> = try {
-                            cs_srv.send_roll_backward(mut bearer, point, tip)?
-                            Result.Ok(())
-                        } catch {
-                            err => Result.Err(err),
+                        .RollBackward { point, tip } => {
+                            let s_res: Result<(), aorta_net.NetError> = try {
+                                cs_srv.send_roll_backward(mut bearer, point, tip)?
+                                Result.Ok(())
+                            } catch {
+                                err => Result.Err(err),
+                            }
+                            if s_res is .Err(_) { break }
+                            cs_cursor = point
+                            cs_awaiting = false
+                            continue
                         }
-                        if s_res is .Err(_) { break }
-                        cs_cursor = point
-                        cs_awaiting = false
-                        continue
+                        .AtTip { .. } => {
+                            last_await_seq = cur_seq
+                        }
                     }
-                    .AtTip { .. } => {},
                 }
             }
         }
 
+        let wait_ns: u64 = if cs_awaiting { 20_000_000u64 } else { RUNTIME_NET_STEP_NS }
         let ready_res: Result<aorta_ouroboros.MiniProtocolId, aorta_net.NetError> = try {
-            Result.Ok(bearer.wait_ready_proto(protos, .Some(RUNTIME_NET_STEP_NS))?)
+            Result.Ok(bearer.wait_ready_proto(protos, .Some(wait_ns))?)
         } catch {
             err => Result.Err(err),
         }
@@ -452,6 +535,10 @@ priv fn handle_ntn_connection(
                     err => Result.Err(err),
                 }
                 let .Ok(req) = req_res else { break }
+                if !is_block_puller {
+                    is_block_puller = true
+                    metrics.with(|m| { let _ = m.peer_pullers.fetch_add(1u64, .Relaxed) })
+                }
                 match move req {
                     .FindIntersect { points } => {
                         let .Some(reply) = rpc_find_intersect(cmd_sink, move points) else { break }
@@ -485,6 +572,8 @@ priv fn handle_ntn_connection(
                                 }
                                 .AtTip { .. } => {
                                     cs_awaiting = true
+                                    last_await_seq = metrics.with(|m| m.recent_seq.load(.Acquire) + m.rollbacks_total.load(.Acquire))
+                                    last_await_check_ns = std.sys.Clock.now()
                                     cs_srv.send_await_reply(mut bearer)?
                                 }
                             }
@@ -1142,7 +1231,9 @@ priv fn serve_duplex_responder_turn(
     mut tx_srv: aorta_net.TxSubmissionServerSession,
     mut cs_cursor: aorta_types.Point,
     mut cs_awaiting: bool,
+    mut is_block_puller: bool,
     cmd_sink: std.sync.Sink<NodeCommand>,
+    metrics: std.sync.Shared<NodeMetrics>,
 ) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     bearer.set_responder_modes()
     defer bearer.set_initiator_modes()
@@ -1162,6 +1253,10 @@ priv fn serve_duplex_responder_turn(
                 err => Result.Err(err),
             }
             let .Ok(req) = req_res else { return false }
+            if !is_block_puller {
+                is_block_puller = true
+                metrics.with(|m| { let _ = m.peer_pullers.fetch_add(1u64, .Relaxed) })
+            }
             match move req {
                 .FindIntersect { points } => {
                     let .Some(reply) = rpc_find_intersect(cmd_sink, move points) else { return false }
@@ -1501,7 +1596,7 @@ priv fn sync_one_peer_session(
 
     let session_start_ns: u64 = std.sys.Clock.now()
     let ka_cli = aorta_net.KeepAliveClientSession.new().with_timeout(.Some(RUNTIME_RPC_TIMEOUT_NS))
-    let cs_cli = aorta_net.ChainSyncClientSession.new_ntn().with_timeout(.Some(500_000_000u64))
+    let cs_cli = aorta_net.ChainSyncClientSession.new_ntn().with_timeout(.Some(RUNTIME_RPC_TIMEOUT_NS))
     let bf_cli = aorta_net.BlockFetchClientSession.new().with_timeout(.Some(RUNTIME_RPC_TIMEOUT_NS))
     let tx_cli = aorta_net.TxSubmissionClientSession.new().with_timeout(.Some(RUNTIME_RPC_TIMEOUT_NS))
     let ka_srv = aorta_net.KeepAliveServerSession.new().with_timeout(.Some(RUNTIME_RPC_TIMEOUT_NS))
@@ -1510,6 +1605,15 @@ priv fn sync_one_peer_session(
     let tx_srv = aorta_net.TxSubmissionServerSession.new().with_timeout(.Some(RUNTIME_RPC_TIMEOUT_NS))
     let srv_cs_cursor: aorta_types.Point = .Origin
     let srv_cs_awaiting: bool = false
+    let is_block_puller: bool = false
+    let last_await_seq: u64 = 0u64
+    let last_await_check_ns: u64 = 0u64
+    let cs_can_await_since_ns: u64 = 0u64
+    defer {
+        if is_block_puller {
+            metrics.with(|m| { let _ = m.peer_pullers.fetch_sub(1u64, .Relaxed) })
+        }
+    }
     let tx_srv_ack: u16 = 0u16
     let advertised_txs: Vec<aorta_types.TxId> = Vec.new()
     let pending_blocking_tx_req: Option<u16> = .None
@@ -1547,67 +1651,88 @@ priv fn sync_one_peer_session(
     let protos: [aorta_ouroboros.MiniProtocolId; 4] = [.KeepAlive, .ChainSync, .BlockFetch, .TxSubmission]
 
     while shutdown_flag.load(.Relaxed) == 0u64 {
-        // Push any newly adopted block/rollback immediately to a waiting duplex Responder ChainSync peer.
+        // Push any newly adopted block/rollback immediately to a waiting duplex Responder ChainSync peer,
+        // gating channel RPCs on tip/rollback sequence change (with a 500ms fallback check).
         if srv_cs_awaiting {
-            if rpc_next_header(cmd_sink, srv_cs_cursor) is .Some(reply) {
-                bearer.set_responder_modes()
-                let push_ok: bool = match move reply.step {
-                    .RollForward { hfc_header_cbor, next_point, tip } => {
-                        let sr: Result<(), aorta_net.NetError> = try {
-                            cs_srv.send_roll_forward(mut bearer, move hfc_header_cbor, tip)?
-                            Result.Ok(())
-                        } catch {
-                            err => Result.Err(err),
+            let cur_seq: u64 = metrics.with(|m| m.recent_seq.load(.Acquire) + m.rollbacks_total.load(.Acquire))
+            let check_ns: u64 = std.sys.Clock.now()
+            if cur_seq != last_await_seq || (check_ns >= last_await_check_ns && (check_ns - last_await_check_ns) >= 500_000_000u64) {
+                last_await_check_ns = check_ns
+                if rpc_next_header(cmd_sink, srv_cs_cursor) is .Some(reply) {
+                    bearer.set_responder_modes()
+                    let push_ok: bool = match move reply.step {
+                        .RollForward { hfc_header_cbor, next_point, tip } => {
+                            let sr: Result<(), aorta_net.NetError> = try {
+                                cs_srv.send_roll_forward(mut bearer, move hfc_header_cbor, tip)?
+                                Result.Ok(())
+                            } catch {
+                                err => Result.Err(err),
+                            }
+                            if sr is .Ok(_) {
+                                srv_cs_cursor = next_point
+                                srv_cs_awaiting = false
+                                true
+                            } else {
+                                false
+                            }
                         }
-                        if sr is .Ok(_) {
-                            srv_cs_cursor = next_point
-                            srv_cs_awaiting = false
+                        .RollBackward { point, tip } => {
+                            let sr: Result<(), aorta_net.NetError> = try {
+                                cs_srv.send_roll_backward(mut bearer, point, tip)?
+                                Result.Ok(())
+                            } catch {
+                                err => Result.Err(err),
+                            }
+                            if sr is .Ok(_) {
+                                srv_cs_cursor = point
+                                srv_cs_awaiting = false
+                                true
+                            } else {
+                                false
+                            }
+                        }
+                        .AtTip { .. } => {
+                            last_await_seq = cur_seq
                             true
-                        } else {
-                            false
                         }
                     }
-                    .RollBackward { point, tip } => {
-                        let sr: Result<(), aorta_net.NetError> = try {
-                            cs_srv.send_roll_backward(mut bearer, point, tip)?
-                            Result.Ok(())
-                        } catch {
-                            err => Result.Err(err),
-                        }
-                        if sr is .Ok(_) {
-                            srv_cs_cursor = point
-                            srv_cs_awaiting = false
-                            true
-                        } else {
-                            false
-                        }
-                    }
-                    .AtTip { .. } => true,
+                    bearer.set_initiator_modes()
+                    if !push_ok { break }
                 }
-                bearer.set_initiator_modes()
-                if !push_ok { break }
             }
         }
 
-        // Handle any inbound peer Responder turn already buffered on this duplex socket.
-        if bearer.buffered_len_mode(.KeepAlive, .Initiator) > 0u64 {
-            if !serve_duplex_responder_turn(mut bearer, .KeepAlive, mut ka_srv, mut cs_srv, mut bf_srv, mut tx_srv, mut srv_cs_cursor, mut srv_cs_awaiting, cmd_sink) {
+        // Drain any complete inbound peer Responder turns already buffered on this duplex socket.
+        let resp_failed: bool = false
+        while bearer.has_complete_cbor_mode(.KeepAlive, .Initiator) {
+            if !serve_duplex_responder_turn(mut bearer, .KeepAlive, mut ka_srv, mut cs_srv, mut bf_srv, mut tx_srv, mut srv_cs_cursor, mut srv_cs_awaiting, mut is_block_puller, cmd_sink, metrics) {
+                resp_failed = true
                 break
             }
         }
-        if bearer.buffered_len_mode(.ChainSync, .Initiator) > 0u64 {
-            if !serve_duplex_responder_turn(mut bearer, .ChainSync, mut ka_srv, mut cs_srv, mut bf_srv, mut tx_srv, mut srv_cs_cursor, mut srv_cs_awaiting, cmd_sink) {
+        if resp_failed { break }
+        while bearer.has_complete_cbor_mode(.ChainSync, .Initiator) {
+            let was_awaiting: bool = srv_cs_awaiting
+            if !serve_duplex_responder_turn(mut bearer, .ChainSync, mut ka_srv, mut cs_srv, mut bf_srv, mut tx_srv, mut srv_cs_cursor, mut srv_cs_awaiting, mut is_block_puller, cmd_sink, metrics) {
+                resp_failed = true
+                break
+            }
+            if !was_awaiting && srv_cs_awaiting {
+                last_await_seq = metrics.with(|m| m.recent_seq.load(.Acquire) + m.rollbacks_total.load(.Acquire))
+                last_await_check_ns = std.sys.Clock.now()
+            }
+        }
+        if resp_failed { break }
+        while bearer.has_complete_cbor_mode(.BlockFetch, .Initiator) {
+            if !serve_duplex_responder_turn(mut bearer, .BlockFetch, mut ka_srv, mut cs_srv, mut bf_srv, mut tx_srv, mut srv_cs_cursor, mut srv_cs_awaiting, mut is_block_puller, cmd_sink, metrics) {
+                resp_failed = true
                 break
             }
         }
-        if bearer.buffered_len_mode(.BlockFetch, .Initiator) > 0u64 {
-            if !serve_duplex_responder_turn(mut bearer, .BlockFetch, mut ka_srv, mut cs_srv, mut bf_srv, mut tx_srv, mut srv_cs_cursor, mut srv_cs_awaiting, cmd_sink) {
-                break
-            }
-        }
-        if bearer.buffered_len_mode(.TxSubmission, .Initiator) > 0u64 {
+        if resp_failed { break }
+        if bearer.has_complete_cbor_mode(.TxSubmission, .Initiator) {
             if tx_srv.state == .Init {
-                if !serve_duplex_responder_turn(mut bearer, .TxSubmission, mut ka_srv, mut cs_srv, mut bf_srv, mut tx_srv, mut srv_cs_cursor, mut srv_cs_awaiting, cmd_sink) {
+                if !serve_duplex_responder_turn(mut bearer, .TxSubmission, mut ka_srv, mut cs_srv, mut bf_srv, mut tx_srv, mut srv_cs_cursor, mut srv_cs_awaiting, mut is_block_puller, cmd_sink, metrics) {
                     break
                 }
             } else {
@@ -1620,25 +1745,38 @@ priv fn sync_one_peer_session(
             }
         }
 
-        // Service any incoming TxSubmission2 request from the remote peer (or flush a
+        // Service any complete incoming TxSubmission2 request from the remote peer (or flush a
         // deferred blocking RequestTxIds once local mempool transactions arrive).
-        if bearer.buffered_len_mode(.TxSubmission, .Responder) > 0u64 || (pending_blocking_tx_req is .Some(_)) {
+        while bearer.has_complete_cbor_mode(.TxSubmission, .Responder) {
+            if !serve_tx_submission_client_turn(mut bearer, mut tx_cli, mut advertised_txs, mut pending_blocking_tx_req, cmd_sink, metrics) {
+                resp_failed = true
+                break
+            }
+        }
+        if resp_failed { break }
+        if pending_blocking_tx_req is .Some(_) {
             if !serve_tx_submission_client_turn(mut bearer, mut tx_cli, mut advertised_txs, mut pending_blocking_tx_req, cmd_sink, metrics) {
                 break
             }
         }
 
-        if !wait_ready_ignore_timeout(mut bearer, protos) {
-            break
-        }
-        let next_res: Result<aorta_net.ChainSyncNext, aorta_net.NetError> = try {
-            Result.Ok(cs_cli.request_next(mut bearer)?)
+        let next_res: Result<Option<aorta_net.ChainSyncNext>, aorta_net.NetError> = try {
+            Result.Ok(cs_cli.poll_next_duplex(mut bearer)?)
         } catch {
             err => Result.Err(err),
         }
+        let now_ns: u64 = std.sys.Clock.now()
+        if cs_cli.state == .CanAwait {
+            if cs_can_await_since_ns == 0u64 {
+                cs_can_await_since_ns = now_ns
+            } else if now_ns >= cs_can_await_since_ns && (now_ns - cs_can_await_since_ns) >= RUNTIME_RPC_TIMEOUT_NS {
+                break
+            }
+        } else {
+            cs_can_await_since_ns = 0u64
+        }
         match move next_res {
-            .Err(.Timeout) => {
-                let now_ns: u64 = std.sys.Clock.now()
+            .Ok(.None) => {
                 if now_ns >= last_ka_ns && (now_ns - last_ka_ns) >= OUTBOUND_KEEPALIVE_INTERVAL_NS {
                     let ping_res: Result<(), aorta_net.NetError> = try {
                         let _rtt = ka_cli.ping(mut bearer, ka_cookie)?
@@ -1661,10 +1799,13 @@ priv fn sync_one_peer_session(
                     }
                     last_tx_pull_ns = now_ns
                 }
+                if !wait_ready_ignore_timeout(mut bearer, protos) {
+                    break
+                }
                 continue
             }
             .Err(_) => break,
-            .Ok(.RollBackward { point, .. }) => {
+            .Ok(.Some(.RollBackward { point, .. })) => {
                 // Verify peer rollback against local canonical chain; re-intersect if peer diverged.
                 match rpc_peer_roll_backward(cmd_sink, point) {
                     .Some(true) => continue,
@@ -1672,7 +1813,7 @@ priv fn sync_one_peer_session(
                     .None => break,
                 }
             }
-            .Ok(.RollForward { payload_cbor, .. }) => {
+            .Ok(.Some(.RollForward { payload_cbor, .. })) => {
                 if unwrap_hfc_header(payload_cbor.view_of()) is .Some((era_id, raw_hdr)) {
                     if era_id == 6u64 && !raw_hdr.is_empty() {
                         let hdr_res: Result<aorta_codec.Header, aorta_types.CodecError> = try {
@@ -1706,6 +1847,7 @@ priv fn sync_one_peer_session(
                         }
                     }
                 }
+                continue
             }
         }
     }
@@ -1718,7 +1860,7 @@ priv fn wait_ready_ignore_timeout(
     protos: [aorta_ouroboros.MiniProtocolId],
 ) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let r: Result<(aorta_ouroboros.MiniProtocolId, aorta_types.MuxMode), aorta_net.NetError> = try {
-        Result.Ok(bearer.wait_ready_duplex(protos, .Some(5_000_000u64))?)
+        Result.Ok(bearer.wait_ready_duplex(protos, .Some(20_000_000u64))?)
     } catch {
         err => Result.Err(err),
     }
@@ -1808,6 +1950,22 @@ priv fn dispatch_peer_dial(
     }
 }
 
+priv fn seed_discovered_peers(
+    mut gov: aorta_net.PeerGovernor,
+    topo: aorta_net.TopologyConfig,
+    cmd_sink: std.sync.Sink<NodeCommand>,
+) needs { std.sys.Dns } {
+    let dns_siblings = expand_topology_dns_peers(topo)
+    if !dns_siblings.is_empty() {
+        gov.record_peer_share(dns_siblings.view_of())
+    }
+    if rpc_get_ledger_peers(cmd_sink) is .Some(ledger_eps) {
+        if !ledger_eps.is_empty() {
+            gov.record_peer_share(ledger_eps.view_of())
+        }
+    }
+}
+
 priv fn run_peer_governor_loop(
     initial_topo: aorta_net.TopologyConfig,
     magic: aorta_types.NetworkMagic,
@@ -1817,12 +1975,13 @@ priv fn run_peer_governor_loop(
 ) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
     let targets = aorta_net.GovernorTargets {
         target_known: 64u64,
-        target_established: 16u64,
+        target_established: OUTBOUND_WORKER_COUNT,
         target_active: OUTBOUND_WORKER_COUNT,
         max_backoff_ns: 30_000_000_000u64,
         base_backoff_ns: 500_000_000u64,
     }
     let gov = aorta_net.PeerGovernor.from_topology(initial_topo, targets)
+    seed_discovered_peers(mut gov, initial_topo, cmd_sink)
     let cm = aorta_net.ConnManager.new(16u64, OUTBOUND_WORKER_COUNT)
     sync_peer_gov_metrics(gov, metrics)
 
@@ -1904,11 +2063,12 @@ priv fn run_peer_governor_loop(
                 }
             }
 
-            // Periodically pick up topology changes from SIGHUP reloads.
+            // Periodically pick up topology changes from SIGHUP reloads and newly active DNS/ledger relays.
             if now_ns >= last_topo_refresh_ns && (now_ns - last_topo_refresh_ns) >= 15_000_000_000u64 {
                 if rpc_get_topology(cmd_sink) is .Some(new_topo) {
                     let new_eps = extract_topology_peers(new_topo)
                     gov.record_peer_share(new_eps.view_of())
+                    seed_discovered_peers(mut gov, new_topo, cmd_sink)
                 }
                 last_topo_refresh_ns = now_ns
             }
@@ -2144,6 +2304,11 @@ pub fn dispatch_node_command(
         .GetTopology { reply } => {
             let topo = core.topology.clone()
             send_reply_quiet(move reply, topo)
+            (move core, true)
+        }
+        .GetLedgerPeers { reply } => {
+            let eps = core.on_get_ledger_peers()
+            send_reply_quiet(move reply, eps)
             (move core, true)
         }
         .HotReload => {

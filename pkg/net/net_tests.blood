@@ -1090,3 +1090,76 @@ test "MuxBearer.wait_ready_proto dispatches interleaved NtN mini-protocols on on
         }
     }
 }
+
+test "ChainSyncClientSession.poll_next_duplex returns None in MustReply without blocking responder turn" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let listener: std.os.Fd = std.sys.Net.listen(
+            std.sys.SocketAddr.localhost(0u16),
+            std.sys.ListenOptions { backlog: 4 },
+        )?
+        defer std.sys.Net.close_quiet(move listener)
+        let port: u16 = std.sys.Net.local_port(listener)?
+        let timeout: Option<u64> = .Some(5_000_000_000u64)
+
+        scope {
+            let peer = fork {
+                let pb: MuxBearer = test_accept_tcp_bearer(listener)?
+                defer MuxBearer.close_quiet(move pb)
+                pb.demuxer.expected_mode = .None
+
+                let cs_s: ChainSyncServerSession = ChainSyncServerSession.new_ntn().with_timeout(timeout)
+                let req = cs_s.recv_request(mut pb)?
+                assert req is .RequestNext
+                cs_s.send_await_reply(mut pb)?
+
+                // Now act as Initiator on the same duplex socket and send a BlockFetch request while
+                // holding the client's ChainSync in MustReply.
+                pb.set_initiator_modes()
+                let bf_c: BlockFetchClientSession = BlockFetchClientSession.new().with_timeout(timeout)
+                let batch = bf_c.request_range_collect(mut pb, .Origin, .Origin)?
+                assert batch is .NoBlocks
+                bf_c.done(mut pb)?
+            }
+            let node = fork {
+                let cb: MuxBearer = MuxBearer.connect_tcp_duplex(std.sys.SocketAddr.localhost(port), timeout)?
+                defer MuxBearer.close_quiet(move cb)
+                let cs_c: ChainSyncClientSession = ChainSyncClientSession.new_ntn().with_timeout(timeout)
+                let bf_s: BlockFetchServerSession = BlockFetchServerSession.new().with_timeout(timeout)
+                let protos: [aorta_ouroboros.MiniProtocolId; 2] = [.ChainSync, .BlockFetch]
+
+                // Sends RequestNext and transitions to CanAwait without blocking.
+                let first = cs_c.poll_next_duplex(mut cb)?
+                assert first is .None
+                assert cs_c.state == .CanAwait
+
+                let start_ns: u64 = std.sys.Clock.now()
+                let served_bf: bool = false
+                while !served_bf {
+                    let wait_r: Result<(aorta_ouroboros.MiniProtocolId, aorta_types.MuxMode), NetError> = try {
+                        Result.Ok(cb.wait_ready_duplex(protos, .Some(20_000_000u64))?)
+                    } catch {
+                        err => Result.Err(err),
+                    }
+                    match wait_r {
+                        .Ok(_) | .Err(.Timeout) => {},
+                        .Err(e) => fail e,
+                    }
+                    let poll_res = cs_c.poll_next_duplex(mut cb)?
+                    assert poll_res is .None
+                    if cb.has_complete_cbor_mode(.BlockFetch, .Initiator) {
+                        cb.set_responder_modes()
+                        let bf_req = bf_s.recv_request(mut cb)?
+                        assert bf_req is .RequestRange { .. }
+                        bf_s.send_no_blocks(mut cb)?
+                        cb.set_initiator_modes()
+                        served_bf = true
+                    }
+                }
+                let elapsed_ns: u64 = std.sys.Clock.now() - start_ns
+                assert cs_c.state == .MustReply
+                assert elapsed_ns < 500_000_000u64
+            }
+            join_two_net_tasks(move node, move peer)?
+        }
+    }
+}
