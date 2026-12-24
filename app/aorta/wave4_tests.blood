@@ -2782,3 +2782,487 @@ test "MithrilFullLedger applies rew_base epoch rewards across boundary, avoids d
         rec.close()
     }
 }
+
+test "MithrilFullLedger multi-epoch SNAP rotation, Conway RUPD reward withdrawal, restart recovery, and rollback" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.Clock.Live,
+        std.sys.SystemProcess,
+        std.sys.Net.Live,
+        std.sys.Unix.Live,
+        std.sys.Dns.Live,
+        std.sys.Poll.Live,
+        std.sys.SystemEnv,
+        std.sys.SystemStdio,
+        aorta_crypto.Sodium,
+        aorta_crypto.PraosVrf,
+        aorta_crypto.Secp256k1,
+        aorta_crypto.Bls12381,
+    } {
+        aorta_crypto.init()?
+        let td = std.r#test.TempDir.with_prefix("aorta_mithril_multi_epoch")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dev_root = std.r#test.TempDir.join(td, "devnet")?
+
+        let dev = run_devnet_init(DevnetInitArgs {
+            out_dir: dev_root,
+            pools: 2u64,
+            magic: aorta_types.DEVNET_MAGIC,
+            slot_length_ms: 100u64,
+            epoch_length: 30u64,
+            slots_per_kes_period: 10u64,
+            base_port: 39850u16,
+        })?
+        let p0 = dev.pools[0].clone()
+        let p1 = dev.pools[1].clone()
+        let pool1_id = aorta_types.PoolId { hash: parse_hash28_hex(p1.pool_id_hex, "pool1")? }
+
+        let cold0_seed = aorta_keys.load_cold_skey_file(p0.cold_skey_path)?
+        defer cold0_seed.wipe()
+        let cold0_pk = aorta_crypto.ed25519_public_key(cold0_seed)?
+        let p0_kh = aorta_types.KeyHash { hash: aorta_crypto.blake2b_224(cold0_pk.bytes)? }
+        let p0_cred = aorta_codec.Credential.Key(p0_kh)
+        let p0_base_addr = aorta_ledger.encode_base_address(0u8, p0_cred, p0_cred)
+        let p0_rew_addr = aorta_ledger.encode_reward_account(0u8, p0_cred)
+
+        // Forge b0 (snapshot anchor) and b1 (post-snapshot immutable block) in Epoch 0.
+        let m_gen = std.sync.Shared.new(NodeMetrics.new(true))
+        defer m_gen.release()
+        let gen_args = RunArgs {
+            config_path: p0.config_path.clone(),
+            topology_path: p0.topology_path.clone(),
+            database_path: p0.db_path.clone(),
+            socket_path: .None,
+            host_addr: "127.0.0.1",
+            port: 0u16,
+            credentials: .LocalFiles {
+                paths: aorta_keys.KeyPaths {
+                    vrf_skey_path: p0.vrf_skey_path.clone(),
+                    kes_skey_path: p0.kes_skey_path.clone(),
+                    opcert_path: p0.opcert_path.clone(),
+                },
+            },
+            metrics_addr: .None,
+            log_level: .Error,
+            log_format: .Json,
+            validate_db: true,
+            max_slots: .None,
+            slot_length_ms: .Some(100u64),
+            system_start_now: true,
+            disable_peer_sync: true,
+        }
+        let gen_core = NodeCore.open(gen_args, m_gen.share(), NodeLogger.new(.Error, .Json))?
+        let b0_wire: Option<Vec<u8>> = .None
+        let b1_wire: Option<Vec<u8>> = .None
+        let snap_ledger_opt: Option<aorta_ledger.LedgerState> = .None
+        for s in 1u64..19u64 {
+            let (next_core, out) = gen_core.on_slot_tick(aorta_types.SlotNo { raw: s })
+            gen_core = move next_core
+            if out is .ForgedAndAdopted { .. } {
+                let last_hash = gen_core.canonical_chain[gen_core.canonical_chain.len() - 1u64].hash
+                let wire = gen_core.volatile_envelopes.get_cloned(last_hash)
+                if b0_wire is .None {
+                    b0_wire = wire
+                    snap_ledger_opt = .Some(gen_core.ledger.clone())
+                } else if b1_wire is .None {
+                    b1_wire = wire
+                    break
+                }
+            }
+        }
+        let .Some(snap_ledger) = snap_ledger_opt else { assert false; gen_core.close(); return }
+        let .Some(b1_raw) = b1_wire else { assert false; gen_core.close(); return }
+        let .Block { slot: snap_slot, hash: snap_hash } = snap_ledger.tip.point else {
+            assert false
+            gen_core.close()
+            return
+        }
+        let snap_block_no = snap_ledger.tip.block_no.raw
+        let snap_epoch = snap_ledger.current_epoch.raw
+        gen_core.close()
+
+        let snap_db = std.r#test.TempDir.join(td, "multi-epoch-snap-db")?
+        let ledger_dir = std.path.join(snap_db, "ledger")
+        std.sys.Fs.make_dir_all(ledger_dir)?
+
+        let utxo_sha = aorta_types.Hash32 { bytes: [0xd1u8; 32] }
+        let state_sha = aorta_types.Hash32 { bytes: [0xd2u8; 32] }
+        let base_txid_1 = aorta_types.TxId { hash: aorta_types.Hash32 { bytes: [0x11u8; 32] } }
+        let base_txid_2 = aorta_types.TxId { hash: aorta_types.Hash32 { bytes: [0x22u8; 32] } }
+        let k1 = aorta_codec.encode_mempack_txin(aorta_codec.TxInput { tx_id: base_txid_1, index: 0u64 })?
+        let k2 = aorta_codec.encode_mempack_txin(aorta_codec.TxInput { tx_id: base_txid_2, index: 0u64 })?
+        let v1 = test_encode_mempack_ada_txout(p0_base_addr.view_of(), 50_000_000_000u64)
+        let v2 = test_encode_mempack_ada_txout(p0_base_addr.view_of(), 30_000_000_000u64)
+
+        let uw = aorta_storage.SortedBaseWriter.create(ledger_dir, aorta_storage.UTXO_BASE_STEM, snap_slot.raw, 34u32)?
+        let uw_push: Result<(), aorta_storage.StorageError> = try {
+            uw.push_entry(k1, v1.view_of(), 50_000_000_000u64)?
+            uw.push_entry(k2, v2.view_of(), 30_000_000_000u64)?
+            Result.Ok(())
+        } catch {
+            e => Result.Err(e),
+        }
+        if uw_push is .Err(e) {
+            uw.abort()
+            fail e
+        }
+        let ub_meta = uw.finish(utxo_sha)?
+
+        let acct0_k = aorta_ledger.encode_credential_key29(p0_cred)
+        let acct0_v = aorta_ledger.encode_stake_account(aorta_ledger.StakeAccount {
+            registered: true,
+            deposit: aorta_types.Coin { lovelace: 2_000_000u64 },
+            reward_balance: aorta_types.Coin { lovelace: 0u64 },
+            delegated_pool: .Some(pool1_id),
+            delegated_drep: .None,
+        })
+        let aw = aorta_storage.SortedBaseWriter.create(ledger_dir, aorta_storage.ACCT_BASE_STEM, snap_slot.raw, 29u32)?
+        let aw_push: Result<(), aorta_storage.StorageError> = try {
+            aw.push_entry(acct0_k, acct0_v.view_of(), 0u64)?
+            Result.Ok(())
+        } catch {
+            e => Result.Err(e),
+        }
+        if aw_push is .Err(e) {
+            aw.abort()
+            fail e
+        }
+        let ab_meta = aw.finish(state_sha)?
+
+        let dw = aorta_storage.SortedBaseWriter.create(ledger_dir, aorta_storage.DREP_BASE_STEM, snap_slot.raw, 29u32)?
+        let db_meta = dw.finish(state_sha)?
+
+        let base_rew_payout: u64 = 5_000_000u64
+        let rew_val8: [u8; 8] = [
+            ((base_rew_payout >> 56u64) & 0xffu64).to_u8(),
+            ((base_rew_payout >> 48u64) & 0xffu64).to_u8(),
+            ((base_rew_payout >> 40u64) & 0xffu64).to_u8(),
+            ((base_rew_payout >> 32u64) & 0xffu64).to_u8(),
+            ((base_rew_payout >> 24u64) & 0xffu64).to_u8(),
+            ((base_rew_payout >> 16u64) & 0xffu64).to_u8(),
+            ((base_rew_payout >> 8u64) & 0xffu64).to_u8(),
+            (base_rew_payout & 0xffu64).to_u8(),
+        ]
+        let rw = aorta_storage.SortedBaseWriter.create(ledger_dir, aorta_storage.REW_BASE_STEM, snap_slot.raw, 29u32)?
+        let rw_push: Result<(), aorta_storage.StorageError> = try {
+            rw.push_entry(acct0_k, rew_val8, base_rew_payout)?
+            Result.Ok(())
+        } catch {
+            e => Result.Err(e),
+        }
+        if rw_push is .Err(e) {
+            rw.abort()
+            fail e
+        }
+        let rb_meta = rw.finish(state_sha)?
+
+        let init_pool1_stake: u64 = 50_000_000_000u64
+        let go_pools: Vec<aorta_mithril.ConsensusSnapshotPoolEntry> = Vec.new()
+        for entry in snap_ledger.snapshots.go.pool_stakes {
+            let (pid, stk) = entry
+            let vrf_kh = match aorta_ledger.pool_vrf_hash(snap_ledger.snapshots.go, pid) {
+                .Some(v) => v,
+                .None => aorta_types.VrfKeyHash { hash: aorta_types.Hash32 { bytes: [0u8; 32] } },
+            }
+            go_pools.push(aorta_mithril.ConsensusSnapshotPoolEntry { pool_id: pid, stake: stk, vrf_key_hash: vrf_kh })
+        }
+        let pool1_vrf = match aorta_ledger.pool_vrf_hash(snap_ledger.snapshots.go, pool1_id) {
+            .Some(v) => v,
+            .None => aorta_types.VrfKeyHash { hash: aorta_types.Hash32 { bytes: [0u8; 32] } },
+        }
+        let next_pools: Vec<aorta_mithril.ConsensusSnapshotPoolEntry> = [
+            aorta_mithril.ConsensusSnapshotPoolEntry {
+                pool_id: pool1_id,
+                stake: init_pool1_stake,
+                vrf_key_hash: pool1_vrf,
+            },
+        ]
+
+        let ocert_ctrs: Vec<(aorta_types.PoolId, u64)> = Vec.new()
+        let snap_pools: Vec<aorta_mithril.FullSnapshotPoolEntry> = Vec.new()
+        for kv in snap_ledger.pools.entries() {
+            if kv.1.last_ocert_counter is .Some(seq) {
+                ocert_ctrs.push((kv.0, seq))
+            }
+            let params_adj = if kv.0 == pool1_id {
+                aorta_codec.PoolParams {
+                    operator: pool1_id,
+                    vrf_keyhash: kv.1.params.vrf_keyhash,
+                    pledge: aorta_types.Coin { lovelace: 1_000_000_000u64 },
+                    cost: aorta_types.Coin { lovelace: 100_000u64 },
+                    margin: aorta_codec.UnitInterval { numerator: 1u64, denominator: 10u64 },
+                    reward_account: p0_rew_addr.clone(),
+                    pool_owners: [p0_kh],
+                    relays: Vec.new(),
+                    pool_metadata: .None,
+                }
+            } else {
+                kv.1.params.clone()
+            }
+            snap_pools.push(aorta_mithril.FullSnapshotPoolEntry {
+                params: move params_adj,
+                retiring_epoch: kv.1.retiring_epoch,
+                deposit: kv.1.deposit,
+                blocks_minted_in_epoch: if kv.0 == pool1_id { 5u64 } else { 0u64 },
+            })
+        }
+
+        let csnap = aorta_mithril.ConsensusLedgerSnapshot {
+            snapshot_hash: "snap-preview-multi-epoch-test",
+            ancillary_vkey_fingerprint: "avk-fp-multi",
+            state_file_path: "ledger/${snap_slot.raw}/state",
+            state_file_sha256: state_sha.hex(),
+            epoch: snap_epoch,
+            tip_slot: snap_slot.raw,
+            tip_block_no: snap_block_no,
+            tip_hash: snap_hash,
+            epoch_nonce: snap_ledger.nonce_state.epoch_nonce,
+            evolving_nonce: snap_ledger.nonce_state.evolving_nonce,
+            candidate_nonce: snap_ledger.nonce_state.candidate_nonce,
+            last_epoch_block_nonce: snap_ledger.nonce_state.prev_epoch_last_block_nonce,
+            lab_nonce: snap_ledger.nonce_state.last_applied_block_nonce,
+            current_go_total_stake: snap_ledger.snapshots.go.total_active_stake,
+            current_go_pools: go_pools,
+            next_set_total_stake: init_pool1_stake,
+            next_set_pools: next_pools,
+            ocert_counters: ocert_ctrs,
+            protocol_version: aorta_types.ProtocolVersion { major: 11u64, minor: 0u64 },
+            max_block_body_size: 90_112u64,
+            max_tx_size: 16_384u64,
+            max_block_header_size: 1_100u64,
+            min_fee_a: 44u64,
+            min_fee_b: 155_381u64,
+            coins_per_utxo_byte: 4_310u64,
+            max_tx_ex_units: aorta_codec.ExUnits { mem: 16_500_000u64, steps: 10_000_000_000u64 },
+            max_block_ex_units: aorta_codec.ExUnits { mem: 72_000_000u64, steps: 20_000_000_000u64 },
+            max_value_size: 5_000u64,
+            collateral_percentage: 150u64,
+            max_collateral_inputs: 3u64,
+        }
+        let fsnap = aorta_mithril.FullLedgerSnapshot {
+            consensus: csnap,
+            tables_file_path: "ledger/${snap_slot.raw}/tables",
+            tables_file_sha256: utxo_sha.hex(),
+            treasury: snap_ledger.treasury.treasury,
+            reserves: snap_ledger.treasury.reserves,
+            fee_pot: aorta_types.Coin { lovelace: 25_000_000u64 },
+            pparams: test_full_pparams_from_ledger(snap_ledger.pparams),
+            pools: snap_pools,
+            committee: aorta_mithril.FullSnapshotCommittee {
+                members: snap_ledger.committee.members.clone(),
+                hot_keys: snap_ledger.committee.hot_keys.clone(),
+                resigned: snap_ledger.committee.resigned.clone(),
+                quorum: snap_ledger.committee.quorum.clone(),
+            },
+            constitution: snap_ledger.constitution.clone(),
+            utxo_base_count: ub_meta.entry_count,
+            utxo_base_total_lovelace: ub_meta.total_lovelace,
+            acct_base_count: ab_meta.entry_count,
+            drep_base_count: db_meta.entry_count,
+            rew_base_count: rb_meta.entry_count,
+            rew_base_epoch: snap_epoch + 1u64,
+        }
+        aorta_mithril.save_full_snapshot(snap_db, fsnap)?
+
+        let imm_dir = std.path.join(snap_db, "immutable")
+        let imm_db = aorta_storage.ImmutableDb.open(
+            imm_dir,
+            aorta_storage.ChainDbConfig.default_config().slots_per_chunk,
+        )?
+        let sb1 = stored_block_from_envelope(b1_raw)?
+        imm_db.append_block(sb1)?
+
+        let m_snap = std.sync.Shared.new(NodeMetrics.new(true))
+        defer m_snap.release()
+        let snap_args = RunArgs {
+            config_path: p1.config_path.clone(),
+            topology_path: p1.topology_path.clone(),
+            database_path: snap_db.clone(),
+            socket_path: .None,
+            host_addr: "127.0.0.1",
+            port: 0u16,
+            credentials: .LocalFiles {
+                paths: aorta_keys.KeyPaths {
+                    vrf_skey_path: p1.vrf_skey_path.clone(),
+                    kes_skey_path: p1.kes_skey_path.clone(),
+                    opcert_path: p1.opcert_path.clone(),
+                },
+            },
+            metrics_addr: .None,
+            log_level: .Error,
+            log_format: .Json,
+            validate_db: true,
+            max_slots: .None,
+            slot_length_ms: .Some(100u64),
+            system_start_now: true,
+            disable_peer_sync: true,
+        }
+        let core = NodeCore.open(snap_args, m_snap.share(), NodeLogger.new(.Error, .Json))?
+        assert core.ledger.current_epoch.raw == snap_epoch
+        assert !core.ledger.base_rewards_applied
+
+        // Epoch 0 -> Epoch 1: rew_base activates and SNAP(0->1) captures 80_000 ADA UTxOs + 5 ADA rew_base!
+        let ep1_start: u64 = (snap_epoch + 1u64) * 30u64
+        let ep1_next: u64 = ep1_start
+        let hit_ep1: bool = false
+        for s in ep1_start..(ep1_start + 15u64) {
+            let (next_core, out) = core.on_slot_tick(aorta_types.SlotNo { raw: s })
+            core = move next_core
+            if out is .ForgedAndAdopted { .. } {
+                hit_ep1 = true
+                ep1_next = s + 1u64
+                break
+            }
+        }
+        assert hit_ep1
+        assert core.ledger.current_epoch.raw == snap_epoch + 1u64
+        assert core.ledger.base_rewards_applied
+        assert core.ledger.snapshots.go.total_active_stake == init_pool1_stake
+        assert core.ledger.snapshots.set.total_active_stake == 80_005_000_000u64
+        assert core.ledger.prev_epoch_fee_pot == 25_000_000u64
+
+        // Withdraw rew_base (5 ADA) during Epoch 1, spending base_txid_1#0 (50_000 ADA) with 500_000 fee.
+        let tx_wd1_res: Result<aorta_codec.ConwayTx, aorta_crypto.CryptoError> = try {
+            Result.Ok(build_devnet_withdrawal_tx(
+                base_txid_1,
+                0u64,
+                50_000_000_000u64,
+                base_rew_payout,
+                500_000u64,
+                p0_base_addr.view_of(),
+                p0_rew_addr.view_of(),
+                10_000u64,
+                cold0_seed,
+                cold0_pk,
+            )?)
+        } catch {
+            e => Result.Err(e),
+        }
+        let .Ok(tx_wd1) = tx_wd1_res else { assert false; core.close(); return }
+        let sub_wd1 = core.on_submit_tx(6u16, tx_wd1.encode())
+        let .Ok(wd1_txid) = sub_wd1 else { assert false; core.close(); return }
+        let forged_wd1: bool = false
+        for s in ep1_next..(ep1_start + 30u64) {
+            let (next_core, out) = core.on_slot_tick(aorta_types.SlotNo { raw: s })
+            core = move next_core
+            if out is .ForgedAndAdopted { tx_count, .. } {
+                assert tx_count == 1u64
+                forged_wd1 = true
+                break
+            }
+        }
+        assert forged_wd1
+
+        // Epoch 1 -> Epoch 2:
+        // - Fresh SNAP(0->1) (80_005 ADA) rotates into active `snapshots.go`!
+        // - Conway RUPD settles Epoch 0's blocks & 25 ADA fees into p0_cred's disk-backed account!
+        let ep2_start: u64 = (snap_epoch + 2u64) * 30u64
+        let ep2_next: u64 = ep2_start
+        let hit_ep2: bool = false
+        for s in ep2_start..(ep2_start + 15u64) {
+            let (next_core, out) = core.on_slot_tick(aorta_types.SlotNo { raw: s })
+            core = move next_core
+            if out is .ForgedAndAdopted { .. } {
+                hit_ep2 = true
+                ep2_next = s + 1u64
+                break
+            }
+        }
+        assert hit_ep2
+        assert core.ledger.current_epoch.raw == snap_epoch + 2u64
+        assert core.ledger.snapshots.go.total_active_stake == 80_005_000_000u64
+
+        // Read Conway RUPD reward persisted in ChainDb for p0_cred and withdraw it in a real Epoch 2 tx!
+        let acct_ep2_raw_res: Result<Option<Vec<u8>>, aorta_storage.StorageError> = try {
+            Result.Ok(core.chain_db.get_account_raw(acct0_k)?)
+        } catch {
+            e => Result.Err(e),
+        }
+        let .Ok(.Some(acct_ep2_raw)) = acct_ep2_raw_res else { assert false; core.close(); return }
+        let acct_ep2_res: Result<aorta_ledger.StakeAccount, aorta_ledger.LedgerError> = try {
+            Result.Ok(aorta_ledger.decode_stake_account(acct_ep2_raw.view_of())?)
+        } catch {
+            e => Result.Err(e),
+        }
+        let .Ok(acct_ep2) = acct_ep2_res else { assert false; core.close(); return }
+        let rupd_rew: u64 = acct_ep2.reward_balance.lovelace
+        assert rupd_rew > 0u64
+
+        // Withdraw Conway RUPD reward in Epoch 2, spending `wd1_txid#0` (50_004_500_000 lovelace in kv overlay!).
+        let tx_wd2_res: Result<aorta_codec.ConwayTx, aorta_crypto.CryptoError> = try {
+            Result.Ok(build_devnet_withdrawal_tx(
+                wd1_txid,
+                0u64,
+                50_004_500_000u64,
+                rupd_rew,
+                500_000u64,
+                p0_base_addr.view_of(),
+                p0_rew_addr.view_of(),
+                10_000u64,
+                cold0_seed,
+                cold0_pk,
+            )?)
+        } catch {
+            e => Result.Err(e),
+        }
+        let .Ok(tx_wd2) = tx_wd2_res else { assert false; core.close(); return }
+        let tx_wd2_raw = tx_wd2.encode()
+        let sub_wd2 = core.on_submit_tx(6u16, tx_wd2_raw)
+        let .Ok(_) = sub_wd2 else { assert false; core.close(); return }
+        let forged_wd2: bool = false
+        for s in ep2_next..(ep2_start + 30u64) {
+            let (next_core, out) = core.on_slot_tick(aorta_types.SlotNo { raw: s })
+            core = move next_core
+            if out is .ForgedAndAdopted { tx_count, .. } {
+                assert tx_count == 1u64
+                forged_wd2 = true
+                break
+            }
+        }
+        assert forged_wd2
+
+        let pre_ep3_tip = core.ledger.tip.point
+        let pre_ep3_go = core.ledger.snapshots.go.clone()
+
+        // Epoch 2 -> Epoch 3: SNAP(1->2) (80_004_500_000 + rupd_rew) rotates into `snapshots.go`!
+        let ep3_start: u64 = (snap_epoch + 3u64) * 30u64
+        let hit_ep3: bool = false
+        for s in ep3_start..(ep3_start + 15u64) {
+            let (next_core, out) = core.on_slot_tick(aorta_types.SlotNo { raw: s })
+            core = move next_core
+            if out is .ForgedAndAdopted { .. } {
+                hit_ep3 = true
+                break
+            }
+        }
+        assert hit_ep3
+        assert core.ledger.current_epoch.raw == snap_epoch + 3u64
+        assert core.ledger.snapshots.go.total_active_stake == 80_004_500_000u64 + rupd_rew
+
+        // Verify in-memory rollback across the Epoch 2 -> 3 boundary restores exact Epoch 2 state.
+        let rb_probe = core.ledger.clone()
+        let rb_res: Result<u64, aorta_ledger.LedgerError> = try {
+            Result.Ok(aorta_ledger.rollback_to(mut rb_probe, pre_ep3_tip)?)
+        } catch {
+            e => Result.Err(e),
+        }
+        assert rb_res is .Ok(1u64)
+        assert rb_probe.current_epoch.raw == snap_epoch + 2u64
+        assert rb_probe.snapshots.go == pre_ep3_go
+
+        // Close & reopen with `validate_db: true`: full recovery across 3 epoch boundaries!
+        let tip_before_restart = core.ledger.tip
+        let go_before_restart = core.ledger.snapshots.go.clone()
+        core.close()
+
+        let m_rec = std.sync.Shared.new(NodeMetrics.new(true))
+        defer m_rec.release()
+        let rec = NodeCore.open(snap_args, m_rec.share(), NodeLogger.new(.Error, .Json))?
+        assert rec.ledger.tip == tip_before_restart
+        assert rec.ledger.current_epoch.raw == snap_epoch + 3u64
+        assert rec.ledger.snapshots.go == go_before_restart
+        assert rec.ledger.base_rewards_applied
+        assert rec.on_submit_tx(6u16, tx_wd2_raw) is .Err(_)
+        rec.close()
+    }
+}

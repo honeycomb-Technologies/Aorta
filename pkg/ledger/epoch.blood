@@ -82,6 +82,393 @@ pub fn snapshot_active_stake(
     }
 }
 
+/// Exact `Rational` division returning `0` on zero divisor.
+priv fn rat_div_or_zero(a: rational.Rational, b: rational.Rational) -> rational.Rational {
+    if b.is_zero() {
+        return rational.Rational.zero()
+    }
+    try {
+        a.div(b)?
+    } catch {
+        std.DivByZero => rational.Rational.zero(),
+    }
+}
+
+/// Returns the smaller of two exact `Rational` values.
+priv fn rat_min(a: rational.Rational, b: rational.Rational) -> rational.Rational {
+    if a.gt(b) {
+        b.clone()
+    } else {
+        a.clone()
+    }
+}
+
+/// Materializes `cred` from `rollover.registered_accounts` into `state.accounts` if it is
+/// not already in the hot overlay and not tombstoned.
+priv fn materialize_disk_account_if_needed(
+    mut state: LedgerState,
+    rollover: DiskEpochRolloverInput,
+    cred: aorta_codec.Credential,
+) {
+    if state.accounts.contains(cred) || state.disk_deleted_accounts.contains(cred) {
+        return
+    }
+    if rollover.registered_accounts.get_cloned(cred) is .Some(acc) && acc.registered {
+        state.accounts.insert(cred, acc)
+    }
+}
+
+/// Credits `amount` lovelace to `reward_account` if registered (materializing disk-only
+/// accounts from `rollover` into `state.accounts` so deltas persist); otherwise deposits
+/// into `state.treasury.treasury`.
+priv fn credit_reward_account_or_treasury_disk(
+    mut state: LedgerState,
+    rollover: DiskEpochRolloverInput,
+    reward_account: [u8],
+    amount: u64,
+) {
+    if amount == 0u64 {
+        return
+    }
+    if parse_reward_account_opt(reward_account) is .Some(pair) {
+        materialize_disk_account_if_needed(mut state, rollover, pair.1)
+    }
+    credit_reward_account_or_treasury(mut state, reward_account, amount)
+}
+
+/// Checks whether `cred` is a key credential listed in `owners`.
+priv fn cred_in_pool_owners(
+    cred: aorta_codec.Credential,
+    owners: [aorta_types.KeyHash],
+) -> bool {
+    let .Key(kh) = cred else {
+        return false
+    }
+    for o in owners {
+        if o == kh {
+            return true
+        }
+    }
+    false
+}
+
+/// Looks up the blocks minted by `pid` in `blocks_list`.
+priv fn lookup_pool_blocks(
+    blocks_list: [(aorta_types.PoolId, u64)],
+    pid: aorta_types.PoolId,
+) -> u64 {
+    for pair in blocks_list {
+        if pair.0 == pid {
+            return pair.1
+        }
+    }
+    0u64
+}
+
+/// Captures all pools with `blocks_minted_in_epoch > 0` for the next epoch's Conway `RUPD`.
+priv fn capture_epoch_blocks_made(
+    pools: std.Map<aorta_types.PoolId, PoolRecord>,
+) -> Vec<(aorta_types.PoolId, u64)> {
+    let out: Vec<(aorta_types.PoolId, u64)> = Vec.new()
+    pools.for_each(|pid: aorta_types.PoolId, rec: PoolRecord| {
+        if rec.blocks_minted_in_epoch > 0u64 {
+            out.push((pid, rec.blocks_minted_in_epoch))
+        }
+    })
+    out.sort_by(|a: (aorta_types.PoolId, u64), b: (aorta_types.PoolId, u64)| -> std.Ordering {
+        compare_hash28(a.0.hash, b.0.hash)
+    })
+    out
+}
+
+/// Merges `state.accounts` mutations and `state.disk_deleted_accounts` removals into a copy
+/// of `base_accounts` to obtain the complete live registered account map.
+priv fn build_synced_registered_accounts(
+    state: LedgerState,
+    base_accounts: std.Map<aorta_codec.Credential, StakeAccount>,
+) -> std.Map<aorta_codec.Credential, StakeAccount> {
+    let merged: std.Map<aorta_codec.Credential, StakeAccount> = base_accounts.clone()
+    state.disk_deleted_accounts.for_each(|cred: aorta_codec.Credential| {
+        let _ = merged.remove(cred)
+    })
+    state.accounts.for_each(|cred: aorta_codec.Credential, acc: StakeAccount| {
+        if acc.registered {
+            merged.insert(cred, acc.clone())
+        } else {
+            let _ = merged.remove(cred)
+        }
+    })
+    merged
+}
+
+/// Computes a deterministic `StakeSnapshot` from disk-scanned per-credential UTxO stake,
+/// the complete live registered account map, and live registered pools.
+pub fn snapshot_active_stake_from_disk_rollover(
+    utxo_stake_by_cred: std.Map<aorta_codec.Credential, u64>,
+    registered_accounts: std.Map<aorta_codec.Credential, StakeAccount>,
+    pools: std.Map<aorta_types.PoolId, PoolRecord>,
+) -> StakeSnapshot {
+    let stake_by_pool: std.Map<aorta_types.PoolId, u64> = std.Map.new()
+    pools.for_each(|pid: aorta_types.PoolId, _rec: PoolRecord| {
+        stake_by_pool.insert(pid, 0u64)
+    })
+
+    registered_accounts.for_each(|cred: aorta_codec.Credential, acc: StakeAccount| {
+        if acc.registered {
+            if acc.delegated_pool is .Some(pid) {
+                if pools.contains(pid) {
+                    let utxo_coin: u64 = utxo_stake_by_cred.get_cloned(cred) ?? 0u64
+                    let tot: u64 = utxo_coin + acc.reward_balance.lovelace
+                    if tot > 0u64 {
+                        let cur: u64 = stake_by_pool.get_cloned(pid) ?? 0u64
+                        stake_by_pool.insert(pid, cur + tot)
+                    }
+                }
+            }
+        }
+    })
+
+    let pool_ids: Vec<aorta_types.PoolId> = Vec.with_capacity(pools.len())
+    pools.for_each(|pid: aorta_types.PoolId, _rec: PoolRecord| {
+        pool_ids.push(pid)
+    })
+    pool_ids.sort_by(|a: aorta_types.PoolId, b: aorta_types.PoolId| -> std.Ordering {
+        compare_hash28(a.hash, b.hash)
+    })
+
+    let pool_stakes: Vec<(aorta_types.PoolId, u64)> = Vec.with_capacity(pool_ids.len())
+    let pool_vrf_hashes: Vec<(aorta_types.PoolId, aorta_types.VrfKeyHash)> = Vec.with_capacity(pool_ids.len())
+    let total_active_stake: u64 = 0u64
+    for pid in pool_ids {
+        let st = stake_by_pool.get_cloned(pid) ?? 0u64
+        pool_stakes.push((pid, st))
+        total_active_stake = total_active_stake + st
+        if pools.get_view(pid) is .Some(rec) {
+            pool_vrf_hashes.push((pid, rec.params.vrf_keyhash))
+        }
+    }
+
+    StakeSnapshot {
+        pool_stakes,
+        pool_vrf_hashes,
+        total_active_stake,
+    }
+}
+
+/// Exact Conway `RUPD` settlement for `DiskBackedFull` mode using the previous epoch's
+/// `prev_go_snapshot` (`ssStakeGo`), `prev_epoch_blocks` (`nesBprev`), and
+/// `prev_epoch_fee_pot` (`ssFee`), crediting materialized accounts in `state.accounts`
+/// and conserving lovelace exactly across `reserves`, `treasury`, and reward balances.
+priv fn distribute_conway_disk_epoch_rewards(
+    mut state: LedgerState,
+    rollover: DiskEpochRolloverInput,
+) {
+    if state.prev_go_snapshot.total_active_stake == 0u64 && state.prev_epoch_fee_pot == 0u64 {
+        return
+    }
+
+    let reserves: u64 = state.treasury.reserves.lovelace
+    let circulation: u64 = if state.treasury.max_lovelace_supply > reserves {
+        state.treasury.max_lovelace_supply - reserves
+    } else {
+        state.prev_go_snapshot.total_active_stake
+    }
+
+    let blocks_total: u64 = 0u64
+    for pair in state.prev_epoch_blocks {
+        blocks_total = blocks_total + pair.1
+    }
+
+    let expected_blocks: u64 = rat_floor_u64(
+        state.praos_params.active_slots_coeff.mul(
+            rational.Rational.from_u64(state.praos_params.epoch_length),
+        ),
+    )
+    let eta: rational.Rational = if blocks_total == 0u64 {
+        rational.Rational.zero()
+    } else if expected_blocks == 0u64 || blocks_total >= expected_blocks {
+        rational.Rational.one()
+    } else {
+        rat_from_u64_ratio(blocks_total, expected_blocks)
+    }
+
+    let delta_r1: u64 = rat_floor_u64(
+        eta.mul(state.pparams.rho).mul(rational.Rational.from_u64(reserves)),
+    )
+    let r_pot: u64 = state.prev_epoch_fee_pot + delta_r1
+    let delta_t1: u64 = rat_floor_u64(
+        state.pparams.tau.mul(rational.Rational.from_u64(r_pot)),
+    )
+    let reward_pot: u64 = r_pot - delta_t1
+    let paid_to_accounts: u64 = 0u64
+
+    if reward_pot > 0u64
+        && blocks_total > 0u64
+        && circulation > 0u64
+        && state.prev_go_snapshot.total_active_stake > 0u64
+    {
+        let eff_accounts = build_synced_registered_accounts(state, rollover.registered_accounts)
+        let delegators_by_pool: std.Map<aorta_types.PoolId, Vec<(aorta_codec.Credential, u64)>> = std.Map.new()
+        eff_accounts.for_each(|cred: aorta_codec.Credential, acc: StakeAccount| {
+            if acc.registered {
+                if acc.delegated_pool is .Some(pid) {
+                    let st: u64 = (rollover.utxo_stake_by_cred.get_cloned(cred) ?? 0u64)
+                        + acc.reward_balance.lovelace
+                    if st > 0u64 {
+                        let list: Vec<(aorta_codec.Credential, u64)> =
+                            delegators_by_pool.get_cloned(pid) ?? Vec.new()
+                        list.push((cred, st))
+                        delegators_by_pool.insert(pid, move list)
+                    }
+                }
+            }
+        })
+
+        let n_opt_safe: u64 = if state.pparams.n_opt == 0u64 { 1u64 } else { state.pparams.n_opt }
+        let z0 = rat_from_u64_ratio(1u64, n_opt_safe)
+        let a0 = state.pparams.a0
+        let one_plus_a0 = rational.Rational.one().add(a0)
+        let r_over_one_plus_a0 = rat_div_or_zero(rational.Rational.from_u64(reward_pot), one_plus_a0)
+
+        for pair in state.prev_go_snapshot.pool_stakes {
+            let pid = pair.0
+            let go_stake = pair.1
+            if go_stake == 0u64 {
+                continue
+            }
+            let pool_blocks = lookup_pool_blocks(state.prev_epoch_blocks.view_of(), pid)
+            if pool_blocks == 0u64 {
+                continue
+            }
+            let .Some(pool_rec) = state.pools.get_cloned(pid) else {
+                continue
+            }
+
+            let pool_dels: Vec<(aorta_codec.Credential, u64)> =
+                delegators_by_pool.get_cloned(pid) ?? Vec.new()
+            let owners_stake: u64 = 0u64
+            let delegator_sum: u64 = 0u64
+            let non_owners: Vec<(aorta_codec.Credential, u64)> = Vec.new()
+            for del in pool_dels {
+                delegator_sum = delegator_sum + del.1
+                if cred_in_pool_owners(del.0, pool_rec.params.pool_owners.view_of()) {
+                    owners_stake = owners_stake + del.1
+                } else {
+                    non_owners.push(del)
+                }
+            }
+            if owners_stake < pool_rec.params.pledge.lovelace {
+                continue
+            }
+
+            let sigma = rat_from_u64_ratio(go_stake, circulation)
+            let p_r = rat_from_u64_ratio(pool_rec.params.pledge.lovelace, circulation)
+            let sigma_p = rat_min(sigma, z0)
+            let p_p = rat_min(p_r, z0)
+
+            let inner = rat_div_or_zero(z0.sub(sigma_p), z0)
+            let p_term = rat_div_or_zero(sigma_p.sub(p_p.mul(inner)), z0)
+            let factor = sigma_p.add(p_p.mul(a0).mul(p_term))
+            let max_p: u64 = rat_floor_u64(r_over_one_plus_a0.mul(factor))
+
+            let beta = rat_from_u64_ratio(pool_blocks, blocks_total)
+            let sigma_active = rat_from_u64_ratio(go_stake, state.prev_go_snapshot.total_active_stake)
+            let app_perf = rat_div_or_zero(beta, sigma_active)
+            let raw_pool_r: u64 = rat_floor_u64(app_perf.mul(rational.Rational.from_u64(max_p)))
+
+            let rem_budget: u64 = reward_pot - paid_to_accounts
+            let pool_r: u64 = if raw_pool_r > rem_budget { rem_budget } else { raw_pool_r }
+            if pool_r == 0u64 {
+                continue
+            }
+
+            let cost: u64 = pool_rec.params.cost.lovelace
+            let margin = unit_interval_to_rat_or(pool_rec.params.margin, rational.Rational.zero())
+            let one_minus_m = rational.Rational.one().sub(margin)
+            let denom_stake: u64 = if delegator_sum > go_stake { delegator_sum } else { go_stake }
+
+            let leader_raw: u64 = if pool_r <= cost {
+                pool_r
+            } else {
+                let excess: u64 = pool_r - cost
+                let owner_share = if denom_stake > 0u64 {
+                    rat_from_u64_ratio(owners_stake, denom_stake)
+                } else {
+                    rational.Rational.zero()
+                }
+                let leader_frac = margin.add(one_minus_m.mul(owner_share))
+                cost + rat_floor_u64(rational.Rational.from_u64(excess).mul(leader_frac))
+            }
+            let leader_reward: u64 = if leader_raw > pool_r { pool_r } else { leader_raw }
+            let pool_paid: u64 = 0u64
+
+            if leader_reward > 0u64 {
+                if parse_reward_account_opt(pool_rec.params.reward_account.view_of()) is .Some(op_pair) {
+                    let op_cred = op_pair.1
+                    materialize_disk_account_if_needed(mut state, rollover, op_cred)
+                    if state.accounts.get_cloned(op_cred) is .Some(acc) && acc.registered {
+                        state.accounts.insert(
+                            op_cred,
+                            StakeAccount {
+                                registered: acc.registered,
+                                deposit: acc.deposit,
+                                reward_balance: aorta_types.Coin {
+                                    lovelace: acc.reward_balance.lovelace + leader_reward,
+                                },
+                                delegated_pool: acc.delegated_pool,
+                                delegated_drep: acc.delegated_drep,
+                            },
+                        )
+                        pool_paid = pool_paid + leader_reward
+                        paid_to_accounts = paid_to_accounts + leader_reward
+                    }
+                }
+            }
+
+            if pool_r > cost && denom_stake > 0u64 {
+                let excess_rat = rational.Rational.from_u64(pool_r - cost).mul(one_minus_m)
+                for del in non_owners {
+                    let del_cred = del.0
+                    let del_st = del.1
+                    let m_raw: u64 = rat_floor_u64(excess_rat.mul(rat_from_u64_ratio(del_st, denom_stake)))
+                    let pool_avail: u64 = pool_r - pool_paid
+                    let global_avail: u64 = reward_pot - paid_to_accounts
+                    let cap1: u64 = if m_raw > pool_avail { pool_avail } else { m_raw }
+                    let pay: u64 = if cap1 > global_avail { global_avail } else { cap1 }
+                    if pay > 0u64 {
+                        materialize_disk_account_if_needed(mut state, rollover, del_cred)
+                        if state.accounts.get_cloned(del_cred) is .Some(acc) && acc.registered {
+                            state.accounts.insert(
+                                del_cred,
+                                StakeAccount {
+                                    registered: acc.registered,
+                                    deposit: acc.deposit,
+                                    reward_balance: aorta_types.Coin {
+                                        lovelace: acc.reward_balance.lovelace + pay,
+                                    },
+                                    delegated_pool: acc.delegated_pool,
+                                    delegated_drep: acc.delegated_drep,
+                                },
+                            )
+                            pool_paid = pool_paid + pay
+                            paid_to_accounts = paid_to_accounts + pay
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let unspent: u64 = r_pot - delta_t1 - paid_to_accounts
+    state.treasury.reserves = aorta_types.Coin {
+        lovelace: (reserves - delta_r1) + unspent,
+    }
+    state.treasury.treasury = aorta_types.Coin {
+        lovelace: state.treasury.treasury.lovelace + delta_t1,
+    }
+    state.prev_epoch_fee_pot = 0u64
+}
+
 /// Credits `amount` lovelace to `reward_account` if registered in `state.accounts`;
 /// otherwise deposits it into `state.treasury.treasury` so total lovelace is strictly conserved.
 priv fn credit_reward_account_or_treasury(
@@ -546,7 +933,10 @@ priv fn spo_approves(
 
 /// Enacts a ratified Conway governance action onto `state`. Returns `true` if enacted
 /// (`TreasuryWithdrawals` fails enactment if treasury funds are insufficient).
-priv fn enact_gov_action(mut state: LedgerState, action: aorta_codec.GovAction) -> bool {
+priv fn enact_gov_action(
+    mut state: LedgerState,
+    action: aorta_codec.GovAction,
+) -> bool {
     match action {
         .ParameterChange { update, .. } => {
             state.pparams.apply_update(update)
@@ -573,7 +963,11 @@ priv fn enact_gov_action(mut state: LedgerState, action: aorta_codec.GovAction) 
                 lovelace: state.treasury.treasury.lovelace - total_req,
             }
             for w in withdrawals {
-                credit_reward_account_or_treasury(mut state, w.reward_account.view_of(), w.coin.lovelace)
+                credit_reward_account_or_treasury(
+                    mut state,
+                    w.reward_account.view_of(),
+                    w.coin.lovelace,
+                )
             }
             true
         },
@@ -719,6 +1113,103 @@ priv fn ratify_and_enact_proposals(mut state: LedgerState, new_epoch: aorta_type
     state.proposals = move surviving
 }
 
+/// Disk-backed Conway ratification, enactment, and proposal expiry using `rollover`
+/// to compute DRep/SPO voting stake and materialize refund/withdrawal recipient accounts.
+priv fn ratify_and_enact_proposals_disk(
+    mut state: LedgerState,
+    rollover: DiskEpochRolloverInput,
+    new_epoch: aorta_types.EpochNo,
+) {
+    if state.proposals.is_empty() {
+        return
+    }
+    let eff_accounts = build_synced_registered_accounts(state, rollover.registered_accounts)
+    let drep_stakes: std.Map<aorta_codec.Credential, u64> = std.Map.new()
+    let always_no_conf_stake: u64 = 0u64
+
+    eff_accounts.for_each(|cred: aorta_codec.Credential, acc: StakeAccount| {
+        if acc.registered {
+            let st: u64 = (rollover.utxo_stake_by_cred.get_cloned(cred) ?? 0u64)
+                + acc.reward_balance.lovelace
+            if acc.delegated_drep is .Some(dr) {
+                match dr {
+                    .KeyHash(kh) => {
+                        let dc = aorta_codec.Credential.Key(kh)
+                        let cur = drep_stakes.get_cloned(dc) ?? 0u64
+                        drep_stakes.insert(dc, cur + st)
+                    },
+                    .ScriptHash(sh) => {
+                        let dc = aorta_codec.Credential.Script(sh)
+                        let cur = drep_stakes.get_cloned(dc) ?? 0u64
+                        drep_stakes.insert(dc, cur + st)
+                    },
+                    .AlwaysNoConfidence => {
+                        always_no_conf_stake = always_no_conf_stake + st
+                    },
+                    .AlwaysAbstain => {},
+                }
+            }
+        }
+    })
+
+    let spo_snap = snapshot_active_stake_from_disk_rollover(
+        rollover.utxo_stake_by_cred,
+        eff_accounts,
+        state.pools,
+    )
+    let eval_epoch = state.current_epoch
+
+    let pending = std.mem.replace(mut state.proposals, Vec.new())
+    let surviving: Vec<GovActionState> = Vec.new()
+
+    for gas in move pending {
+        let active_cc = state.committee.active_member_count(eval_epoch)
+        let in_no_confidence = active_cc < state.pparams.committee_min_size
+
+        let cc_ok = cc_approves(state, gas, eval_epoch)
+        let drep_ok = drep_approves(state, gas, drep_stakes, always_no_conf_stake, in_no_confidence, eval_epoch)
+        let spo_ok = spo_approves(state, gas, spo_snap, in_no_confidence)
+
+        if cc_ok && drep_ok && spo_ok {
+            if gas.proposal.gov_action is .TreasuryWithdrawals { withdrawals, .. } {
+                for w in withdrawals {
+                    if parse_reward_account_opt(w.reward_account.view_of()) is .Some(pair) {
+                        materialize_disk_account_if_needed(mut state, rollover, pair.1)
+                    }
+                }
+            }
+            if enact_gov_action(mut state, gas.proposal.gov_action) {
+                credit_reward_account_or_treasury_disk(
+                    mut state,
+                    rollover,
+                    gas.proposal.reward_account.view_of(),
+                    gas.proposal.deposit.lovelace,
+                )
+            } else if new_epoch.raw > gas.expires_after.raw {
+                credit_reward_account_or_treasury_disk(
+                    mut state,
+                    rollover,
+                    gas.proposal.reward_account.view_of(),
+                    gas.proposal.deposit.lovelace,
+                )
+            } else {
+                surviving.push(move gas)
+            }
+        } else if new_epoch.raw > gas.expires_after.raw {
+            credit_reward_account_or_treasury_disk(
+                mut state,
+                rollover,
+                gas.proposal.reward_account.view_of(),
+                gas.proposal.deposit.lovelace,
+            )
+        } else {
+            surviving.push(move gas)
+        }
+    }
+
+    state.proposals = move surviving
+}
+
 /// Expires inactive DReps whose `expiry_epoch < new_epoch` and conserves their deposits
 /// by crediting their stake account (if registered) or the treasury.
 priv fn expire_inactive_dreps(mut state: LedgerState, new_epoch: aorta_types.EpochNo) {
@@ -732,7 +1223,7 @@ priv fn expire_inactive_dreps(mut state: LedgerState, new_epoch: aorta_types.Epo
     for item in expired {
         let cred = item.0
         let dep = item.1
-        let _ = state.dreps.remove(cred)
+        state_remove_drep(mut state, cred)
         let reward_acct = encode_reward_account(net_byte, cred)
         credit_reward_account_or_treasury(mut state, reward_acct.view_of(), dep)
     }
@@ -825,11 +1316,13 @@ pub fn tick_epoch(mut state: LedgerState, new_epoch: aorta_types.EpochNo) {
                 // Apply pre-computed Mithril snapshot `NES[4]` rewards when crossing `base_reward_epoch`:
                 // credit any prefetched registered accounts in `state.accounts` and activate on-demand
                 // `acct_base + rew_base` merging for all untouched disk accounts.
+                let applied_base_rew_now: bool = false
                 if !state.base_rewards_applied
                     && state.base_reward_epoch is .Some(re)
                     && ep_no.raw >= re.raw
                 {
                     state.base_rewards_applied = true
+                    applied_base_rew_now = true
                     let rew_items: Vec<(aorta_codec.Credential, u64)> =
                         Vec.with_capacity(state.pending_base_rewards.len())
                     state.pending_base_rewards.for_each(|c: aorta_codec.Credential, amt: u64| {
@@ -855,26 +1348,89 @@ pub fn tick_epoch(mut state: LedgerState, new_epoch: aorta_types.EpochNo) {
                     }
                     state.pending_base_rewards = std.Map.new()
                 }
-                // Retire pools scheduled at `ep_no` (all registered pools live in `state.pools`;
-                // credit refunds to treasury so disk-only accounts are not mutated out-of-band)
-                // and rotate preloaded `Mark -> Set -> Go` snapshots without overwriting `mark`
-                // with the partial hot UTxO overlay.
-                let retired: Vec<(aorta_types.PoolId, u64)> = Vec.new()
-                state.pools.for_each(|pid: aorta_types.PoolId, rec: PoolRecord| {
-                    if rec.retiring_epoch is .Some(re) && re.raw <= ep_no.raw {
-                        retired.push((pid, rec.deposit.lovelace))
-                    }
-                })
-                for item in retired {
-                    let _ = state.pools.remove(item.0)
-                    state.treasury.treasury = aorta_types.Coin {
-                        lovelace: state.treasury.treasury.lovelace + item.1,
-                    }
+
+                let rollover_opt: Option<DiskEpochRolloverInput> =
+                    std.mem.replace(mut state.pending_disk_rollover, .None)
+                match move rollover_opt {
+                    .Some(rollover) => {
+                        // 1. Settle previous epoch's Conway `RUPD` (skip when Mithril `NES[4]` already
+                        //    settled the previous epoch on this exact boundary).
+                        if !applied_base_rew_now {
+                            distribute_conway_disk_epoch_rewards(mut state, rollover)
+                        }
+
+                        // 2. Ratify/enact/expire Conway governance proposals.
+                        ratify_and_enact_proposals_disk(mut state, rollover, ep_no)
+
+                        // 3. Expire inactive DReps and refund deposits to materialized accounts or treasury.
+                        let exp_drep_creds: Vec<aorta_codec.Credential> = Vec.new()
+                        state.dreps.for_each(|cred: aorta_codec.Credential, rec: DRepRecord| {
+                            if ep_no.raw > rec.expiry_epoch.raw {
+                                exp_drep_creds.push(cred)
+                            }
+                        })
+                        for dc in exp_drep_creds {
+                            materialize_disk_account_if_needed(mut state, rollover, dc)
+                        }
+                        expire_inactive_dreps(mut state, ep_no)
+
+                        // 4. POOLREAP: retire scheduled pools and refund deposits.
+                        let ret_pool_creds: Vec<aorta_codec.Credential> = Vec.new()
+                        state.pools.for_each(|_pid: aorta_types.PoolId, rec: PoolRecord| {
+                            if rec.retiring_epoch is .Some(re) && re.raw <= ep_no.raw {
+                                if parse_reward_account_opt(rec.params.reward_account.view_of()) is .Some(pair) {
+                                    ret_pool_creds.push(pair.1)
+                                }
+                            }
+                        })
+                        for pc in ret_pool_creds {
+                            materialize_disk_account_if_needed(mut state, rollover, pc)
+                        }
+                        let _ = reap_retiring_pools(mut state, ep_no)
+
+                        // 5. Sync post-reward/post-refund account changes into rollover map for SNAP
+                        //    and any subsequent epochs stepped in this same `tick_epoch` call.
+                        let synced_accounts = build_synced_registered_accounts(state, rollover.registered_accounts)
+
+                        // 6. Save finishing epoch's `go` stake, block counts, and fee pot for next epoch's `RUPD`.
+                        state.prev_go_snapshot = state.snapshots.go.clone()
+                        state.prev_epoch_blocks = capture_epoch_blocks_made(state.pools)
+                        state.prev_epoch_fee_pot = state.treasury.fee_pot.lovelace
+                        state.treasury.fee_pot = aorta_types.Coin { lovelace: 0u64 }
+
+                        // 7. Compute fresh `SNAP` from disk-backed UTxOs + synced accounts + live pools
+                        //    and rotate `prev_set -> go`, `fresh_snap -> set & mark`.
+                        let fresh_snap = snapshot_active_stake_from_disk_rollover(
+                            rollover.utxo_stake_by_cred,
+                            synced_accounts,
+                            state.pools,
+                        )
+                        let prev_set = std.mem.replace(mut state.snapshots.set, fresh_snap.clone())
+                        state.snapshots.mark = move fresh_snap
+                        state.snapshots.go = move prev_set
+
+                        let DiskEpochRolloverInput { utxo_stake_by_cred, registered_accounts: _ } =
+                            move rollover
+                        state.pending_disk_rollover = .Some(DiskEpochRolloverInput {
+                            utxo_stake_by_cred: move utxo_stake_by_cred,
+                            registered_accounts: move synced_accounts,
+                        })
+                    },
+                    .None => {
+                        // Fallback when no disk rollover view was prefilled (lightweight unit tests).
+                        expire_inactive_dreps(mut state, ep_no)
+                        let _ = reap_retiring_pools(mut state, ep_no)
+                        state.prev_go_snapshot = state.snapshots.go.clone()
+                        state.prev_epoch_blocks = capture_epoch_blocks_made(state.pools)
+                        state.prev_epoch_fee_pot = state.treasury.fee_pot.lovelace
+                        state.treasury.fee_pot = aorta_types.Coin { lovelace: 0u64 }
+
+                        let carry_mark = state.snapshots.mark.clone()
+                        let prev_mark = std.mem.replace(mut state.snapshots.mark, move carry_mark)
+                        let prev_set = std.mem.replace(mut state.snapshots.set, move prev_mark)
+                        state.snapshots.go = move prev_set
+                    },
                 }
-                let carry_mark = state.snapshots.mark.clone()
-                let prev_mark = std.mem.replace(mut state.snapshots.mark, move carry_mark)
-                let prev_set = std.mem.replace(mut state.snapshots.set, move prev_mark)
-                state.snapshots.go = move prev_set
             }
             .ConsensusSnapshot => {
                 // Rotate preloaded Mark -> Set -> Go snapshots without overwriting `mark`
@@ -893,4 +1449,5 @@ pub fn tick_epoch(mut state: LedgerState, new_epoch: aorta_types.EpochNo) {
 
         ep = ep + 1u64
     }
+    state.pending_disk_rollover = .None
 }
