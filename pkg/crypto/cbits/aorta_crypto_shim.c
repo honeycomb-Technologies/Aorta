@@ -327,32 +327,3 @@ int32_t aorta_bls12_381_final_verify(const uint8_t *a576, const uint8_t *b576) {
     memcpy(&b, b576, sizeof(blst_fp12));
     return blst_fp12_finalverify(&a, &b) ? 1 : 0;
 }
-
-/* ==========================================================================
- * Streaming SHA-256 shim over libsodium (unaligned-safe opaque 104B state)
- * ========================================================================== */
-#include <sodium/crypto_hash_sha256.h>
-_Static_assert(sizeof(crypto_hash_sha256_state) == 104, "crypto_hash_sha256_state size");
-
-int32_t aorta_sha256_init(uint8_t *state104) {
-    crypto_hash_sha256_state st;
-    int rc = crypto_hash_sha256_init(&st);
-    memcpy(state104, &st, sizeof(st));
-    return rc;
-}
-
-int32_t aorta_sha256_update(uint8_t *state104, const uint8_t *in, uint64_t inlen) {
-    crypto_hash_sha256_state st;
-    memcpy(&st, state104, sizeof(st));
-    int rc = crypto_hash_sha256_update(&st, in, (unsigned long long)inlen);
-    memcpy(state104, &st, sizeof(st));
-    return rc;
-}
-
-int32_t aorta_sha256_final(uint8_t *state104, uint8_t *out32) {
-    crypto_hash_sha256_state st;
-    memcpy(&st, state104, sizeof(st));
-    int rc = crypto_hash_sha256_final(&st, out32);
-    memcpy(state104, &st, sizeof(st));
-    return rc;
-}

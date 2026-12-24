@@ -76,7 +76,7 @@ int
 cardano_crypto_vrf_prove(unsigned char *proof, const unsigned char *skpk,
 		 const unsigned char *m, const unsigned long long mlen)
 {
-    return crypto_vrf_ietfdraft13_prove(proof, skpk, m, mlen);
+    return crypto_vrf_ietfdraft03_prove(proof, skpk, m, mlen);
 }
 
 int
@@ -84,13 +84,13 @@ cardano_crypto_vrf_verify(unsigned char *output, const unsigned char *pk,
 		  const unsigned char *proof, const unsigned char *m,
 		  const unsigned long long mlen)
 {
-    return crypto_vrf_ietfdraft13_verify(output, pk, proof, m, mlen);
+    return crypto_vrf_ietfdraft03_verify(output, pk, proof, m, mlen);
 }
 
 int
 cardano_crypto_vrf_proof_to_hash(unsigned char *hash, const unsigned char *proof)
 {
-    return crypto_vrf_ietfdraft13_proof_to_hash(hash, proof);
+    return crypto_vrf_ietfdraft03_proof_to_hash(hash, proof);
 }
 
 void

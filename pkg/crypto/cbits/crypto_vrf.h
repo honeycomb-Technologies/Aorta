@@ -11,7 +11,7 @@
 
 #include <stddef.h>
 
-#include "vrf13_batchcompat/crypto_vrf_ietfdraft13.h"
+#include "vrf03/crypto_vrf_ietfdraft03.h"
 #include "sodium/export.h"
 
 #ifdef __cplusplus
@@ -28,27 +28,27 @@ static const unsigned char ONE = 0x01;
 static const unsigned char TWO = 0x02;
 static const unsigned char THREE = 0x03;
 
-#define cardano_crypto_vrf_PUBLICKEYBYTES crypto_vrf_ietfdraft13_PUBLICKEYBYTES
+#define cardano_crypto_vrf_PUBLICKEYBYTES crypto_vrf_ietfdraft03_PUBLICKEYBYTES
 SODIUM_EXPORT
 size_t cardano_crypto_vrf_publickeybytes(void);
 
-#define cardano_crypto_vrf_SECRETKEYBYTES crypto_vrf_ietfdraft13_SECRETKEYBYTES
+#define cardano_crypto_vrf_SECRETKEYBYTES crypto_vrf_ietfdraft03_SECRETKEYBYTES
 SODIUM_EXPORT
 size_t cardano_crypto_vrf_secretkeybytes(void);
 
-#define cardano_crypto_vrf_SEEDBYTES crypto_vrf_ietfdraft13_SEEDBYTES
+#define cardano_crypto_vrf_SEEDBYTES crypto_vrf_ietfdraft03_SEEDBYTES
 SODIUM_EXPORT
 size_t cardano_crypto_vrf_seedbytes(void);
 
-#define crypto_vrf_PROOFBYTES crypto_vrf_ietfdraft13_BYTES
+#define crypto_vrf_PROOFBYTES crypto_vrf_ietfdraft03_BYTES
 SODIUM_EXPORT
 size_t cardano_crypto_vrf_proofbytes(void);
 
-#define cardano_crypto_vrf_OUTPUTBYTES crypto_vrf_ietfdraft13_OUTPUTBYTES
+#define cardano_crypto_vrf_OUTPUTBYTES crypto_vrf_ietfdraft03_OUTPUTBYTES
 SODIUM_EXPORT
 size_t cardano_crypto_vrf_outputbytes(void);
 
-#define cardano_crypto_vrf_PRIMITIVE "ietfdraft13"
+#define cardano_crypto_vrf_PRIMITIVE "ietfdraft03"
 SODIUM_EXPORT
 const char *cardano_crypto_vrf_primitive(void);
 

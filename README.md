@@ -4,7 +4,7 @@ Aorta is a Conway-first Cardano block-producing node written in [Blood](https://
 
 ## Features
 
-- **Conway PV 11 consensus and ledger**: Praos VRF leadership (`vrf03` + `vrf13`), Sum6KES header signing and verification, operational certificate checks, multi-epoch stake snapshots (`Mark`/`Set`/`Go`), Conway `RUPD` reward settlement, Plutus V1/V2/V3 evaluation, and atomic rollback across epoch boundaries.
+- **Conway PV 11 consensus and ledger**: Praos VRF leadership (`vrf03`), Sum6KES header signing and verification, operational certificate checks, multi-epoch stake snapshots (`Mark`/`Set`/`Go`), Conway `RUPD` reward settlement, Plutus V1/V2/V3 evaluation, and atomic rollback across epoch boundaries.
 - **Ouroboros networking (NtN & NtC)**: Non-blocking multiplexed bearer (`KeepAlive`, `ChainSync`, `BlockFetch`, `TxSubmission2`, `PeerSharing`, `LocalChainSync`, `LocalTxSubmission`, `LocalStateQuery`, `LocalTxMonitor`).
 - **Full-duplex NAT diffusion**: Outbound NtN connections negotiate `InitiatorAndResponder` (`initiator_only_diffusion_mode: false`) and serve `KeepAlive`, `ChainSync`, `BlockFetch`, and `TxSubmission` back over outbound sockets alongside inbound `--port` listening.
 - **Dynamic PeerGovernor & RollBackward handling**: Deterministic `PeerGovernor` + `ConnManager` drive a bounded outbound worker pool with exponential backoff and SIGHUP topology refresh. Peer `RollBackward` messages are verified against the canonical chain and trigger re-intersection on divergence.
@@ -19,7 +19,7 @@ Aorta is a Conway-first Cardano block-producing node written in [Blood](https://
 | Package | Role |
 |---|---|
 | `pkg/types` | Core identifiers (`SlotNo`, `BlockNo`, `EpochNo`, `Hash28`, `Hash32`, `PoolId`, `Point`, `Tip`, `MuxHeader`, `Coin`). |
-| `pkg/crypto` | Narrow C FFI wrappers for `libsodium` (Ed25519, Blake2b, Praos VRF, Sum6KES), `libsecp256k1`, and `blst` (BLS12-381). |
+| `pkg/crypto` | Pure-Blood Blake2b/SHA-256/`volatile_zero` plus narrow C FFI wrappers (32 symbols) for `libsodium` (Ed25519), `vrf03` Praos VRF, `libsecp256k1`, and `libblst` (BLS12-381). |
 | `pkg/codec` | Pure CBOR and MemPack decoders/encoders for Conway headers, blocks, transactions, certificates, and UTxOs. |
 | `pkg/ouroboros` | Pure mux framing (`MuxSegmenter`/`MuxDemuxer`) and NtN/NtC mini-protocol state machines. |
 | `pkg/consensus` | Praos parameters, chain selection, header validation, epoch nonce evolution, and VRF leader math. |
@@ -51,7 +51,7 @@ SQLite indexing uses Blood's pure-Blood `sql.sqlite` (`bsqlite`) driver and requ
 
 ```sh
 blood check --all-errors
-blood lint pkg/types pkg/crypto pkg/codec pkg/ouroboros pkg/consensus pkg/storage pkg/plutus pkg/ledger pkg/keys pkg/net pkg/mempool pkg/forger pkg/mithril app/aorta
+blood lint pkg/types pkg/crypto pkg/codec pkg/ouroboros pkg/consensus pkg/storage pkg/uplc pkg/plutus pkg/ledger pkg/keys pkg/net pkg/mempool pkg/forger pkg/mithril app/aorta
 BLOOD_NO_VERDICT_CACHE=1 blood test
 blood build aorta.main --release -o ./aorta
 ./aorta --version
