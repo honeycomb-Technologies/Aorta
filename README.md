@@ -110,6 +110,12 @@ For isolated KES signing, start `aorta kes-agent` with `--kes-key` and `--socket
 
 Send `SIGHUP` to reload credentials and `topology.json` atomically without restarting the node.
 
+To minimize steady-state glibc `brk` heap retention after startup replay of large UTxO-HD epoch crossings (observed dropping Preview VmRSS from ~1.82 GiB to ~980 MiB), set:
+
+```sh
+MALLOC_ARENA_MAX=2 MALLOC_MMAP_THRESHOLD_=16384 MALLOC_TRIM_THRESHOLD_=0 ./aorta run ...
+```
+
 ## Telemetry Endpoints
 
 When `--metrics-addr` is set (for example `127.0.0.1:9120`):
