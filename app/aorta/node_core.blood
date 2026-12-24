@@ -115,6 +115,17 @@ pub enum ChainStateMode {
     /// Full genesis-replayed UTxO, stake-snapshot, governance, and Praos ledger state.
     /// Required for transaction validation/inclusion and full Phase-1/Phase-2 execution.
     FullLedger,
+    /// Hydrated from a cryptographically verified Mithril ancillary `ExtLedgerState` AND
+    /// disk-backed UTxO-HD `tables` (`full_snapshot.cbor` + `utxo_base`/`acct_base`/`drep_base`
+    /// in `ChainDb`). Enforces full Conway Phase-1/Phase-2 transaction validation, accepts NtC
+    /// `submit-tx` into the Mempool, and forges blocks containing transactions.
+    MithrilFullLedger {
+        snapshot_hash: str,
+        snapshot_slot: u64,
+        snapshot_epoch: u64,
+        protocol_version: aorta_types.ProtocolVersion,
+        utxo_base_count: u64,
+    },
     /// Hydrated from a cryptographically verified Mithril ancillary `ExtLedgerState`
     /// (`consensus_snapshot.cbor`) without UTxO-HD `tables`. Enforces full 10-step Praos
     /// consensus (ECVRF, E34 leader threshold, OpCert counters, Sum6KES, 4-section body
@@ -236,6 +247,373 @@ pub fn consensus_snapshot_to_ledger_seed(
     }
 }
 
+/// Converts a verified Mithril `FullLedgerSnapshot` into an `aorta_ledger.FullSnapshotSeed`.
+pub fn full_snapshot_to_ledger_seed(
+    snap: aorta_mithril.FullLedgerSnapshot,
+) -> aorta_ledger.FullSnapshotSeed {
+    let consensus = consensus_snapshot_to_ledger_seed(snap.consensus)
+    let pp = snap.pparams.clone()
+    let pparams = aorta_ledger.ProtocolParams {
+        min_fee_a: pp.min_fee_a,
+        min_fee_b: pp.min_fee_b,
+        max_block_body_size: pp.max_block_body_size,
+        max_tx_size: pp.max_tx_size,
+        max_block_header_size: pp.max_block_header_size,
+        key_deposit: pp.key_deposit,
+        pool_deposit: pp.pool_deposit,
+        e_max: pp.e_max,
+        n_opt: pp.n_opt,
+        a0: move pp.a0,
+        rho: move pp.rho,
+        tau: move pp.tau,
+        coins_per_utxo_byte: pp.coins_per_utxo_byte,
+        collateral_percentage: pp.collateral_percentage,
+        max_collateral_inputs: pp.max_collateral_inputs,
+        max_tx_ex_units: pp.max_tx_ex_units,
+        max_block_ex_units: pp.max_block_ex_units,
+        max_value_size: pp.max_value_size,
+        min_pool_cost: pp.min_pool_cost,
+        protocol_version: pp.protocol_version,
+        price_mem: move pp.price_mem,
+        price_step: move pp.price_step,
+        cost_model_v1: move pp.cost_model_v1,
+        cost_model_v2: move pp.cost_model_v2,
+        cost_model_v3: move pp.cost_model_v3,
+        gov_action_deposit: pp.gov_action_deposit,
+        drep_deposit: pp.drep_deposit,
+        drep_activity: pp.drep_activity,
+        gov_action_lifetime: pp.gov_action_lifetime,
+        committee_min_size: pp.committee_min_size,
+        committee_max_term_length: pp.committee_max_term_length,
+        min_fee_ref_script_cost_per_byte: move pp.min_fee_ref_script_cost_per_byte,
+        pool_voting_thresholds: move pp.pool_voting_thresholds,
+        drep_voting_thresholds: move pp.drep_voting_thresholds,
+    }
+    let pools: Vec<aorta_ledger.PoolRecord> = Vec.with_capacity(snap.pools.len())
+    for p in snap.pools {
+        pools.push(aorta_ledger.PoolRecord {
+            params: p.params.clone(),
+            retiring_epoch: p.retiring_epoch,
+            last_ocert_counter: .None,
+            blocks_minted_in_epoch: 0u64,
+            deposit: p.deposit,
+        })
+    }
+    let committee = aorta_ledger.CommitteeState {
+        members: snap.committee.members.clone(),
+        hot_keys: snap.committee.hot_keys.clone(),
+        resigned: snap.committee.resigned.clone(),
+        quorum: snap.committee.quorum.clone(),
+    }
+    aorta_ledger.FullSnapshotSeed {
+        consensus: move consensus,
+        treasury: snap.treasury,
+        reserves: snap.reserves,
+        fee_pot: snap.fee_pot,
+        pparams: move pparams,
+        pools: move pools,
+        committee: move committee,
+        constitution: snap.constitution.clone(),
+        utxo_base_count: snap.utxo_base_count,
+        utxo_base_total_lovelace: snap.utxo_base_total_lovelace,
+        acct_base_count: snap.acct_base_count,
+        drep_base_count: snap.drep_base_count,
+        rew_base_count: snap.rew_base_count,
+        rew_base_epoch: snap.rew_base_epoch,
+    }
+}
+
+/// Reads and decodes one disk-backed stake account from `chain_db`, merging any active
+/// snapshot `rew_base` epoch reward when `apply_base_rewards` is `true` and the record
+/// came from immutable `acct_base` (not shadowed by the live `kv` overlay).
+priv fn read_effective_disk_account(
+    mut chain_db: aorta_storage.ChainDb,
+    k29: [u8],
+    base_only: bool,
+    apply_base_rewards: bool,
+) -> Option<aorta_ledger.StakeAccount> needs { std.sys.Fs } {
+    let lookup: Result<Option<(Vec<u8>, bool)>, aorta_storage.StorageError> = try {
+        if base_only {
+            match chain_db.get_base_account_raw(k29)? {
+                .Some(raw) => Result.Ok(.Some((raw, true))),
+                .None => Result.Ok(.None),
+            }
+        } else {
+            Result.Ok(chain_db.get_account_raw_with_source(k29)?)
+        }
+    } catch {
+        err => Result.Err(err),
+    }
+    let .Ok(.Some((raw, from_base))) = lookup else {
+        return .None
+    }
+    let dec: Result<aorta_ledger.StakeAccount, aorta_ledger.LedgerError> = try {
+        Result.Ok(aorta_ledger.decode_stake_account(raw.view_of())?)
+    } catch {
+        err => Result.Err(err),
+    }
+    let .Ok(acct) = dec else {
+        return .None
+    }
+    if from_base && apply_base_rewards && acct.registered {
+        let rew_res: Result<Option<u64>, aorta_storage.StorageError> = try {
+            Result.Ok(chain_db.get_base_reward_u64(k29)?)
+        } catch {
+            err => Result.Err(err),
+        }
+        if rew_res is .Ok(.Some(rew)) && rew > 0u64 {
+            return .Some(aorta_ledger.StakeAccount {
+                registered: acct.registered,
+                deposit: acct.deposit,
+                reward_balance: aorta_types.Coin {
+                    lovelace: acct.reward_balance.lovelace + rew,
+                },
+                delegated_pool: acct.delegated_pool,
+                delegated_drep: acct.delegated_drep,
+            })
+        }
+    }
+    .Some(acct)
+}
+
+/// Prefills `ledger`'s hot disk-backed overlay for every UTxO, stake account, and DRep
+/// referenced by `keys`. When `base_only` is `true`, reads directly from immutable
+/// `utxo_base`/`acct_base`/`drep_base` (used during restart recovery replay); otherwise
+/// reads live overlay + base state from `chain_db`.
+priv fn prefill_ledger_keys_from_db(
+    mut ledger: aorta_ledger.LedgerState,
+    mut chain_db: aorta_storage.ChainDb,
+    keys: aorta_ledger.ReferencedDiskKeys,
+    base_only: bool,
+) needs { std.sys.Fs } {
+    if ledger.mode != .DiskBackedFull {
+        return ()
+    }
+    for k in keys.utxos {
+        if ledger.needs_disk_utxo(k) {
+            let sk = aorta_storage.UtxoKey { tx_id: k.tx_id, output_index: k.output_index }
+            let lookup: Result<Option<aorta_codec.TxOut>, aorta_storage.StorageError> = try {
+                if base_only {
+                    Result.Ok(chain_db.get_base_utxo_decoded(sk)?)
+                } else {
+                    Result.Ok(chain_db.get_utxo_decoded(sk)?)
+                }
+            } catch {
+                err => Result.Err(err),
+            }
+            if lookup is .Ok(.Some(tx_out)) {
+                ledger.prefill_disk_utxo(k, tx_out)
+            }
+        }
+    }
+    for cred in keys.accounts {
+        if ledger.needs_disk_account(cred) {
+            let k29 = aorta_ledger.encode_credential_key29(cred)
+            if read_effective_disk_account(mut chain_db, k29, base_only, ledger.base_rewards_applied) is .Some(acct) {
+                ledger.prefill_disk_account(cred, acct)
+            }
+        }
+    }
+    for cred in keys.dreps {
+        if ledger.needs_disk_drep(cred) {
+            let k29 = aorta_ledger.encode_credential_key29(cred)
+            let lookup: Result<Option<Vec<u8>>, aorta_storage.StorageError> = try {
+                if base_only {
+                    Result.Ok(chain_db.get_base_drep_raw(k29)?)
+                } else {
+                    Result.Ok(chain_db.get_drep_raw(k29)?)
+                }
+            } catch {
+                err => Result.Err(err),
+            }
+            if lookup is .Ok(.Some(raw)) {
+                let dec: Result<aorta_ledger.DRepRecord, aorta_ledger.LedgerError> = try {
+                    Result.Ok(aorta_ledger.decode_drep_record(raw.view_of())?)
+                } catch {
+                    err => Result.Err(err),
+                }
+                if dec is .Ok(rec) {
+                    ledger.prefill_disk_drep(cred, rec)
+                }
+            }
+        }
+    }
+}
+
+/// If advancing `ledger` to `target_slot` crosses `base_reward_epoch`, loads any pre-boundary
+/// `kv` overlay accounts (when `!base_only`) and prefetches pending `rew_base` payouts for every
+/// account currently in `ledger.accounts` so `tick_epoch` credits them atomically and durably.
+priv fn prefill_base_rewards_for_epoch_crossing(
+    mut ledger: aorta_ledger.LedgerState,
+    mut chain_db: aorta_storage.ChainDb,
+    target_slot: aorta_types.SlotNo,
+    base_only: bool,
+) needs { std.sys.Fs } {
+    if ledger.mode != .DiskBackedFull {
+        return ()
+    }
+    let target_epoch = ledger.praos_params.slot_epoch(target_slot)
+    if !ledger.needs_base_reward_crossing(target_epoch) {
+        return ()
+    }
+    if !base_only {
+        let ov_res: Result<Vec<Vec<u8>>, aorta_storage.StorageError> = try {
+            Result.Ok(chain_db.list_overlay_account_keys()?)
+        } catch {
+            err => Result.Err(err),
+        }
+        if ov_res is .Ok(ov_keys) {
+            for k29 in ov_keys {
+                let c_res: Result<aorta_codec.Credential, aorta_ledger.LedgerError> = try {
+                    Result.Ok(aorta_ledger.decode_credential_key29(k29.view_of())?)
+                } catch {
+                    err => Result.Err(err),
+                }
+                if c_res is .Ok(cred) && ledger.needs_disk_account(cred) {
+                    if read_effective_disk_account(mut chain_db, k29.view_of(), false, false) is .Some(acct) {
+                        ledger.prefill_disk_account(cred, acct)
+                    }
+                }
+            }
+        }
+    }
+    let cached_creds: Vec<aorta_codec.Credential> = Vec.with_capacity(ledger.accounts.len())
+    ledger.accounts.for_each(|c: aorta_codec.Credential, _acc: aorta_ledger.StakeAccount| {
+        cached_creds.push(c)
+    })
+    for cred in cached_creds {
+        let k29 = aorta_ledger.encode_credential_key29(cred)
+        let rew_res: Result<Option<u64>, aorta_storage.StorageError> = try {
+            Result.Ok(chain_db.get_base_reward_u64(k29)?)
+        } catch {
+            err => Result.Err(err),
+        }
+        if rew_res is .Ok(.Some(rew)) && rew > 0u64 {
+            ledger.prefill_base_reward(cred, rew)
+        }
+    }
+}
+
+/// Prefills all disk keys and any epoch-crossing `rew_base` payouts needed to validate and
+/// apply `blk` onto `ledger`.
+priv fn prefill_block_for_apply(
+    mut ledger: aorta_ledger.LedgerState,
+    mut chain_db: aorta_storage.ChainDb,
+    blk: aorta_codec.ConwayBlock,
+    base_only: bool,
+) needs { std.sys.Fs } {
+    prefill_ledger_keys_from_db(
+        mut ledger,
+        mut chain_db,
+        aorta_ledger.collect_block_disk_keys(blk),
+        base_only,
+    )
+    prefill_base_rewards_for_epoch_crossing(
+        mut ledger,
+        mut chain_db,
+        blk.header.body.slot,
+        base_only,
+    )
+}
+
+/// Prefills `mp`'s working ledger overlay from `chain_db` for all disk keys referenced by `keys`.
+priv fn prefill_mempool_keys_from_db(
+    mut mp: aorta_mempool.Mempool,
+    mut chain_db: aorta_storage.ChainDb,
+    keys: aorta_ledger.ReferencedDiskKeys,
+    base_rewards_applied: bool,
+) needs { std.sys.Fs } {
+    for k in keys.utxos {
+        if mp.needs_disk_utxo(k) {
+            let sk = aorta_storage.UtxoKey { tx_id: k.tx_id, output_index: k.output_index }
+            let lookup: Result<Option<aorta_codec.TxOut>, aorta_storage.StorageError> = try {
+                Result.Ok(chain_db.get_utxo_decoded(sk)?)
+            } catch {
+                err => Result.Err(err),
+            }
+            if lookup is .Ok(.Some(tx_out)) {
+                mp.prefill_disk_utxo(k, tx_out)
+            }
+        }
+    }
+    for cred in keys.accounts {
+        if mp.needs_disk_account(cred) {
+            let k29 = aorta_ledger.encode_credential_key29(cred)
+            if read_effective_disk_account(mut chain_db, k29, false, base_rewards_applied) is .Some(acct) {
+                mp.prefill_disk_account(cred, acct)
+            }
+        }
+    }
+    for cred in keys.dreps {
+        if mp.needs_disk_drep(cred) {
+            let k29 = aorta_ledger.encode_credential_key29(cred)
+            let lookup: Result<Option<Vec<u8>>, aorta_storage.StorageError> = try {
+                Result.Ok(chain_db.get_drep_raw(k29)?)
+            } catch {
+                err => Result.Err(err),
+            }
+            if lookup is .Ok(.Some(raw)) {
+                let dec: Result<aorta_ledger.DRepRecord, aorta_ledger.LedgerError> = try {
+                    Result.Ok(aorta_ledger.decode_drep_record(raw.view_of())?)
+                } catch {
+                    err => Result.Err(err),
+                }
+                if dec is .Ok(rec) {
+                    mp.prefill_disk_drep(cred, rec)
+                }
+            }
+        }
+    }
+}
+
+/// Synchronizes `core.mempool` against `core.ledger` at `eval_slot`, prefilling disk keys
+/// for all currently queued transactions when operating in `DiskBackedFull` mode so valid
+/// disk-backed mempool transactions survive block adoption and slot ticks.
+priv fn sync_mempool_with_disk(
+    mut core: NodeCore,
+    eval_slot: aorta_types.SlotNo,
+) needs {
+    std.sys.Fs,
+    aorta_crypto.Sodium,
+    aorta_crypto.Secp256k1,
+    aorta_crypto.Bls12381,
+} {
+    if core.ledger.mode == .DiskBackedFull && !core.mempool.is_empty() {
+        let sync_base = core.ledger.clone()
+        let queued = core.mempool.tx_ids_after(0u64, core.mempool.len())
+        for item in queued {
+            let (_, tx_id, _) = item
+            if core.mempool.get_tx(tx_id) is .Some(entry) {
+                prefill_ledger_keys_from_db(
+                    mut sync_base,
+                    mut core.chain_db,
+                    aorta_ledger.collect_tx_disk_keys(entry.tx),
+                    false,
+                )
+            }
+        }
+        let _ = core.mempool.sync_with_ledger(sync_base, eval_slot)
+    } else {
+        let _ = core.mempool.sync_with_ledger(core.ledger, eval_slot)
+    }
+}
+
+/// Returns the committed UTxO count from `chain_db`, falling back to `fallback` on I/O error.
+priv fn committed_utxo_count_or(
+    chain_db: aorta_storage.ChainDb,
+    fallback: u64,
+) -> u64 needs { std.sys.Fs } {
+    let r: Result<u64, aorta_storage.StorageError> = try {
+        Result.Ok(chain_db.ledger_utxo_count()?)
+    } catch {
+        err => Result.Err(err),
+    }
+    match r {
+        .Ok(c) => c,
+        .Err(_) => fallback,
+    }
+}
+
 priv fn epoch_no_for_slot(clock: SlotClock, slot: aorta_types.SlotNo) -> aorta_types.EpochNo {
     if clock.epoch_length == 0u64 {
         aorta_types.EpochNo { raw: 0u64 }
@@ -288,6 +666,8 @@ pub fn bridge_ledger_storage_delta(d: aorta_ledger.BlockStorageDelta) -> aorta_s
         created,
         pool_updates: d.pool_updates.clone(),
         new_epoch_state: .None,
+        account_updates: d.account_updates.clone(),
+        drep_updates: d.drep_updates.clone(),
     }
 }
 
@@ -563,7 +943,7 @@ priv fn sync_metrics_from_state(
     let slot_in_ep: u64 = slot_clock.slot_in_epoch(current_slot)
     let imm_cnt: u64 = chain_db.immutable_block_count()
     let vol_cnt: u64 = chain_db.volatile_block_count()
-    let utxo_cnt: u64 = ledger.utxos.len()
+    let utxo_cnt: u64 = ledger.live_utxo_count()
     let mp_len: u64 = mempool.len()
     let mp_bytes: u64 = mempool.total_bytes()
     let cur_kes: u64 = slot_clock.kes_period_of_slot(current_slot).raw
@@ -682,6 +1062,12 @@ pub fn NodeCore.open(
         if loaded.bootstrap is .Some(bs) {
             apply_bootstrap_state(mut st, bs)?
         }
+        st.system_start_ms = slot_clock.system_start_ns / 1_000_000i64
+        st.slot_length_ms = if slot_clock.slot_length_ns >= 1_000_000u64 {
+            slot_clock.slot_length_ns / 1_000_000u64
+        } else {
+            1000u64
+        }
         Result.Ok(st)
     } catch {
         err => Result.Err(err),
@@ -726,7 +1112,7 @@ pub fn NodeCore.open(
     ), NodeError> = try {
         if args.validate_db {
             try {
-                chain_db.verify_integrity()?
+                chain_db.verify_components_integrity()?
             } catch {
                 err => fail NodeError.Storage { err },
             }
@@ -734,6 +1120,11 @@ pub fn NodeCore.open(
 
         let mithril_state_opt: Option<aorta_mithril.MithrilBootstrapState> = try {
             aorta_mithril.load_bootstrap_state(args.database_path)?
+        } catch {
+            err => fail NodeError.Mithril { err },
+        }
+        let full_snap_opt: Option<aorta_mithril.FullLedgerSnapshot> = try {
+            aorta_mithril.load_full_snapshot(args.database_path)?
         } catch {
             err => fail NodeError.Mithril { err },
         }
@@ -749,14 +1140,15 @@ pub fn NodeCore.open(
         let imm_tip = chain_db.immutable_tip()
         let imm_count: u64 = 0u64
 
-        if imm_tip.point is .Origin && consensus_snap_opt is .Some(_) {
+        if imm_tip.point is .Origin && (full_snap_opt is .Some(_) || consensus_snap_opt is .Some(_)) {
             fail NodeError.InvalidState {
-                message: "mithril consensus snapshot present but immutable DB is empty; run bootstrap with chaindb import enabled",
+                message: "mithril ledger snapshot present but immutable DB is empty; run bootstrap with chaindb import enabled",
             }
         }
 
         // Replay persisted immutable blocks in canonical order, detecting Mithril
-        // consensus snapshots (`consensus_snapshot.cbor`) and immutable-only anchors.
+        // full snapshots (`full_snapshot.cbor` + UTxO-HD bases), consensus-only snapshots
+        // (`consensus_snapshot.cbor`), and immutable-only anchors.
         if imm_tip.point is .Block { slot: imm_tip_slot, .. } {
             let imm_blocks: Vec<aorta_storage.StoredBlock> = try {
                 chain_db.stream_immutable_range(.Origin, imm_tip.point)?
@@ -766,7 +1158,215 @@ pub fn NodeCore.open(
             let is_non_genesis_prefix: bool =
                 !imm_blocks.is_empty() && imm_blocks[0].meta.prev_hash is .Some(_)
 
-            if consensus_snap_opt is .Some(csnap) {
+            if full_snap_opt is .Some(fsnap) {
+                let .Some(ub_meta) = chain_db.utxo_base_meta() else {
+                    fail NodeError.InvalidState {
+                        message: "full_snapshot.cbor present but ledger/utxo_base is missing; rerun mithril bootstrap with --utxo-tables",
+                    }
+                }
+                let .Some(ab_meta) = chain_db.acct_base_meta() else {
+                    fail NodeError.InvalidState {
+                        message: "full_snapshot.cbor present but ledger/acct_base is missing; rerun mithril bootstrap with --utxo-tables",
+                    }
+                }
+                let .Some(db_meta) = chain_db.drep_base_meta() else {
+                    fail NodeError.InvalidState {
+                        message: "full_snapshot.cbor present but ledger/drep_base is missing; rerun mithril bootstrap with --utxo-tables",
+                    }
+                }
+                if ub_meta.snapshot_slot != fsnap.consensus.tip_slot
+                    || ub_meta.entry_count != fsnap.utxo_base_count
+                    || ub_meta.source_sha256.hex() != fsnap.tables_file_sha256
+                    || ab_meta.snapshot_slot != fsnap.consensus.tip_slot
+                    || ab_meta.entry_count != fsnap.acct_base_count
+                    || db_meta.snapshot_slot != fsnap.consensus.tip_slot
+                    || db_meta.entry_count != fsnap.drep_base_count
+                {
+                    fail NodeError.InvalidState {
+                        message: "Mithril UTxO/account/DRep base tables do not match full_snapshot.cbor at slot=${fsnap.consensus.tip_slot}",
+                    }
+                }
+                match chain_db.rew_base_meta() {
+                    .Some(rb_meta) => {
+                        if rb_meta.snapshot_slot != fsnap.consensus.tip_slot
+                            || rb_meta.entry_count != fsnap.rew_base_count
+                        {
+                            fail NodeError.InvalidState {
+                                message: "Mithril reward base table does not match full_snapshot.cbor at slot=${fsnap.consensus.tip_slot}",
+                            }
+                        }
+                    }
+                    .None => {
+                        if fsnap.rew_base_count > 0u64 {
+                            fail NodeError.InvalidState {
+                                message: "full_snapshot.cbor expects rew_base entries but ledger/rew_base is missing; rerun mithril bootstrap with --utxo-tables",
+                            }
+                        }
+                    }
+                }
+
+                let fseed: aorta_ledger.FullSnapshotSeed = full_snapshot_to_ledger_seed(fsnap)
+                ledger.hydrate_full_snapshot(fseed)
+                state_mode = .MithrilFullLedger {
+                    snapshot_hash: fsnap.consensus.snapshot_hash.clone(),
+                    snapshot_slot: fsnap.consensus.tip_slot,
+                    snapshot_epoch: fsnap.consensus.epoch,
+                    protocol_version: fsnap.consensus.protocol_version,
+                    utxo_base_count: fsnap.utxo_base_count,
+                }
+
+                let snap_tip = aorta_types.Tip {
+                    point: aorta_types.Point.Block {
+                        slot: aorta_types.SlotNo { raw: fsnap.consensus.tip_slot },
+                        hash: fsnap.consensus.tip_hash,
+                    },
+                    block_no: aorta_types.BlockNo { raw: fsnap.consensus.tip_block_no },
+                }
+                if chain_db.ledger_tip().point is .Origin {
+                    try {
+                        chain_db.seed_snapshot_tip(snap_tip)?
+                    } catch {
+                        err => fail NodeError.Storage { err },
+                    }
+                }
+                let db_tip_slot: u64 = match chain_db.ledger_tip().point {
+                    .Origin => 0u64,
+                    .Block { slot, .. } => slot.raw,
+                }
+                let replaying_committed: bool = db_tip_slot > fsnap.consensus.tip_slot
+
+                let imm_summaries: Vec<aorta_consensus.HeaderSummary> =
+                    Vec.with_capacity(imm_blocks.len())
+                let anchor_connected: bool = false
+                let replayed_after_snap: u64 = 0u64
+                for sb in imm_blocks {
+                    let env = try {
+                        aorta_codec.EraBlockEnvelope.decode(sb.raw_envelope.view_of())?
+                    } catch {
+                        err => fail NodeError.Codec { err },
+                    }
+                    let blk = try {
+                        aorta_codec.ConwayBlock.decode(env.block_bytes.view_of())?
+                    } catch {
+                        err => fail NodeError.Codec { err },
+                    }
+                    let summary = header_summary_from_header(blk.header)?
+                    if summary.slot.raw <= fsnap.consensus.tip_slot {
+                        if validate_anchored_conway_block(blk, ledger.praos_params) is .Err(reason) {
+                            fail NodeError.InvalidState {
+                                message: "Mithril pre-snapshot immutable block failed validation: ${reason}",
+                            }
+                        }
+                        if summary.slot.raw == fsnap.consensus.tip_slot {
+                            if summary.hash != fsnap.consensus.tip_hash {
+                                fail NodeError.InvalidState {
+                                    message: "Mithril immutable block at snapshot slot ${fsnap.consensus.tip_slot} hash mismatch",
+                                }
+                            }
+                            anchor_connected = true
+                        }
+                    } else {
+                        if replayed_after_snap == 0u64 {
+                            if summary.prev_hash != .Some(fsnap.consensus.tip_hash) {
+                                fail NodeError.InvalidState {
+                                    message: "Mithril immutable DB does not connect to full ledger snapshot tip slot=${fsnap.consensus.tip_slot}",
+                                }
+                            }
+                            anchor_connected = true
+                        }
+                        if replaying_committed && summary.slot.raw <= db_tip_slot {
+                            prefill_block_for_apply(
+                                mut ledger,
+                                mut chain_db,
+                                blk,
+                                true,
+                            )
+                            let _applied = try {
+                                aorta_ledger.apply_block(mut ledger, blk, true)?
+                            } catch {
+                                err => {
+                                    logger.warn(
+                                        "recovery",
+                                        "Mithril full-snapshot committed block replay failed",
+                                        [
+                                            kv_u64("slot", summary.slot.raw),
+                                            kv_u64("block_no", summary.block_no.raw),
+                                            kv_str("hash", summary.hash.hex()),
+                                            kv_str("error", "${err}"),
+                                        ],
+                                    )
+                                    fail NodeError.Ledger { err }
+                                },
+                            }
+                            if summary.slot.raw == db_tip_slot {
+                                let cnt = committed_utxo_count_or(chain_db, ledger.disk_utxo_count)
+                                ledger.evict_disk_cache(cnt)
+                                replaying_committed = false
+                            }
+                        } else {
+                            prefill_block_for_apply(
+                                mut ledger,
+                                mut chain_db,
+                                blk,
+                                false,
+                            )
+                            let applied = try {
+                                aorta_ledger.apply_block(mut ledger, blk, true)?
+                            } catch {
+                                err => {
+                                    let diag: str = if err == .Phase2ScriptFailed {
+                                        aorta_ledger.diagnose_block_phase2_failure(ledger, blk)
+                                    } else {
+                                        ""
+                                    }
+                                    logger.warn(
+                                        "recovery",
+                                        "Mithril full-snapshot post-snapshot block validation failed",
+                                        [
+                                            kv_u64("slot", summary.slot.raw),
+                                            kv_u64("block_no", summary.block_no.raw),
+                                            kv_str("hash", summary.hash.hex()),
+                                            kv_str("error", "${err}"),
+                                            kv_str("detail", diag),
+                                        ],
+                                    )
+                                    fail NodeError.Ledger { err }
+                                },
+                            }
+                            try {
+                                chain_db.apply_ledger_delta(bridge_ledger_storage_delta(applied.storage_delta))?
+                            } catch {
+                                err => fail NodeError.Storage { err },
+                            }
+                            let cnt = committed_utxo_count_or(chain_db, ledger.disk_utxo_count)
+                            ledger.evict_disk_cache(cnt)
+                        }
+                        replayed_after_snap += 1u64
+                    }
+                    imm_summaries.push(summary.clone())
+                    canonical_chain.push(CanonicalBlockRecord {
+                        point: aorta_types.Point.Block { slot: summary.slot, hash: summary.hash },
+                        hash: summary.hash,
+                        prev_hash: summary.prev_hash,
+                        block_no: summary.block_no,
+                        hfc_header_cbor: wrap_conway_hfc_header(blk.header.raw_header.view_of()),
+                        summary,
+                    })
+                    imm_count += 1u64
+                }
+                if !anchor_connected {
+                    fail NodeError.InvalidState {
+                        message: "Mithril immutable DB does not reach full ledger snapshot tip slot=${fsnap.consensus.tip_slot}",
+                    }
+                }
+                try {
+                    selector.seed_immutable_prefix(imm_summaries.view_of())?
+                } catch {
+                    _ => fail NodeError.InvalidState {
+                        message: "corrupted Mithril immutable chain order",
+                    },
+                }
+            } else if consensus_snap_opt is .Some(csnap) {
                 let seed: aorta_ledger.ConsensusSnapshotSeed = consensus_snapshot_to_ledger_seed(csnap)
                 ledger.hydrate_consensus_snapshot(seed)
                 state_mode = .MithrilConsensusSnapshot {
@@ -985,6 +1585,19 @@ pub fn NodeCore.open(
                                     err => fail NodeError.Ledger { err },
                                 }
                             }
+                            .MithrilFullLedger { .. } => {
+                                prefill_block_for_apply(
+                                    mut ledger,
+                                    mut chain_db,
+                                    blk,
+                                    true,
+                                )
+                                let _applied = try {
+                                    aorta_ledger.apply_block(mut ledger, blk, true)?
+                                } catch {
+                                    err => fail NodeError.Ledger { err },
+                                }
+                            }
                             .MithrilImmutableAnchor { .. } => {
                                 if validate_anchored_conway_block(blk, ledger.praos_params) is .Err(reason) {
                                     fail NodeError.InvalidState {
@@ -1013,7 +1626,19 @@ pub fn NodeCore.open(
                             summary,
                         })
                     }
+                    if state_mode is .MithrilFullLedger { .. } {
+                        let cnt = committed_utxo_count_or(chain_db, ledger.disk_utxo_count)
+                        ledger.evict_disk_cache(cnt)
+                    }
                 }
+            }
+        }
+
+        if args.validate_db {
+            try {
+                chain_db.verify_integrity()?
+            } catch {
+                err => fail NodeError.Storage { err },
             }
         }
 
@@ -1101,6 +1726,31 @@ pub fn NodeCore.open(
                 )
             }
         }
+        .MithrilFullLedger { snapshot_hash, snapshot_slot, snapshot_epoch, protocol_version, utxo_base_count } => {
+            if signer.is_block_producer() {
+                logger.info(
+                    "forger",
+                    "block forging enabled in Mithril full-ledger mode (UTxO-HD tx validation & inclusion; exact stake for epochs E..E+1)",
+                    [
+                        kv_str("snapshot_hash", snapshot_hash),
+                        kv_u64("snapshot_slot", snapshot_slot),
+                        kv_u64("snapshot_epoch", snapshot_epoch),
+                        kv_u64("utxo_base_count", utxo_base_count),
+                        kv_str("protocol_version", "${protocol_version.major}.${protocol_version.minor}"),
+                    ],
+                )
+            }
+            if recovered_ledger.current_epoch.raw > snapshot_epoch + 1u64 {
+                logger.warn(
+                    "forger",
+                    "full snapshot stake may drift past snapshot_epoch+1; refresh Mithril snapshot",
+                    [
+                        kv_u64("snapshot_epoch", snapshot_epoch),
+                        kv_u64("current_epoch", recovered_ledger.current_epoch.raw),
+                    ],
+                )
+            }
+        }
         .MithrilConsensusSnapshot { snapshot_hash, snapshot_slot, snapshot_epoch, protocol_version } => {
             if signer.is_block_producer() {
                 logger.info(
@@ -1130,6 +1780,7 @@ pub fn NodeCore.open(
 
     let chain_mode_label: str = match state_mode {
         .FullLedger => "full-ledger",
+        .MithrilFullLedger { .. } => "mithril-full-ledger",
         .MithrilConsensusSnapshot { .. } => "mithril-consensus-snapshot",
         .MithrilImmutableAnchor { .. } => "mithril-anchor",
     }
@@ -1141,7 +1792,7 @@ pub fn NodeCore.open(
             kv_u64("network_magic", loaded.shelley.network_magic.raw.to_u64()),
             kv_u64("recovered_blocks", canonical_chain.len()),
             kv_u64("tip_block_no", recovered_ledger.tip.block_no.raw),
-            kv_u64("utxo_count", recovered_ledger.utxos.len()),
+            kv_u64("utxo_count", recovered_ledger.live_utxo_count()),
             kv_str("chain_mode", chain_mode_label),
             kv_str("mode", if signer.is_block_producer() { "block-producer" } else { "relay" }),
         ],
@@ -1234,6 +1885,14 @@ priv fn reinsert_orphaned_block_txs(
                 auxiliary_data: aux_opt,
             }
             let tx_raw: Vec<u8> = tx.encode()
+            if core.ledger.mode == .DiskBackedFull {
+                prefill_mempool_keys_from_db(
+                    mut core.mempool,
+                    mut core.chain_db,
+                    aorta_ledger.collect_tx_disk_keys(tx),
+                    core.ledger.base_rewards_applied,
+                )
+            }
             let add_res: Result<aorta_mempool.MempoolEntry, aorta_mempool.MempoolError> = try {
                 Result.Ok(core.mempool.add_tx(tx, tx_raw)?)
             } catch {
@@ -1286,7 +1945,10 @@ pub fn NodeCore.on_slot_tick(
 } {
     // Advance mempool evaluation slot when slot moves forward.
     if slot.raw > core.mempool.eval_slot().raw {
-        let _ = core.mempool.sync_with_ledger(core.ledger, slot)
+        match core.state_mode {
+            .FullLedger | .MithrilFullLedger { .. } => sync_mempool_with_disk(mut core, slot),
+            .MithrilConsensusSnapshot { .. } | .MithrilImmutableAnchor { .. } => {},
+        }
     }
 
     if !core.signer.is_block_producer() {
@@ -1342,7 +2004,25 @@ pub fn NodeCore.on_slot_tick(
 
     let parent_ledger: aorta_ledger.LedgerState = if is_battle {
         match core.prev_ledger_before_tip {
-            .Some(prev) => prev.clone(),
+            .Some(prev) => {
+                if core.ledger.mode == .DiskBackedFull {
+                    // Roll back a clone of `core.ledger` rather than using `prev` directly so
+                    // tombstones and restored UTxOs mask the rival tip block's committed delta
+                    // in `core.chain_db` during disk prefetch.
+                    let rb_parent = core.ledger.clone()
+                    let rb_res: Result<u64, aorta_ledger.LedgerError> = try {
+                        Result.Ok(aorta_ledger.rollback_to(mut rb_parent, prev.tip.point)?)
+                    } catch {
+                        err => Result.Err(err),
+                    }
+                    match rb_res {
+                        .Ok(_) => rb_parent,
+                        .Err(_) => prev.clone(),
+                    }
+                } else {
+                    prev.clone()
+                }
+            }
             .None => {
                 sync_metrics_from_state(
                     core.metrics,
@@ -1369,11 +2049,30 @@ pub fn NodeCore.on_slot_tick(
 
     let eval_ledger = aorta_forger.ledger_for_slot(parent_ledger, slot)
     let candidate_txs: Vec<aorta_codec.ConwayTx> = match core.state_mode {
-        .FullLedger => core.mempool.select_txs_for_block(
+        .FullLedger | .MithrilFullLedger { .. } => core.mempool.select_txs_for_block(
             eval_ledger.pparams.max_block_body_size,
             eval_ledger.pparams.max_block_ex_units,
         ),
         .MithrilConsensusSnapshot { .. } | .MithrilImmutableAnchor { .. } => Vec.new(),
+    }
+
+    if parent_ledger.mode == .DiskBackedFull {
+        if !candidate_txs.is_empty() {
+            for tx in candidate_txs {
+                prefill_ledger_keys_from_db(
+                    mut parent_ledger,
+                    mut core.chain_db,
+                    aorta_ledger.collect_tx_disk_keys(tx),
+                    false,
+                )
+            }
+        }
+        prefill_base_rewards_for_epoch_crossing(
+            mut parent_ledger,
+            mut core.chain_db,
+            slot,
+            false,
+        )
     }
 
     let ctx = aorta_forger.ParentContext {
@@ -1774,10 +2473,18 @@ pub fn NodeCore.on_inbound_block(
                     rolled_back: 0u64,
                 }
             }
-            .FullLedger | .MithrilConsensusSnapshot { .. } => {
+            .FullLedger | .MithrilFullLedger { .. } | .MithrilConsensusSnapshot { .. } => {
                 let prev_epoch_raw: u64 = core.ledger.current_epoch.raw
                 let prev_snapshot = core.ledger.clone()
                 let stage_ledger = core.ledger.clone()
+                if stage_ledger.mode == .DiskBackedFull {
+                    prefill_block_for_apply(
+                        mut stage_ledger,
+                        mut core.chain_db,
+                        blk,
+                        false,
+                    )
+                }
                 let app_res: Result<aorta_ledger.AppliedBlock, aorta_ledger.LedgerError> = try {
                     Result.Ok(aorta_ledger.apply_block(mut stage_ledger, blk, true)?)
                 } catch {
@@ -1786,6 +2493,11 @@ pub fn NodeCore.on_inbound_block(
                 let applied: aorta_ledger.AppliedBlock = match app_res {
                     .Ok(a) => a,
                     .Err(err) => {
+                        let diag: str = if err == .Phase2ScriptFailed {
+                            aorta_ledger.diagnose_block_phase2_failure(stage_ledger, blk)
+                        } else {
+                            ""
+                        }
                         core.logger.warn(
                             "chain",
                             "rejected inbound block",
@@ -1793,6 +2505,7 @@ pub fn NodeCore.on_inbound_block(
                                 kv_u64("slot", summary.slot.raw),
                                 kv_u64("block_no", summary.block_no.raw),
                                 kv_str("error", "${err}"),
+                                kv_str("detail", diag),
                             ],
                         )
                         return .Rejected { reason: "ledger-apply-failed" }
@@ -1815,6 +2528,10 @@ pub fn NodeCore.on_inbound_block(
                 if delta_res is .Err(_) {
                     return .Rejected { reason: "ledger-db-apply-failed" }
                 }
+                if stage_ledger.mode == .DiskBackedFull {
+                    let cnt = committed_utxo_count_or(core.chain_db, stage_ledger.disk_utxo_count)
+                    stage_ledger.evict_disk_cache(cnt)
+                }
 
                 core.prev_ledger_before_tip = .Some(prev_snapshot)
                 core.ledger = stage_ledger
@@ -1826,9 +2543,9 @@ pub fn NodeCore.on_inbound_block(
                     hfc_header_cbor: wrap_conway_hfc_header(blk.header.raw_header.view_of()),
                     summary: summary.clone(),
                 })
-                if core.state_mode is .FullLedger {
+                if core.state_mode is .FullLedger || core.state_mode is .MithrilFullLedger { .. } {
                     let next_eval_slot = aorta_types.SlotNo { raw: summary.slot.raw + 1u64 }
-                    let _ = core.mempool.sync_with_ledger(core.ledger, next_eval_slot)
+                    sync_mempool_with_disk(mut core, next_eval_slot)
                 }
                 promote_finalized_prefix(mut core)
                 core.metrics.with(|m| { let _ = m.inbound_blocks_total.fetch_add(1u64, .Relaxed) })
@@ -1852,7 +2569,12 @@ pub fn NodeCore.on_inbound_block(
                         kv_u64("txs", blk.tx_bodies.len()),
                     ],
                 )
-                if core.state_mode is .MithrilConsensusSnapshot { snapshot_epoch, .. }
+                let drift_snap_epoch: Option<u64> = match core.state_mode {
+                    .MithrilConsensusSnapshot { snapshot_epoch, .. } => .Some(snapshot_epoch),
+                    .MithrilFullLedger { snapshot_epoch, .. } => .Some(snapshot_epoch),
+                    .FullLedger | .MithrilImmutableAnchor { .. } => .None,
+                }
+                if drift_snap_epoch is .Some(snapshot_epoch)
                     && core.ledger.current_epoch.raw > prev_epoch_raw
                     && core.ledger.current_epoch.raw > snapshot_epoch + 1u64
                 {
@@ -1964,7 +2686,19 @@ pub fn NodeCore.on_inbound_block(
             staged_deltas.push(tip_only_storage_delta(f_tip))
         } else {
             if i + 1u64 == plan.roll_forward.len() {
-                pre_tip_ledger = .Some(stage_ledger.clone())
+                let pre = stage_ledger.clone()
+                if pre.mode == .DiskBackedFull {
+                    pre.evict_disk_cache(pre.disk_utxo_count)
+                }
+                pre_tip_ledger = .Some(pre)
+            }
+            if stage_ledger.mode == .DiskBackedFull {
+                prefill_block_for_apply(
+                    mut stage_ledger,
+                    mut core.chain_db,
+                    f_blk,
+                    false,
+                )
             }
             let f_app_res: Result<aorta_ledger.AppliedBlock, aorta_ledger.LedgerError> = try {
                 Result.Ok(aorta_ledger.apply_block(mut stage_ledger, f_blk, true)?)
@@ -2006,6 +2740,10 @@ pub fn NodeCore.on_inbound_block(
             return .Rejected { reason: "chaindb-fork-apply-failed" }
         }
     }
+    if stage_ledger.mode == .DiskBackedFull {
+        let cnt = committed_utxo_count_or(core.chain_db, stage_ledger.disk_utxo_count)
+        stage_ledger.evict_disk_cache(cnt)
+    }
 
     // Truncate canonical_chain back to `plan.intersection` and append `staged_records`.
     let keep_len: u64 = match plan.intersection {
@@ -2043,8 +2781,8 @@ pub fn NodeCore.on_inbound_block(
         core.metrics.with(|m| { let _ = m.rollbacks_total.fetch_add(1u64, .Relaxed) })
     }
     core.metrics.with(|m| { let _ = m.inbound_blocks_total.fetch_add(1u64, .Relaxed) })
-    if core.state_mode is .FullLedger {
-        let _ = core.mempool.sync_with_ledger(core.ledger, aorta_types.SlotNo { raw: summary.slot.raw + 1u64 })
+    if core.state_mode is .FullLedger || core.state_mode is .MithrilFullLedger { .. } {
+        sync_mempool_with_disk(mut core, aorta_types.SlotNo { raw: summary.slot.raw + 1u64 })
         if !orphaned_hashes.is_empty() {
             reinsert_orphaned_block_txs(mut core, orphaned_hashes.view_of())
         }
@@ -2084,6 +2822,7 @@ pub fn NodeCore.on_submit_tx(
     era_id: u16,
     tx_cbor: Vec<u8>,
 ) -> Result<aorta_types.TxId, str> needs {
+    std.sys.Fs,
     aorta_crypto.Sodium,
     aorta_crypto.Secp256k1,
     aorta_crypto.Bls12381,
@@ -2095,7 +2834,7 @@ pub fn NodeCore.on_submit_tx(
         .MithrilConsensusSnapshot { .. } => {
             return .Err("tx submission unavailable in Mithril consensus-snapshot mode (UTxO tables excluded)")
         }
-        .FullLedger => {},
+        .FullLedger | .MithrilFullLedger { .. } => {},
     }
     if era_id != 6u16 {
         return .Err("unsupported era id ${era_id}; expected Conway (6)")
@@ -2107,6 +2846,14 @@ pub fn NodeCore.on_submit_tx(
     }
     let .Ok(tx) = tx_res else {
         return .Err("malformed Conway transaction CBOR")
+    }
+    if core.ledger.mode == .DiskBackedFull {
+        prefill_mempool_keys_from_db(
+            mut core.mempool,
+            mut core.chain_db,
+            aorta_ledger.collect_tx_disk_keys(tx),
+            core.ledger.base_rewards_applied,
+        )
     }
     let add_res: Result<aorta_mempool.MempoolEntry, aorta_mempool.MempoolError> = try {
         Result.Ok(core.mempool.add_tx(tx, tx_cbor)?)
@@ -2204,7 +2951,7 @@ pub fn NodeCore.on_local_query(core: NodeCore, query_cbor: [u8]) -> Vec<u8> {
             } else if q == LOCAL_QUERY_EPOCH {
                 enc.u64(core.ledger.current_epoch.raw)
             } else if q == LOCAL_QUERY_UTXO_COUNT {
-                enc.u64(core.ledger.utxos.len())
+                enc.u64(core.ledger.live_utxo_count())
             } else if q == LOCAL_QUERY_BLOCK_NO {
                 enc.u64(core.ledger.tip.block_no.raw)
             } else {

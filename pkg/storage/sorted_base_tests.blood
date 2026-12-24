@@ -1,0 +1,239 @@
+/// Unit & integration tests for `SortedBaseWriter`/`SortedBaseReader` and
+/// UTxO-HD immutable-base + tombstone-aware `LedgerDb` / `ChainDb` operations.
+namespace aorta_storage
+
+priv fn sb_make_key34(seq: u64) -> [u8; 34] {
+    let k: [u8; 34] = [0u8; 34]
+    // Put big-endian seq in bytes 24..32 so keys are strictly ascending.
+    k[24u64] = ((seq >> 56u64) & 0xffu64).to_u8()
+    k[25u64] = ((seq >> 48u64) & 0xffu64).to_u8()
+    k[26u64] = ((seq >> 40u64) & 0xffu64).to_u8()
+    k[27u64] = ((seq >> 32u64) & 0xffu64).to_u8()
+    k[28u64] = ((seq >> 24u64) & 0xffu64).to_u8()
+    k[29u64] = ((seq >> 16u64) & 0xffu64).to_u8()
+    k[30u64] = ((seq >> 8u64) & 0xffu64).to_u8()
+    k[31u64] = (seq & 0xffu64).to_u8()
+    k[32u64] = 0u8
+    k[33u64] = (seq & 0x0fu64).to_u8()
+    k
+}
+
+priv fn sb_hex(s: str) -> Vec<u8> {
+    try {
+        std.enc.hex_decode_vec(s)?
+    } catch {
+        std.Malformed { .. } => {
+            assert false
+            Vec.new()
+        },
+    }
+}
+
+test "SortedBaseWriter and SortedBaseReader serve multi-block binary search, reject out-of-order keys, and catch CRC corruption" {
+    provide { std.sys.MemFs } {
+        let dir = "/sb_basic"
+        let sha = test_hash32(0x77u8)
+
+        // Write 200 entries spanning 4 blocks (64 + 64 + 64 + 8).
+        let w = SortedBaseWriter.create(dir, "utxo_base", 131_397_079u64, 34u32)?
+        let write_err: Option<StorageError> = .None
+        for i in 1u64..201u64 {
+            let k = sb_make_key34(i * 2u64)
+            let v: Vec<u8> = [0x01u8, (i & 0xffu64).to_u8(), ((i >> 8u64) & 0xffu64).to_u8()]
+            let step: Result<(), StorageError> = try {
+                w.push_entry(k, v.view_of(), i * 1_000_000u64)?
+                Result.Ok(())
+            } catch {
+                e => Result.Err(e),
+            }
+            if step is .Err(e) {
+                write_err = .Some(e)
+                break
+            }
+        }
+        if write_err is .Some(e) {
+            w.abort()
+            fail e
+        }
+        let meta = w.finish(sha)?
+        assert meta.snapshot_slot == 131_397_079u64
+        assert meta.entry_count == 200u64
+        assert meta.block_count == 4u64
+        assert meta.total_lovelace == 20_100_000_000u64
+        assert meta.key_len == 34u32
+        assert meta.source_sha256 == sha
+
+        {
+            let .Some(r) = SortedBaseReader.open_opt(dir, "utxo_base")? else {
+                assert false
+                return
+            }
+            defer SortedBaseReader.close_quiet(move r)
+            assert r.meta() == meta
+
+            // Check first, block boundaries (63, 64, 65, 128, 129, 192, 193), and last.
+            let probe_ids: [u64; 9] = [1u64, 63u64, 64u64, 65u64, 128u64, 129u64, 192u64, 193u64, 200u64]
+            for idx in probe_ids {
+                let k = sb_make_key34(idx * 2u64)
+                let .Some(v) = r.get(k)? else {
+                    assert false
+                    return
+                }
+                assert v.len() == 3u64
+                assert v[1u64] == (idx & 0xffu64).to_u8()
+                assert v[2u64] == ((idx >> 8u64) & 0xffu64).to_u8()
+            }
+
+            // Missing keys: before first (0), between entries (129), after last (500).
+            assert r.get(sb_make_key34(0u64))?.is_none()
+            assert r.get(sb_make_key34(129u64))?.is_none()
+            assert r.get(sb_make_key34(500u64))?.is_none()
+        }
+
+        // Out-of-order key must fail IntegrityError and clean up on abort.
+        {
+            let w2 = SortedBaseWriter.create(dir, "bad_order", 10u64, 34u32)?
+            defer SortedBaseWriter.abort(move w2)
+            w2.push_entry(sb_make_key34(10u64), [1u8], 0u64)?
+            let ooo: Result<(), StorageError> = try {
+                w2.push_entry(sb_make_key34(10u64), [2u8], 0u64)?
+                Result.Ok(())
+            } catch {
+                e => Result.Err(e),
+            }
+            assert ooo is .Err(.IntegrityError)
+        }
+
+        // Flip a byte in utxo_base.dat block payload and verify CRC-32C catches corruption!
+        let dat_path = "${dir}/utxo_base.dat"
+        let dat_bytes = try { std.sys.Fs.read(dat_path)? } catch { _ => { assert false; return } }
+        let corrupt = flip_byte_at(dat_bytes.view_of(), 90u64)
+        fs_write_durable(dat_path, corrupt.view_of())?
+        {
+            let .Some(r_bad) = SortedBaseReader.open_opt(dir, "utxo_base")? else {
+                assert false
+                return
+            }
+            defer SortedBaseReader.close_quiet(move r_bad)
+            let look_res: Result<Option<Vec<u8>>, StorageError> = try {
+                Result.Ok(r_bad.get(sb_make_key34(2u64))?)
+            } catch {
+                e => Result.Err(e),
+            }
+            assert look_res is .Err(.ChecksumMismatch { .. })
+        }
+    }
+}
+
+test "ChainDb UTxO-HD base store decodes MemPack TxOuts, hides spent base UTxOs via tombstones, restores on rollback, and survives reopen" {
+    provide { std.sys.MemFs } {
+        let root = "/chain_utxohd"
+        let k1_vec = sb_hex("00001a2493f77dcdc7a43e4edd491d30f02e78563f5a4c602185869421d0b5ae0001")
+        let v1_vec = sb_hex("02015691d68ad87582fc89b9ac43fd0227cfa4108efb791b9987b290a9ba85b06c5a4edd9c1b857a1b55106ee40191bb091025984a9d01000000f68597d600c99f00")
+        let k2_vec = sb_hex("00002435e40d68a58b5130644c845c05fa8e36e3935a905f718e6fa611f0304a0002")
+        let v2_vec = sb_hex("001d60986cdecfc4f555a8605d621505a4a82c25c574f59fd0b79e2acdaf0200eedd01")
+        let acct_key: [u8; 29] = [1u8; 29]
+        let acct_val: [u8; 4] = [0xdeu8, 0xadu8, 0xbeu8, 0xefu8]
+        let snap_tip = aorta_types.Tip {
+            point: .Block { slot: aorta_types.SlotNo { raw: 131_397_079u64 }, hash: test_hash32(0x01u8) },
+            block_no: aorta_types.BlockNo { raw: 4_987_892u64 },
+        }
+        let inp1 = try { aorta_codec.decode_mempack_txin(k1_vec.view_of())? } catch { _ => { assert false; return } }
+        let inp2 = try { aorta_codec.decode_mempack_txin(k2_vec.view_of())? } catch { _ => { assert false; return } }
+        let uk1 = UtxoKey { tx_id: inp1.tx_id, output_index: inp1.index }
+        let uk2 = UtxoKey { tx_id: inp2.tx_id, output_index: inp2.index }
+        let uk3 = test_utxo(0x99u8, 0u64)
+
+        {
+            let db = ChainDb.open(root, ChainDbConfig.default_config())?
+            defer ChainDb.close_quiet(move db)
+
+            // Write 2 real Preview MemPack UTxOs into `<root>/ledger/utxo_base.{dat,idx}`
+            // plus 1 account into `acct_base.{dat,idx}`.
+            let uw = SortedBaseWriter.create(db.ledger_dir(), UTXO_BASE_STEM, 131_397_079u64, 34u32)?
+            let uw_res: Result<(), StorageError> = try {
+                uw.push_entry(k1_vec.view_of(), v1_vec.view_of(), 1_200_000u64)?
+                uw.push_entry(k2_vec.view_of(), v2_vec.view_of(), 1_814_145u64)?
+                Result.Ok(())
+            } catch {
+                e => Result.Err(e),
+            }
+            if uw_res is .Err(e) {
+                uw.abort()
+                fail e
+            }
+            let umeta = uw.finish(test_hash32(0x11u8))?
+            assert umeta.entry_count == 2u64
+
+            let aw = SortedBaseWriter.create(db.ledger_dir(), ACCT_BASE_STEM, 131_397_079u64, 29u32)?
+            let aw_res: Result<(), StorageError> = try {
+                aw.push_entry(acct_key, acct_val, 0u64)?
+                Result.Ok(())
+            } catch {
+                e => Result.Err(e),
+            }
+            if aw_res is .Err(e) {
+                aw.abort()
+                fail e
+            }
+            let _ = aw.finish(test_hash32(0x22u8))?
+
+            db.reload_snapshot_bases()?
+            db.seed_snapshot_tip(snap_tip)?
+            // Idempotent second seed call succeeds.
+            db.seed_snapshot_tip(snap_tip)?
+
+            assert db.ledger_utxo_count()? == 2u64
+            let .Some(out1) = db.get_utxo_decoded(uk1)? else { assert false; return }
+            assert out1.value.coin.lovelace == 1_200_000u64
+            let .Some(out2) = db.get_utxo_decoded(uk2)? else { assert false; return }
+            assert out2.value.coin.lovelace == 1_814_145u64
+            let .Some(ac1) = db.get_account_raw(acct_key)? else { assert false; return }
+            assert ac1.len() == 4u64 && ac1[0u64] == 0xdeu8
+
+            // Apply a post-snapshot block spending uk1, creating uk3, and deleting acct_key.
+            let out3_cbor = out2.encode()
+            let blk1 = make_test_block(131_397_100u64, 4_987_893u64, 0x02u8, .Some(0x01u8))?
+            let acct_upd: Vec<(Vec<u8>, Option<Vec<u8>>)> = [(clone_u8_vec(acct_key), .None)]
+            let delta1 = LedgerBlockDelta {
+                point: blk1.meta.point,
+                block_no: blk1.meta.block_no,
+                spent: [uk1],
+                created: [(uk3, out3_cbor.clone())],
+                pool_updates: Vec.new(),
+                new_epoch_state: .None,
+                account_updates: move acct_upd,
+                drep_updates: Vec.new(),
+            }
+            db.add_and_apply_block(blk1, delta1)?
+
+            assert db.ledger_utxo_count()? == 2u64 // 2 base + 1 created - 1 tombstone
+            assert db.get_utxo_decoded(uk1)?.is_none()
+            assert db.get_utxo_decoded(uk2)?.is_some()
+            assert db.get_utxo_decoded(uk3)?.is_some()
+            assert db.get_account_raw(acct_key)?.is_none()
+        }
+
+        // Reopen: tombstone + created UTxO + deleted account persist!
+        {
+            let db2 = ChainDb.open(root, ChainDbConfig.default_config())?
+            defer ChainDb.close_quiet(move db2)
+            db2.verify_integrity()?
+            assert db2.ledger_utxo_count()? == 2u64
+            assert db2.get_utxo_decoded(uk1)?.is_none()
+            assert db2.get_utxo_decoded(uk3)?.is_some()
+            assert db2.get_account_raw(acct_key)?.is_none()
+
+            // Rollback to snapshot tip: uk1 and acct_key reappear, uk3 disappears!
+            let undone = db2.rollback_to(snap_tip.point)?
+            assert undone == 1u64
+            assert db2.ledger_utxo_count()? == 2u64
+            let .Some(restored1) = db2.get_utxo_decoded(uk1)? else { assert false; return }
+            assert restored1.value.coin.lovelace == 1_200_000u64
+            assert db2.get_utxo_decoded(uk3)?.is_none()
+            let .Some(restored_ac) = db2.get_account_raw(acct_key)? else { assert false; return }
+            assert restored_ac.len() == 4u64 && restored_ac[0u64] == 0xdeu8
+            db2.verify_integrity()?
+        }
+    }
+}

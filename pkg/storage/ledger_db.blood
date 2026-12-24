@@ -22,11 +22,25 @@ pub const PREFIX_UTXO: u8 = 0x01u8
 pub const PREFIX_POOL: u8 = 0x02u8
 pub const PREFIX_UNDO: u8 = 0x03u8
 pub const PREFIX_META: u8 = 0x04u8
+pub const PREFIX_UTXO_TOMBSTONE: u8 = 0x05u8
+pub const PREFIX_ACCT: u8 = 0x06u8
+pub const PREFIX_ACCT_TOMBSTONE: u8 = 0x07u8
+pub const PREFIX_DREP: u8 = 0x08u8
+pub const PREFIX_DREP_TOMBSTONE: u8 = 0x09u8
 
 priv const UNDO_MAGIC: [u8; 4] = [0x41u8, 0x55u8, 0x4eu8, 0x44u8] // "AUND"
+priv const UNDO_MAGIC_V2: [u8; 4] = [0x41u8, 0x55u8, 0x4eu8, 0x32u8] // "AUN2"
 priv const UTXO_KEY_LEN: u64 = 41u64
 priv const POOL_KEY_LEN: u64 = 29u64
 priv const UNDO_KEY_LEN: u64 = 9u64
+
+/// Prior overlay state tag for reversible account/DRep delta undo records:
+/// - `0`: key was absent from `kv` (neither delta nor tombstone existed)
+/// - `1`: key had an explicit value in `kv` (restore `val`)
+/// - `2`: key had an explicit tombstone in `kv` (restore tombstone)
+priv const UNDO_STATE_NONE: u8 = 0u8
+priv const UNDO_STATE_VALUE: u8 = 1u8
+priv const UNDO_STATE_TOMBSTONE: u8 = 2u8
 
 /// Unique identifier for a Cardano UTxO entry (`tx_id` + output index).
 @derive(Copy, Eq, Hash)
@@ -43,6 +57,8 @@ pub struct LedgerBlockDelta {
     pub created: Vec<(UtxoKey, Vec<u8>)>,
     pub pool_updates: Vec<(aorta_types.PoolId, Option<Vec<u8>>)>,
     pub new_epoch_state: Option<Vec<u8>>,
+    pub account_updates: Vec<(Vec<u8>, Option<Vec<u8>>)> = Vec.new(),
+    pub drep_updates: Vec<(Vec<u8>, Option<Vec<u8>>)> = Vec.new(),
 }
 
 /// Durable undo record capturing every prior value needed to reverse one applied block.
@@ -55,6 +71,9 @@ pub struct UndoBlock {
     pub prev_pools: Vec<(aorta_types.PoolId, Option<Vec<u8>>)>,
     pub prev_epoch_state: Option<Vec<u8>>,
     pub epoch_changed: bool = false,
+    pub spent_base_utxos: Vec<UtxoKey> = Vec.new(),
+    pub prev_accounts: Vec<(Vec<u8>, u8, Vec<u8>)> = Vec.new(),
+    pub prev_dreps: Vec<(Vec<u8>, u8, Vec<u8>)> = Vec.new(),
 }
 
 /// Linear MVCC snapshot handle over `LedgerDb`, wrapping `kv.Snapshot`.
@@ -77,14 +96,20 @@ pub fn LedgerSnapshot.release_closed(move snap: LedgerSnapshot) -> Result<(), Le
     }
 }
 
-/// Linear crash-safe LedgerDB handle wrapping `kv.KvDb`.
+/// Linear crash-safe LedgerDB handle wrapping `kv.KvDb` and optional immutable
+/// UTxO-HD snapshot base tables (`utxo_base`, `acct_base`, `drep_base`, `rew_base`).
 /// Must be closed via `LedgerDb.close(move db)` or `LedgerDb.close_quiet(move db)`.
 pub linear struct LedgerDb {
+    priv dir: str,
     priv kv: kv.KvDb,
     priv durability: kv.Durability,
     priv tip: aorta_types.Tip,
     priv undo_seq: u64,
     priv pruned_before_slot: Option<aorta_types.SlotNo>,
+    priv utxo_base: Option<SortedBaseReader>,
+    priv acct_base: Option<SortedBaseReader>,
+    priv drep_base: Option<SortedBaseReader>,
+    priv rew_base: Option<SortedBaseReader>,
 }
 
 // ============================================================================
@@ -101,6 +126,41 @@ priv fn encode_utxo_key(k: UtxoKey) -> Vec<u8> {
     out.push_bytes(k.tx_id.hash.bytes)
     out.push_u64_be(k.output_index)
     out.into_vec()
+}
+
+priv fn encode_utxo_tombstone_key(k: UtxoKey) -> Vec<u8> {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(UTXO_KEY_LEN)
+    out.push_byte(PREFIX_UTXO_TOMBSTONE)
+    out.push_bytes(k.tx_id.hash.bytes)
+    out.push_u64_be(k.output_index)
+    out.into_vec()
+}
+
+priv fn encode_prefixed_key(prefix: u8, raw_key: [u8]) -> Vec<u8> {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1u64 + raw_key.len())
+    out.push_byte(prefix)
+    if !raw_key.is_empty() {
+        out.push_bytes(raw_key)
+    }
+    out.into_vec()
+}
+
+priv fn encode_utxo_base_key34(k: UtxoKey) -> Option<[u8; 34]> {
+    if k.output_index > 0xffffu64 {
+        return .None
+    }
+    try {
+        .Some(aorta_codec.encode_mempack_txin(aorta_codec.TxInput {
+            tx_id: k.tx_id,
+            index: k.output_index,
+        })?)
+    } catch {
+        aorta_types.CodecError.MalformedCbor => .None,
+        aorta_types.CodecError.Truncated => .None,
+        aorta_types.CodecError.InvalidProtocolId => .None,
+        aorta_types.CodecError.InvalidHashLength { .. } => .None,
+        aorta_types.CodecError.TrailingBytes => .None,
+    }
 }
 
 priv fn encode_pool_key(pid: aorta_types.PoolId) -> Vec<u8> {
@@ -148,8 +208,15 @@ priv fn decode_u64_be(src: [u8]) -> u64 fails { StorageError } {
 // ============================================================================
 
 priv fn encode_undo_block(u: UndoBlock) -> Vec<u8> fails { StorageError } {
+    let is_v2: bool = !u.spent_base_utxos.is_empty()
+        || !u.prev_accounts.is_empty()
+        || !u.prev_dreps.is_empty()
     let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64)
-    out.push_bytes(UNDO_MAGIC)
+    if is_v2 {
+        out.push_bytes(UNDO_MAGIC_V2)
+    } else {
+        out.push_bytes(UNDO_MAGIC)
+    }
     out.push_u64_le(u.seq)
     encode_point_into(u.point, mut out)
     encode_tip_into(u.prev_tip, mut out)
@@ -157,6 +224,9 @@ priv fn encode_undo_block(u: UndoBlock) -> Vec<u8> fails { StorageError } {
     if u.spent_utxos.len() > 0xffff_ffffu64
         || u.created_utxos.len() > 0xffff_ffffu64
         || u.prev_pools.len() > 0xffff_ffffu64
+        || u.spent_base_utxos.len() > 0xffff_ffffu64
+        || u.prev_accounts.len() > 0xffff_ffffu64
+        || u.prev_dreps.len() > 0xffff_ffffu64
     {
         fail .IntegrityError
     }
@@ -219,9 +289,75 @@ priv fn encode_undo_block(u: UndoBlock) -> Vec<u8> fails { StorageError } {
         }
     }
 
+    if is_v2 {
+        out.push_u32_le(u.spent_base_utxos.len().to_u32())
+        for i in 0u64..u.spent_base_utxos.len() {
+            let key: UtxoKey = u.spent_base_utxos[i]
+            out.push_bytes(key.tx_id.hash.bytes)
+            out.push_u64_le(key.output_index)
+        }
+        encode_state_undo_vec(u.prev_accounts.view_of(), mut out)?
+        encode_state_undo_vec(u.prev_dreps.view_of(), mut out)?
+    }
+
     let csum: u32 = crc32c(out.view_of())
     out.push_u32_le(csum)
     out.into_vec()
+}
+
+priv fn encode_state_undo_vec(
+    items: [(Vec<u8>, u8, Vec<u8>)],
+    mut out: std.bytes.Bytes,
+) fails { StorageError } {
+    out.push_u32_le(items.len().to_u32())
+    for i in 0u64..items.len() {
+        let k: [u8] = items[i].0.view_of()
+        let st: u8 = items[i].1
+        let v: [u8] = items[i].2.view_of()
+        if k.len > 0xffffu64 || v.len > 0xffff_ffffu64 {
+            fail .IntegrityError
+        }
+        out.push_u16_le(k.len.to_u16())
+        if k.len > 0u64 {
+            out.push_bytes(k)
+        }
+        out.push_byte(st)
+        if st == UNDO_STATE_VALUE {
+            out.push_u32_le(v.len.to_u32())
+            if v.len > 0u64 {
+                out.push_bytes(v)
+            }
+        }
+    }
+}
+
+priv fn decode_state_undo_vec(
+    mut r: std.bytes.Reader,
+) -> Vec<(Vec<u8>, u8, Vec<u8>)> fails { StorageError } {
+    let .Some(cnt_u32) = r.u32_le() else { fail .CorruptChunk }
+    let cnt: u64 = cnt_u32.to_u64()
+    let out: Vec<(Vec<u8>, u8, Vec<u8>)> = Vec.with_capacity(cnt)
+    for _ in 0u64..cnt {
+        let .Some(klen_u16) = r.u16_le() else { fail .CorruptChunk }
+        let key: Vec<u8> = match r.take(klen_u16.to_u64()) {
+            .Some(kslice) => clone_u8_vec(kslice),
+            .None => fail .CorruptChunk,
+        }
+        let .Some(st) = r.u8() else { fail .CorruptChunk }
+        if st == UNDO_STATE_VALUE {
+            let .Some(vlen_u32) = r.u32_le() else { fail .CorruptChunk }
+            let val: Vec<u8> = match r.take(vlen_u32.to_u64()) {
+                .Some(vslice) => clone_u8_vec(vslice),
+                .None => fail .CorruptChunk,
+            }
+            out.push((move key, st, move val))
+        } else if st == UNDO_STATE_NONE || st == UNDO_STATE_TOMBSTONE {
+            out.push((move key, st, Vec.new()))
+        } else {
+            fail .CorruptChunk
+        }
+    }
+    out
 }
 
 priv fn decode_undo_block(src: [u8]) -> UndoBlock fails { StorageError } {
@@ -234,10 +370,16 @@ priv fn decode_undo_block(src: [u8]) -> UndoBlock fails { StorageError } {
 
     let r: std.bytes.Reader = std.bytes.Reader.new(src[0u64..crc_at])
     let .Some(magic) = r.take(4u64) else { fail .CorruptChunk }
-    for i in 0u64..4u64 {
-        if magic[i] != UNDO_MAGIC[i] {
-            fail .CorruptChunk
-        }
+    let is_v1: bool = magic[0u64] == UNDO_MAGIC[0u64]
+        && magic[1u64] == UNDO_MAGIC[1u64]
+        && magic[2u64] == UNDO_MAGIC[2u64]
+        && magic[3u64] == UNDO_MAGIC[3u64]
+    let is_v2: bool = magic[0u64] == UNDO_MAGIC_V2[0u64]
+        && magic[1u64] == UNDO_MAGIC_V2[1u64]
+        && magic[2u64] == UNDO_MAGIC_V2[2u64]
+        && magic[3u64] == UNDO_MAGIC_V2[3u64]
+    if !is_v1 && !is_v2 {
+        fail .CorruptChunk
     }
     let .Some(seq) = r.u64_le() else { fail .CorruptChunk }
     let point: aorta_types.Point = decode_point_from(mut r)?
@@ -307,6 +449,24 @@ priv fn decode_undo_block(src: [u8]) -> UndoBlock fails { StorageError } {
         fail .CorruptChunk
     }
 
+    let spent_base_utxos: Vec<UtxoKey> = Vec.new()
+    let prev_accounts: Vec<(Vec<u8>, u8, Vec<u8>)> = Vec.new()
+    let prev_dreps: Vec<(Vec<u8>, u8, Vec<u8>)> = Vec.new()
+    if is_v2 {
+        let .Some(sb_cnt_u32) = r.u32_le() else { fail .CorruptChunk }
+        let sb_cnt: u64 = sb_cnt_u32.to_u64()
+        for _ in 0u64..sb_cnt {
+            let tx_hash: aorta_types.Hash32 = read_hash32(mut r)?
+            let .Some(out_idx) = r.u64_le() else { fail .CorruptChunk }
+            spent_base_utxos.push(UtxoKey {
+                tx_id: aorta_types.TxId { hash: tx_hash },
+                output_index: out_idx,
+            })
+        }
+        prev_accounts = decode_state_undo_vec(mut r)?
+        prev_dreps = decode_state_undo_vec(mut r)?
+    }
+
     if !r.is_empty() {
         fail .CorruptChunk
     }
@@ -320,6 +480,9 @@ priv fn decode_undo_block(src: [u8]) -> UndoBlock fails { StorageError } {
         prev_pools,
         prev_epoch_state,
         epoch_changed,
+        spent_base_utxos,
+        prev_accounts,
+        prev_dreps,
     }
 }
 
@@ -437,11 +600,29 @@ priv fn ledger_execute_rollback(
             batch.delete(k.view_of())
         }
 
-        // 2. Restore UTxOs spent/overwritten by this block SECOND.
+        // 2. Restore UTxOs spent/overwritten by this block SECOND, and remove base tombstones.
         for i in 0u64..undo.spent_utxos.len() {
             let k: Vec<u8> = encode_utxo_key(undo.spent_utxos[i].0)
             batch.put(k.view_of(), undo.spent_utxos[i].1.view_of())
         }
+        for i in 0u64..undo.spent_base_utxos.len() {
+            let tk: Vec<u8> = encode_utxo_tombstone_key(undo.spent_base_utxos[i])
+            batch.delete(tk.view_of())
+        }
+
+        // 2b. Restore prior account and DRep overlay entries.
+        apply_state_undo_batch(
+            mut batch,
+            PREFIX_ACCT,
+            PREFIX_ACCT_TOMBSTONE,
+            undo.prev_accounts.view_of(),
+        )
+        apply_state_undo_batch(
+            mut batch,
+            PREFIX_DREP,
+            PREFIX_DREP_TOMBSTONE,
+            undo.prev_dreps.view_of(),
+        )
 
         // 3. Restore prior pool records.
         for i in 0u64..undo.prev_pools.len() {
@@ -487,6 +668,88 @@ priv fn ledger_execute_rollback(
     rolled_back
 }
 
+priv fn apply_state_undo_batch(
+    mut batch: kv.WriteBatch,
+    val_prefix: u8,
+    tomb_prefix: u8,
+    undos: [(Vec<u8>, u8, Vec<u8>)],
+) {
+    for i in 0u64..undos.len() {
+        let rk: [u8] = undos[i].0.view_of()
+        let st: u8 = undos[i].1
+        let vk: Vec<u8> = encode_prefixed_key(val_prefix, rk)
+        let tk: Vec<u8> = encode_prefixed_key(tomb_prefix, rk)
+        if st == UNDO_STATE_NONE {
+            batch.delete(vk.view_of())
+            batch.delete(tk.view_of())
+        } else if st == UNDO_STATE_VALUE {
+            batch.put(vk.view_of(), undos[i].2.view_of())
+            batch.delete(tk.view_of())
+        } else {
+            batch.delete(vk.view_of())
+            batch.put(tk.view_of(), [1u8])
+        }
+    }
+}
+
+priv fn stage_kv_overlay_updates(
+    mut kdb: kv.KvDb,
+    mut batch: kv.WriteBatch,
+    val_prefix: u8,
+    tomb_prefix: u8,
+    updates: [(Vec<u8>, Option<Vec<u8>>)],
+    has_base: bool,
+) -> Vec<(Vec<u8>, u8, Vec<u8>)> needs { std.sys.Fs } fails { StorageError } {
+    let undos: Vec<(Vec<u8>, u8, Vec<u8>)> = Vec.with_capacity(updates.len())
+    let seen: std.Set<Vec<u8>> = std.Set.new()
+    for i in 0u64..updates.len() {
+        let raw_k: Vec<u8> = clone_u8_vec(updates[i].0.view_of())
+        let vk: Vec<u8> = encode_prefixed_key(val_prefix, raw_k.view_of())
+        let tk: Vec<u8> = encode_prefixed_key(tomb_prefix, raw_k.view_of())
+        if seen.insert(raw_k.clone()) {
+            match kv_get_wrapped(mut kdb, vk.view_of())? {
+                .Some(old_v) => undos.push((raw_k, UNDO_STATE_VALUE, old_v)),
+                .None => {
+                    if kv_get_wrapped(mut kdb, tk.view_of())? is .Some(_) {
+                        undos.push((raw_k, UNDO_STATE_TOMBSTONE, Vec.new()))
+                    } else {
+                        undos.push((raw_k, UNDO_STATE_NONE, Vec.new()))
+                    }
+                },
+            }
+        }
+        match updates[i].1 {
+            .Some(v) => {
+                batch.put(vk.view_of(), v.view_of())
+                batch.delete(tk.view_of())
+            },
+            .None => {
+                batch.delete(vk.view_of())
+                if has_base {
+                    batch.put(tk.view_of(), [1u8])
+                } else {
+                    batch.delete(tk.view_of())
+                }
+            },
+        }
+    }
+    undos
+}
+
+priv fn close_opt_base_quiet(move opt: Option<SortedBaseReader>) needs { std.sys.Fs } {
+    match move opt {
+        .Some(r) => SortedBaseReader.close_quiet(move r),
+        .None => (),
+    }
+}
+
+priv fn close_opt_base(move opt: Option<SortedBaseReader>) needs { std.sys.Fs } fails { StorageError } {
+    match move opt {
+        .Some(r) => SortedBaseReader.close(move r)?,
+        .None => (),
+    }
+}
+
 priv fn ledger_load_and_recover(mut db: LedgerDb) needs { std.sys.Fs } fails { StorageError } {
     let tip_key: Vec<u8> = meta_tip_key()
     db.tip = match kv_get_wrapped(mut db.kv, tip_key.view_of())? {
@@ -529,19 +792,80 @@ pub fn LedgerDb.open(dir: str) -> LedgerDb needs { std.sys.Fs } fails { StorageE
 }
 
 /// Opens (or initializes) a `LedgerDb` under `dir` with explicit `kv.Config`.
-/// Automatically completes any in-flight crash-interrupted rollback before returning.
+/// Automatically completes any in-flight crash-interrupted rollback before returning,
+/// and attaches any committed immutable UTxO-HD base tables (`utxo_base`, `acct_base`, `drep_base`).
 pub fn LedgerDb.open_with(dir: str, config: kv.Config) -> LedgerDb needs { std.sys.Fs } fails { StorageError } {
     let kdb: kv.KvDb = try {
         kv.KvDb.open_with(dir, config)?
     } catch {
         e => fail map_kv_err(e)
     }
+    let ub_res: Result<Option<SortedBaseReader>, StorageError> = try {
+        Result.Ok(SortedBaseReader.open_opt(dir, UTXO_BASE_STEM)?)
+    } catch {
+        err => Result.Err(err),
+    }
+    let utxo_base: Option<SortedBaseReader> = match move ub_res {
+        .Ok(r) => r,
+        .Err(err) => {
+            kv.KvDb.close_quiet(move kdb)
+            fail err
+        },
+    }
+    let ab_res: Result<Option<SortedBaseReader>, StorageError> = try {
+        Result.Ok(SortedBaseReader.open_opt(dir, ACCT_BASE_STEM)?)
+    } catch {
+        err => Result.Err(err),
+    }
+    let acct_base: Option<SortedBaseReader> = match move ab_res {
+        .Ok(r) => r,
+        .Err(err) => {
+            close_opt_base_quiet(move utxo_base)
+            kv.KvDb.close_quiet(move kdb)
+            fail err
+        },
+    }
+    let db_res: Result<Option<SortedBaseReader>, StorageError> = try {
+        Result.Ok(SortedBaseReader.open_opt(dir, DREP_BASE_STEM)?)
+    } catch {
+        err => Result.Err(err),
+    }
+    let drep_base: Option<SortedBaseReader> = match move db_res {
+        .Ok(r) => r,
+        .Err(err) => {
+            close_opt_base_quiet(move acct_base)
+            close_opt_base_quiet(move utxo_base)
+            kv.KvDb.close_quiet(move kdb)
+            fail err
+        },
+    }
+    let rb_res: Result<Option<SortedBaseReader>, StorageError> = try {
+        Result.Ok(SortedBaseReader.open_opt(dir, REW_BASE_STEM)?)
+    } catch {
+        err => Result.Err(err),
+    }
+    let rew_base: Option<SortedBaseReader> = match move rb_res {
+        .Ok(r) => r,
+        .Err(err) => {
+            close_opt_base_quiet(move drep_base)
+            close_opt_base_quiet(move acct_base)
+            close_opt_base_quiet(move utxo_base)
+            kv.KvDb.close_quiet(move kdb)
+            fail err
+        },
+    }
+
     let db: LedgerDb = LedgerDb {
+        dir: dir.clone(),
         kv: kdb,
         durability: config.durability,
         tip: origin_tip(),
         undo_seq: 0u64,
         pruned_before_slot: .None,
+        utxo_base,
+        acct_base,
+        drep_base,
+        rew_base,
     }
     let init_res: Result<(), StorageError> = try {
         ledger_load_and_recover(mut db)?
@@ -557,6 +881,110 @@ pub fn LedgerDb.open_with(dir: str, config: kv.Config) -> LedgerDb needs { std.s
         }
     }
 }
+
+/// Reloads immutable snapshot base tables (`utxo_base`, `acct_base`, `drep_base`, `rew_base`) from disk.
+pub fn LedgerDb.reload_snapshot_bases(mut db: LedgerDb) needs { std.sys.Fs } fails { StorageError } {
+    let old_u = std.mem.replace(mut db.utxo_base, .None)
+    let old_a = std.mem.replace(mut db.acct_base, .None)
+    let old_d = std.mem.replace(mut db.drep_base, .None)
+    let old_r = std.mem.replace(mut db.rew_base, .None)
+    close_opt_base_quiet(move old_u)
+    close_opt_base_quiet(move old_a)
+    close_opt_base_quiet(move old_d)
+    close_opt_base_quiet(move old_r)
+
+    let ub = SortedBaseReader.open_opt(db.dir, UTXO_BASE_STEM)?
+    let ab = try {
+        SortedBaseReader.open_opt(db.dir, ACCT_BASE_STEM)?
+    } catch {
+        err => {
+            close_opt_base_quiet(move ub)
+            fail err
+        },
+    }
+    let drb = try {
+        SortedBaseReader.open_opt(db.dir, DREP_BASE_STEM)?
+    } catch {
+        err => {
+            close_opt_base_quiet(move ab)
+            close_opt_base_quiet(move ub)
+            fail err
+        },
+    }
+    let rwb = try {
+        SortedBaseReader.open_opt(db.dir, REW_BASE_STEM)?
+    } catch {
+        err => {
+            close_opt_base_quiet(move drb)
+            close_opt_base_quiet(move ab)
+            close_opt_base_quiet(move ub)
+            fail err
+        },
+    }
+    let prev_u = std.mem.replace(mut db.utxo_base, move ub)
+    let prev_a = std.mem.replace(mut db.acct_base, move ab)
+    let prev_d = std.mem.replace(mut db.drep_base, move drb)
+    let prev_r = std.mem.replace(mut db.rew_base, move rwb)
+    close_opt_base_quiet(move prev_u)
+    close_opt_base_quiet(move prev_a)
+    close_opt_base_quiet(move prev_d)
+    close_opt_base_quiet(move prev_r)
+}
+
+/// Durably seeds `LedgerDb`'s tip to a verified Mithril snapshot tip when empty (`Origin`,
+/// `undo_seq == 0`). Idempotent when `db.tip == tip`.
+pub fn LedgerDb.seed_snapshot_tip(
+    mut db: LedgerDb,
+    tip: aorta_types.Tip,
+) needs { std.sys.Fs } fails { StorageError } {
+    if db.tip == tip {
+        return
+    }
+    if !(db.tip.point is .Origin) || db.undo_seq != 0u64 {
+        fail .IntegrityError
+    }
+    let batch: kv.WriteBatch = kv.WriteBatch.new()
+    let tip_key: Vec<u8> = meta_tip_key()
+    let tip_bytes: Vec<u8> = encode_tip(tip)
+    batch.put(tip_key.view_of(), tip_bytes.view_of())
+    kv_write_batch_wrapped(mut db.kv, batch, db.durability)?
+    db.tip = tip
+}
+
+/// Returns immutable metadata for the attached `utxo_base` table, if present.
+pub fn LedgerDb.utxo_base_meta(db: LedgerDb) -> Option<SortedBaseMeta> {
+    match db.utxo_base {
+        .Some(r) => .Some(r.meta()),
+        .None => .None,
+    }
+}
+
+/// Returns immutable metadata for the attached `acct_base` table, if present.
+pub fn LedgerDb.acct_base_meta(db: LedgerDb) -> Option<SortedBaseMeta> {
+    match db.acct_base {
+        .Some(r) => .Some(r.meta()),
+        .None => .None,
+    }
+}
+
+/// Returns immutable metadata for the attached `drep_base` table, if present.
+pub fn LedgerDb.drep_base_meta(db: LedgerDb) -> Option<SortedBaseMeta> {
+    match db.drep_base {
+        .Some(r) => .Some(r.meta()),
+        .None => .None,
+    }
+}
+
+/// Returns immutable metadata for the attached `rew_base` pending-reward table, if present.
+pub fn LedgerDb.rew_base_meta(db: LedgerDb) -> Option<SortedBaseMeta> {
+    match db.rew_base {
+        .Some(r) => .Some(r.meta()),
+        .None => .None,
+    }
+}
+
+/// Returns the on-disk directory owned by `db`.
+pub fn LedgerDb.dir(db: LedgerDb) -> str { db.dir.clone() }
 
 /// Atomically applies `delta` (UTxO spends/creations, pool updates, epoch state, undo journal,
 /// and updated chain tip) in a single durable `kv.WriteBatch`.
@@ -582,6 +1010,7 @@ pub fn LedgerDb.apply_block(
 
     // Capture pre-block values of all spent (and any overwritten) UTxOs.
     let spent_utxos: Vec<(UtxoKey, Vec<u8>)> = Vec.new<(UtxoKey, Vec<u8>)>()
+    let spent_base_utxos: Vec<UtxoKey> = Vec.new<UtxoKey>()
     let utxo_seen: std.Map<UtxoKey, bool> = std.Map.new<UtxoKey, bool>()
     for i in 0u64..delta.spent.len() {
         let key: UtxoKey = delta.spent[i]
@@ -590,6 +1019,16 @@ pub fn LedgerDb.apply_block(
             utxo_seen.insert(key, true)
             if kv_get_wrapped(mut db.kv, kbytes.view_of())? is .Some(old_val) {
                 spent_utxos.push((key, old_val))
+            } else if db.utxo_base is .Some(ub) {
+                if encode_utxo_base_key34(key) is .Some(k34) {
+                    if ub.contains(k34)? {
+                        let tk: Vec<u8> = encode_utxo_tombstone_key(key)
+                        if kv_get_wrapped(mut db.kv, tk.view_of())? is .None {
+                            spent_base_utxos.push(key)
+                            batch.put(tk.view_of(), [1u8])
+                        }
+                    }
+                }
             }
         }
         batch.delete(kbytes.view_of())
@@ -607,7 +1046,29 @@ pub fn LedgerDb.apply_block(
         }
         created_utxos.push(key)
         batch.put(kbytes.view_of(), delta.created[i].1.view_of())
+        if db.utxo_base.is_some() {
+            let tk: Vec<u8> = encode_utxo_tombstone_key(key)
+            batch.delete(tk.view_of())
+        }
     }
+
+    // Capture pre-block account and DRep overlay deltas (reversible via `UndoBlock` v2).
+    let prev_accounts: Vec<(Vec<u8>, u8, Vec<u8>)> = stage_kv_overlay_updates(
+        mut db.kv,
+        mut batch,
+        PREFIX_ACCT,
+        PREFIX_ACCT_TOMBSTONE,
+        delta.account_updates.view_of(),
+        db.acct_base.is_some(),
+    )?
+    let prev_dreps: Vec<(Vec<u8>, u8, Vec<u8>)> = stage_kv_overlay_updates(
+        mut db.kv,
+        mut batch,
+        PREFIX_DREP,
+        PREFIX_DREP_TOMBSTONE,
+        delta.drep_updates.view_of(),
+        db.drep_base.is_some(),
+    )?
 
     // Capture pre-block pool values and stage pool updates.
     let prev_pools: Vec<(aorta_types.PoolId, Option<Vec<u8>>)> = Vec.new<(aorta_types.PoolId, Option<Vec<u8>>)>()
@@ -648,6 +1109,9 @@ pub fn LedgerDb.apply_block(
         prev_pools,
         prev_epoch_state,
         epoch_changed,
+        spent_base_utxos,
+        prev_accounts,
+        prev_dreps,
     }
     let undo_bytes: Vec<u8> = encode_undo_block(undo)?
     let undo_key: Vec<u8> = encode_undo_key(next_seq)
@@ -740,10 +1204,199 @@ pub fn LedgerDb.prune_undo_older_than(
     pruned
 }
 
-/// Looks up the current value of a live UTxO.
+/// Looks up the current value of a live UTxO as canonical CBOR bytes (checking live `kv`
+/// overlay, then base tombstones, then the immutable UTxO-HD `utxo_base` table).
 pub fn LedgerDb.get_utxo(mut db: LedgerDb, key: UtxoKey) -> Option<Vec<u8>> needs { std.sys.Fs } fails { StorageError } {
     let kbytes: Vec<u8> = encode_utxo_key(key)
-    kv_get_wrapped(mut db.kv, kbytes.view_of())?
+    if kv_get_wrapped(mut db.kv, kbytes.view_of())? is .Some(v) {
+        return .Some(v)
+    }
+    if db.utxo_base is .Some(ub) {
+        let tk: Vec<u8> = encode_utxo_tombstone_key(key)
+        if kv_get_wrapped(mut db.kv, tk.view_of())? is .Some(_) {
+            return .None
+        }
+        if encode_utxo_base_key34(key) is .Some(k34) {
+            if ub.get(k34)? is .Some(mp_bytes) {
+                let tx_out: aorta_codec.TxOut = try {
+                    aorta_codec.decode_mempack_babbage_txout(mp_bytes.view_of())?
+                } catch {
+                    cause => fail .CodecError { cause },
+                }
+                return .Some(tx_out.encode())
+            }
+        }
+    }
+    .None
+}
+
+/// Looks up and decodes a live UTxO directly into `aorta_codec.TxOut` (zero re-encoding
+/// when served from the immutable UTxO-HD `utxo_base` table).
+pub fn LedgerDb.get_utxo_decoded(
+    mut db: LedgerDb,
+    key: UtxoKey,
+) -> Option<aorta_codec.TxOut> needs { std.sys.Fs } fails { StorageError } {
+    let kbytes: Vec<u8> = encode_utxo_key(key)
+    if kv_get_wrapped(mut db.kv, kbytes.view_of())? is .Some(cbor_bytes) {
+        let tx_out: aorta_codec.TxOut = try {
+            aorta_codec.TxOut.decode(cbor_bytes.view_of())?
+        } catch {
+            cause => fail .CodecError { cause },
+        }
+        return .Some(tx_out)
+    }
+    if db.utxo_base is .Some(ub) {
+        let tk: Vec<u8> = encode_utxo_tombstone_key(key)
+        if kv_get_wrapped(mut db.kv, tk.view_of())? is .Some(_) {
+            return .None
+        }
+        if encode_utxo_base_key34(key) is .Some(k34) {
+            if ub.get(k34)? is .Some(mp_bytes) {
+                let tx_out: aorta_codec.TxOut = try {
+                    aorta_codec.decode_mempack_babbage_txout(mp_bytes.view_of())?
+                } catch {
+                    cause => fail .CodecError { cause },
+                }
+                return .Some(tx_out)
+            }
+        }
+    }
+    .None
+}
+
+/// Looks up a raw serialized stake account record by its 29-byte credential key
+/// (`[cred_tag(0=Key,1=Script)] || hash[28]`), consulting live `kv` delta, tombstones,
+/// and `acct_base`. Returns `(raw_bytes, from_base)` where `from_base == true` iff the
+/// value came from immutable `acct_base` (not shadowed by the live `kv` overlay).
+pub fn LedgerDb.get_account_raw_with_source(
+    mut db: LedgerDb,
+    cred_key: [u8],
+) -> Option<(Vec<u8>, bool)> needs { std.sys.Fs } fails { StorageError } {
+    let vk: Vec<u8> = encode_prefixed_key(PREFIX_ACCT, cred_key)
+    if kv_get_wrapped(mut db.kv, vk.view_of())? is .Some(v) {
+        return .Some((v, false))
+    }
+    if db.acct_base is .Some(ab) {
+        let tk: Vec<u8> = encode_prefixed_key(PREFIX_ACCT_TOMBSTONE, cred_key)
+        if kv_get_wrapped(mut db.kv, tk.view_of())? is .Some(_) {
+            return .None
+        }
+        if ab.get(cred_key)? is .Some(v) {
+            return .Some((v, true))
+        }
+    }
+    .None
+}
+
+/// Looks up a raw serialized stake account record by its 29-byte credential key
+/// (`[cred_tag(0=Key,1=Script)] || hash[28]`), consulting live `kv` delta, tombstones,
+/// and `acct_base`.
+pub fn LedgerDb.get_account_raw(
+    mut db: LedgerDb,
+    cred_key: [u8],
+) -> Option<Vec<u8>> needs { std.sys.Fs } fails { StorageError } {
+    match db.get_account_raw_with_source(cred_key)? {
+        .Some((v, _)) => .Some(v),
+        .None => .None,
+    }
+}
+
+/// Lists all 29-byte stake credential keys currently present in the live `kv` account overlay.
+pub fn LedgerDb.list_overlay_account_keys(
+    mut db: LedgerDb,
+) -> Vec<Vec<u8>> needs { std.sys.Fs } fails { StorageError } {
+    let out: Vec<Vec<u8>> = Vec.new()
+    try {
+        db.kv.scan_prefix_each([PREFIX_ACCT], |k: [u8], _v: [u8]| {
+            if k.len == 30u64 {
+                let raw: Vec<u8> = Vec.with_capacity(29u64)
+                for i in 1u64..30u64 {
+                    raw.push(k[i])
+                }
+                out.push(move raw)
+            }
+        })?
+    } catch {
+        e => fail map_kv_err(e),
+    }
+    out
+}
+
+/// Reads the pending epoch-boundary reward amount (8-byte big-endian `u64` lovelace)
+/// for a 29-byte stake credential key from `rew_base`, if present.
+pub fn LedgerDb.get_base_reward_u64(
+    db: LedgerDb,
+    cred_key: [u8],
+) -> Option<u64> needs { std.sys.Fs } fails { StorageError } {
+    let .Some(rwb) = db.rew_base else { return .None }
+    let .Some(raw) = rwb.get(cred_key)? else { return .None }
+    if raw.len() != 8u64 {
+        fail .IntegrityError
+    }
+    let val: u64 = (raw[0].to_u64() << 56u64)
+        | (raw[1].to_u64() << 48u64)
+        | (raw[2].to_u64() << 40u64)
+        | (raw[3].to_u64() << 32u64)
+        | (raw[4].to_u64() << 24u64)
+        | (raw[5].to_u64() << 16u64)
+        | (raw[6].to_u64() << 8u64)
+        | raw[7].to_u64()
+    .Some(val)
+}
+
+/// Looks up a raw serialized DRep record by its 29-byte credential key, consulting live
+/// `kv` delta, tombstones, and `drep_base`.
+pub fn LedgerDb.get_drep_raw(
+    mut db: LedgerDb,
+    cred_key: [u8],
+) -> Option<Vec<u8>> needs { std.sys.Fs } fails { StorageError } {
+    let vk: Vec<u8> = encode_prefixed_key(PREFIX_DREP, cred_key)
+    if kv_get_wrapped(mut db.kv, vk.view_of())? is .Some(v) {
+        return .Some(v)
+    }
+    if db.drep_base is .Some(drb) {
+        let tk: Vec<u8> = encode_prefixed_key(PREFIX_DREP_TOMBSTONE, cred_key)
+        if kv_get_wrapped(mut db.kv, tk.view_of())? is .Some(_) {
+            return .None
+        }
+        return drb.get(cred_key)?
+    }
+    .None
+}
+
+/// Reads directly from the immutable snapshot `utxo_base` table (ignoring live `kv` overlay
+/// and tombstones). Used during restart recovery replay from `snapshot_slot` to `ledger_tip`.
+pub fn LedgerDb.get_base_utxo_decoded(
+    db: LedgerDb,
+    key: UtxoKey,
+) -> Option<aorta_codec.TxOut> needs { std.sys.Fs } fails { StorageError } {
+    let .Some(ub) = db.utxo_base else { return .None }
+    let .Some(k34) = encode_utxo_base_key34(key) else { return .None }
+    let .Some(mp_bytes) = ub.get(k34)? else { return .None }
+    let tx_out: aorta_codec.TxOut = try {
+        aorta_codec.decode_mempack_babbage_txout(mp_bytes.view_of())?
+    } catch {
+        cause => fail .CodecError { cause },
+    }
+    .Some(tx_out)
+}
+
+/// Reads directly from the immutable snapshot `acct_base` table (ignoring live `kv` overlay).
+pub fn LedgerDb.get_base_account_raw(
+    db: LedgerDb,
+    cred_key: [u8],
+) -> Option<Vec<u8>> needs { std.sys.Fs } fails { StorageError } {
+    let .Some(ab) = db.acct_base else { return .None }
+    ab.get(cred_key)?
+}
+
+/// Reads directly from the immutable snapshot `drep_base` table (ignoring live `kv` overlay).
+pub fn LedgerDb.get_base_drep_raw(
+    db: LedgerDb,
+    cred_key: [u8],
+) -> Option<Vec<u8>> needs { std.sys.Fs } fails { StorageError } {
+    let .Some(drb) = db.drep_base else { return .None }
+    drb.get(cred_key)?
 }
 
 /// Looks up the current pool consensus record for `pool_id`.
@@ -768,14 +1421,26 @@ pub fn LedgerDb.undo_seq(db: LedgerDb) -> u64 {
     db.undo_seq
 }
 
-/// Returns the number of live UTxO entries currently stored.
+/// Returns the number of live UTxO entries currently stored (including immutable `utxo_base`
+/// entries minus spent base tombstones).
 pub fn LedgerDb.utxo_count(db: LedgerDb) -> u64 needs { std.sys.Fs } fails { StorageError } {
-    let stats: kv.ScanStats = try {
+    let created_stats: kv.ScanStats = try {
         db.kv.scan_prefix_each([PREFIX_UTXO], |_k: [u8], _v: [u8]| { () })?
     } catch {
         e => fail map_kv_err(e)
     }
-    stats.rows
+    match db.utxo_base {
+        .None => created_stats.rows,
+        .Some(ub) => {
+            let tomb_stats: kv.ScanStats = try {
+                db.kv.scan_prefix_each([PREFIX_UTXO_TOMBSTONE], |_k: [u8], _v: [u8]| { () })?
+            } catch {
+                e => fail map_kv_err(e)
+            }
+            let total: u64 = ub.meta().entry_count + created_stats.rows
+            if total >= tomb_stats.rows { total - tomb_stats.rows } else { 0u64 }
+        },
+    }
 }
 
 /// Returns the number of undo journal records currently retained.
@@ -994,18 +1659,53 @@ pub fn LedgerDb.fsck(db: LedgerDb) needs { std.sys.Fs } fails { StorageError } {
     }
 }
 
-/// Cleanly closes `LedgerDb`, flushing and releasing the exclusive lock on `kv.KvDb`.
+/// Cleanly closes `LedgerDb`, flushing and releasing the exclusive lock on `kv.KvDb`
+/// and closing any attached immutable snapshot base readers.
 pub fn LedgerDb.close(move db: LedgerDb) needs { std.sys.Fs } fails { StorageError } {
-    let LedgerDb { kv: kdb, .. } = move db
-    try {
+    let LedgerDb { kv: kdb, utxo_base, acct_base, drep_base, rew_base, .. } = move db
+    let close_res: Result<(), StorageError> = try {
         kdb.close()?
+        Result.Ok(())
     } catch {
-        e => fail map_kv_err(e)
+        e => Result.Err(map_kv_err(e)),
     }
+    let u_res: Result<(), StorageError> = try {
+        close_opt_base(move utxo_base)?
+        Result.Ok(())
+    } catch {
+        e => Result.Err(e),
+    }
+    let a_res: Result<(), StorageError> = try {
+        close_opt_base(move acct_base)?
+        Result.Ok(())
+    } catch {
+        e => Result.Err(e),
+    }
+    let d_res: Result<(), StorageError> = try {
+        close_opt_base(move drep_base)?
+        Result.Ok(())
+    } catch {
+        e => Result.Err(e),
+    }
+    let r_res: Result<(), StorageError> = try {
+        close_opt_base(move rew_base)?
+        Result.Ok(())
+    } catch {
+        e => Result.Err(e),
+    }
+    if close_res is .Err(e) { fail e }
+    if u_res is .Err(e) { fail e }
+    if a_res is .Err(e) { fail e }
+    if d_res is .Err(e) { fail e }
+    if r_res is .Err(e) { fail e }
 }
 
 /// Closes `LedgerDb` without propagating errors (suitable for cleanup and crash paths).
 pub fn LedgerDb.close_quiet(move db: LedgerDb) needs { std.sys.Fs } {
-    let LedgerDb { kv: kdb, .. } = move db
+    let LedgerDb { kv: kdb, utxo_base, acct_base, drep_base, rew_base, .. } = move db
+    close_opt_base_quiet(move rew_base)
+    close_opt_base_quiet(move drep_base)
+    close_opt_base_quiet(move acct_base)
+    close_opt_base_quiet(move utxo_base)
     kv.KvDb.close_quiet(move kdb)
 }

@@ -13,6 +13,10 @@ pub struct BlockStorageDelta {
     pub created: Vec<(LedgerUtxoKey, Vec<u8>)>,
     pub pool_updates: Vec<(aorta_types.PoolId, Option<Vec<u8>>)>,
     pub epoch_changed: bool,
+    /// Net touched stake accounts (`29B credential key -> Some(ConwayAccountState CBOR) | None`).
+    pub account_updates: Vec<(Vec<u8>, Option<Vec<u8>>)> = Vec.new(),
+    /// Net touched DReps (`29B credential key -> Some(compact DRepRecord CBOR) | None`).
+    pub drep_updates: Vec<(Vec<u8>, Option<Vec<u8>>)> = Vec.new(),
 }
 
 /// Summary of one successfully validated and applied Conway block.
@@ -43,6 +47,8 @@ priv fn empty_ledger_undo(state: LedgerState) -> LedgerUndo {
         prev_constitution: .None,
         prev_proposals: .None,
         pre_epoch_snapshot: .None,
+        prev_disk_utxo_count: state.disk_utxo_count,
+        prev_base_rewards_applied: state.base_rewards_applied,
     }
 }
 
@@ -67,17 +73,23 @@ priv fn capture_pre_epoch_snapshot(state: LedgerState) -> PreEpochSnapshot {
 /// Reverses every mutation recorded in `undo` onto `state`, restoring exact pre-block state
 /// (used by both atomic staging rollback on rejected blocks and `rollback_to`).
 priv fn restore_from_undo(mut state: LedgerState, move undo: LedgerUndo) {
+    let is_disk_backed: bool = state.mode == .DiskBackedFull
     // 1. Reverse per-transaction UTxO mutations in reverse tx order so chained intra-block
-    //    spends unwind cleanly.
+    //    spends unwind cleanly. In `DiskBackedFull`, tombstone undone created keys so a stale
+    //    `ChainDb` queried during fork staging cannot resurrect outputs from the rolled-back fork.
     let idx = undo.tx_utxo_undos.len()
     while idx > 0u64 {
         idx = idx - 1u64
         let tu = undo.tx_utxo_undos[idx].clone()
         for created_key in tu.created {
             let _ = state.utxos.remove(created_key)
+            if is_disk_backed {
+                state.disk_spent_utxos.insert(created_key)
+            }
         }
         for spent_pair in tu.spent {
             state.utxos.insert(spent_pair.0, spent_pair.1.clone())
+            let _ = state.disk_spent_utxos.remove(spent_pair.0)
         }
     }
 
@@ -97,12 +109,36 @@ priv fn restore_from_undo(mut state: LedgerState, move undo: LedgerUndo) {
             state.treasury = snap.treasury
             state.nonce_state = move snap.nonce_state
             state.current_epoch = snap.current_epoch
+            state.disk_deleted_accounts = std.Set.new()
+            state.disk_deleted_dreps = std.Set.new()
+            if is_disk_backed {
+                for pair in move undo.prev_accounts {
+                    if pair.1 is .None {
+                        state.disk_deleted_accounts.insert(pair.0)
+                    }
+                }
+                for pair in move undo.prev_dreps {
+                    if pair.1 is .None {
+                        state.disk_deleted_dreps.insert(pair.0)
+                    }
+                }
+            }
         },
         .None => {
             for pair in move undo.prev_accounts {
                 match move pair.1 {
-                    .Some(acc) => state.accounts.insert(pair.0, move acc),
-                    .None => { let _ = state.accounts.remove(pair.0) },
+                    .Some(acc) => {
+                        state.accounts.insert(pair.0, move acc)
+                        let _ = state.disk_deleted_accounts.remove(pair.0)
+                    },
+                    .None => {
+                        let _ = state.accounts.remove(pair.0)
+                        if is_disk_backed {
+                            state.disk_deleted_accounts.insert(pair.0)
+                        } else {
+                            let _ = state.disk_deleted_accounts.remove(pair.0)
+                        }
+                    },
                 }
             }
             for pair in move undo.prev_pools {
@@ -113,8 +149,18 @@ priv fn restore_from_undo(mut state: LedgerState, move undo: LedgerUndo) {
             }
             for pair in move undo.prev_dreps {
                 match move pair.1 {
-                    .Some(rec) => state.dreps.insert(pair.0, move rec),
-                    .None => { let _ = state.dreps.remove(pair.0) },
+                    .Some(rec) => {
+                        state.dreps.insert(pair.0, move rec)
+                        let _ = state.disk_deleted_dreps.remove(pair.0)
+                    },
+                    .None => {
+                        let _ = state.dreps.remove(pair.0)
+                        if is_disk_backed {
+                            state.disk_deleted_dreps.insert(pair.0)
+                        } else {
+                            let _ = state.disk_deleted_dreps.remove(pair.0)
+                        }
+                    },
                 }
             }
             if move undo.prev_committee is .Some(comm) {
@@ -133,6 +179,11 @@ priv fn restore_from_undo(mut state: LedgerState, move undo: LedgerUndo) {
     }
 
     state.tip = undo.prev_tip
+    if is_disk_backed {
+        state.disk_utxo_count = undo.prev_disk_utxo_count
+        state.base_rewards_applied = undo.prev_base_rewards_applied
+        state.pending_base_rewards = std.Map.new()
+    }
 }
 
 /// Encodes a `PoolRecord` canonically to CBOR bytes for `BlockStorageDelta.pool_updates`.
@@ -265,6 +316,18 @@ pub fn apply_block(
             state.pools.for_each(|pid: aorta_types.PoolId, _rec: PoolRecord| {
                 push_unique_pool(mut touched_pools, pid)
             })
+            if state.needs_base_reward_crossing(target_epoch) {
+                let rew_creds: Vec<aorta_codec.Credential> =
+                    Vec.with_capacity(state.pending_base_rewards.len())
+                state.pending_base_rewards.for_each(|c: aorta_codec.Credential, _amt: u64| {
+                    rew_creds.push(c)
+                })
+                for c in rew_creds {
+                    if state.accounts.get_view(c) is .Some(acc) && acc.registered {
+                        record_undo_account(mut undo, state.accounts, c)
+                    }
+                }
+            }
             tick_epoch(mut state, target_epoch)
         }
 
@@ -324,7 +387,7 @@ pub fn apply_block(
         let net_spent: Vec<LedgerUtxoKey> = Vec.new()
         let net_created: std.Map<LedgerUtxoKey, aorta_codec.TxOut> = std.Map.new()
 
-        if state.mode == .Full {
+        if state.mode == .Full || state.mode == .DiskBackedFull {
             for i in 0u64..tx_count {
                 let is_valid = !u64_in_slice(i, block.invalid_txs.view_of())
                 let aux = find_aux_data(block.aux_data.view_of(), i)
@@ -334,7 +397,7 @@ pub fn apply_block(
                     is_valid,
                     auxiliary_data: move aux,
                 }
-                let tx_wire_size = tx.encode_wire().len()
+                let tx_wire_size = tx.size_for_fee()
                 let tx_res = validate_and_apply_tx_inner(
                     mut state,
                     tx,
@@ -420,6 +483,22 @@ pub fn apply_block(
                 .None => pool_updates.push((pid, .None)),
             }
         }
+        let account_updates: Vec<(Vec<u8>, Option<Vec<u8>>)> = Vec.with_capacity(undo.prev_accounts.len())
+        for pair in undo.prev_accounts {
+            let k29 = key29_to_vec(encode_credential_key29(pair.0))
+            match state.accounts.get_view(pair.0) {
+                .Some(acc) => account_updates.push((move k29, .Some(encode_stake_account(acc)))),
+                .None => account_updates.push((move k29, .None)),
+            }
+        }
+        let drep_updates: Vec<(Vec<u8>, Option<Vec<u8>>)> = Vec.with_capacity(undo.prev_dreps.len())
+        for pair in undo.prev_dreps {
+            let k29 = key29_to_vec(encode_credential_key29(pair.0))
+            match state.dreps.get_view(pair.0) {
+                .Some(rec) => drep_updates.push((move k29, .Some(encode_drep_record(rec)))),
+                .None => drep_updates.push((move k29, .None)),
+            }
+        }
 
         let delta = BlockStorageDelta {
             point: block_point,
@@ -428,6 +507,8 @@ pub fn apply_block(
             created: move created_encoded,
             pool_updates: move pool_updates,
             epoch_changed,
+            account_updates: move account_updates,
+            drep_updates: move drep_updates,
         }
 
         .Ok(AppliedBlock {

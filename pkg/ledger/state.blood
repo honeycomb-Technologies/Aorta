@@ -518,10 +518,10 @@ pub fn ProtocolParams.plutus_cost_model(
         .V3 => pp.cost_model_v3.view_of(),
     }
     if raw.is_empty() {
-        return aorta_plutus.CostModel.default_for(version)
+        return aorta_plutus.CostModel.default_for_protocol(version, pp.protocol_version.major)
     }
     try {
-        aorta_plutus.CostModel.from_params(version, raw)?
+        aorta_plutus.CostModel.from_params_for_protocol(version, pp.protocol_version.major, raw)?
     } catch {
         _ => fail .PlutusFailure,
     }
@@ -576,10 +576,18 @@ pub struct LedgerUndo {
     pub prev_constitution: Option<aorta_codec.Constitution>,
     pub prev_proposals: Option<Vec<GovActionState>>,
     pub pre_epoch_snapshot: Option<PreEpochSnapshot>,
+    pub prev_disk_utxo_count: u64 = 0u64,
+    pub prev_base_rewards_applied: bool = false,
 }
 
 /// Operating mode of `LedgerState`:
-/// - `Full`: complete UTxO + certificates + governance + Praos consensus.
+/// - `Full`: complete in-memory UTxO + certificates + governance + Praos consensus.
+/// - `DiskBackedFull`: hydrated from a verified Cardano Mithril ancillary `ExtLedgerState`
+///   AND disk-backed UTxO-HD `tables` (`utxo_base`, `acct_base`, `drep_base`). Enforces
+///   full Phase-1 + Phase-2 transaction validation, certificates, governance, mempool
+///   transaction admission, and non-empty block forging while keeping `state.utxos` /
+///   `accounts` / `dreps` as a small prefetched overlay backed by `ChainDb` and preserving
+///   preloaded stake snapshots across epoch rollovers.
 /// - `ConsensusSnapshot`: hydrated from a verified Cardano Mithril ancillary
 ///   `ExtLedgerState` without UTxO-HD `tables`; enforces complete 10-step Praos
 ///   header consensus, 4-section body hash/size, `ocertCounters`, exact Praos
@@ -589,6 +597,7 @@ pub struct LedgerUndo {
 @derive(Copy, Eq, Hash, Show)
 pub enum LedgerMode {
     Full,
+    DiskBackedFull,
     ConsensusSnapshot,
 }
 
@@ -616,7 +625,29 @@ pub struct ConsensusSnapshotSeed {
     pub max_collateral_inputs: u64,
 }
 
-/// Complete in-memory Cardano Conway ledger state.
+/// Complete snapshot seed extracted from a verified Cardano `ExtLedgerState`
+/// (`ledger/<slot>/state`) plus disk-backed UTxO-HD `tables` metadata to hydrate
+/// `LedgerState` into `LedgerMode.DiskBackedFull`.
+@derive(Eq)
+pub struct FullSnapshotSeed {
+    pub consensus: ConsensusSnapshotSeed,
+    pub treasury: aorta_types.Coin,
+    pub reserves: aorta_types.Coin,
+    pub fee_pot: aorta_types.Coin,
+    pub pparams: ProtocolParams,
+    pub pools: Vec<PoolRecord>,
+    pub committee: CommitteeState,
+    pub constitution: aorta_codec.Constitution,
+    pub utxo_base_count: u64,
+    pub utxo_base_total_lovelace: u64,
+    pub acct_base_count: u64,
+    pub drep_base_count: u64,
+    pub rew_base_count: u64 = 0u64,
+    pub rew_base_epoch: u64 = 0u64,
+}
+
+/// Complete in-memory Cardano Conway ledger state (or hot disk-backed overlay in
+/// `LedgerMode.DiskBackedFull`).
 @derive(Eq)
 pub struct LedgerState {
     pub utxos: std.Map<LedgerUtxoKey, aorta_codec.TxOut>,
@@ -636,6 +667,27 @@ pub struct LedgerState {
     pub network_id: aorta_codec.NetworkId,
     pub undo_stack: Vec<LedgerUndo>,
     pub mode: LedgerMode = .Full,
+    /// Shelley genesis `systemStart` in Unix milliseconds (for Plutus `POSIXTime` conversion).
+    pub system_start_ms: i64 = 0i64,
+    /// Shelley genesis `slotLength` in milliseconds (default `1000` ms).
+    pub slot_length_ms: u64 = 1000u64,
+    /// Authoritative live UTxO count in `DiskBackedFull` mode (kept in sync with `ChainDb`).
+    pub disk_utxo_count: u64 = 0u64,
+    /// Keys spent in the current overlay (prevents re-prefilling spent disk UTxOs inside
+    /// a block or mempool working state). Always empty in `Full` and `ConsensusSnapshot`.
+    pub disk_spent_utxos: std.Set<LedgerUtxoKey> = std.Set.new(),
+    /// Stake account credentials unregistered in the current overlay.
+    pub disk_deleted_accounts: std.Set<aorta_codec.Credential> = std.Set.new(),
+    /// DRep credentials retired in the current overlay.
+    pub disk_deleted_dreps: std.Set<aorta_codec.Credential> = std.Set.new(),
+    /// Epoch at which the Mithril snapshot's pending `rew_base` payouts take effect
+    /// (`snapshot_epoch + 1`), if present.
+    pub base_reward_epoch: Option<aorta_types.EpochNo> = .None,
+    /// `true` once `tick_epoch` has crossed `base_reward_epoch` (reverted by `rollback_to`).
+    pub base_rewards_applied: bool = false,
+    /// Ephemeral `rew_base` payouts prefetched for accounts already in `state.accounts`
+    /// right before crossing `base_reward_epoch`.
+    pub pending_base_rewards: std.Map<aorta_codec.Credential, u64> = std.Map.new(),
 }
 
 /// Decodes a Shelley genesis `initialFunds` address key (hex-encoded binary address bytes,
@@ -711,6 +763,17 @@ pub fn LedgerState.from_geneses(
     let init_nonce = aorta_consensus.Nonce.from_codec(shelley.protocol_params.extra_entropy)
     let nonce_state = aorta_consensus.EpochNonceState.genesis(init_nonce)
 
+    let system_start_ms: i64 = try {
+        let ts = std.time.parse_rfc3339(shelley.system_start)?
+        ts.ns / 1_000_000i64
+    } catch {
+        std.Malformed { .. } => 0i64,
+    }
+    let raw_slot_ms: u64 = rat_floor_u64(
+        shelley.slot_length.mul(rational.Rational.from_u64(1000u64)),
+    )
+    let slot_length_ms: u64 = if raw_slot_ms == 0u64 { 1000u64 } else { raw_slot_ms }
+
     LedgerState {
         utxos,
         accounts: std.Map.new(),
@@ -736,6 +799,8 @@ pub fn LedgerState.from_geneses(
         current_epoch: aorta_types.EpochNo { raw: 0u64 },
         network_id: shelley.network_id,
         undo_stack: Vec.new(),
+        system_start_ms,
+        slot_length_ms,
     }
 }
 
@@ -887,4 +952,564 @@ pub fn LedgerState.hydrate_consensus_snapshot(
 
     state.praos_params.max_block_body_size = seed.max_block_body_size
     state.praos_params.max_header_size = seed.max_block_header_size
+}
+
+/// Hydrates `state` into `LedgerMode.DiskBackedFull` from a verified Cardano
+/// `ExtLedgerState` + disk-backed UTxO-HD `tables` seed:
+/// - Installs exact `tip`, `current_epoch`, Praos `nonce_state`, and `Mark`/`Set`/`Go`
+///   stake snapshots from `seed.consensus`.
+/// - Installs complete live 31-field Conway `CurPParams` (including V1/V2/V3 cost models,
+///   execution prices, reference script fee rate, and Conway deposits/thresholds),
+///   `treasury`/`reserves`/`fee_pot`, `committee`, and `constitution`.
+/// - Installs every registered `PoolRecord` from `PState` (merging live `ocertCounters`),
+///   plus placeholder entries for any consensus-snapshot pool missing from `PState`.
+/// - Keeps `utxos`/`accounts`/`dreps` empty as an on-demand disk-backed overlay whose
+///   committed base lives in `ChainDb`'s `SortedBaseReader` + KV delta store.
+pub fn LedgerState.hydrate_full_snapshot(
+    mut state: LedgerState,
+    seed: FullSnapshotSeed,
+) {
+    state.hydrate_consensus_snapshot(seed.consensus.clone())
+    state.mode = .DiskBackedFull
+    state.disk_utxo_count = seed.utxo_base_count
+    state.disk_spent_utxos = std.Set.new()
+    state.disk_deleted_accounts = std.Set.new()
+    state.disk_deleted_dreps = std.Set.new()
+    state.base_reward_epoch = if seed.rew_base_epoch > 0u64 {
+        .Some(aorta_types.EpochNo { raw: seed.rew_base_epoch })
+    } else {
+        .None
+    }
+    state.base_rewards_applied = false
+    state.pending_base_rewards = std.Map.new()
+
+    // Install full Conway ProtocolParams and keep Praos header/body caps in sync.
+    state.pparams = seed.pparams.clone()
+    state.praos_params.max_block_body_size = seed.pparams.max_block_body_size
+    state.praos_params.max_header_size = seed.pparams.max_block_header_size
+
+    state.treasury = TreasuryState {
+        treasury: seed.treasury,
+        reserves: seed.reserves,
+        fee_pot: seed.fee_pot,
+        max_lovelace_supply: state.treasury.max_lovelace_supply,
+    }
+    state.committee = seed.committee.clone()
+    state.constitution = seed.constitution.clone()
+
+    let oc_map: std.Map<aorta_types.PoolId, u64> = std.Map.new()
+    for pair in seed.consensus.ocert_counters {
+        oc_map.insert(pair.0, pair.1)
+    }
+    // Overwrite placeholder PoolRecords with full PState records while preserving live OpCert counters.
+    for rec in seed.pools {
+        let pid = rec.params.operator
+        let oc: Option<u64> = match oc_map.get_cloned(pid) {
+            .Some(seq) => .Some(seq),
+            .None => rec.last_ocert_counter,
+        }
+        state.pools.insert(
+            pid,
+            PoolRecord {
+                params: rec.params.clone(),
+                retiring_epoch: rec.retiring_epoch,
+                last_ocert_counter: oc,
+                blocks_minted_in_epoch: rec.blocks_minted_in_epoch,
+                deposit: rec.deposit,
+            },
+        )
+    }
+}
+
+/// Returns `true` if `key` is absent from both `state.utxos` and `state.disk_spent_utxos`
+/// and should be fetched from disk in `DiskBackedFull` mode.
+pub fn LedgerState.needs_disk_utxo(state: LedgerState, key: LedgerUtxoKey) -> bool {
+    state.mode == .DiskBackedFull
+        && !state.utxos.contains(key)
+        && !state.disk_spent_utxos.contains(key)
+}
+
+/// Returns `true` if `cred` is absent from both `state.accounts` and `state.disk_deleted_accounts`
+/// and should be fetched from disk in `DiskBackedFull` mode.
+pub fn LedgerState.needs_disk_account(state: LedgerState, cred: aorta_codec.Credential) -> bool {
+    state.mode == .DiskBackedFull
+        && !state.accounts.contains(cred)
+        && !state.disk_deleted_accounts.contains(cred)
+}
+
+/// Returns `true` if `cred` is absent from both `state.dreps` and `state.disk_deleted_dreps`
+/// and should be fetched from disk in `DiskBackedFull` mode.
+pub fn LedgerState.needs_disk_drep(state: LedgerState, cred: aorta_codec.Credential) -> bool {
+    state.mode == .DiskBackedFull
+        && !state.dreps.contains(cred)
+        && !state.disk_deleted_dreps.contains(cred)
+}
+
+/// Prefills one disk-backed UTxO into `state`'s hot overlay, ignoring any key already
+/// present in `state.utxos` or tombstoned in `state.disk_spent_utxos`.
+pub fn LedgerState.prefill_disk_utxo(
+    mut state: LedgerState,
+    key: LedgerUtxoKey,
+    tx_out: aorta_codec.TxOut,
+) {
+    if state.needs_disk_utxo(key) {
+        state.utxos.insert(key, tx_out.clone())
+    }
+}
+
+/// Prefills one disk-backed `StakeAccount` into `state`'s hot overlay, ignoring any credential
+/// already present in `state.accounts` or tombstoned in `state.disk_deleted_accounts`.
+pub fn LedgerState.prefill_disk_account(
+    mut state: LedgerState,
+    cred: aorta_codec.Credential,
+    acc: StakeAccount,
+) {
+    if state.needs_disk_account(cred) {
+        state.accounts.insert(cred, acc.clone())
+    }
+}
+
+/// Prefills one disk-backed `DRepRecord` into `state`'s hot overlay, ignoring any credential
+/// already present in `state.dreps` or tombstoned in `state.disk_deleted_dreps`.
+pub fn LedgerState.prefill_disk_drep(
+    mut state: LedgerState,
+    cred: aorta_codec.Credential,
+    rec: DRepRecord,
+) {
+    if state.needs_disk_drep(cred) {
+        state.dreps.insert(cred, rec.clone())
+    }
+}
+
+/// Returns `true` when stepping `state` to `target_epoch` will cross `base_reward_epoch`
+/// for the first time in `DiskBackedFull` mode.
+pub fn LedgerState.needs_base_reward_crossing(
+    state: LedgerState,
+    target_epoch: aorta_types.EpochNo,
+) -> bool {
+    if state.mode != .DiskBackedFull || state.base_rewards_applied {
+        return false
+    }
+    match state.base_reward_epoch {
+        .Some(re) => target_epoch.raw >= re.raw,
+        .None => false,
+    }
+}
+
+/// Prefills one pending `rew_base` payout (`amount > 0`) for an account already present
+/// in `state.accounts` right before `apply_block` crosses `base_reward_epoch`.
+pub fn LedgerState.prefill_base_reward(
+    mut state: LedgerState,
+    cred: aorta_codec.Credential,
+    amount: u64,
+) {
+    if state.mode == .DiskBackedFull && amount > 0u64 {
+        state.pending_base_rewards.insert(cred, amount)
+    }
+}
+
+/// Evicts the transient prefetched disk cache from `state` after `ChainDb` has committed or
+/// rolled back to the matching tip, keeping `LedgerState` RAM bounded and updating
+/// `disk_utxo_count`. No-op outside `DiskBackedFull` mode.
+pub fn LedgerState.evict_disk_cache(mut state: LedgerState, committed_utxo_count: u64) {
+    if state.mode != .DiskBackedFull {
+        return
+    }
+    state.utxos = std.Map.new()
+    state.accounts = std.Map.new()
+    state.dreps = std.Map.new()
+    state.disk_spent_utxos = std.Set.new()
+    state.disk_deleted_accounts = std.Set.new()
+    state.disk_deleted_dreps = std.Set.new()
+    state.pending_base_rewards = std.Map.new()
+    state.disk_utxo_count = committed_utxo_count
+}
+
+/// Returns the authoritative live UTxO count across all ledger modes.
+pub fn LedgerState.live_utxo_count(state: LedgerState) -> u64 {
+    match state.mode {
+        .Full => state.utxos.len(),
+        .DiskBackedFull => state.disk_utxo_count,
+        .ConsensusSnapshot => 0u64,
+    }
+}
+
+/// Internal helper that inserts a UTxO into `state.utxos` and clears any disk tombstone.
+priv fn state_put_utxo(mut state: LedgerState, key: LedgerUtxoKey, tx_out: aorta_codec.TxOut) {
+    state.utxos.insert(key, tx_out.clone())
+    if state.mode == .DiskBackedFull {
+        let _ = state.disk_spent_utxos.remove(key)
+    }
+}
+
+/// Internal helper that removes a UTxO from `state.utxos` and records a disk tombstone
+/// when in `DiskBackedFull` mode.
+priv fn state_remove_utxo(mut state: LedgerState, key: LedgerUtxoKey) {
+    let _ = state.utxos.remove(key)
+    if state.mode == .DiskBackedFull {
+        let _ = state.disk_spent_utxos.insert(key)
+    }
+}
+
+/// Internal helper that inserts a `StakeAccount` and clears any disk deletion tombstone.
+priv fn state_put_account(mut state: LedgerState, cred: aorta_codec.Credential, acc: StakeAccount) {
+    state.accounts.insert(cred, acc.clone())
+    if state.mode == .DiskBackedFull {
+        let _ = state.disk_deleted_accounts.remove(cred)
+    }
+}
+
+/// Internal helper that removes a `StakeAccount` and records a disk deletion tombstone
+/// when in `DiskBackedFull` mode.
+priv fn state_remove_account(mut state: LedgerState, cred: aorta_codec.Credential) {
+    let _ = state.accounts.remove(cred)
+    if state.mode == .DiskBackedFull {
+        let _ = state.disk_deleted_accounts.insert(cred)
+    }
+}
+
+/// Internal helper that inserts a `DRepRecord` and clears any disk deletion tombstone.
+priv fn state_put_drep(mut state: LedgerState, cred: aorta_codec.Credential, rec: DRepRecord) {
+    state.dreps.insert(cred, rec.clone())
+    if state.mode == .DiskBackedFull {
+        let _ = state.disk_deleted_dreps.remove(cred)
+    }
+}
+
+/// Internal helper that removes a `DRepRecord` and records a disk deletion tombstone
+/// when in `DiskBackedFull` mode.
+priv fn state_remove_drep(mut state: LedgerState, cred: aorta_codec.Credential) {
+    let _ = state.dreps.remove(cred)
+    if state.mode == .DiskBackedFull {
+        let _ = state.disk_deleted_dreps.insert(cred)
+    }
+}
+
+/// Encodes a `Credential` into its canonical 29-byte disk key (`[0=Key|1=Script, hash28]`),
+/// shared by `acct_base`, `drep_base`, `LedgerBlockDelta`, and `ChainDb`.
+pub fn encode_credential_key29(cred: aorta_codec.Credential) -> [u8; 29] {
+    let out: [u8; 29] = [0u8; 29]
+    let (tag, h): (u8, aorta_types.Hash28) = match cred {
+        .Key(kh) => (0u8, kh.hash),
+        .Script(sh) => (1u8, sh.hash),
+    }
+    out[0u64] = tag
+    for i in 0u64..28u64 {
+        out[1u64 + i] = h.bytes[i]
+    }
+    out
+}
+
+/// Decodes a canonical 29-byte credential disk key back into `aorta_codec.Credential`.
+pub fn decode_credential_key29(src: [u8]) -> aorta_codec.Credential fails { LedgerError } {
+    if src.len() != 29u64 {
+        fail .CodecFailure
+    }
+    let h_bytes: [u8; 28] = [0u8; 28]
+    for i in 0u64..28u64 {
+        h_bytes[i] = src[1u64 + i]
+    }
+    let h = aorta_types.Hash28 { bytes: h_bytes }
+    if src[0u64] == 0u8 {
+        .Key(aorta_types.KeyHash { hash: h })
+    } else if src[0u64] == 1u8 {
+        .Script(aorta_types.ScriptHash { hash: h })
+    } else {
+        fail .CodecFailure
+    }
+}
+
+priv fn key29_to_vec(k: [u8; 29]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(29u64)
+    for i in 0u64..29u64 {
+        out.push(k[i])
+    }
+    out
+}
+
+/// Encodes a `StakeAccount` in Cardano's exact 4-element `ConwayAccountState` CBOR layout:
+/// `[reward_balance, deposit, pool_hash28_or_null, drep_or_null]`.
+/// This matches `DState[0]` entries verbatim so `acct_base` and `kv.KvDb` share one codec.
+pub fn encode_stake_account(acc: StakeAccount) -> Vec<u8> {
+    let enc = cbor.Encoder.new()
+    enc.array(4u64)
+    enc.u64(acc.reward_balance.lovelace)
+    enc.u64(acc.deposit.lovelace)
+    match acc.delegated_pool {
+        .Some(pid) => enc.bytes(pid.hash.bytes),
+        .None => enc.null(),
+    }
+    match acc.delegated_drep {
+        .Some(dr) => dr.encode_into(mut enc),
+        .None => enc.null(),
+    }
+    enc.finish()
+}
+
+/// Decodes a `StakeAccount` from Cardano's 4-element `ConwayAccountState` CBOR layout
+/// (`[reward_balance, deposit, pool_hash28_or_null, drep_or_null]`).
+pub fn decode_stake_account(src: [u8]) -> StakeAccount fails { LedgerError } {
+    let dec = try { cbor.Decoder.new(src, cbor.Options.standard())? } catch { _ => fail .CodecFailure }
+    let arr_len = try { dec.array(src)? } catch { _ => fail .CodecFailure }
+    if arr_len is .Some(n) && n != 4u64 {
+        fail .CodecFailure
+    }
+    let reward = try { dec.u64(src)? } catch { _ => fail .CodecFailure }
+    let deposit = try { dec.u64(src)? } catch { _ => fail .CodecFailure }
+
+    let delegated_pool: Option<aorta_types.PoolId> = match (try { dec.peek_kind(src)? } catch { _ => fail .CodecFailure }) {
+        .Null => {
+            try { dec.null(src)? } catch { _ => fail .CodecFailure }
+            .None
+        },
+        .Bytes => {
+            let bs = try { dec.bytes(src)? } catch { _ => fail .CodecFailure }
+            if bs.len() != 28u64 {
+                fail .CodecFailure
+            }
+            let h: [u8; 28] = [0u8; 28]
+            for i in 0u64..28u64 {
+                h[i] = bs[i]
+            }
+            .Some(aorta_types.PoolId { hash: aorta_types.Hash28 { bytes: h } })
+        },
+        _ => fail .CodecFailure,
+    }
+
+    let delegated_drep: Option<aorta_codec.DRep> = match (try { dec.peek_kind(src)? } catch { _ => fail .CodecFailure }) {
+        .Null => {
+            try { dec.null(src)? } catch { _ => fail .CodecFailure }
+            .None
+        },
+        _ => {
+            let dr = try { aorta_codec.DRep.decode_from(mut dec, src)? } catch {
+                _ => fail .CodecFailure,
+            }
+            .Some(dr)
+        },
+    }
+    if arr_len is .None {
+        try { dec.break_code(src)? } catch { _ => fail .CodecFailure }
+    }
+
+    StakeAccount {
+        registered: true,
+        deposit: aorta_types.Coin { lovelace: deposit },
+        reward_balance: aorta_types.Coin { lovelace: reward },
+        delegated_pool,
+        delegated_drep,
+    }
+}
+
+/// Encodes a `DRepRecord` in compact 3-element CBOR:
+/// `[expiry_epoch, deposit, anchor_or_null]`.
+pub fn encode_drep_record(rec: DRepRecord) -> Vec<u8> {
+    let enc = cbor.Encoder.new()
+    enc.array(3u64)
+    enc.u64(rec.expiry_epoch.raw)
+    enc.u64(rec.deposit.lovelace)
+    match rec.anchor {
+        .Some(anc) => anc.encode_into(mut enc),
+        .None => enc.null(),
+    }
+    enc.finish()
+}
+
+/// Decodes a `DRepRecord` from compact 3-element CBOR `[expiry_epoch, deposit, anchor_or_null]`.
+pub fn decode_drep_record(src: [u8]) -> DRepRecord fails { LedgerError } {
+    let dec = try { cbor.Decoder.new(src, cbor.Options.standard())? } catch { _ => fail .CodecFailure }
+    let arr_len = try { dec.array(src)? } catch { _ => fail .CodecFailure }
+    if arr_len is .Some(n) && n != 3u64 {
+        fail .CodecFailure
+    }
+    let expiry = try { dec.u64(src)? } catch { _ => fail .CodecFailure }
+    let deposit = try { dec.u64(src)? } catch { _ => fail .CodecFailure }
+    let anchor: Option<aorta_codec.Anchor> = match (try { dec.peek_kind(src)? } catch { _ => fail .CodecFailure }) {
+        .Null => {
+            try { dec.null(src)? } catch { _ => fail .CodecFailure }
+            .None
+        },
+        _ => {
+            let a = try { aorta_codec.Anchor.decode_from(mut dec, src)? } catch {
+                _ => fail .CodecFailure,
+            }
+            .Some(a)
+        },
+    }
+    if arr_len is .None {
+        try { dec.break_code(src)? } catch { _ => fail .CodecFailure }
+    }
+    DRepRecord {
+        deposit: aorta_types.Coin { lovelace: deposit },
+        expiry_epoch: aorta_types.EpochNo { raw: expiry },
+        anchor,
+    }
+}
+
+/// All disk-backed keys referenced by a transaction or block (deduplicated), so
+/// `NodeCore` can prefetch from `ChainDb` without duplicating Conway tx traversal logic.
+@derive(Eq)
+pub struct ReferencedDiskKeys {
+    pub utxos: Vec<LedgerUtxoKey>,
+    pub accounts: Vec<aorta_codec.Credential>,
+    pub dreps: Vec<aorta_codec.Credential>,
+}
+
+priv fn collect_tx_body_disk_keys_into(
+    body: aorta_codec.TxBody,
+    mut seen_utxos: std.Set<LedgerUtxoKey>,
+    mut out_utxos: Vec<LedgerUtxoKey>,
+    mut seen_accts: std.Set<aorta_codec.Credential>,
+    mut out_accts: Vec<aorta_codec.Credential>,
+    mut seen_dreps: std.Set<aorta_codec.Credential>,
+    mut out_dreps: Vec<aorta_codec.Credential>,
+) {
+    for inp in body.inputs {
+        let k = LedgerUtxoKey.from_input(inp)
+        if seen_utxos.insert(k) {
+            out_utxos.push(k)
+        }
+    }
+    for inp in body.reference_inputs {
+        let k = LedgerUtxoKey.from_input(inp)
+        if seen_utxos.insert(k) {
+            out_utxos.push(k)
+        }
+    }
+    for inp in body.collateral_inputs {
+        let k = LedgerUtxoKey.from_input(inp)
+        if seen_utxos.insert(k) {
+            out_utxos.push(k)
+        }
+    }
+    for w in body.withdrawals {
+        if parse_reward_account_opt(w.reward_account.view_of()) is .Some(pair) {
+            if seen_accts.insert(pair.1) {
+                out_accts.push(pair.1)
+            }
+        }
+    }
+    for cert in body.certs {
+        match cert {
+            .AccountRegistration { credential }
+            | .AccountUnregistration { credential }
+            | .StakeDelegation { credential, .. }
+            | .AccountRegistrationDeposit { credential, .. }
+            | .AccountUnregistrationDeposit { credential, .. }
+            | .AccountRegStakeDelegation { credential, .. } => {
+                if seen_accts.insert(credential) {
+                    out_accts.push(credential)
+                }
+            },
+            .VoteDelegation { credential, drep }
+            | .StakeVoteDelegation { credential, drep, .. }
+            | .AccountRegVoteDelegation { credential, drep, .. }
+            | .AccountRegStakeVoteDelegation { credential, drep, .. } => {
+                if seen_accts.insert(credential) {
+                    out_accts.push(credential)
+                }
+                match drep {
+                    .KeyHash(kh) => {
+                        let dc = aorta_codec.Credential.Key(kh)
+                        if seen_dreps.insert(dc) {
+                            out_dreps.push(dc)
+                        }
+                    },
+                    .ScriptHash(sh) => {
+                        let dc = aorta_codec.Credential.Script(sh)
+                        if seen_dreps.insert(dc) {
+                            out_dreps.push(dc)
+                        }
+                    },
+                    .AlwaysAbstain | .AlwaysNoConfidence => {},
+                }
+            },
+            .DRepRegistration { credential, .. }
+            | .DRepUnregistration { credential, .. }
+            | .DRepUpdate { credential, .. } => {
+                if seen_dreps.insert(credential) {
+                    out_dreps.push(credential)
+                }
+            },
+            .PoolRegistration { .. }
+            | .PoolRetirement { .. }
+            | .CommitteeAuthorization { .. }
+            | .CommitteeResignation { .. } => {},
+        }
+    }
+    for prop in body.proposal_procedures {
+        if parse_reward_account_opt(prop.reward_account.view_of()) is .Some(pair) {
+            if seen_accts.insert(pair.1) {
+                out_accts.push(pair.1)
+            }
+        }
+    }
+    for vv in body.voting_procedures {
+        match vv.voter {
+            .DRepKeyHash(kh) => {
+                let dc = aorta_codec.Credential.Key(kh)
+                if seen_dreps.insert(dc) {
+                    out_dreps.push(dc)
+                }
+            },
+            .DRepScriptHash(sh) => {
+                let dc = aorta_codec.Credential.Script(sh)
+                if seen_dreps.insert(dc) {
+                    out_dreps.push(dc)
+                }
+            },
+            .CommitteeKeyHash(_) | .CommitteeScriptHash(_) | .StakePool(_) => {},
+        }
+    }
+}
+
+/// Collects all unique UTxO, stake-account, and DRep disk keys referenced by `tx`.
+pub fn collect_tx_disk_keys(tx: aorta_codec.ConwayTx) -> ReferencedDiskKeys {
+    let seen_utxos: std.Set<LedgerUtxoKey> = std.Set.new()
+    let out_utxos: Vec<LedgerUtxoKey> = Vec.new()
+    let seen_accts: std.Set<aorta_codec.Credential> = std.Set.new()
+    let out_accts: Vec<aorta_codec.Credential> = Vec.new()
+    let seen_dreps: std.Set<aorta_codec.Credential> = std.Set.new()
+    let out_dreps: Vec<aorta_codec.Credential> = Vec.new()
+    collect_tx_body_disk_keys_into(
+        tx.body,
+        mut seen_utxos,
+        mut out_utxos,
+        mut seen_accts,
+        mut out_accts,
+        mut seen_dreps,
+        mut out_dreps,
+    )
+    ReferencedDiskKeys {
+        utxos: move out_utxos,
+        accounts: move out_accts,
+        dreps: move out_dreps,
+    }
+}
+
+/// Collects all unique UTxO, stake-account, and DRep disk keys referenced by every
+/// transaction in `block`.
+pub fn collect_block_disk_keys(block: aorta_codec.ConwayBlock) -> ReferencedDiskKeys {
+    let seen_utxos: std.Set<LedgerUtxoKey> = std.Set.new()
+    let out_utxos: Vec<LedgerUtxoKey> = Vec.new()
+    let seen_accts: std.Set<aorta_codec.Credential> = std.Set.new()
+    let out_accts: Vec<aorta_codec.Credential> = Vec.new()
+    let seen_dreps: std.Set<aorta_codec.Credential> = std.Set.new()
+    let out_dreps: Vec<aorta_codec.Credential> = Vec.new()
+    for body in block.tx_bodies {
+        collect_tx_body_disk_keys_into(
+            body,
+            mut seen_utxos,
+            mut out_utxos,
+            mut seen_accts,
+            mut out_accts,
+            mut seen_dreps,
+            mut out_dreps,
+        )
+    }
+    ReferencedDiskKeys {
+        utxos: move out_utxos,
+        accounts: move out_accts,
+        dreps: move out_dreps,
+    }
 }

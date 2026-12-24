@@ -12,14 +12,28 @@
 ///   verified chunks are skipped on restart/retry.
 namespace aorta_mithril
 
-/// Abstract HTTP(S) GET and streaming ancillary download capability for Mithril aggregator
-/// and CDN artifacts.
+/// Opaque linear streaming body handle yielded by `MithrilHttp.open_stream`.
+/// Keeps HTTP transport orthogonal to filesystem, zstd/tar extraction, and cryptography.
+pub linear struct MithrilBodyStream {
+    priv url: str,
+    priv body: http.BodyHandle,
+}
+
+/// Abstract HTTP(S) GET and streaming body capability for Mithril aggregator
+/// and CDN artifacts. Pure HTTP transport with zero coupling to Fs or crypto.
 pub shareable service MithrilHttp {
     fn get(url: str, max_bytes: u64) -> Vec<u8> fails { MithrilError };
-    fn get_ancillary_stream(
+    fn open_stream(
         url: str,
-        max_compressed_bytes: u64,
-    ) -> ExtractedAncillaryBundle fails { MithrilError };
+        max_bytes: u64,
+        total_ms: u64,
+        idle_ms: u64,
+    ) -> MithrilBodyStream fails { MithrilError };
+    fn read_stream(
+        mut stream: MithrilBodyStream,
+        max_chunk: u64,
+    ) -> (Vec<u8>, bool) fails { MithrilError };
+    fn close_stream(move stream: MithrilBodyStream);
 }
 
 priv const ANCILLARY_STREAM_READ_CHUNK: u64 = 65_536u64
@@ -28,6 +42,8 @@ priv const ANCILLARY_STREAM_READ_CHUNK: u64 = 65_536u64
 priv fn open_stream_with_redirects(
     url: str,
     max_bytes: u64,
+    total_ms: u64,
+    idle_ms: u64,
 ) -> (str, http.OpenedResponse) needs { http.Client } fails { MithrilError } {
     let cur_url: str = url.clone()
     let hops: u32 = 0u32
@@ -35,8 +51,8 @@ priv fn open_stream_with_redirects(
         let timeout = http.ClientTimeout {
             connect_ms: 15_000u64,
             headers_ms: 30_000u64,
-            idle_ms: 30_000u64,
-            total_ms: 600_000u64,
+            idle_ms,
+            total_ms,
         }
         let req = http.ClientRequest.get(cur_url)
             .with_max_response_bytes(max_bytes)
@@ -72,8 +88,7 @@ priv fn open_stream_with_redirects(
 }
 
 /// Live `MithrilHttp` provider delegating to an enclosing `http.Client` layer
-/// with redirect handling, bounded per-phase timeouts, and early-stop streaming for
-/// ancillary archives (stopping before the 673 MB..2.5 GB UTxO-HD `tables` entry).
+/// with redirect handling, bounded per-phase timeouts, and raw chunked streaming.
 pub layer MithrilHttpOverClient: MithrilHttp needs { http.Client } {
     fn get(url: str, max_bytes: u64) -> Vec<u8> fails { MithrilError } {
         let timeout = http.ClientTimeout {
@@ -101,47 +116,153 @@ pub layer MithrilHttpOverClient: MithrilHttp needs { http.Client } {
         resp.body
     }
 
-    fn get_ancillary_stream(
+    fn open_stream(
         url: str,
-        max_compressed_bytes: u64,
-    ) -> ExtractedAncillaryBundle fails { MithrilError } {
-        let (final_url, opened) = open_stream_with_redirects(url, max_compressed_bytes)?
+        max_bytes: u64,
+        total_ms: u64,
+        idle_ms: u64,
+    ) -> MithrilBodyStream fails { MithrilError } {
+        let (final_url, opened) = open_stream_with_redirects(url, max_bytes, total_ms, idle_ms)?
         let (_, _, body) = opened.into_parts()
-        defer body.close_quiet()
-
-        let ex = AncillaryStreamExtractor.new()
-        let total_read: u64 = 0u64
-        let reached_eof: bool = false
-
-        loop {
-            let chunk: http.ClientBodyChunk = try {
-                http.Client.read_body(mut body, ANCILLARY_STREAM_READ_CHUNK)?
-            } catch {
-                err => fail MithrilError.Transport { url: final_url.clone(), message: "${err}" },
-            }
-            if !chunk.data.is_empty() {
-                if chunk.data.len() > max_compressed_bytes || total_read > max_compressed_bytes - chunk.data.len() {
-                    fail MithrilError.ArchiveError {
-                        message: "ancillary stream exceeded max compressed prefix ${max_compressed_bytes} bytes",
-                    }
-                }
-                total_read += chunk.data.len()
-                if ex.push_compressed(chunk.data.view_of())? {
-                    break
-                }
-            }
-            if chunk.done {
-                reached_eof = true
-                break
-            }
+        MithrilBodyStream {
+            url: final_url,
+            body: move body,
         }
-        ex.finish(reached_eof)?
+    }
+
+    fn read_stream(
+        mut stream: MithrilBodyStream,
+        max_chunk: u64,
+    ) -> (Vec<u8>, bool) fails { MithrilError } {
+        let cap: u64 = if max_chunk == 0u64 { ANCILLARY_STREAM_READ_CHUNK } else { max_chunk }
+        let chunk: http.ClientBodyChunk = try {
+            http.Client.read_body(mut stream.body, cap)?
+        } catch {
+            err => fail MithrilError.Transport {
+                url: stream.url.clone(),
+                message: "${err}",
+            },
+        }
+        (move chunk.data, chunk.done)
+    }
+
+    fn close_stream(move stream: MithrilBodyStream) {
+        let MithrilBodyStream { url: _, body } = stream
+        body.close_quiet()
     }
 }
 
 /// Live HTTPS-only `MithrilHttp` bundle backed by pooled keep-alive `http.Client.Live`
 /// and system DNS lookup. Callers provide this bundle without importing `http` directly.
 pub bundle LiveMithrilHttp = { http.DnsLookup, http.Client.Live, MithrilHttpOverClient }
+
+/// Streams an ancillary `.tar.zst` archive via `MithrilHttp`, early-stopping right before
+/// UTxO-HD `ledger/<slot>/tables` once `ancillary_manifest.json` and `state` are complete.
+pub fn stream_ancillary_consensus(
+    url: str,
+    max_compressed_bytes: u64,
+) -> ExtractedAncillaryBundle needs { MithrilHttp } fails { MithrilError } {
+    let stream: MithrilBodyStream = MithrilHttp.open_stream(
+        url,
+        max_compressed_bytes,
+        600_000u64,
+        30_000u64,
+    )?
+    defer MithrilHttp.close_stream(move stream)
+
+    let ex = AncillaryStreamExtractor.new()
+    let total_read: u64 = 0u64
+    let reached_eof: bool = false
+
+    loop {
+        let (data, done) = MithrilHttp.read_stream(mut stream, ANCILLARY_STREAM_READ_CHUNK)?
+        if !data.is_empty() {
+            if data.len() > max_compressed_bytes || total_read > max_compressed_bytes - data.len() {
+                fail MithrilError.ArchiveError {
+                    message: "ancillary stream exceeded max compressed prefix ${max_compressed_bytes} bytes",
+                }
+            }
+            total_read += data.len()
+            if ex.push_compressed(data.view_of())? {
+                break
+            }
+        }
+        if done {
+            reached_eof = true
+            break
+        }
+    }
+    ex.finish(reached_eof)?
+}
+
+/// Streams a full ancillary `.tar.zst` archive via `MithrilHttp` in O(1) RAM:
+/// decompresses `tables` directly into `<ledger_dir>/utxo_base.{dat,idx}.tmp` while
+/// hashing with `libsodium` SHA-256, verifies Ed25519 manifest + every digest, and
+/// atomically commits `utxo_base.{dat,idx}` (aborting `.tmp` on any failure).
+pub fn stream_ancillary_full(
+    url: str,
+    max_compressed_bytes: u64,
+    ledger_dir: str,
+    avk: AncillaryVerificationKey,
+) -> ExtractedFullAncillaryBundle needs {
+    MithrilHttp,
+    std.sys.Fs,
+    aorta_crypto.Sodium,
+} fails { MithrilError } {
+    let stream: MithrilBodyStream = MithrilHttp.open_stream(
+        url,
+        max_compressed_bytes,
+        1_800_000u64,
+        60_000u64,
+    )?
+    defer MithrilHttp.close_stream(move stream)
+
+    let ex = AncillaryFullStreamExtractor.new(ledger_dir)
+    let total_read: u64 = 0u64
+    let stream_err: Option<MithrilError> = .None
+
+    loop {
+        let read_res: Result<(Vec<u8>, bool), MithrilError> = try {
+            Result.Ok(MithrilHttp.read_stream(mut stream, ANCILLARY_STREAM_READ_CHUNK)?)
+        } catch {
+            err => Result.Err(err),
+        }
+        let (data, done) = match move read_res {
+            .Ok(pair) => move pair,
+            .Err(err) => {
+                stream_err = .Some(err)
+                break
+            }
+        }
+        if !data.is_empty() {
+            if data.len() > max_compressed_bytes || total_read > max_compressed_bytes - data.len() {
+                stream_err = .Some(MithrilError.ArchiveError {
+                    message: "ancillary full stream exceeded max compressed size ${max_compressed_bytes} bytes",
+                })
+                break
+            }
+            total_read += data.len()
+            let push_res: Result<(), MithrilError> = try {
+                ex.push_compressed(data.view_of())?
+                Result.Ok(())
+            } catch {
+                err => Result.Err(err),
+            }
+            if push_res is .Err(err) {
+                stream_err = .Some(err)
+                break
+            }
+        }
+        if done {
+            break
+        }
+    }
+    if stream_err is .Some(err) {
+        ex.abort()
+        fail err
+    }
+    ex.finish(avk)?
+}
 
 priv fn trim_trailing_slash(url: str) -> str {
     if url.ends_with("/") && url.len() > 1u64 {
@@ -552,6 +673,94 @@ priv fn try_reuse_cached_consensus_snapshot(
     }
 }
 
+priv fn try_reuse_cached_full_snapshot(
+    database_path: str,
+    expected_snapshot_hash: str,
+    expected_avk_fp: str,
+) -> Option<FullLedgerSnapshot> needs { std.sys.Fs, aorta_crypto.Sodium } {
+    let loaded_res: Result<Option<FullLedgerSnapshot>, MithrilError> = try {
+        Result.Ok(load_full_snapshot(database_path)?)
+    } catch {
+        err => Result.Err(err),
+    }
+    match move loaded_res {
+        .Ok(.Some(snap)) => {
+            if snap.consensus.snapshot_hash != expected_snapshot_hash
+                || snap.consensus.ancillary_vkey_fingerprint != expected_avk_fp
+            {
+                return .None
+            }
+            let ledger_dir: str = std.path.join(database_path, "ledger")
+            let utxo_ok: bool = verify_sorted_base_matches(
+                ledger_dir,
+                aorta_storage.UTXO_BASE_STEM,
+                snap.consensus.tip_slot,
+                snap.utxo_base_count,
+                .Some(snap.utxo_base_total_lovelace),
+                snap.tables_file_sha256,
+            )
+            let acct_ok: bool = verify_sorted_base_matches(
+                ledger_dir,
+                aorta_storage.ACCT_BASE_STEM,
+                snap.consensus.tip_slot,
+                snap.acct_base_count,
+                .None,
+                snap.consensus.state_file_sha256,
+            )
+            let drep_ok: bool = verify_sorted_base_matches(
+                ledger_dir,
+                aorta_storage.DREP_BASE_STEM,
+                snap.consensus.tip_slot,
+                snap.drep_base_count,
+                .None,
+                snap.consensus.state_file_sha256,
+            )
+            let rew_ok: bool = verify_sorted_base_matches(
+                ledger_dir,
+                aorta_storage.REW_BASE_STEM,
+                snap.consensus.tip_slot,
+                snap.rew_base_count,
+                .None,
+                snap.consensus.state_file_sha256,
+            )
+            if utxo_ok && acct_ok && drep_ok && rew_ok {
+                .Some(move snap)
+            } else {
+                .None
+            }
+        }
+        _ => .None,
+    }
+}
+
+priv fn persist_ancillary_trailing_trio(
+    imm_raw_dir: str,
+    immutable_files: [(str, Vec<u8>)],
+    beacon_immutable_file_number: u64,
+    range_end: u64,
+) -> Option<ExtractedImmutableTrio> needs { std.sys.Fs } fails { MithrilError } {
+    if range_end != beacon_immutable_file_number {
+        return .None
+    }
+    let trailing_cid: u64 = beacon_immutable_file_number + 1u64
+    let .Some(trio) = extract_ancillary_trailing_trio(immutable_files, trailing_cid) else {
+        return .None
+    }
+    fs_write_atomic(
+        std.path.join(imm_raw_dir, immutable_file_name(trailing_cid, "chunk")),
+        trio.chunk_bytes.view_of(),
+    )?
+    fs_write_atomic(
+        std.path.join(imm_raw_dir, immutable_file_name(trailing_cid, "primary")),
+        trio.primary_bytes.view_of(),
+    )?
+    fs_write_atomic(
+        std.path.join(imm_raw_dir, immutable_file_name(trailing_cid, "secondary")),
+        trio.secondary_bytes.view_of(),
+    )?
+    .Some(move trio)
+}
+
 priv fn fs_ensure_dir(path: str) needs { std.sys.Fs } fails { MithrilError } {
     try {
         aorta_storage.fs_ensure_dir_durable(path)?
@@ -687,9 +896,11 @@ pub fn bootstrap_cardano_db(
     fs_ensure_dir(mithril_dir)?
     fs_ensure_dir(imm_raw_dir)?
 
-    // Optional Mithril ancillary ledger snapshot verification (streaming, early-stopping
-    // prior to UTxO-HD `tables`, Ed25519 manifest-verified, and cached idempotently).
+    // Optional Mithril ancillary ledger snapshot verification (streaming early-stop for
+    // consensus-only snapshots, or full O(1)-RAM UTxO-HD `tables` + `DState`/`VState`/`PState`
+    // hydration when `config.hydrate_utxo_tables` is enabled).
     let consensus_snap_opt: Option<ConsensusLedgerSnapshot> = .None
+    let full_snap_opt: Option<FullLedgerSnapshot> = .None
     let ancillary_reused: bool = false
     let ancillary_compressed_bytes_read: u64 = 0u64
     let ancillary_trailing_trio: Option<ExtractedImmutableTrio> = .None
@@ -697,47 +908,95 @@ pub fn bootstrap_cardano_db(
     if config.ancillary_vkey is .Some(avk) {
         if resolve_ancillary_url(snapshot) is .Some(anc_url) {
             let avk_fp: str = avk.fingerprint()?
-            match try_reuse_cached_consensus_snapshot(database_path, snapshot.hash, avk_fp) {
-                .Some(cached) => {
-                    consensus_snap_opt = .Some(move cached)
-                    ancillary_reused = true
-                }
-                .None => {
-                    let bundle: ExtractedAncillaryBundle = MithrilHttp.get_ancillary_stream(
-                        anc_url,
-                        MAX_ANCILLARY_COMPRESSED_BYTES,
-                    )?
-                    ancillary_compressed_bytes_read = bundle.compressed_bytes_read
-                    let (_manifest, state_sha) = verify_extracted_ancillary_bundle(bundle, avk)?
-                    let parsed_snap: ConsensusLedgerSnapshot = parse_cardano_ext_ledger_state(
-                        bundle.state_bytes.view_of(),
-                        AncillarySnapshotMeta {
-                            snapshot_hash: snapshot.hash.clone(),
-                            ancillary_vkey_fingerprint: avk_fp.clone(),
-                            state_file_path: bundle.state_path.clone(),
-                            state_file_sha256: state_sha.clone(),
-                        },
-                    )?
-                    save_consensus_snapshot(database_path, parsed_snap)?
-                    if range_end == snapshot.beacon.immutable_file_number {
-                        let trailing_cid: u64 = snapshot.beacon.immutable_file_number + 1u64
-                        if extract_ancillary_trailing_trio(bundle.immutable_files.view_of(), trailing_cid) is .Some(trio) {
-                            fs_write_atomic(
-                                std.path.join(imm_raw_dir, immutable_file_name(trailing_cid, "chunk")),
-                                trio.chunk_bytes.view_of(),
-                            )?
-                            fs_write_atomic(
-                                std.path.join(imm_raw_dir, immutable_file_name(trailing_cid, "primary")),
-                                trio.primary_bytes.view_of(),
-                            )?
-                            fs_write_atomic(
-                                std.path.join(imm_raw_dir, immutable_file_name(trailing_cid, "secondary")),
-                                trio.secondary_bytes.view_of(),
-                            )?
-                            ancillary_trailing_trio = .Some(move trio)
-                        }
+            if config.hydrate_utxo_tables {
+                match try_reuse_cached_full_snapshot(database_path, snapshot.hash, avk_fp) {
+                    .Some(cached) => {
+                        consensus_snap_opt = .Some(cached.consensus.clone())
+                        full_snap_opt = .Some(move cached)
+                        ancillary_reused = true
                     }
-                    consensus_snap_opt = .Some(move parsed_snap)
+                    .None => {
+                        let ledger_dir: str = std.path.join(database_path, "ledger")
+                        fs_ensure_dir(ledger_dir)?
+                        let full_bundle: ExtractedFullAncillaryBundle = stream_ancillary_full(
+                            anc_url,
+                            MAX_ANCILLARY_FULL_COMPRESSED_BYTES,
+                            ledger_dir,
+                            avk,
+                        )?
+                        ancillary_compressed_bytes_read = full_bundle.base.compressed_bytes_read
+                        let .Some(tpath) = full_bundle.tables_path else {
+                            fail MithrilError.ArchiveError {
+                                message: "ancillary archive missing UTxO-HD ledger/<slot>/tables entry",
+                            }
+                        }
+                        let .Some(tsha) = full_bundle.tables_sha256_hex else {
+                            fail MithrilError.ArchiveError {
+                                message: "ancillary archive missing verified SHA-256 for ledger/<slot>/tables",
+                            }
+                        }
+                        let .Some(utxo_meta) = full_bundle.utxo_meta else {
+                            fail MithrilError.ArchiveError {
+                                message: "ancillary archive produced no utxo_base metadata",
+                            }
+                        }
+                        let parsed_full: FullLedgerSnapshot = parse_cardano_ext_ledger_state_full(
+                            full_bundle.base.state_bytes.view_of(),
+                            AncillarySnapshotMeta {
+                                snapshot_hash: snapshot.hash.clone(),
+                                ancillary_vkey_fingerprint: avk_fp.clone(),
+                                state_file_path: full_bundle.base.state_path.clone(),
+                                state_file_sha256: full_bundle.state_sha256_hex.clone(),
+                            },
+                            tpath,
+                            tsha,
+                            utxo_meta,
+                            ledger_dir,
+                            config.network_id_byte,
+                        )?
+                        save_consensus_snapshot(database_path, parsed_full.consensus)?
+                        save_full_snapshot(database_path, parsed_full)?
+                        ancillary_trailing_trio = persist_ancillary_trailing_trio(
+                            imm_raw_dir,
+                            full_bundle.base.immutable_files.view_of(),
+                            snapshot.beacon.immutable_file_number,
+                            range_end,
+                        )?
+                        consensus_snap_opt = .Some(parsed_full.consensus.clone())
+                        full_snap_opt = .Some(move parsed_full)
+                    }
+                }
+            } else {
+                match try_reuse_cached_consensus_snapshot(database_path, snapshot.hash, avk_fp) {
+                    .Some(cached) => {
+                        consensus_snap_opt = .Some(move cached)
+                        ancillary_reused = true
+                    }
+                    .None => {
+                        let bundle: ExtractedAncillaryBundle = stream_ancillary_consensus(
+                            anc_url,
+                            MAX_ANCILLARY_COMPRESSED_BYTES,
+                        )?
+                        ancillary_compressed_bytes_read = bundle.compressed_bytes_read
+                        let (_manifest, state_sha) = verify_extracted_ancillary_bundle(bundle, avk)?
+                        let parsed_snap: ConsensusLedgerSnapshot = parse_cardano_ext_ledger_state(
+                            bundle.state_bytes.view_of(),
+                            AncillarySnapshotMeta {
+                                snapshot_hash: snapshot.hash.clone(),
+                                ancillary_vkey_fingerprint: avk_fp.clone(),
+                                state_file_path: bundle.state_path.clone(),
+                                state_file_sha256: state_sha.clone(),
+                            },
+                        )?
+                        save_consensus_snapshot(database_path, parsed_snap)?
+                        ancillary_trailing_trio = persist_ancillary_trailing_trio(
+                            imm_raw_dir,
+                            bundle.immutable_files.view_of(),
+                            snapshot.beacon.immutable_file_number,
+                            range_end,
+                        )?
+                        consensus_snap_opt = .Some(move parsed_snap)
+                    }
                 }
             }
         }
@@ -952,6 +1211,28 @@ pub fn bootstrap_cardano_db(
         .None => .None,
     }
 
+    let utxo_tables_hydrated: bool = full_snap_opt is .Some(_)
+    let utxo_base_count: u64 = match full_snap_opt {
+        .Some(fs) => fs.utxo_base_count,
+        .None => 0u64,
+    }
+    let utxo_base_total_lovelace: u64 = match full_snap_opt {
+        .Some(fs) => fs.utxo_base_total_lovelace,
+        .None => 0u64,
+    }
+    let acct_base_count: u64 = match full_snap_opt {
+        .Some(fs) => fs.acct_base_count,
+        .None => 0u64,
+    }
+    let drep_base_count: u64 = match full_snap_opt {
+        .Some(fs) => fs.drep_base_count,
+        .None => 0u64,
+    }
+    let rew_base_count: u64 = match full_snap_opt {
+        .Some(fs) => fs.rew_base_count,
+        .None => 0u64,
+    }
+
     let state = MithrilBootstrapState {
         snapshot_hash: snapshot.hash.clone(),
         epoch: snapshot.beacon.epoch,
@@ -975,6 +1256,12 @@ pub fn bootstrap_cardano_db(
         ancillary_ledger_hash_hex: anc_hash.clone(),
         ancillary_go_pools: anc_pools,
         ancillary_protocol_version: anc_pv.clone(),
+        utxo_tables_hydrated,
+        utxo_base_count,
+        utxo_base_total_lovelace,
+        acct_base_count,
+        drep_base_count,
+        rew_base_count,
     }
     let state_json: str = encode_bootstrap_state_json(state)
     fs_write_atomic(std.path.join(mithril_dir, "state.json"), std.bytes.of_str(state_json).view_of())?
@@ -1014,5 +1301,11 @@ pub fn bootstrap_cardano_db(
         ancillary_ledger_hash_hex: anc_hash,
         ancillary_go_pools: anc_pools,
         ancillary_protocol_version: anc_pv,
+        utxo_tables_hydrated,
+        utxo_base_count,
+        utxo_base_total_lovelace,
+        acct_base_count,
+        drep_base_count,
+        rew_base_count,
     }
 }
