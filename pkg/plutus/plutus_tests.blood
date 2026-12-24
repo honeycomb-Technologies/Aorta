@@ -488,7 +488,7 @@ test "CIP-0158 PV11 Case on builtin constants (Bool, Integer, Unit, List, Pair, 
             .Err { .. } => assert false,
         }
 
-        // Case (Data.I 99) [(\t fs -> -1), (\m -> -2), (\l -> -3), (\i -> i), (\b -> -4)] -> 99 on PV11.
+        // Case (Data.I 99) fails on PV11 (caseBuiltinNoData until PV12 + UPLC 1.2.0).
         let ad = TermArena.new()
         let dval = ad.constant(.Data(.Integer(std.bigint.BigInt.from_i64(99i64))))
         let d_c = ad.lam(ad.lam(ad.constant(.Integer(std.bigint.BigInt.from_i64(-1i64)))))
@@ -499,10 +499,7 @@ test "CIP-0158 PV11 Case on builtin constants (Bool, Integer, Unit, List, Pair, 
         let droot = ad.case_term(dval, [d_c, d_m, d_l, d_i, d_b])
         let p_data = Program { version: UplcVersion.v1_1_0(), arena: move ad, root: droot }
         let dout = evaluate_program(p_data, .V3, cm11, ExBudget.default_tx())
-        match dout.result {
-            .Ok { value } => assert Value.equals(value, .Constant(.Integer(std.bigint.BigInt.from_i64(99i64)))),
-            .Err { .. } => assert false,
-        }
+        assert_eval_err(move dout.result, .NonConstrScrutinee)
     }
 }
 
@@ -1220,5 +1217,112 @@ test "nash PR#3 regressions: expMod check order, overflow-safe huge steps, 22/22
         assert cm_l.inner.builtins[59u64].cpu.p0 == 444_444i64
         assert cm_l.inner.builtins[60u64].cpu.p0 == 222_222i64
         assert cm_l.inner.builtins[60u64].cpu.p1 == 333i64
+    }
+}
+
+test "caseBuiltinData PV12 gating and run_ir_tracked errdefer/rem_out accounting" {
+    provide { uplc.NativeCrypto } {
+        // 1. caseBuiltinData: PV11 + UPLC 1.1.0 & 1.2.0 reject Data.Constr; PV12 + 1.2.0 dispatches branch `tag` with [fields].
+        let da = uplc.VmArena.new()
+        let src12 = "(program 1.2.0 (case (con data (Constr 1 [I 10, I 32])) (con integer 99) (lam fs [(builtin unIData) [(force (builtin headList)) fs]])))"
+        let ast12 = uplc.parse_program(src12, mut da)?
+        let cm_pv11 = uplc.CostModel.default_for(.V3, 11u32)
+        let cm_pv12 = uplc.CostModel.default_for(.V3, 12u32)
+        let r_pv11 = try uplc.run_ir_with_model(uplc.compile_ir(ast12, true), mut da, uplc.ExBudget.default_tx(), cm_pv11)
+        assert r_pv11 == .Err(.CaseOnNonConstr)
+        let r_pv12 = try uplc.run_ir_with_model(uplc.compile_ir(ast12, true), mut da, uplc.ExBudget.default_tx(), cm_pv12)
+        match r_pv12 {
+            .Ok(res) => assert res.value.as_small_int() == 10i64,
+            .Err(_) => assert false,
+        }
+        // Non-Constr Data (Data.I) must fail on PV12 + 1.2.0.
+        let src12_i = "(program 1.2.0 (case (con data (I 7)) (lam x x)))"
+        let ast12_i = uplc.parse_program(src12_i, mut da)?
+        let r_pv12_i = try uplc.run_ir_with_model(uplc.compile_ir(ast12_i, true), mut da, uplc.ExBudget.default_tx(), cm_pv12)
+        assert r_pv12_i == .Err(.CaseOnNonConstr)
+        // PV12 + UPLC 1.1.0 must also reject Data casing (requires UPLC >= 1.2.0).
+        let src11 = "(program 1.1.0 (case (con data (Constr 0 [])) (con integer 1)))"
+        let ast11 = uplc.parse_program(src11, mut da)?
+        let r_11 = try uplc.run_ir_with_model(uplc.compile_ir(ast11, true), mut da, uplc.ExBudget.default_tx(), cm_pv12)
+        assert r_11 == .Err(.CaseOnNonConstr)
+
+        // 2. run_ir_tracked errdefer deducts unbudgeted steps on mid-execution ErrorTerm (uniform fast path).
+        let ea = uplc.VmArena.new()
+        let src_err = "(program 1.1.0 [(lam x (error)) (con integer 42)])"
+        let ast_err = uplc.parse_program(src_err, mut ea)?
+        let init_b = uplc.ExBudget { cpu: 1_000_000i64, mem: 100_000i64 }
+        let rem_u = init_b
+        let re = try uplc.run_ir_tracked(uplc.compile_ir(ast_err, true), mut ea, init_b, cm_pv11, mut rem_u)
+        assert re == .Err(.ErrorTerm)
+        // startup (100) + apply + lam + const (3 * 16000 cpu, 3 * 100 mem); (error) charges 0.
+        assert rem_u.cpu == init_b.cpu - 100i64 - 3i64 * 16_000i64
+        assert rem_u.mem == init_b.mem - 100i64 - 3i64 * 100i64
+
+        // 3. run_ir_tracked errdefer on mid-execution OutOfBudget in run_ir_nonuniform with huge step cost (2^62).
+        let huge = 4_611_686_018_427_387_904i64 // 2^62
+        let hstep = uplc.ExBudget { cpu: huge, mem: 10i64 }
+        let cm_h = uplc.CostModel.default_for(.V3, 11u32)
+        cm_h.machine = uplc.MachineCosts {
+            startup: uplc.ExBudget { cpu: 50i64, mem: 5i64 },
+            var_cost: hstep,
+            const_cost: hstep,
+            lam_cost: hstep,
+            delay_cost: hstep,
+            force_cost: hstep,
+            apply_cost: hstep,
+            builtin_cost: hstep,
+            constr_cost: hstep,
+            case_cost: hstep,
+        }
+        let init_h = uplc.ExBudget { cpu: huge + 100i64, mem: 1_000i64 }
+        let rem_h = init_h
+        let rh = try uplc.run_ir_tracked(uplc.compile_ir(ast_err, true), mut ea, init_h, cm_h, mut rem_h)
+        assert rh == .Err(.OutOfBudget)
+        // startup (50) + apply (huge) succeeded; lam (huge) failed before decrementing.
+        assert rem_h.cpu == 50i64
+        assert rem_h.mem == 985i64
+
+        // 4. OP_FORCE_BUILTIN superinstruction error tracks fused force + builtin steps in rem_out.
+        let fa = uplc.VmArena.new()
+        let src_fb = "(program 1.1.0 [(force (builtin ifThenElse)) (con integer 1) (con integer 2) (con integer 3)])"
+        let ast_fb = uplc.parse_program(src_fb, mut fa)?
+        let rem_fb = init_b
+        let rf = try uplc.run_ir_tracked(uplc.compile_ir(ast_fb, true), mut fa, init_b, cm_pv11, mut rem_fb)
+        assert rf == .Err(.BuiltinTypeMismatch(uplc.BI_IF_THEN_ELSE))
+        // startup (100) + 3 apply + 1 force + 1 builtin + 3 const = 8 steps.
+        assert rem_fb.cpu == init_b.cpu - 100i64 - 8i64 * 16_000i64
+        assert rem_fb.mem == init_b.mem - 100i64 - 8i64 * 100i64
+    }
+}
+
+test "BLS12-381 Flat wire tag end-to-end compress/uncompress/hashToGroup roundtrip" {
+    provide { aorta_crypto.Sodium, aorta_crypto.Secp256k1, aorta_crypto.Bls12381 } {
+        let cm = CostModel.default_for_protocol(.V3, 11u64)
+        let g1_hex = "97f1d3a73197d7942695638c4fa9ac0fc3688c4f9774b905a14e3a3f171bac586c55e83ff97a1aeffb3af00adb22c6bb"
+        let g2_hex = "93e02b6052719f607dacd3a088274f65596bd0d09920b61ab5da61bbdc7f5049334cf11213945d57e5ac7d055d042b7e024aa2b2f08f0a91260805272dc51051c6e47ad4fa403b02b4510b647ae3d1770bac0326a805bbefd48056c8c121bdb8"
+        let a = TermArena.new()
+        let g1_c = a.apply(a.builtin(.Bls12_381_G1_compress), a.apply(a.builtin(.Bls12_381_G1_uncompress), a.constant(.ByteString(ptest_hex(g1_hex)))))
+        let o1 = evaluate_program(Program { version: UplcVersion.v1_1_0(), arena: move a, root: g1_c }, .V3, cm, ExBudget.default_tx())
+        assert_bs_hex(move o1.result, g1_hex)
+        let a2 = TermArena.new()
+        let g2_c = a2.apply(a2.builtin(.Bls12_381_G2_compress), a2.apply(a2.builtin(.Bls12_381_G2_uncompress), a2.constant(.ByteString(ptest_hex(g2_hex)))))
+        let o2 = evaluate_program(Program { version: UplcVersion.v1_1_0(), arena: move a2, root: g2_c }, .V3, cm, ExBudget.default_tx())
+        assert_bs_hex(move o2.result, g2_hex)
+        let a3 = TermArena.new()
+        let dst = "BLS_SIG_BLS12381G1_XMD:SHA-256_SSWU_RO_NUL_"
+        let g1_h = a3.apply(a3.builtin(.Bls12_381_G1_compress), a3.apply2(a3.builtin(.Bls12_381_G1_hashToGroup), a3.constant(.ByteString(ptest_hex("616263"))), a3.constant(.ByteString(std.bytes.of_str(dst)))))
+        let o3 = evaluate_program(Program { version: UplcVersion.v1_1_0(), arena: move a3, root: g1_h }, .V3, cm, ExBudget.default_tx())
+        match move o3.result {
+            .Ok { value: .Constant(.ByteString(bs)) } => assert bs.len() == 48u64,
+            _ => assert false,
+        }
+        let a4 = TermArena.new()
+        let dst2 = "BLS_SIG_BLS12381G2_XMD:SHA-256_SSWU_RO_NUL_"
+        let g2_h = a4.apply(a4.builtin(.Bls12_381_G2_compress), a4.apply2(a4.builtin(.Bls12_381_G2_hashToGroup), a4.constant(.ByteString(ptest_hex("616263"))), a4.constant(.ByteString(std.bytes.of_str(dst2)))))
+        let o4 = evaluate_program(Program { version: UplcVersion.v1_1_0(), arena: move a4, root: g2_h }, .V3, cm, ExBudget.default_tx())
+        match move o4.result {
+            .Ok { value: .Constant(.ByteString(bs)) } => assert bs.len() == 96u64,
+            _ => assert false,
+        }
     }
 }
