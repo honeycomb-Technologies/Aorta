@@ -1,15 +1,9 @@
-/// Iterative, stack-safe Untyped Plutus Core (UPLC) CEK machine evaluator.
-///
-/// Uses an explicit heap-allocated frame stack (`Vec<Frame>`), an arena-indexed
-/// value store (`Vec<CekValue>`), and persistent De Bruijn environments
-/// (`Vec<EnvNode>`) so arbitrarily deep recursion (Y-combinator loops, folds)
-/// never overflows the native call stack and is bounded strictly by `ExBudget`.
-///
-/// Matches `IntersectMBO/plutus` `UntypedPlutusCore.Evaluation.Machine.Cek.Internal`
-/// step-for-step for Plutus V1, V2, and V3 (Conway).
+/// Untyped Plutus Core (UPLC) evaluation adapter backed by `uplc` (vendored from
+/// `rvcas/nash` `packages/uplc` with dynamic `[i64]` `ProtocolParams` cost models
+/// and native `aorta_crypto` backing `uplc.Crypto`).
 namespace aorta_plutus
 
-/// Evaluated UPLC runtime value returned on successful CEK termination.
+/// Evaluated UPLC runtime value returned on successful VM termination.
 pub enum Value {
     Constant(Constant),
     Delay { body: TermId },
@@ -18,7 +12,7 @@ pub enum Value {
     Constr { tag: u64, fields: Vec<Value> },
 }
 
-/// Structural equality for materialized CEK values (note: BLS12-381 constants
+/// Structural equality for materialized UPLC values (note: BLS12-381 constants
 /// use `Constant.equals` which returns `false` without `Bls12381` context).
 pub fn Value.equals(a: Value, b: Value) -> bool {
     match a {
@@ -61,57 +55,6 @@ pub struct EvalOutcome {
     pub consumed: ExBudget,
     pub remaining: ExBudget,
     pub logs: Vec<str>,
-}
-
-/// Arena handle for an internal CEK runtime value.
-@derive(Copy, Eq, Hash, Show)
-priv struct ValueId {
-    index: u64,
-}
-
-/// Arena handle for an immutable De Bruijn environment (`0` = empty environment).
-@derive(Copy, Eq, Hash, Show)
-priv struct EnvId {
-    index: u64,
-}
-
-/// Persistent linked-list node for De Bruijn environments.
-@derive(Copy)
-priv struct EnvNode {
-    val: ValueId,
-    parent: EnvId,
-}
-
-/// Internal CEK machine value stored in the value arena.
-priv enum CekValue {
-    Con(Constant),
-    Delay { body: TermId, env: EnvId },
-    LamAbs { body: TermId, env: EnvId },
-    Builtin { fun: BuiltinFn, forces_remaining: u8, args: Vec<ValueId> },
-    Constr { tag: u64, fields: Vec<ValueId> },
-}
-
-/// Result returned by `eval_builtin` so builtins never borrow `values` mutably.
-priv enum BuiltinReturn {
-    Existing(ValueId),
-    NewConstant(Constant),
-}
-
-/// Explicit continuation frame on the iterative CEK machine stack.
-priv enum CekFrame {
-    Force,
-    AwaitFunTerm { env: EnvId, arg: TermId },
-    AwaitArg { fun: ValueId },
-    AwaitFunValue { arg: ValueId },
-    Constr { env: EnvId, term_id: TermId, next_idx: u64, done: Vec<ValueId> },
-    Cases { env: EnvId, term_id: TermId },
-}
-
-/// Single step transition state in the iterative CEK loop.
-@derive(Copy)
-priv enum CekStep {
-    Compute { term: TermId, env: EnvId },
-    Return(ValueId),
 }
 
 /// Work item for iterative `validate_program` traversal.
@@ -207,557 +150,566 @@ pub fn validate_program_for_protocol(
     }
 }
 
-priv fn push_value(mut values: Vec<CekValue>, move val: CekValue) -> ValueId {
-    let idx: u64 = values.len()
-    values.push(move val)
-    ValueId { index: idx }
+priv fn lower_budget(b: ExBudget) -> uplc.ExBudget {
+    uplc.ExBudget { cpu: b.cpu, mem: b.mem }
 }
 
-priv fn extend_env(mut envs: Vec<EnvNode>, parent: EnvId, val: ValueId) -> EnvId {
-    envs.push(EnvNode { val: val, parent: parent })
-    EnvId { index: envs.len() }
+priv fn lower_version(v: PlutusVersion) -> uplc.PlutusVersion {
+    match v {
+        .V1 => .V1,
+        .V2 => .V2,
+        .V3 => .V3,
+    }
 }
 
-priv fn lookup_env(envs: [EnvNode], env: EnvId, de_bruijn_index: u64) -> ValueId fails { PlutusError } {
-    if de_bruijn_index == 0u64 {
-        fail .OpenTerm
+priv fn lower_uplc_version(v: UplcVersion) -> uplc.Version {
+    uplc.Version {
+        major: v.major.to_u32(),
+        minor: v.minor.to_u32(),
+        patch: v.patch.to_u32(),
     }
-    let cur: EnvId = env
-    let remaining: u64 = de_bruijn_index
-    while remaining > 1u64 {
-        if cur.index == 0u64 {
-            fail .OpenTerm
-        }
-        cur = envs[cur.index - 1u64].parent
-        remaining = remaining - 1u64
-    }
-    if cur.index == 0u64 {
-        fail .OpenTerm
-    }
-    envs[cur.index - 1u64].val
 }
 
-priv fn apply_cek_value(
-    fun_id: ValueId,
-    arg_id: ValueId,
-    mut values: Vec<CekValue>,
-    mut envs: Vec<EnvNode>,
-    version: PlutusVersion,
-    cost_model: CostModel,
-    mut budget: ExBudget,
-    mut logs: Vec<str>,
-) -> CekStep needs {
-    aorta_crypto.Sodium,
-    aorta_crypto.Secp256k1,
-    aorta_crypto.Bls12381,
-} fails { PlutusError } {
-    let tag: u8 = match values[fun_id.index] {
-        .LamAbs { .. } => 0u8,
-        .Builtin { .. } => 1u8,
-        _ => 2u8,
+priv fn lower_cost_fun(f: CostFun) -> uplc.CostFun {
+    match f {
+        .ConstantCost(c) => .ConstantCost(c),
+        .LinearInX { intercept, slope } => .LinearInX { intercept, slope },
+        .LinearInY { intercept, slope } => .LinearInY { intercept, slope },
+        .LinearInZ { intercept, slope } => .LinearInZ { intercept, slope },
+        .AddedSizes { intercept, slope } => .AddedSizes { intercept, slope },
+        .SubtractedSizes { intercept, slope, minimum } => .SubtractedSizes { intercept, slope, minimum },
+        .MultipliedSizes { intercept, slope } => .MultipliedSizes { intercept, slope },
+        .MinSize { intercept, slope } => .MinSize { intercept, slope },
+        .MaxSize { intercept, slope } => .MaxSize { intercept, slope },
+        .LinearOnDiagonal { constant, intercept, slope } => .LinearOnDiagonal { constant, intercept, slope },
+        .ConstAboveDiagonalMultiplied { constant, intercept, slope } => .ConstAboveDiagonalMultiplied { constant, intercept, slope },
+        .AboveAndBelowDiagonalMultiplied { intercept, slope } => .AboveAndBelowDiagonalMultiplied { intercept, slope },
+        .ConstAboveDiagonalQuadratic { constant, c00, c01, c02, c10, c11, c20, minimum } => {
+            .ConstAboveDiagonalQuadratic { constant, c00, c01, c02, c10, c11, c20, minimum }
+        },
+        .AboveAndBelowDiagonalQuadratic { c00, c01, c02, c10, c11, c20, minimum } => {
+            .AboveAndBelowDiagonalQuadratic { c00, c01, c02, c10, c11, c20, minimum }
+        },
+        .QuadraticInX { c0, c1, c2 } => .QuadraticInX { c0, c1, c2 },
+        .QuadraticInY { c0, c1, c2 } => .QuadraticInY { c0, c1, c2 },
+        .QuadraticInZ { c0, c1, c2 } => .QuadraticInZ { c0, c1, c2 },
+        .LiteralInYOrLinearInZ { intercept, slope } => .LiteralInYOrLinearInZ { intercept, slope },
+        .LinearInMaxYZ { intercept, slope } => .LinearInMaxYZ { intercept, slope },
+        .LinearInYAndZ { intercept, slope1, slope2 } => .LinearInYAndZ { intercept, slope1, slope2 },
+        .ExpModCost { c00, c11, c12 } => .ExpModCost { c00, c11, c12 },
+        .WithInteractionInXAndY { c00, c10, c01, c11 } => .WithInteractionInXAndY { c00, c10, c01, c11 },
+        .ConstAboveDiagonalLinear { constant, intercept, slope1, slope2 } => {
+            .ConstAboveDiagonalLinear { constant, intercept, slope1, slope2 }
+        },
     }
-    if tag == 0u8 {
-        let body: TermId = match values[fun_id.index] {
-            .LamAbs { body, .. } => body,
-            _ => fail .NonFunctionalApplication,
-        }
-        let env: EnvId = match values[fun_id.index] {
-            .LamAbs { env, .. } => env,
-            _ => fail .NonFunctionalApplication,
-        }
-        let new_env = extend_env(mut envs, env, arg_id)
-        return .Compute { term: body, env: new_env }
-    }
-    if tag != 1u8 {
-        fail .NonFunctionalApplication
-    }
+}
 
-    let bfun: BuiltinFn = match values[fun_id.index] {
-        .Builtin { fun, .. } => fun,
-        _ => fail .NonFunctionalApplication,
+priv fn lower_cost_model(cm: CostModel, version: PlutusVersion) -> uplc.CostModel {
+    let builtins = Vec.with_capacity<uplc.BuiltinCost>(cm.builtins.len())
+    for i in 0..cm.builtins.len() {
+        let bc = cm.builtins[i]
+        builtins.push(uplc.BuiltinCost {
+            cpu: lower_cost_fun(bc.cpu),
+            mem: lower_cost_fun(bc.mem),
+        })
     }
-    let forces_rem: u8 = match values[fun_id.index] {
-        .Builtin { forces_remaining, .. } => forces_remaining,
-        _ => fail .NonFunctionalApplication,
+    uplc.CostModel {
+        version: lower_version(version),
+        protocol_major: cm.protocol_major,
+        uses_byte_length_text: cm.semantics.uses_byte_length_text(),
+        machine: uplc.MachineCosts {
+            startup: lower_budget(cm.machine.startup),
+            var_cost: lower_budget(cm.machine.var),
+            const_cost: lower_budget(cm.machine.constant),
+            lam_cost: lower_budget(cm.machine.lam),
+            delay_cost: lower_budget(cm.machine.delay),
+            force_cost: lower_budget(cm.machine.force),
+            apply_cost: lower_budget(cm.machine.apply),
+            builtin_cost: lower_budget(cm.machine.builtin),
+            constr_cost: lower_budget(cm.machine.constr),
+            case_cost: lower_budget(cm.machine.case_cost),
+        },
+        builtins: move builtins,
     }
-    if forces_rem > 0u8 {
-        fail .ExpectedBuiltinForce
-    }
+}
 
-    let next_args = match values[fun_id.index] {
-        .Builtin { args, .. } => {
-            let v = Vec.with_capacity<ValueId>(args.len() + 1u64)
-            for i in 0..args.len() {
-                v.push(args[i])
+priv fn lower_type(ty: ConstantType, mut types: uplc.TypePool) -> u32 {
+    match ty {
+        .Integer => uplc.TY_INTEGER,
+        .ByteString => uplc.TY_BYTESTRING,
+        .String => uplc.TY_STRING,
+        .Unit => uplc.TY_UNIT,
+        .Bool => uplc.TY_BOOL,
+        .Data => uplc.TY_DATA,
+        .List(elem) => {
+            let e = lower_type(elem.get(), mut types)
+            types.intern_list(e)
+        },
+        .Array(elem) => {
+            let e = lower_type(elem.get(), mut types)
+            types.intern_array(e)
+        },
+        .Pair { fst, snd } => {
+            let f = lower_type(fst.get(), mut types)
+            let s = lower_type(snd.get(), mut types)
+            types.intern_pair(f, s)
+        },
+        .Bls12381G1 => uplc.TY_BLS_G1,
+        .Bls12381G2 => uplc.TY_BLS_G2,
+        .Bls12381MlResult => uplc.TY_BLS_ML,
+        .Value => uplc.TY_VALUE,
+    }
+}
+
+priv fn lower_data(d: PlutusData, mut arena: uplc.VmArena) -> u32 {
+    match d {
+        .Constr { tag, fields } => {
+            let children = Vec.with_capacity<u32>(fields.len())
+            for i in 0..fields.len() {
+                children.push(lower_data(fields[i], mut arena))
             }
-            v.push(arg_id)
+            arena.mk_data_constr(tag, children.view_of())
+        },
+        .Map(entries) => {
+            let kv = Vec.with_capacity<u32>(entries.len() * 2u64)
+            for i in 0..entries.len() {
+                kv.push(lower_data(entries[i].0, mut arena))
+                kv.push(lower_data(entries[i].1, mut arena))
+            }
+            arena.mk_data_map(kv.view_of())
+        },
+        .List(items) => {
+            let children = Vec.with_capacity<u32>(items.len())
+            for i in 0..items.len() {
+                children.push(lower_data(items[i], mut arena))
+            }
+            arena.mk_data_list(children.view_of())
+        },
+        .Integer(n) => {
+            arena.mk_data_bigint(n.clone())
+        },
+        .Bytes(bs) => {
+            arena.mk_data_bytes(bs.view_of())
+        },
+    }
+}
+
+priv fn lower_constant(c: Constant, mut arena: uplc.VmArena) -> uplc.Val fails { PlutusError } {
+    match c {
+        .Integer(n) => arena.intern_bigint(n.clone()),
+        .ByteString(bs) => arena.intern_bytes(bs.view_of()),
+        .String(s) => arena.intern_str(s),
+        .Unit => uplc.Val.unit(),
+        .Bool(b) => uplc.Val.from_bool(b),
+        .Data(d) => uplc.Val.from_data(lower_data(d, mut arena)),
+        .ProtoList { elem_type, items } => {
+            let ety = lower_type(elem_type, mut arena.types)
+            let vals = Vec.with_capacity<uplc.Val>(items.len())
+            for i in 0..items.len() {
+                vals.push(lower_constant(items[i], mut arena)?)
+            }
+            arena.mk_list_from_vals(ety, vals.view_of())
+        },
+        .ProtoArray { elem_type, items } => {
+            let ety = lower_type(elem_type, mut arena.types)
+            let vals = Vec.with_capacity<uplc.Val>(items.len())
+            for i in 0..items.len() {
+                vals.push(lower_constant(items[i], mut arena)?)
+            }
+            arena.mk_array_from_vals(ety, vals.view_of())
+        },
+        .ProtoPair { fst_type, snd_type, fst, snd } => {
+            let ft = lower_type(fst_type, mut arena.types)
+            let st = lower_type(snd_type, mut arena.types)
+            let fv = lower_constant(fst.get(), mut arena)?
+            let sv = lower_constant(snd.get(), mut arena)?
+            arena.mk_pair(ft, st, fv, sv)
+        },
+        .Bls12381G1(g1) => arena.intern_bls_g1(uplc.BlsG1 { inner: g1.clone() }),
+        .Bls12381G2(g2) => arena.intern_bls_g2(uplc.BlsG2 { inner: g2.clone() }),
+        .Bls12381MlResult(ml) => arena.intern_bls_ml(uplc.BlsMlResult { inner: ml.clone() }),
+        .Value(mv) => {
+            let entries = Vec.new<uplc.ValueEntry>()
+            for p in mv.policies {
+                if p.currency.len() > 32u64 {
+                    fail .MalformedFlat
+                }
+                let cur_v = arena.intern_bytes(p.currency.view_of())
+                for a in p.tokens {
+                    if a.token.len() > 32u64 {
+                        fail .MalformedFlat
+                    }
+                    let tok_v = arena.intern_bytes(a.token.view_of())
+                    let qty_v = arena.intern_bigint(a.quantity.clone())
+                    let .Some(qty) = uplc.i128_from_val(arena, qty_v) else {
+                        fail .MalformedFlat
+                    }
+                    entries.push(uplc.ValueEntry {
+                        cur_off: cur_v.handle(),
+                        tok_off: tok_v.handle(),
+                        cur_len: cur_v.hi28().to_u8(),
+                        tok_len: tok_v.hi28().to_u8(),
+                        pad: 0u16,
+                        qty_lo: qty.lo,
+                        qty_hi: qty.hi,
+                    })
+                }
+            }
+            let .Some(v) = uplc.mk_canonical_value(mut arena, entries.view_of()) else {
+                fail .MalformedFlat
+            }
             v
         },
-        _ => fail .NonFunctionalApplication,
     }
+}
 
-    let expected_args: u64 = bfun.arg_count().to_u64()
-    if next_args.len() < expected_args {
-        let partial_id = push_value(
-            mut values,
-            .Builtin { fun: bfun, forces_remaining: 0u8, args: move next_args },
-        )
-        return .Return(partial_id)
-    }
-
-    let ret = eval_builtin(
-        bfun,
-        next_args.view_of(),
-        values.view_of(),
-        version,
-        cost_model,
-        mut budget,
-        mut logs,
-    )?
-    match move ret {
-        .Existing(existing_id) => .Return(existing_id),
-        .NewConstant(c) => {
-            let res_id = push_value(mut values, .Con(move c))
-            .Return(res_id)
+priv fn lower_term(
+    src_arena: TermArena,
+    tid: TermId,
+    mut dst: uplc.ProgramAst,
+    mut vm_arena: uplc.VmArena,
+) -> u32 fails { PlutusError } {
+    match src_arena.terms[tid.idx] {
+        .Var(idx) => {
+            if idx > 0xFFFF_FFFFu64 {
+                fail .MalformedFlat
+            }
+            dst.add_var(idx.to_u32())
+        },
+        .Delay(body) => {
+            let b = lower_term(src_arena, body, mut dst, mut vm_arena)?
+            dst.add_delay(b)
+        },
+        .LamAbs(body) => {
+            let b = lower_term(src_arena, body, mut dst, mut vm_arena)?
+            dst.add_lam(b)
+        },
+        .Apply { fun, arg } => {
+            let f = lower_term(src_arena, fun, mut dst, mut vm_arena)?
+            let a = lower_term(src_arena, arg, mut dst, mut vm_arena)?
+            dst.add_apply(f, a)
+        },
+        .Constant(c) => {
+            let v = lower_constant(c, mut vm_arena)?
+            dst.add_const(v)
+        },
+        .Force(body) => {
+            let b = lower_term(src_arena, body, mut dst, mut vm_arena)?
+            dst.add_force(b)
+        },
+        .Error => dst.add_error(),
+        .Builtin(b) => dst.add_builtin(b.to_flat_id()),
+        .Constr { tag, fields } => {
+            let fs = Vec.with_capacity<u32>(fields.len())
+            for i in 0..fields.len() {
+                fs.push(lower_term(src_arena, fields[i], mut dst, mut vm_arena)?)
+            }
+            dst.add_constr(tag, fs.view_of())
+        },
+        .Case { scrutinee, branches } => {
+            if branches.len() > 65535u64 {
+                fail .MalformedFlat
+            }
+            let s = lower_term(src_arena, scrutinee, mut dst, mut vm_arena)?
+            let bs = Vec.with_capacity<u32>(branches.len())
+            for i in 0..branches.len() {
+                bs.push(lower_term(src_arena, branches[i], mut dst, mut vm_arena)?)
+            }
+            dst.add_case(s, bs.view_of())
         },
     }
 }
 
-/// Work frame for iterative materialization of a `ValueId` into a standalone `Value`.
-priv struct MatConstrFrame {
-    tag: u64,
-    field_ids: Vec<ValueId>,
-    next_idx: u64,
-    done: Vec<Value>,
+priv fn lower_program(program: Program, mut vm_arena: uplc.VmArena) -> uplc.ProgramAst fails { PlutusError } {
+    let ast = uplc.ProgramAst.with_capacity(
+        lower_uplc_version(program.version),
+        program.arena.terms.len(),
+    )
+    let root = lower_term(program.arena, program.root, mut ast, mut vm_arena)?
+    ast.root = root
+    ast
 }
 
-/// Iteratively converts an internal `ValueId` into a standalone public `Value`.
-priv fn materialize_value(values: [CekValue], root: ValueId) -> Value {
-    let stack = Vec.new<MatConstrFrame>()
-    let cur_id: ValueId = root
+priv fn lift_type(types: uplc.TypePool, ty: u32) -> ConstantType {
+    match types.kind_of(ty) {
+        0 => .Integer,
+        1 => .ByteString,
+        2 => .String,
+        3 => .Unit,
+        4 => .Bool,
+        5 => .Data,
+        6 => .List(Box.new(lift_type(types, types.elem_of(ty)))),
+        7 => .Pair {
+            fst: Box.new(lift_type(types, types.pair_fst(ty))),
+            snd: Box.new(lift_type(types, types.pair_snd(ty))),
+        },
+        8 => .Bls12381G1,
+        9 => .Bls12381G2,
+        10 => .Bls12381MlResult,
+        11 => .Array(Box.new(lift_type(types, types.elem_of(ty)))),
+        12 => .Value,
+        _ => .Unit,
+    }
+}
 
-    loop {
-        let produced: Value = match values[cur_id.index] {
-            .Con(c) => .Constant(c.clone()),
-            .Delay { body, .. } => .Delay { body: body },
-            .LamAbs { body, .. } => .LamAbs { body: body },
-            .Builtin { fun, .. } => .Builtin(fun),
-            .Constr { tag, fields } => {
-                if fields.len() == 0u64 {
-                    .Constr { tag: tag, fields: Vec.new<Value>() }
-                } else {
-                    let fids = Vec.with_capacity<ValueId>(fields.len())
-                    for i in 0..fields.len() {
-                        fids.push(fields[i])
-                    }
-                    let first = fids[0u64]
-                    stack.push(MatConstrFrame {
-                        tag: tag,
-                        field_ids: move fids,
-                        next_idx: 1u64,
-                        done: Vec.with_capacity<Value>(fields.len()),
-                    })
-                    cur_id = first
-                    continue
-                }
-            },
+priv fn lift_data(arena: uplc.VmArena, id: u32) -> PlutusData {
+    let idx = id.to_u64()
+    let dv = arena.data_nodes.view_of()
+    match dv.tag[idx] {
+        0 => {
+            let tag = dv.payload[idx]
+            let off = dv.off[idx].to_u64()
+            let len = dv.len[idx].to_u64()
+            let fields = Vec.with_capacity<PlutusData>(len)
+            for i in 0..len {
+                fields.push(lift_data(arena, arena.data_children[off + i]))
+            }
+            .Constr { tag, fields: move fields }
+        },
+        1 => {
+            let off = dv.off[idx].to_u64()
+            let len = dv.len[idx].to_u64()
+            let n_pairs = len / 2u64
+            let entries = Vec.with_capacity<(PlutusData, PlutusData)>(n_pairs)
+            for i in 0..n_pairs {
+                let k = lift_data(arena, arena.data_children[off + i * 2u64])
+                let v = lift_data(arena, arena.data_children[off + i * 2u64 + 1u64])
+                entries.push((move k, move v))
+            }
+            .Map(move entries)
+        },
+        2 => {
+            let off = dv.off[idx].to_u64()
+            let len = dv.len[idx].to_u64()
+            let items = Vec.with_capacity<PlutusData>(len)
+            for i in 0..len {
+                items.push(lift_data(arena, arena.data_children[off + i]))
+            }
+            .List(move items)
+        },
+        3 => .Integer(std.bigint.BigInt.from_i64(dv.payload[idx].to_i64())),
+        4 => .Integer(arena.bigints[dv.off[idx].to_u64()].clone()),
+        5 => {
+            let off = dv.off[idx].to_u64()
+            let len = dv.len[idx].to_u64()
+            let out = Vec.with_capacity<u8>(len)
+            for i in 0..len {
+                out.push(arena.byte_slab[off + i])
+            }
+            .Bytes(move out)
+        },
+        _ => .Integer(std.bigint.BigInt.zero()),
+    }
+}
+
+priv fn lift_bytes_span(slab: [u8], off: u64, len: u64) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(len)
+    for i in 0..len {
+        out.push(slab[off + i])
+    }
+    out
+}
+
+priv fn bytes_span_eq(slab: [u8], a_off: u64, a_len: u64, b_off: u64, b_len: u64) -> bool {
+    if a_len != b_len {
+        return false
+    }
+    for i in 0..a_len {
+        if slab[a_off + i] != slab[b_off + i] {
+            return false
         }
+    }
+    true
+}
 
-        let val: Value = move produced
-        loop {
-            if stack.len() == 0u64 {
-                return val
-            }
-            let frame = try {
-                stack.pop()?
-            } catch {
-                std.NotFound => return val,
-            }
-            frame.done.push(move val)
-            if frame.next_idx < frame.field_ids.len() {
-                let next_id = frame.field_ids[frame.next_idx]
-                frame.next_idx = frame.next_idx + 1u64
-                stack.push(move frame)
-                cur_id = next_id
+priv fn lift_mary_value(arena: uplc.VmArena, val_id: u32) -> MaryValue {
+    let vv = arena.value_vals.view_of()
+    let off = vv.off[val_id.to_u64()].to_u64()
+    let len = vv.len[val_id.to_u64()].to_u64()
+    if len == 0u64 {
+        return MaryValue.empty()
+    }
+    let ev = arena.value_entries.view_of()
+    let slab = arena.byte_slab.view_of()
+    let policies = Vec.new<ValuePolicy>()
+    let i = 0u64
+    while i < len {
+        let idx0 = off + i
+        let c_off = ev.cur_off[idx0].to_u64()
+        let c_len = ev.cur_len[idx0].to_u64()
+        let tokens = Vec.new<ValueAsset>()
+        while i < len {
+            let idx = off + i
+            let nc_off = ev.cur_off[idx].to_u64()
+            let nc_len = ev.cur_len[idx].to_u64()
+            if !bytes_span_eq(slab, c_off, c_len, nc_off, nc_len) {
                 break
-            } else {
-                val = .Constr { tag: frame.tag, fields: move frame.done }
             }
+            let t_off = ev.tok_off[idx].to_u64()
+            let t_len = ev.tok_len[idx].to_u64()
+            let q = uplc.I128 { lo: ev.qty_lo[idx], hi: ev.qty_hi[idx] }
+            tokens.push(ValueAsset {
+                token: lift_bytes_span(slab, t_off, t_len),
+                quantity: uplc.i128_to_bigint(q),
+            })
+            i += 1u64
         }
+        policies.push(ValuePolicy {
+            currency: lift_bytes_span(slab, c_off, c_len),
+            tokens: move tokens,
+        })
+    }
+    MaryValue { policies: move policies }
+}
+
+priv fn lift_constant(arena: uplc.VmArena, v: uplc.Val) -> Constant {
+    match v.tag() {
+        0 => .Integer(std.bigint.BigInt.from_i64(v.as_small_int())),
+        1 => .Integer(arena.bigints[v.handle().to_u64()].clone()),
+        2 => .Bool(v.as_bool()),
+        3 => .Unit,
+        4 => {
+            let bs = arena.bytes_of(v)
+            let out = Vec.with_capacity<u8>(bs.len())
+            for i in 0..bs.len() {
+                out.push(bs[i])
+            }
+            .ByteString(move out)
+        },
+        5 => .String(arena.str_of(v)),
+        6 => .Data(lift_data(arena, v.handle())),
+        7 => {
+            let lid = v.handle().to_u64()
+            let lv = arena.list_vals.view_of()
+            let elem_ty = lift_type(arena.types, lv.elem_ty[lid])
+            let items = Vec.with_capacity<Constant>(lv.len[lid].to_u64())
+            let cell = lv.head[lid]
+            let cv = arena.list_cells.view_of()
+            while cell != uplc.NONE_IDX {
+                items.push(lift_constant(arena, cv.val[cell.to_u64()]))
+                cell = cv.next[cell.to_u64()]
+            }
+            .ProtoList { elem_type: move elem_ty, items: move items }
+        },
+        8 => {
+            let pid = v.handle().to_u64()
+            let pv = arena.pair_vals.view_of()
+            .ProtoPair {
+                fst_type: lift_type(arena.types, pv.fst_ty[pid]),
+                snd_type: lift_type(arena.types, pv.snd_ty[pid]),
+                fst: Box.new(lift_constant(arena, pv.fst[pid])),
+                snd: Box.new(lift_constant(arena, pv.snd[pid])),
+            }
+        },
+        14 => {
+            let aid = v.handle().to_u64()
+            let av = arena.array_vals.view_of()
+            let elem_ty = lift_type(arena.types, av.elem_ty[aid])
+            let off = av.off[aid].to_u64()
+            let len = av.len[aid].to_u64()
+            let items = Vec.with_capacity<Constant>(len)
+            for i in 0..len {
+                items.push(lift_constant(arena, arena.val_slab[off + i]))
+            }
+            .ProtoArray { elem_type: move elem_ty, items: move items }
+        },
+        15 => {
+            let sub = v.hi28()
+            let idx = v.handle().to_u64()
+            if sub == uplc.EXT_VALUE {
+                .Value(lift_mary_value(arena, v.handle()))
+            } else if sub == uplc.EXT_BLS_G1 {
+                .Bls12381G1(arena.bls_g1[idx].inner.clone())
+            } else if sub == uplc.EXT_BLS_G2 {
+                .Bls12381G2(arena.bls_g2[idx].inner.clone())
+            } else if sub == uplc.EXT_BLS_ML {
+                .Bls12381MlResult(arena.bls_ml[idx].inner.clone())
+            } else {
+                .Unit
+            }
+        },
+        _ => .Unit,
     }
 }
 
-/// Core iterative CEK evaluation engine.
-priv fn run_cek(
-    program: Program,
-    version: PlutusVersion,
-    cost_model: CostModel,
-    mut budget: ExBudget,
-    mut logs: Vec<str>,
-) -> Value needs {
-    aorta_crypto.Sodium,
-    aorta_crypto.Secp256k1,
-    aorta_crypto.Bls12381,
-} fails { PlutusError } {
-    try {
-        aorta_crypto.init()?
-    } catch {
-        _ => fail .CryptoFailure,
-    }
-
-    validate_program_for_protocol(program, version, cost_model.protocol_major)?
-    budget.spend_budget(cost_model.machine.startup)?
-
-    let values = Vec.new<CekValue>()
-    let envs = Vec.new<EnvNode>()
-    let frames = Vec.new<CekFrame>()
-    let step: CekStep = .Compute {
-        term: program.root,
-        env: EnvId { index: 0u64 },
-    }
-
-    loop {
-        match step {
-            .Compute { term, env } => {
-                match program.arena.terms[term.idx] {
-                    .Var(idx) => {
-                        budget.spend_budget(cost_model.machine.var)?
-                        let val_id = lookup_env(envs.view_of(), env, idx)?
-                        step = .Return(val_id)
-                    },
-                    .Constant(c) => {
-                        budget.spend_budget(cost_model.machine.constant)?
-                        let val_id = push_value(mut values, .Con(c.clone()))
-                        step = .Return(val_id)
-                    },
-                    .LamAbs(body) => {
-                        budget.spend_budget(cost_model.machine.lam)?
-                        let val_id = push_value(mut values, .LamAbs { body: body, env: env })
-                        step = .Return(val_id)
-                    },
-                    .Delay(body) => {
-                        budget.spend_budget(cost_model.machine.delay)?
-                        let val_id = push_value(mut values, .Delay { body: body, env: env })
-                        step = .Return(val_id)
-                    },
-                    .Force(body) => {
-                        budget.spend_budget(cost_model.machine.force)?
-                        frames.push(.Force)
-                        step = .Compute { term: body, env: env }
-                    },
-                    .Apply { fun, arg } => {
-                        budget.spend_budget(cost_model.machine.apply)?
-                        frames.push(.AwaitFunTerm { env: env, arg: arg })
-                        step = .Compute { term: fun, env: env }
-                    },
-                    .Builtin(b) => {
-                        budget.spend_budget(cost_model.machine.builtin)?
-                        let val_id = push_value(
-                            mut values,
-                            .Builtin {
-                                fun: b,
-                                forces_remaining: b.force_count(),
-                                args: Vec.new<ValueId>(),
-                            },
-                        )
-                        step = .Return(val_id)
-                    },
-                    .Constr { tag, fields } => {
-                        budget.spend_budget(cost_model.machine.constr)?
-                        if fields.len() == 0u64 {
-                            let val_id = push_value(
-                                mut values,
-                                .Constr { tag: tag, fields: Vec.new<ValueId>() },
-                            )
-                            step = .Return(val_id)
-                        } else {
-                            let first = fields[0u64]
-                            frames.push(.Constr {
-                                env: env,
-                                term_id: term,
-                                next_idx: 1u64,
-                                done: Vec.with_capacity<ValueId>(fields.len()),
-                            })
-                            step = .Compute { term: first, env: env }
-                        }
-                    },
-                    .Case { scrutinee, .. } => {
-                        budget.spend_budget(cost_model.machine.case_cost)?
-                        frames.push(.Cases { env: env, term_id: term })
-                        step = .Compute { term: scrutinee, env: env }
-                    },
-                    .Error => fail .EvaluationError,
-                }
-            },
-            .Return(val_id) => {
-                let frame = try {
-                    frames.pop()?
-                } catch {
-                    std.NotFound => return materialize_value(values.view_of(), val_id),
-                }
-                match move frame {
-                    .Force => {
-                        let ftag: u8 = match values[val_id.index] {
-                            .Delay { .. } => 0u8,
-                            .Builtin { .. } => 1u8,
-                            _ => 2u8,
-                        }
-                        if ftag == 0u8 {
-                            let body: TermId = match values[val_id.index] {
-                                .Delay { body, .. } => body,
-                                _ => fail .NonPolymorphicInstantiation,
-                            }
-                            let env: EnvId = match values[val_id.index] {
-                                .Delay { env, .. } => env,
-                                _ => fail .NonPolymorphicInstantiation,
-                            }
-                            step = .Compute { term: body, env: env }
-                        } else if ftag == 1u8 {
-                            let bfun: BuiltinFn = match values[val_id.index] {
-                                .Builtin { fun, .. } => fun,
-                                _ => fail .NonPolymorphicInstantiation,
-                            }
-                            let forces_rem: u8 = match values[val_id.index] {
-                                .Builtin { forces_remaining, .. } => forces_remaining,
-                                _ => fail .NonPolymorphicInstantiation,
-                            }
-                            if forces_rem == 0u8 {
-                                fail .UnexpectedBuiltinArg
-                            }
-                            let copied_args = match values[val_id.index] {
-                                .Builtin { args, .. } => {
-                                    let v = Vec.with_capacity<ValueId>(args.len())
-                                    for i in 0..args.len() {
-                                        v.push(args[i])
-                                    }
-                                    v
-                                },
-                                _ => fail .NonPolymorphicInstantiation,
-                            }
-                            let next_id = push_value(
-                                mut values,
-                                .Builtin {
-                                    fun: bfun,
-                                    forces_remaining: forces_rem - 1u8,
-                                    args: move copied_args,
-                                },
-                            )
-                            step = .Return(next_id)
-                        } else {
-                            fail .NonPolymorphicInstantiation
-                        }
-                    },
-                    .AwaitFunTerm { env, arg } => {
-                        frames.push(.AwaitArg { fun: val_id })
-                        step = .Compute { term: arg, env: env }
-                    },
-                    .AwaitArg { fun } => {
-                        step = apply_cek_value(
-                            fun,
-                            val_id,
-                            mut values,
-                            mut envs,
-                            version,
-                            cost_model,
-                            mut budget,
-                            mut logs,
-                        )?
-                    },
-                    .AwaitFunValue { arg } => {
-                        step = apply_cek_value(
-                            val_id,
-                            arg,
-                            mut values,
-                            mut envs,
-                            version,
-                            cost_model,
-                            mut budget,
-                            mut logs,
-                        )?
-                    },
-                    .Constr { env, term_id, next_idx, done } => {
-                        done.push(val_id)
-                        match program.arena.terms[term_id.idx] {
-                            .Constr { tag, fields } => {
-                                if next_idx < fields.len() {
-                                    let next_term = fields[next_idx]
-                                    frames.push(.Constr {
-                                        env: env,
-                                        term_id: term_id,
-                                        next_idx: next_idx + 1u64,
-                                        done: move done,
-                                    })
-                                    step = .Compute { term: next_term, env: env }
-                                } else {
-                                    let constr_id = push_value(
-                                        mut values,
-                                        .Constr { tag: tag, fields: move done },
-                                    )
-                                    step = .Return(constr_id)
-                                }
-                            },
-                            _ => fail .MalformedFlat,
-                        }
-                    },
-                    .Cases { env, term_id } => {
-                        match program.arena.terms[term_id.idx] {
-                            .Case { branches, .. } => {
-                                let is_constr: bool = values[val_id.index] is .Constr { .. }
-                                if is_constr {
-                                    let ctag: u64 = match values[val_id.index] {
-                                        .Constr { tag, .. } => tag,
-                                        _ => fail .NonConstrScrutinee,
-                                    }
-                                    if ctag >= branches.len() {
-                                        fail .MissingCaseBranch
-                                    }
-                                    let branch_term = branches[ctag]
-                                    match values[val_id.index] {
-                                        .Constr { fields, .. } => {
-                                            let k: u64 = fields.len()
-                                            while k > 0u64 {
-                                                k = k - 1u64
-                                                frames.push(.AwaitFunValue { arg: fields[k] })
-                                            }
-                                        },
-                                        _ => fail .NonConstrScrutinee,
-                                    }
-                                    step = .Compute { term: branch_term, env: env }
-                                } else if cost_model.protocol_major >= 11u64 {
-                                    // CIP-0158 (PV11 / van Rossem): Case on builtin constants.
-                                    let scrut_con: Constant = match values[val_id.index] {
-                                        .Con(c) => c.clone(),
-                                        _ => fail .NonConstrScrutinee,
-                                    }
-                                    let (branch_idx, arg_vals): (u64, Vec<ValueId>) = match move scrut_con {
-                                        .Integer(n) => {
-                                            let idx_opt: Option<u64> = try {
-                                                if n.is_neg() { .None } else { .Some(n.to_u64_checked()?) }
-                                            } catch {
-                                                std.Overflow => .None,
-                                            }
-                                            let .Some(idx) = idx_opt else { fail .MissingCaseBranch }
-                                            (idx, Vec.new<ValueId>())
-                                        },
-                                        .Bool(b) => {
-                                            if branches.len() > 2u64 {
-                                                fail .MissingCaseBranch
-                                            }
-                                            let idx: u64 = if b { 1u64 } else { 0u64 }
-                                            (idx, Vec.new<ValueId>())
-                                        },
-                                        .Unit => {
-                                            if branches.len() != 1u64 {
-                                                fail .MissingCaseBranch
-                                            }
-                                            (0u64, Vec.new<ValueId>())
-                                        },
-                                        .ProtoPair { fst_type, snd_type, fst, snd } => {
-                                            if branches.len() != 1u64 {
-                                                fail .MissingCaseBranch
-                                            }
-                                            let _ = fst_type
-                                            let _ = snd_type
-                                            let v1 = push_value(mut values, .Con(fst.get()))
-                                            let v2 = push_value(mut values, .Con(snd.get()))
-                                            (0u64, [v1, v2])
-                                        },
-                                        .ProtoList { elem_type, items } => {
-                                            if branches.is_empty() || branches.len() > 2u64 {
-                                                fail .MissingCaseBranch
-                                            }
-                                            if items.is_empty() {
-                                                (1u64, Vec.new<ValueId>())
-                                            } else {
-                                                let head_c = items[0u64].clone()
-                                                let tail_items: Vec<Constant> = Vec.with_capacity(items.len() - 1u64)
-                                                for i in 1u64..items.len() {
-                                                    tail_items.push(items[i].clone())
-                                                }
-                                                let v_head = push_value(mut values, .Con(head_c))
-                                                let v_tail = push_value(
-                                                    mut values,
-                                                    .Con(.ProtoList { elem_type: elem_type.clone(), items: move tail_items }),
-                                                )
-                                                (0u64, [v_head, v_tail])
-                                            }
-                                        },
-                                        .Data(d) => {
-                                            if branches.is_empty() || branches.len() > 5u64 {
-                                                fail .MissingCaseBranch
-                                            }
-                                            match move d {
-                                                .Constr { tag, fields } => {
-                                                    let ds: Vec<Constant> = Vec.with_capacity(fields.len())
-                                                    for f in fields {
-                                                        ds.push(.Data(f.clone()))
-                                                    }
-                                                    let v_tag = push_value(mut values, .Con(.Integer(std.bigint.BigInt.from_u64(tag))))
-                                                    let v_fields = push_value(mut values, .Con(.ProtoList { elem_type: .Data, items: move ds }))
-                                                    (0u64, [v_tag, v_fields])
-                                                },
-                                                .Map(entries) => {
-                                                    let ps: Vec<Constant> = Vec.with_capacity(entries.len())
-                                                    for pair in entries {
-                                                        ps.push(.ProtoPair {
-                                                            fst_type: .Data,
-                                                            snd_type: .Data,
-                                                            fst: Box.new(.Data(pair.0.clone())),
-                                                            snd: Box.new(.Data(pair.1.clone())),
-                                                        })
-                                                    }
-                                                    let v_list = push_value(
-                                                        mut values,
-                                                        .Con(.ProtoList {
-                                                            elem_type: .Pair { fst: Box.new(.Data), snd: Box.new(.Data) },
-                                                            items: move ps,
-                                                        }),
-                                                    )
-                                                    (1u64, [v_list])
-                                                },
-                                                .List(items) => {
-                                                    let ds: Vec<Constant> = Vec.with_capacity(items.len())
-                                                    for item in items {
-                                                        ds.push(.Data(item.clone()))
-                                                    }
-                                                    let v_list = push_value(mut values, .Con(.ProtoList { elem_type: .Data, items: move ds }))
-                                                    (2u64, [v_list])
-                                                },
-                                                .Integer(n) => {
-                                                    let v_i = push_value(mut values, .Con(.Integer(n.clone())))
-                                                    (3u64, [v_i])
-                                                },
-                                                .Bytes(b) => {
-                                                    let v_b = push_value(mut values, .Con(.ByteString(b.clone())))
-                                                    (4u64, [v_b])
-                                                },
-                                            }
-                                        },
-                                        _ => fail .NonConstrScrutinee,
-                                    }
-                                    if branch_idx >= branches.len() {
-                                        fail .MissingCaseBranch
-                                    }
-                                    let k: u64 = arg_vals.len()
-                                    while k > 0u64 {
-                                        k = k - 1u64
-                                        frames.push(.AwaitFunValue { arg: arg_vals[k] })
-                                    }
-                                    step = .Compute { term: branches[branch_idx], env: env }
-                                } else {
-                                    fail .NonConstrScrutinee
-                                }
-                            },
-                            _ => fail .MalformedFlat,
-                        }
-                    },
-                }
-            },
-        }
+priv fn lift_val(arena: uplc.VmArena, v: uplc.Val) -> Value {
+    match v.tag() {
+        9 => .LamAbs { body: TermId { idx: v.handle().to_u64() } },
+        10 => .Delay { body: TermId { idx: v.handle().to_u64() } },
+        11 => {
+            let cid = v.handle().to_u64()
+            let cv = arena.constr_vals.view_of()
+            let tag = cv.tag[cid]
+            let off = cv.fields_off[cid].to_u64()
+            let len = cv.fields_len[cid].to_u64()
+            let fields = Vec.with_capacity<Value>(len)
+            for i in 0..len {
+                fields.push(lift_val(arena, arena.val_slab[off + i]))
+            }
+            .Constr { tag, fields: move fields }
+        },
+        12 => {
+            let b = try {
+                BuiltinFn.from_flat_id(v.builtin0_fun())?
+            } catch {
+                PlutusError.TruncatedInput | PlutusError.TrailingBytes | PlutusError.MalformedCbor
+                | PlutusError.ByteStringTooLong | PlutusError.InvalidTag | PlutusError.MalformedFlat
+                | PlutusError.UnknownTermTag | PlutusError.UnknownConstantType
+                | PlutusError.UnsupportedConstantType | PlutusError.UnknownBuiltin
+                | PlutusError.FeatureNotAvailableInVersion | PlutusError.BuiltinNotAvailableInVersion
+                | PlutusError.InvalidCostModel | PlutusError.OutOfBudget | PlutusError.EvaluationError
+                | PlutusError.OpenTerm | PlutusError.NonFunctionalApplication
+                | PlutusError.NonPolymorphicInstantiation | PlutusError.UnexpectedBuiltinArg
+                | PlutusError.ExpectedBuiltinForce | PlutusError.BuiltinError
+                | PlutusError.TypeMismatch | PlutusError.MissingCaseBranch
+                | PlutusError.NonConstrScrutinee | PlutusError.CryptoFailure
+                | PlutusError.InvalidUtf8 | PlutusError.NestingTooDeep => .AddInteger,
+            }
+            .Builtin(b)
+        },
+        13 => {
+            let pid = v.handle().to_u64()
+            let tag = arena.builtin_partials.view_of().fun[pid]
+            let b = try {
+                BuiltinFn.from_flat_id(tag)?
+            } catch {
+                PlutusError.TruncatedInput | PlutusError.TrailingBytes | PlutusError.MalformedCbor
+                | PlutusError.ByteStringTooLong | PlutusError.InvalidTag | PlutusError.MalformedFlat
+                | PlutusError.UnknownTermTag | PlutusError.UnknownConstantType
+                | PlutusError.UnsupportedConstantType | PlutusError.UnknownBuiltin
+                | PlutusError.FeatureNotAvailableInVersion | PlutusError.BuiltinNotAvailableInVersion
+                | PlutusError.InvalidCostModel | PlutusError.OutOfBudget | PlutusError.EvaluationError
+                | PlutusError.OpenTerm | PlutusError.NonFunctionalApplication
+                | PlutusError.NonPolymorphicInstantiation | PlutusError.UnexpectedBuiltinArg
+                | PlutusError.ExpectedBuiltinForce | PlutusError.BuiltinError
+                | PlutusError.TypeMismatch | PlutusError.MissingCaseBranch
+                | PlutusError.NonConstrScrutinee | PlutusError.CryptoFailure
+                | PlutusError.InvalidUtf8 | PlutusError.NestingTooDeep => .AddInteger,
+            }
+            .Builtin(b)
+        },
+        _ => .Constant(lift_constant(arena, v)),
     }
 }
 
-/// Evaluates a UPLC `Program` under `version`, `cost_model`, and `budget`.
+priv fn map_eval_error(e: uplc.EvalError) -> PlutusError {
+    match e {
+        .ErrorTerm => .EvaluationError,
+        .OutOfBudget => .OutOfBudget,
+        .UnboundVariable(_) => .OpenTerm,
+        .NonFunctionalApplication => .NonFunctionalApplication,
+        .ForceOnNonDelay => .NonPolymorphicInstantiation,
+        .CaseOnNonConstr => .NonConstrScrutinee,
+        .CaseBranchOutOfBounds(_) | .CaseInvalidBranchCount => .MissingCaseBranch,
+        .BuiltinTypeMismatch(_) => .TypeMismatch,
+        .BuiltinArityError(_) => .UnexpectedBuiltinArg,
+        .UnsupportedBuiltin(_) => .BuiltinNotAvailableInVersion,
+        .InvalidUtf8 => .BuiltinError,
+        _ => .BuiltinError,
+    }
+}
+
+/// Evaluates a UPLC `Program` under `version`, `cost_model`, and `budget` via `uplc` (`rvcas/nash`).
 ///
 /// Always returns an `EvalOutcome` containing the `Result<Value, PlutusError>`,
 /// exact consumed/remaining `ExBudget`, and any `trace` logs emitted up to
@@ -772,25 +724,83 @@ pub fn evaluate_program(
     aorta_crypto.Secp256k1,
     aorta_crypto.Bls12381,
 } {
-    let rem: ExBudget = budget
-    let logs = Vec.new<str>()
-    let res: Result<Value, PlutusError> = try {
-        let v = run_cek(program, version, cost_model, mut rem, mut logs)?
-        .Ok { value: move v }
+    let vm_arena = uplc.VmArena.new()
+    let init_res: Result<(), PlutusError> = try {
+        aorta_crypto.init()?
+        .Ok { value: () }
+    } catch {
+        aorta_crypto.CryptoError.InitFailed | aorta_crypto.CryptoError.HashFailed
+        | aorta_crypto.CryptoError.KeyDerivationFailed | aorta_crypto.CryptoError.SignFailed
+        | aorta_crypto.CryptoError.VrfProveFailed | aorta_crypto.CryptoError.InvalidKesPeriod
+        | aorta_crypto.CryptoError.InvalidPublicKey | aorta_crypto.CryptoError.InvalidSignatureEncoding
+        | aorta_crypto.CryptoError.InvalidKeyLength | aorta_crypto.CryptoError.InvalidMessageLength
+        | aorta_crypto.CryptoError.InvalidSignatureLength | aorta_crypto.CryptoError.InvalidBlsEncoding
+        | aorta_crypto.CryptoError.BlsPointNotOnCurve | aorta_crypto.CryptoError.BlsPointNotInGroup
+        | aorta_crypto.CryptoError.InvalidBlsDstLength => .Err { error: .CryptoFailure },
+    }
+    if init_res is .Err { error } {
+        return EvalOutcome {
+            result: .Err { error: error },
+            consumed: ExBudget.zero(),
+            remaining: budget,
+            logs: Vec.new<str>(),
+        }
+    }
+    let prep_res: Result<(uplc.ProgramIR, uplc.CostModel), PlutusError> = try {
+        validate_program_for_protocol(program, version, cost_model.protocol_major)?
+        let ast = lower_program(program, mut vm_arena)?
+        let ir = uplc.compile_ir(ast, true)
+        let u_cm = lower_cost_model(cost_model, version)
+        .Ok { value: (move ir, move u_cm) }
     } catch {
         e => .Err { error: e },
     }
-    let consumed = ExBudget.consumed(budget, rem)
-    EvalOutcome {
-        result: move res,
-        consumed: consumed,
-        remaining: rem,
-        logs: move logs,
+    match move prep_res {
+        .Err { error } => EvalOutcome {
+            result: .Err { error: error },
+            consumed: ExBudget.zero(),
+            remaining: budget,
+            logs: Vec.new<str>(),
+        },
+        .Ok { value: (ir, u_cm) } => {
+            let u_rem = lower_budget(budget)
+            let run_res: Result<uplc.EvalResult, uplc.EvalError> = provide { uplc.NativeCrypto } {
+                try {
+                    .Ok { value: uplc.run_ir_tracked(ir, mut vm_arena, lower_budget(budget), u_cm, mut u_rem)? }
+                } catch {
+                    e => .Err { error: e },
+                }
+            }
+            let logs = vm_arena.logs.clone()
+            match run_res {
+                .Ok { value: res } => EvalOutcome {
+                    result: .Ok { value: lift_val(vm_arena, res.value) },
+                    consumed: ExBudget { cpu: res.spent.cpu, mem: res.spent.mem },
+                    remaining: ExBudget { cpu: res.remaining.cpu, mem: res.remaining.mem },
+                    logs: move logs,
+                },
+                .Err { error } => {
+                    let mapped = map_eval_error(error)
+                    let rem = if mapped == .OutOfBudget {
+                        ExBudget.zero()
+                    } else {
+                        ExBudget { cpu: u_rem.cpu, mem: u_rem.mem }
+                    }
+                    let spent = ExBudget.consumed(budget, rem)
+                    EvalOutcome {
+                        result: .Err { error: mapped },
+                        consumed: spent,
+                        remaining: rem,
+                        logs: move logs,
+                    }
+                },
+            }
+        },
     }
 }
 
 /// Decodes a CBOR-wrapped on-chain Plutus script, applies `PlutusData` arguments
-/// (datum, redeemer, script context), and evaluates it with the CEK machine.
+/// (datum, redeemer, script context), and evaluates it via `uplc` (`rvcas/nash`).
 pub fn evaluate_script_cbor(
     cbor_bytes: [u8],
     args: [PlutusData],

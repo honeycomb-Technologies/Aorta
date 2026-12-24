@@ -35,7 +35,7 @@ Aorta is a Conway-first Cardano block-producing node written in [Blood](https://
 
 ## Prerequisites
 
-- Blood toolchain `v0.0.19`
+- Blood toolchain `v0.0.21`
 - `clang`, `lld`, `libsodium-dev`, `libsecp256k1-dev`
 - `supranational/blst` `v0.3.17` installed to `/usr/local/lib/libblst.a` and `/usr/local/include/`
 
