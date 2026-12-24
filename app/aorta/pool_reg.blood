@@ -1,0 +1,1092 @@
+/// Pure-Blood Conway stake-pool registration, stake-account registration, and stake-delegation
+/// transaction builder and NtC submitter (`aorta register-pool`).
+namespace aorta
+
+/// Live protocol parameters returned by NtC `get-pparams`.
+@derive(Eq, Show)
+pub struct LiveProtocolParams {
+    pub min_fee_a: u64,
+    pub min_fee_b: u64,
+    pub key_deposit: u64,
+    pub pool_deposit: u64,
+    pub min_pool_cost: u64,
+    pub coins_per_utxo_byte: u64,
+    pub max_tx_size: u64,
+    pub network_id: u8,
+    pub protocol_major: u64,
+    pub protocol_minor: u64,
+    pub tip_slot: u64,
+    pub current_epoch: u64,
+}
+
+/// Live UTxO summary returned by NtC `get-utxos:<addr_hex>`.
+@derive(Copy, Eq)
+pub struct LiveUtxoEntry {
+    pub tx_id: aorta_types.TxId,
+    pub output_index: u64,
+    pub lovelace: u64,
+    pub has_multi_asset: bool,
+}
+
+/// Live pool summary returned by NtC `get-pool:<pool_id_hex>`.
+@derive(Eq)
+pub struct LivePoolEntry {
+    pub operator: aorta_types.PoolId,
+    pub vrf_keyhash: aorta_types.VrfKeyHash,
+    pub pledge: u64,
+    pub cost: u64,
+    pub margin_num: u64,
+    pub margin_den: u64,
+    pub reward_account_hex: str,
+    pub retiring_epoch: Option<u64>,
+    pub deposit: u64,
+    pub owners_count: u64,
+    pub relays_count: u64,
+}
+
+/// Live stake-account summary returned by NtC `get-account:<stake_kh_hex>`.
+@derive(Copy, Eq)
+pub struct LiveAccountEntry {
+    pub registered: bool,
+    pub deposit: u64,
+    pub reward_balance: u64,
+    pub delegated_pool: Option<aorta_types.PoolId>,
+}
+
+/// Validated arguments for `aorta register-pool`.
+@derive(Eq, Show)
+pub struct RegisterPoolArgs {
+    pub socket_path: str,
+    pub keys_dir: str,
+    pub magic: aorta_types.NetworkMagic,
+    pub pledge: u64,
+    pub cost: Option<u64>,
+    pub margin_num: u64,
+    pub margin_den: u64,
+    pub relay_dns: Option<str>,
+    pub relay_ipv4: Option<str>,
+    pub relay_port: Option<u16>,
+    pub metadata_url: Option<str>,
+    pub metadata_hash_hex: Option<str>,
+    pub ttl_offset: u64,
+    pub out_tx_path: Option<str>,
+    pub dry_run: bool,
+    pub timeout_ms: u64,
+}
+
+priv fn decode_hash32_slice(bs: [u8]) -> Option<aorta_types.Hash32> {
+    if bs.len() != 32u64 {
+        return .None
+    }
+    let arr: [u8; 32] = [0u8; 32]
+    for i in 0u64..32u64 {
+        arr[i] = bs[i]
+    }
+    .Some(aorta_types.Hash32 { bytes: arr })
+}
+
+priv fn decode_hash28_slice(bs: [u8]) -> Option<aorta_types.Hash28> {
+    if bs.len() != 28u64 {
+        return .None
+    }
+    let arr: [u8; 28] = [0u8; 28]
+    for i in 0u64..28u64 {
+        arr[i] = bs[i]
+    }
+    .Some(aorta_types.Hash28 { bytes: arr })
+}
+
+priv fn bytes_into_str_or(move buf: std.bytes.Bytes, fallback: str) -> str {
+    let res: Result<str, std.Malformed> = try {
+        Result.Ok(buf.into_str()?)
+    } catch {
+        err => Result.Err(err),
+    }
+    match res {
+        .Ok(s) => s,
+        .Err(_) => fallback,
+    }
+}
+
+priv fn path_exists_quiet(path: str) -> bool needs { std.sys.Fs } {
+    let res: Result<bool, std.sys.IoError> = try {
+        Result.Ok(std.sys.Fs.exists(path)?)
+    } catch {
+        err => Result.Err(err),
+    }
+    match res {
+        .Ok(b) => b,
+        .Err(_) => false,
+    }
+}
+
+priv fn decode_live_pparams_cbor(raw: [u8]) -> Result<LiveProtocolParams, str> fails { cbor.Error } {
+    let dec = cbor.Decoder.new(raw, cbor.Options.standard())?
+    let n = dec.array(raw)?
+    if n != .Some(12u64) {
+        return .Err("expected 12-element array")
+    }
+    let min_fee_a = dec.u64(raw)?
+    let min_fee_b = dec.u64(raw)?
+    let key_deposit = dec.u64(raw)?
+    let pool_deposit = dec.u64(raw)?
+    let min_pool_cost = dec.u64(raw)?
+    let coins_per_utxo_byte = dec.u64(raw)?
+    let max_tx_size = dec.u64(raw)?
+    let net_u64 = dec.u64(raw)?
+    let protocol_major = dec.u64(raw)?
+    let protocol_minor = dec.u64(raw)?
+    let tip_slot = dec.u64(raw)?
+    let current_epoch = dec.u64(raw)?
+    .Ok(LiveProtocolParams {
+        min_fee_a,
+        min_fee_b,
+        key_deposit,
+        pool_deposit,
+        min_pool_cost,
+        coins_per_utxo_byte,
+        max_tx_size,
+        network_id: if net_u64 == 0u64 { 0u8 } else { 1u8 },
+        protocol_major,
+        protocol_minor,
+        tip_slot,
+        current_epoch,
+    })
+}
+
+priv fn decode_live_pparams(raw: [u8]) -> LiveProtocolParams fails { NodeError } {
+    let outer: Result<Result<LiveProtocolParams, str>, str> = try {
+        Result.Ok(decode_live_pparams_cbor(raw)?)
+    } catch {
+        err => Result.Err("${err}"),
+    }
+    match outer {
+        .Ok(.Ok(pp)) => pp,
+        .Ok(.Err(msg)) => fail NodeError.InvalidState { message: "failed to decode get-pparams reply: ${msg}" },
+        .Err(msg) => fail NodeError.InvalidState { message: "failed to decode get-pparams reply: ${msg}" },
+    }
+}
+
+priv fn decode_live_utxos_cbor(raw: [u8]) -> Result<Vec<LiveUtxoEntry>, str> fails { cbor.Error } {
+    let dec = cbor.Decoder.new(raw, cbor.Options.standard())?
+    let .Some(count) = dec.array(raw)? else {
+        return .Err("expected definite array")
+    }
+    let out: Vec<LiveUtxoEntry> = Vec.with_capacity(count)
+    for _ in 0u64..count {
+        let .Some(elen) = dec.array(raw)? else {
+            return .Err("expected definite tuple")
+        }
+        if elen != 4u64 {
+            return .Err("expected 4-element tuple")
+        }
+        let tid_bs = dec.bytes(raw)?
+        let .Some(h32) = decode_hash32_slice(tid_bs.view_of()) else {
+            return .Err("invalid tx_id length")
+        }
+        let output_index = dec.u64(raw)?
+        let lovelace = dec.u64(raw)?
+        let has_multi_asset = dec.bool(raw)?
+        out.push(LiveUtxoEntry {
+            tx_id: aorta_types.TxId { hash: h32 },
+            output_index,
+            lovelace,
+            has_multi_asset,
+        })
+    }
+    .Ok(move out)
+}
+
+priv fn decode_live_utxos(raw: [u8]) -> Vec<LiveUtxoEntry> fails { NodeError } {
+    let outer: Result<Result<Vec<LiveUtxoEntry>, str>, str> = try {
+        Result.Ok(decode_live_utxos_cbor(raw)?)
+    } catch {
+        err => Result.Err("${err}"),
+    }
+    match move outer {
+        .Ok(.Ok(v)) => move v,
+        .Ok(.Err(msg)) => fail NodeError.InvalidState { message: "failed to decode get-utxos reply: ${msg}" },
+        .Err(msg) => fail NodeError.InvalidState { message: "failed to decode get-utxos reply: ${msg}" },
+    }
+}
+
+priv fn decode_live_pool_cbor(raw: [u8]) -> Result<Option<LivePoolEntry>, str> fails { cbor.Error } {
+    let dec = cbor.Decoder.new(raw, cbor.Options.standard())?
+    let .Some(n) = dec.array(raw)? else {
+        return .Err("expected definite array")
+    }
+    let tag = dec.u64(raw)?
+    if tag == 0u64 && n == 1u64 {
+        return .Ok(.None)
+    }
+    if tag != 1u64 || n != 12u64 {
+        return .Err("unexpected shape")
+    }
+    let op_bs = dec.bytes(raw)?
+    let .Some(op_h) = decode_hash28_slice(op_bs.view_of()) else {
+        return .Err("invalid operator hash")
+    }
+    let vrf_bs = dec.bytes(raw)?
+    let .Some(vrf_h) = decode_hash32_slice(vrf_bs.view_of()) else {
+        return .Err("invalid vrf hash")
+    }
+    let pledge = dec.u64(raw)?
+    let cost = dec.u64(raw)?
+    let margin_num = dec.u64(raw)?
+    let margin_den = dec.u64(raw)?
+    let reward_bs = dec.bytes(raw)?
+    let retiring_epoch: Option<u64> = if dec.peek_kind(raw)? is .Null {
+        dec.null(raw)?
+        .None
+    } else {
+        .Some(dec.u64(raw)?)
+    }
+    let deposit = dec.u64(raw)?
+    let owners_count = dec.u64(raw)?
+    let relays_count = dec.u64(raw)?
+    .Ok(.Some(LivePoolEntry {
+        operator: aorta_types.PoolId { hash: op_h },
+        vrf_keyhash: aorta_types.VrfKeyHash { hash: vrf_h },
+        pledge,
+        cost,
+        margin_num,
+        margin_den,
+        reward_account_hex: encode_hex_bytes(reward_bs.view_of()),
+        retiring_epoch,
+        deposit,
+        owners_count,
+        relays_count,
+    }))
+}
+
+priv fn decode_live_pool(raw: [u8]) -> Option<LivePoolEntry> fails { NodeError } {
+    let outer: Result<Result<Option<LivePoolEntry>, str>, str> = try {
+        Result.Ok(decode_live_pool_cbor(raw)?)
+    } catch {
+        err => Result.Err("${err}"),
+    }
+    match outer {
+        .Ok(.Ok(opt)) => opt,
+        .Ok(.Err(msg)) => fail NodeError.InvalidState { message: "failed to decode get-pool reply: ${msg}" },
+        .Err(msg) => fail NodeError.InvalidState { message: "failed to decode get-pool reply: ${msg}" },
+    }
+}
+
+priv fn decode_live_account_cbor(raw: [u8]) -> Result<Option<LiveAccountEntry>, str> fails { cbor.Error } {
+    let dec = cbor.Decoder.new(raw, cbor.Options.standard())?
+    let .Some(n) = dec.array(raw)? else {
+        return .Err("expected definite array")
+    }
+    let tag = dec.u64(raw)?
+    if tag == 0u64 && n == 1u64 {
+        return .Ok(.None)
+    }
+    if tag != 1u64 || n != 5u64 {
+        return .Err("unexpected shape")
+    }
+    let registered = dec.bool(raw)?
+    let deposit = dec.u64(raw)?
+    let reward_balance = dec.u64(raw)?
+    let delegated_pool: Option<aorta_types.PoolId> = if dec.peek_kind(raw)? is .Null {
+        dec.null(raw)?
+        .None
+    } else {
+        let pid_bs = dec.bytes(raw)?
+        let .Some(ph) = decode_hash28_slice(pid_bs.view_of()) else {
+            return .Err("invalid delegated pool id")
+        }
+        .Some(aorta_types.PoolId { hash: ph })
+    }
+    .Ok(.Some(LiveAccountEntry {
+        registered,
+        deposit,
+        reward_balance,
+        delegated_pool,
+    }))
+}
+
+priv fn decode_live_account(raw: [u8]) -> Option<LiveAccountEntry> fails { NodeError } {
+    let outer: Result<Result<Option<LiveAccountEntry>, str>, str> = try {
+        Result.Ok(decode_live_account_cbor(raw)?)
+    } catch {
+        err => Result.Err("${err}"),
+    }
+    match outer {
+        .Ok(.Ok(opt)) => opt,
+        .Ok(.Err(msg)) => fail NodeError.InvalidState { message: "failed to decode get-account reply: ${msg}" },
+        .Err(msg) => fail NodeError.InvalidState { message: "failed to decode get-account reply: ${msg}" },
+    }
+}
+
+priv fn format_pparams_json(raw: [u8]) -> str {
+    let res: Result<LiveProtocolParams, NodeError> = try {
+        Result.Ok(decode_live_pparams(raw)?)
+    } catch {
+        err => Result.Err(err),
+    }
+    match res {
+        .Err(err) => "{\"error\":\"${json_escape("${err}")}\"}\n",
+        .Ok(pp) => "{\"min_fee_a\":${pp.min_fee_a},\"min_fee_b\":${pp.min_fee_b},\"key_deposit\":${pp.key_deposit},\"pool_deposit\":${pp.pool_deposit},\"min_pool_cost\":${pp.min_pool_cost},\"coins_per_utxo_byte\":${pp.coins_per_utxo_byte},\"max_tx_size\":${pp.max_tx_size},\"network_id\":${pp.network_id.to_u64()},\"protocol_major\":${pp.protocol_major},\"protocol_minor\":${pp.protocol_minor},\"tip_slot\":${pp.tip_slot},\"epoch\":${pp.current_epoch}}\n",
+    }
+}
+
+priv fn format_utxos_json(addr_raw: str, raw: [u8]) -> str {
+    let res: Result<Vec<LiveUtxoEntry>, NodeError> = try {
+        Result.Ok(decode_live_utxos(raw)?)
+    } catch {
+        err => Result.Err(err),
+    }
+    match move res {
+        .Err(err) => "{\"error\":\"${json_escape("${err}")}\"}\n",
+        .Ok(entries) => {
+            let total: u64 = 0u64
+            let buf = std.bytes.Bytes.with_capacity(256u64)
+            buf.push_str("{\"address\":\"")
+            buf.push_str(json_escape(addr_raw))
+            buf.push_str("\",\"utxos\":[")
+            for i in 0u64..entries.len() {
+                let e = entries[i]
+                total = total + e.lovelace
+                if i > 0u64 {
+                    buf.push_byte(44u8)
+                }
+                buf.push_str("{\"tx_id\":\"")
+                buf.push_str(e.tx_id.hash.hex())
+                buf.push_str("\",\"index\":")
+                buf.push_u64(e.output_index)
+                buf.push_str(",\"lovelace\":")
+                buf.push_u64(e.lovelace)
+                buf.push_str(",\"has_multi_asset\":")
+                buf.push_str(if e.has_multi_asset { "true" } else { "false" })
+                buf.push_byte(125u8)
+            }
+            buf.push_str("],\"count\":")
+            buf.push_u64(entries.len())
+            buf.push_str(",\"total_lovelace\":")
+            buf.push_u64(total)
+            buf.push_str("}\n")
+            bytes_into_str_or(buf, "{\"error\":\"format\"}\n")
+        }
+    }
+}
+
+priv fn format_pool_json(pool_raw: str, raw: [u8]) -> str {
+    let res: Result<Option<LivePoolEntry>, NodeError> = try {
+        Result.Ok(decode_live_pool(raw)?)
+    } catch {
+        err => Result.Err(err),
+    }
+    match res {
+        .Err(err) => "{\"error\":\"${json_escape("${err}")}\"}\n",
+        .Ok(.None) => "{\"pool_id\":\"${json_escape(pool_raw)}\",\"registered\":false}\n",
+        .Ok(.Some(p)) => {
+            let ret_str: str = match p.retiring_epoch {
+                .Some(e) => "${e}",
+                .None => "null",
+            }
+            let bech = aorta_keys.bech32_encode_pool_id(p.operator)
+            "{\"pool_id_bech32\":\"${bech}\",\"pool_id_hex\":\"${p.operator.hash.hex()}\",\"registered\":true,\"vrf_keyhash\":\"${p.vrf_keyhash.hash.hex()}\",\"pledge\":${p.pledge},\"cost\":${p.cost},\"margin_num\":${p.margin_num},\"margin_den\":${p.margin_den},\"reward_account_hex\":\"${p.reward_account_hex}\",\"retiring_epoch\":${ret_str},\"deposit\":${p.deposit},\"owners_count\":${p.owners_count},\"relays_count\":${p.relays_count}}\n"
+        }
+    }
+}
+
+priv fn format_account_json(acct_raw: str, raw: [u8]) -> str {
+    let res: Result<Option<LiveAccountEntry>, NodeError> = try {
+        Result.Ok(decode_live_account(raw)?)
+    } catch {
+        err => Result.Err(err),
+    }
+    match res {
+        .Err(err) => "{\"error\":\"${json_escape("${err}")}\"}\n",
+        .Ok(.None) => "{\"stake\":\"${json_escape(acct_raw)}\",\"registered\":false}\n",
+        .Ok(.Some(a)) => {
+            let pool_str: str = match a.delegated_pool {
+                .Some(pid) => "\"${aorta_keys.bech32_encode_pool_id(pid)}\"",
+                .None => "null",
+            }
+            let pool_hex_str: str = match a.delegated_pool {
+                .Some(pid) => "\"${pid.hash.hex()}\"",
+                .None => "null",
+            }
+            "{\"stake\":\"${json_escape(acct_raw)}\",\"registered\":${if a.registered { "true" } else { "false" }},\"deposit\":${a.deposit},\"reward_balance\":${a.reward_balance},\"delegated_pool_bech32\":${pool_str},\"delegated_pool_hex\":${pool_hex_str}}\n"
+        }
+    }
+}
+
+priv fn ntc_single_query(
+    mut bearer: aorta_net.MuxBearer,
+    mut lsq: aorta_net.LocalStateQueryClientSession,
+    q_text: str,
+) -> Vec<u8> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { NodeError } {
+    try {
+        lsq.query(mut bearer, encode_local_query_text(q_text))?
+    } catch {
+        err => fail NodeError.Io { message: "LocalStateQuery '${q_text}' failed: ${err}" },
+    }
+}
+
+priv fn make_enterprise_addr(network_id: u8, pkh: aorta_types.Hash28) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(29u64)
+    out.push(0x60u8 | (network_id & 0x0fu8))
+    for b in pkh.bytes {
+        out.push(b)
+    }
+    out
+}
+
+priv fn make_base_addr(network_id: u8, pkh: aorta_types.Hash28, skh: aorta_types.Hash28) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(57u64)
+    out.push(network_id & 0x0fu8)
+    for b in pkh.bytes {
+        out.push(b)
+    }
+    for b in skh.bytes {
+        out.push(b)
+    }
+    out
+}
+
+priv fn make_reward_addr(network_id: u8, skh: aorta_types.Hash28) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(29u64)
+    out.push(0xe0u8 | (network_id & 0x0fu8))
+    for b in skh.bytes {
+        out.push(b)
+    }
+    out
+}
+
+priv fn vkey_eq(a: aorta_crypto.Ed25519PublicKey, b: aorta_crypto.Ed25519PublicKey) -> bool {
+    std.crypto.ct_eq_fixed(a.bytes, b.bytes)
+}
+
+priv fn parse_ipv4_bytes(raw: str) -> Option<[u8; 4]> {
+    let bs = std.bytes.of_str(raw)
+    let out: [u8; 4] = [0u8; 4]
+    let part: u64 = 0u64
+    let val: u64 = 0u64
+    let digits: u64 = 0u64
+    for b in bs.view_of() {
+        if b == 46u8 {
+            if digits == 0u64 || val > 255u64 || part >= 3u64 {
+                return .None
+            }
+            out[part] = val.to_u8()
+            part = part + 1u64
+            val = 0u64
+            digits = 0u64
+        } else if b >= 48u8 && b <= 57u8 {
+            val = val * 10u64 + (b - 48u8).to_u64()
+            digits = digits + 1u64
+            if val > 255u64 {
+                return .None
+            }
+        } else {
+            return .None
+        }
+    }
+    if part != 3u64 || digits == 0u64 || val > 255u64 {
+        return .None
+    }
+    out[3u64] = val.to_u8()
+    .Some(out)
+}
+
+priv fn load_or_create_stake_keys(
+    keys_dir: str,
+    network_id: u8,
+) -> (aorta_crypto.SecretSeed, aorta_crypto.Ed25519PublicKey, bool)
+    needs { std.sys.Fs, std.sys.Random, aorta_crypto.Sodium }
+    fails { NodeError }
+{
+    let sk_path = "${keys_dir}/stake.skey"
+    let vk_path = "${keys_dir}/stake.vkey"
+    let addr_path = "${keys_dir}/stake.addr"
+    let sk_exists: bool = path_exists_quiet(sk_path)
+    if sk_exists {
+        let sk = try {
+            aorta_keys.load_stake_skey_file(sk_path)?
+        } catch {
+            err => fail NodeError.Key { err },
+        }
+        let derived_vk = try {
+            aorta_crypto.ed25519_public_key(sk)?
+        } catch {
+            err => {
+                sk.wipe()
+                fail NodeError.Crypto { err }
+            }
+        }
+        if path_exists_quiet(vk_path) {
+            let file_vk = try {
+                aorta_keys.load_stake_vkey_file(vk_path)?
+            } catch {
+                err => {
+                    sk.wipe()
+                    fail NodeError.Key { err }
+                }
+            }
+            if !vkey_eq(derived_vk, file_vk) {
+                sk.wipe()
+                fail NodeError.InvalidState { message: "stake.skey does not match stake.vkey" }
+            }
+        }
+        return (move sk, derived_vk, false)
+    }
+
+    let rand_vec: Vec<u8> = try {
+        std.sys.Random.bytes(32u64)?
+    } catch {
+        err => fail NodeError.Io { message: "CSPRNG failed while generating stake key: ${err}" },
+    }
+    if rand_vec.len() != 32u64 {
+        fail NodeError.InvalidState { message: "CSPRNG returned unexpected seed length" }
+    }
+    let seed_for_sk: [u8; 32] = [0u8; 32]
+    let seed_for_env: [u8; 32] = [0u8; 32]
+    for i in 0u64..32u64 {
+        seed_for_sk[i] = rand_vec[i]
+        seed_for_env[i] = rand_vec[i]
+    }
+    let sk = aorta_crypto.SecretSeed.from_mut_bytes(mut seed_for_sk)
+    let vk = try {
+        aorta_crypto.ed25519_public_key(sk)?
+    } catch {
+        err => {
+            aorta_crypto.wipe_bytes(mut seed_for_env)
+            sk.wipe()
+            fail NodeError.Crypto { err }
+        }
+    }
+    let sk_env = aorta_keys.encode_stake_skey_envelope(mut seed_for_env, "Stake Signing Key")
+    let sk_json = sk_env.to_json()
+    let vk_env = aorta_keys.encode_stake_vkey_envelope(vk, "Stake Verification Key")
+    let vk_json = vk_env.to_json()
+    let skh = aorta_crypto.blake2b_224(vk.bytes)
+    let reward_bytes = make_reward_addr(network_id, skh)
+    let stake_hrp: str = if network_id == 0u8 { "stake_test" } else { "stake" }
+    let stake_bech: str = try {
+        aorta_keys.bech32_encode(stake_hrp, reward_bytes.view_of())?
+    } catch {
+        err => {
+            sk.wipe()
+            fail NodeError.Key { err }
+        }
+    }
+    try {
+        aorta_keys.write_secret_file_strict(sk_path, std.bytes.of_str(sk_json).view_of())?
+        aorta_keys.write_secret_file_strict(vk_path, std.bytes.of_str(vk_json).view_of())?
+        aorta_keys.write_secret_file_strict(addr_path, std.bytes.of_str("${stake_bech}\n").view_of())?
+    } catch {
+        err => {
+            sk.wipe()
+            fail NodeError.Key { err }
+        }
+    }
+    (move sk, vk, true)
+}
+
+priv fn update_pool_info_json(
+    keys_dir: str,
+    network_id: u8,
+    pool_id: aorta_types.PoolId,
+    payment_bech: str,
+    stake_kh: aorta_types.Hash28,
+    stake_bech: str,
+    base_bech: str,
+) needs { std.sys.Fs } fails { NodeError } {
+    let info_path = "${keys_dir}/pool_info.json"
+    let base_addr_path = "${keys_dir}/base.addr"
+    let pool_bech = aorta_keys.bech32_encode_pool_id(pool_id)
+    let net_name: str = if network_id == 0u8 { "preview" } else { "mainnet" }
+    let opcert_seq: str = "0"
+    let opcert_start: str = "0"
+    let opcert_expiry: str = "0"
+    if path_exists_quiet(info_path) {
+        let raw_res: Result<std.bytes.Bytes, std.sys.IoError> = try {
+            Result.Ok(std.sys.Fs.read_regular_bounded(info_path, 16_384u64)?)
+        } catch {
+            e => Result.Err(e),
+        }
+        if raw_res is .Ok(raw) {
+            let txt = bytes_into_str_or(raw, "")
+            if !txt.is_empty() {
+                if extract_json_string(txt, "network") is .Some(n) {
+                    net_name = n
+                }
+                if extract_json_u64(txt, "opcert_seq_no") is .Some(v) {
+                    opcert_seq = "${v}"
+                }
+                if extract_json_u64(txt, "opcert_start_kes_period") is .Some(v) {
+                    opcert_start = "${v}"
+                }
+                if extract_json_u64(txt, "opcert_expiry_kes_period") is .Some(v) {
+                    opcert_expiry = "${v}"
+                }
+            }
+        }
+    }
+    let json = "{\n  \"network\": \"${json_escape(net_name)}\",\n  \"pool_id_hex\": \"${pool_id.hash.hex()}\",\n  \"pool_id_bech32\": \"${pool_bech}\",\n  \"payment_addr\": \"${payment_bech}\",\n  \"stake_key_hash\": \"${stake_kh.hex()}\",\n  \"stake_addr\": \"${stake_bech}\",\n  \"base_addr\": \"${base_bech}\",\n  \"opcert_seq_no\": ${opcert_seq},\n  \"opcert_start_kes_period\": ${opcert_start},\n  \"opcert_expiry_kes_period\": ${opcert_expiry}\n}\n"
+    try {
+        aorta_keys.write_secret_file_strict(base_addr_path, std.bytes.of_str("${base_bech}\n").view_of())?
+        aorta_keys.write_secret_file_strict(info_path, std.bytes.of_str(json).view_of())?
+    } catch {
+        err => fail NodeError.Key { err },
+    }
+}
+
+priv fn find_json_value_start(json: str, key: str) -> Option<u64> {
+    let needle = "\"${key}\""
+    let jb = std.bytes.of_str(json)
+    let nb = std.bytes.of_str(needle)
+    let pos: u64 = 0u64
+    let found: Option<u64> = .None
+    while pos + nb.len() <= jb.len() {
+        let match_ok = for j in 0u64..nb.len() {
+            if jb[pos + j] != nb[j] {
+                break false
+            }
+        } else {
+            true
+        }
+        if match_ok {
+            found = .Some(pos + nb.len())
+            break
+        }
+        pos = pos + 1u64
+    }
+    let .Some(i) = found else { return .None }
+    while i < jb.len() && (jb[i] == 32u8 || jb[i] == 9u8 || jb[i] == 10u8 || jb[i] == 13u8 || jb[i] == 58u8) {
+        i = i + 1u64
+    }
+    .Some(i)
+}
+
+priv fn extract_json_string(json: str, key: str) -> Option<str> {
+    let .Some(i) = find_json_value_start(json, key) else { return .None }
+    let jb = std.bytes.of_str(json)
+    if i >= jb.len() || jb[i] != 34u8 {
+        return .None
+    }
+    i = i + 1u64
+    let out = std.bytes.Bytes.new()
+    while i < jb.len() && jb[i] != 34u8 {
+        out.push_byte(jb[i])
+        i = i + 1u64
+    }
+    let s = bytes_into_str_or(out, "")
+    if s.is_empty() { .None } else { .Some(s) }
+}
+
+priv fn extract_json_u64(json: str, key: str) -> Option<u64> {
+    let .Some(i) = find_json_value_start(json, key) else { return .None }
+    let jb = std.bytes.of_str(json)
+    let acc: u64 = 0u64
+    let digits: u64 = 0u64
+    while i < jb.len() && jb[i] >= 48u8 && jb[i] <= 57u8 {
+        acc = acc * 10u64 + (jb[i] - 48u8).to_u64()
+        digits = digits + 1u64
+        i = i + 1u64
+    }
+    if digits == 0u64 { .None } else { .Some(acc) }
+}
+
+priv fn utxo_list_contains(list: [LiveUtxoEntry], tid: aorta_types.TxId, idx: u64) -> bool {
+    for u in list {
+        if u.output_index == idx && u.tx_id.hash == tid.hash {
+            return true
+        }
+    }
+    false
+}
+
+priv fn sign_vkey_witness(
+    seed: aorta_crypto.SecretSeed,
+    vkey: aorta_crypto.Ed25519PublicKey,
+    tx_body_hash: aorta_types.Hash32,
+) -> aorta_codec.VkeyWitness needs { aorta_crypto.Sodium } fails { NodeError } {
+    let sig = try {
+        aorta_crypto.ed25519_sign(seed, tx_body_hash.bytes)?
+    } catch {
+        err => fail NodeError.Crypto { err },
+    }
+    aorta_codec.VkeyWitness {
+        vkey: vkey.bytes,
+        signature: sig.bytes,
+    }
+}
+
+/// Builds, signs, verifies locally, optionally persists, and submits a Conway
+/// stake-pool registration (+ stake-account registration & delegation) transaction.
+pub fn run_register_pool(args: RegisterPoolArgs) -> str
+    needs {
+        std.sys.Fs,
+        std.sys.Net,
+        std.sys.Poll,
+        std.sys.Unix,
+        std.sys.Clock,
+        std.sys.Random,
+        aorta_crypto.Sodium,
+        aorta_crypto.PraosVrf,
+    }
+    fails { NodeError }
+{
+    if args.margin_den == 0u64 || args.margin_num > args.margin_den {
+        fail NodeError.InvalidState { message: "margin must satisfy 0 <= margin_num <= margin_den and margin_den > 0" }
+    }
+    let relays: Vec<aorta_codec.Relay> = Vec.new()
+    if args.relay_dns is .Some(dns) {
+        relays.push(.SingleHostName { port: args.relay_port, dns_name: dns.clone() })
+    }
+    if args.relay_ipv4 is .Some(ip_str) {
+        let .Some(ip4) = parse_ipv4_bytes(ip_str) else {
+            fail NodeError.InvalidState { message: "invalid --relay-ipv4 '${ip_str}'" }
+        }
+        relays.push(.SingleHostAddr { port: args.relay_port, ipv4: .Some(ip4), ipv6: .None })
+    }
+    let pool_metadata: Option<aorta_codec.PoolMetadata> = match (args.metadata_url, args.metadata_hash_hex) {
+        (.Some(url), .Some(h_hex)) => {
+            let .Some(hbs) = decode_hex_bytes(h_hex) else {
+                fail NodeError.InvalidState { message: "invalid --metadata-hash hex" }
+            }
+            if hbs.len() != 32u64 {
+                fail NodeError.InvalidState { message: "--metadata-hash must be 32 bytes (64 hex chars)" }
+            }
+            .Some(aorta_codec.PoolMetadata { url: url.clone(), hash: hbs })
+        }
+        (.None, .None) => .None,
+        _ => fail NodeError.InvalidState { message: "--metadata-url and --metadata-hash must be provided together" },
+    }
+
+    // 1. Load & cross-check pool cold, VRF, and payment credentials.
+    let cold_sk = try { aorta_keys.load_cold_skey_file("${args.keys_dir}/cold.skey")? } catch { err => fail NodeError.Key { err } }
+    defer cold_sk.wipe()
+    let cold_vk = try { aorta_keys.load_cold_vkey_file("${args.keys_dir}/cold.vkey")? } catch { err => fail NodeError.Key { err } }
+    let derived_cold_vk = try { aorta_crypto.ed25519_public_key(cold_sk)? } catch { err => fail NodeError.Crypto { err } }
+    if !vkey_eq(derived_cold_vk, cold_vk) {
+        fail NodeError.InvalidState { message: "cold.skey does not match cold.vkey" }
+    }
+    let vrf_sk = try { aorta_keys.load_vrf_skey_file("${args.keys_dir}/vrf.skey")? } catch { err => fail NodeError.Key { err } }
+    defer vrf_sk.wipe()
+    let vrf_vk = aorta_crypto.vrf_public_key(vrf_sk)
+    let vrf_kh = aorta_crypto.vrf_key_hash(vrf_vk)
+
+    let pay_sk = try { aorta_keys.load_payment_skey_file("${args.keys_dir}/payment.skey")? } catch { err => fail NodeError.Key { err } }
+    defer pay_sk.wipe()
+    let pay_vk = try { aorta_keys.load_payment_vkey_file("${args.keys_dir}/payment.vkey")? } catch { err => fail NodeError.Key { err } }
+    let derived_pay_vk = try { aorta_crypto.ed25519_public_key(pay_sk)? } catch { err => fail NodeError.Crypto { err } }
+    if !vkey_eq(derived_pay_vk, pay_vk) {
+        fail NodeError.InvalidState { message: "payment.skey does not match payment.vkey" }
+    }
+
+    let pool_id = aorta_crypto.pool_id_from_vkey(cold_vk)
+    let pool_bech = aorta_keys.bech32_encode_pool_id(pool_id)
+    let pay_kh = aorta_crypto.blake2b_224(pay_vk.bytes)
+
+    // 2. Connect to running node via NtC and query live protocol params first.
+    let timeout_ns: u64 = args.timeout_ms * 1_000_000u64
+    let bearer: aorta_net.MuxBearer = try {
+        aorta_net.MuxBearer.connect_unix(args.socket_path)?
+    } catch {
+        err => fail NodeError.Io { message: "Unix connect to '${args.socket_path}' failed: ${err}" },
+    }
+    defer aorta_net.MuxBearer.close_quiet(move bearer)
+    let ntc_data = aorta_ouroboros.NtcVersionData {
+        network_magic: args.magic,
+        query: false,
+    }
+    let offers = aorta_ouroboros.default_ntc_offers(ntc_data)
+    let _neg: aorta_net.NegotiatedNtc = try {
+        aorta_net.ntc_handshake_client(mut bearer, offers.view_of(), .Some(timeout_ns))?
+    } catch {
+        err => fail NodeError.Io { message: "NtC handshake failed: ${err}" },
+    }
+
+    let lsq = aorta_net.LocalStateQueryClientSession.new().with_timeout(.Some(timeout_ns))
+    let acq = try { lsq.acquire_volatile_tip(mut bearer)? } catch { err => fail NodeError.Io { message: "LocalStateQuery Acquire failed: ${err}" } }
+    if acq is .Failed { failure } {
+        fail NodeError.InvalidState { message: "LocalStateQuery Acquire rejected: ${failure}" }
+    }
+    let pp_raw = ntc_single_query(mut bearer, mut lsq, LOCAL_QUERY_PPARAMS)?
+    let pp = decode_live_pparams(pp_raw.view_of())?
+
+    // 3. Load or generate stake keypair matching live network_id (`0` testnet / `1` mainnet).
+    let (stake_sk, stake_vk, stake_created) = load_or_create_stake_keys(args.keys_dir, pp.network_id)?
+    defer stake_sk.wipe()
+    let stake_kh = aorta_crypto.blake2b_224(stake_vk.bytes)
+    let ent_addr = make_enterprise_addr(pp.network_id, pay_kh)
+    let base_addr = make_base_addr(pp.network_id, pay_kh, stake_kh)
+    let reward_addr = make_reward_addr(pp.network_id, stake_kh)
+    let addr_hrp: str = if pp.network_id == 0u8 { "addr_test" } else { "addr" }
+    let stake_hrp: str = if pp.network_id == 0u8 { "stake_test" } else { "stake" }
+    let ent_bech = try { aorta_keys.bech32_encode(addr_hrp, ent_addr.view_of())? } catch { err => fail NodeError.Key { err } }
+    let base_bech = try { aorta_keys.bech32_encode(addr_hrp, base_addr.view_of())? } catch { err => fail NodeError.Key { err } }
+    let stake_bech = try { aorta_keys.bech32_encode(stake_hrp, reward_addr.view_of())? } catch { err => fail NodeError.Key { err } }
+
+    update_pool_info_json(args.keys_dir, pp.network_id, pool_id, ent_bech, stake_kh, stake_bech, base_bech)?
+
+    // 4. Query live UTxOs (both enterprise & base addresses), pool status, and stake account.
+    let ent_utxos_raw = ntc_single_query(mut bearer, mut lsq, "${LOCAL_QUERY_UTXOS_PREFIX}${encode_hex_bytes(ent_addr.view_of())}")?
+    let base_utxos_raw = ntc_single_query(mut bearer, mut lsq, "${LOCAL_QUERY_UTXOS_PREFIX}${encode_hex_bytes(base_addr.view_of())}")?
+    let pool_raw = ntc_single_query(mut bearer, mut lsq, "${LOCAL_QUERY_POOL_PREFIX}${pool_id.hash.hex()}")?
+    let acct_raw = ntc_single_query(mut bearer, mut lsq, "${LOCAL_QUERY_ACCOUNT_PREFIX}${stake_kh.hex()}")?
+    let _rel: Result<(), aorta_net.NetError> = try {
+        lsq.release(mut bearer)?
+        lsq.done(mut bearer)?
+        Result.Ok(())
+    } catch {
+        err => Result.Err(err),
+    }
+    let _ = _rel is .Ok(_)
+
+    let utxos: Vec<LiveUtxoEntry> = Vec.new()
+    for u in decode_live_utxos(ent_utxos_raw.view_of())? {
+        if !u.has_multi_asset {
+            utxos.push(u)
+        }
+    }
+    for u in decode_live_utxos(base_utxos_raw.view_of())? {
+        if !u.has_multi_asset && !utxo_list_contains(utxos.view_of(), u.tx_id, u.output_index) {
+            utxos.push(u)
+        }
+    }
+    if utxos.is_empty() {
+        fail NodeError.InvalidState { message: "no pure-ADA UTxOs found for ${ent_bech} or ${base_bech}" }
+    }
+
+    let pool_existing = decode_live_pool(pool_raw.view_of())?
+    let acct_existing = decode_live_account(acct_raw.view_of())?
+
+    let pool_deposit: u64 = match pool_existing {
+        .None => pp.pool_deposit,
+        .Some(_) => 0u64,
+    }
+    let acct_registered: bool = match acct_existing {
+        .Some(a) => a.registered,
+        .None => false,
+    }
+    let acct_delegated_here: bool = match acct_existing {
+        .Some(a) => a.delegated_pool == .Some(pool_id),
+        .None => false,
+    }
+    let key_deposit: u64 = if acct_registered { 0u64 } else { pp.key_deposit }
+    let total_deposits: u64 = pool_deposit + key_deposit
+
+    let cost_lovelace: u64 = match args.cost {
+        .Some(c) => c,
+        .None => if pp.min_pool_cost > 340_000_000u64 { pp.min_pool_cost } else { 340_000_000u64 },
+    }
+    if cost_lovelace < pp.min_pool_cost {
+        fail NodeError.InvalidState { message: "cost ${cost_lovelace} is below live min_pool_cost ${pp.min_pool_cost}" }
+    }
+
+    // 5. Select pure-ADA UTxOs greedily (largest first) covering deposits + fee + min_utxo.
+    let target_needed: u64 = total_deposits + 2_000_000u64
+    let selected: Vec<LiveUtxoEntry> = Vec.new()
+    let used: Vec<bool> = Vec.with_capacity(utxos.len())
+    for _ in 0u64..utxos.len() {
+        used.push(false)
+    }
+    let total_in: u64 = 0u64
+    while total_in < target_needed {
+        let best_idx: Option<u64> = .None
+        let best_val: u64 = 0u64
+        for i in 0u64..utxos.len() {
+            if !used[i] && utxos[i].lovelace > best_val {
+                best_val = utxos[i].lovelace
+                best_idx = .Some(i)
+            }
+        }
+        let .Some(idx) = best_idx else { break }
+        used[idx] = true
+        total_in = total_in + utxos[idx].lovelace
+        selected.push(utxos[idx])
+    }
+    if total_in < total_deposits + 1_500_000u64 {
+        fail NodeError.InvalidState { message: "insufficient ADA (${total_in} lovelace) for deposits (${total_deposits}) + fee + min-UTxO" }
+    }
+
+    // 6. Construct Conway certificates.
+    let certs: Vec<aorta_codec.Certificate> = Vec.new()
+    let margin = try {
+        aorta_codec.UnitInterval.new(args.margin_num, args.margin_den)?
+    } catch {
+        _ => fail NodeError.InvalidState { message: "invalid margin interval" },
+    }
+    let params = aorta_codec.PoolParams {
+        operator: pool_id,
+        vrf_keyhash: vrf_kh,
+        pledge: aorta_types.Coin { lovelace: args.pledge },
+        cost: aorta_types.Coin { lovelace: cost_lovelace },
+        margin,
+        reward_account: reward_addr,
+        pool_owners: [aorta_types.KeyHash { hash: stake_kh }],
+        relays,
+        pool_metadata,
+    }
+    certs.push(.PoolRegistration { params })
+    if !acct_registered {
+        certs.push(.AccountRegStakeDelegation {
+            credential: .Key(aorta_types.KeyHash { hash: stake_kh }),
+            pool_id,
+            deposit: aorta_types.Coin { lovelace: pp.key_deposit },
+        })
+    } else if !acct_delegated_here {
+        certs.push(.StakeDelegation {
+            credential: .Key(aorta_types.KeyHash { hash: stake_kh }),
+            pool_id,
+        })
+    }
+
+    let inputs: Vec<aorta_codec.TxInput> = Vec.with_capacity(selected.len())
+    for u in selected {
+        inputs.push(aorta_codec.TxInput { tx_id: u.tx_id, index: u.output_index })
+    }
+    let ttl_slot: u64 = pp.tip_slot + args.ttl_offset
+
+    // Count unique required signers (payment, stake, cold).
+    let sig_count: u64 = 1u64
+    let need_stake_sig: bool = !vkey_eq(stake_vk, pay_vk)
+    if need_stake_sig { sig_count = sig_count + 1u64 }
+    let need_cold_sig: bool = !vkey_eq(cold_vk, pay_vk) && !vkey_eq(cold_vk, stake_vk)
+    if need_cold_sig { sig_count = sig_count + 1u64 }
+
+    // 7. Iteratively converge on exact minimal Conway linear fee.
+    let fee: u64 = 200_000u64
+    let change: u64 = 0u64
+    let final_body_opt: Option<aorta_codec.TxBody> = .None
+    let tx_byte_len: u64 = 0u64
+    for _ in 0u64..10u64 {
+        if total_in <= total_deposits + fee {
+            fail NodeError.InvalidState { message: "insufficient ADA (${total_in}) after deposits (${total_deposits}) and fee (${fee})" }
+        }
+        change = total_in - total_deposits - fee
+        let out = aorta_codec.TxOut {
+            address: base_addr.clone(),
+            value: aorta_codec.Value.lovelace(change),
+            datum: .None,
+            script_ref: .None,
+            format: .Babbage,
+        }
+        let out_cbor_len = out.encode().len()
+        let min_utxo = (160u64 + out_cbor_len) * pp.coins_per_utxo_byte
+        if change < min_utxo {
+            fail NodeError.InvalidState { message: "change (${change}) below min-UTxO (${min_utxo})" }
+        }
+        let body = aorta_codec.TxBody {
+            inputs: inputs.clone(),
+            outputs: [out],
+            fee: aorta_types.Coin { lovelace: fee },
+            ttl: .Some(aorta_types.SlotNo { raw: ttl_slot }),
+            certs: certs.clone(),
+            network_id: .Some(pp.network_id),
+        }
+        let dummy_ws: Vec<aorta_codec.VkeyWitness> = Vec.with_capacity(sig_count)
+        for _ in 0u64..sig_count {
+            dummy_ws.push(aorta_codec.VkeyWitness { vkey: [0u8; 32], signature: [0u8; 64] })
+        }
+        let dummy_tx = aorta_codec.ConwayTx {
+            body: body.clone(),
+            witness_set: aorta_codec.TxWitnessSet { vkey_witnesses: dummy_ws },
+            is_valid: true,
+        }
+        tx_byte_len = dummy_tx.encode().len()
+        if tx_byte_len > pp.max_tx_size {
+            fail NodeError.InvalidState { message: "tx size (${tx_byte_len}) exceeds max_tx_size (${pp.max_tx_size})" }
+        }
+        let req_fee: u64 = pp.min_fee_a * tx_byte_len + pp.min_fee_b
+        if fee == req_fee {
+            final_body_opt = .Some(move body)
+            break
+        }
+        fee = req_fee
+        final_body_opt = .Some(move body)
+    }
+    let .Some(tx_body) = move final_body_opt else {
+        fail NodeError.InvalidState { message: "failed to construct tx body" }
+    }
+
+    // 8. Sign tx_body hash with payment, stake, and cold keys.
+    let body_cbor = tx_body.encode()
+    let tx_id_hash = aorta_crypto.blake2b_256(body_cbor.view_of())
+    let wits: Vec<aorta_codec.VkeyWitness> = Vec.with_capacity(sig_count)
+    wits.push(sign_vkey_witness(pay_sk, pay_vk, tx_id_hash)?)
+    if need_stake_sig {
+        wits.push(sign_vkey_witness(stake_sk, stake_vk, tx_id_hash)?)
+    }
+    if need_cold_sig {
+        wits.push(sign_vkey_witness(cold_sk, cold_vk, tx_id_hash)?)
+    }
+    let signed_tx = aorta_codec.ConwayTx {
+        body: tx_body,
+        witness_set: aorta_codec.TxWitnessSet { vkey_witnesses: wits },
+        is_valid: true,
+    }
+    let tx_wire = signed_tx.encode()
+    let _rt: aorta_codec.ConwayTx = try {
+        aorta_codec.ConwayTx.decode(tx_wire.view_of())?
+    } catch {
+        err => fail NodeError.InvalidState { message: "signed tx failed self-decode check: ${err}" },
+    }
+    let tx_wire_len: u64 = tx_wire.len()
+    let tx_hex = encode_hex_bytes(tx_wire.view_of())
+
+    if args.out_tx_path is .Some(out_path) {
+        try {
+            aorta_keys.write_secret_file_strict(out_path, std.bytes.of_str("${tx_hex}\n").view_of())?
+        } catch {
+            err => fail NodeError.Key { err },
+        }
+    }
+
+    let status_str: str = "dry_run"
+    let reason_hex_field: str = ""
+    if !args.dry_run {
+        // Server closes the NtC connection on LocalStateQuery MsgDone, so submit on a fresh socket.
+        let tx_bearer: aorta_net.MuxBearer = try {
+            aorta_net.MuxBearer.connect_unix(args.socket_path)?
+        } catch {
+            err => fail NodeError.Io { message: "Unix connect to '${args.socket_path}' failed: ${err}" },
+        }
+        defer aorta_net.MuxBearer.close_quiet(move tx_bearer)
+        let tx_ntc = aorta_ouroboros.NtcVersionData {
+            network_magic: args.magic,
+            query: false,
+        }
+        let tx_offers = aorta_ouroboros.default_ntc_offers(tx_ntc)
+        let _tx_neg: aorta_net.NegotiatedNtc = try {
+            aorta_net.ntc_handshake_client(mut tx_bearer, tx_offers.view_of(), .Some(timeout_ns))?
+        } catch {
+            err => fail NodeError.Io { message: "NtC handshake failed: ${err}" },
+        }
+        let lts = aorta_net.LocalTxSubmissionClientSession.new().with_timeout(.Some(timeout_ns))
+        let outcome = try {
+            lts.submit_tx(mut tx_bearer, 6u16, tx_wire)?
+        } catch {
+            err => fail NodeError.Io { message: "LocalTxSubmission failed: ${err}" },
+        }
+        let _done: Result<(), aorta_net.NetError> = try {
+            lts.done(mut tx_bearer)?
+            Result.Ok(())
+        } catch {
+            err => Result.Err(err),
+        }
+        let _ = _done is .Ok(_)
+        match move outcome {
+            .Accepted => { status_str = "accepted" }
+            .Rejected { reason_cbor } => {
+                status_str = "rejected"
+                reason_hex_field = ",\"reason_hex\":\"${encode_hex_bytes(reason_cbor.view_of())}\""
+            }
+        }
+    }
+
+    let inputs_buf = std.bytes.Bytes.new()
+    for i in 0u64..selected.len() {
+        if i > 0u64 {
+            inputs_buf.push_byte(44u8)
+        }
+        inputs_buf.push_str("\"${selected[i].tx_id.hash.hex()}#${selected[i].output_index}\"")
+    }
+    let inputs_json: str = bytes_into_str_or(inputs_buf, "")
+    "{\"status\":\"${status_str}\",\"tx_id\":\"${tx_id_hash.hex()}\",\"tx_bytes\":${tx_wire_len},\"fee_lovelace\":${fee},\"pool_deposit_lovelace\":${pool_deposit},\"key_deposit_lovelace\":${key_deposit},\"change_lovelace\":${change},\"pledge_lovelace\":${args.pledge},\"cost_lovelace\":${cost_lovelace},\"margin_num\":${args.margin_num},\"margin_den\":${args.margin_den},\"ttl\":${ttl_slot},\"pool_id_bech32\":\"${pool_bech}\",\"pool_id_hex\":\"${pool_id.hash.hex()}\",\"payment_addr\":\"${ent_bech}\",\"base_addr\":\"${base_bech}\",\"stake_addr\":\"${stake_bech}\",\"stake_key_hash\":\"${stake_kh.hex()}\",\"stake_key_created\":${if stake_created { "true" } else { "false" }},\"inputs\":[${inputs_json}]${reason_hex_field}}\n"
+}

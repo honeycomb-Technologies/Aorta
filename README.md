@@ -51,4 +51,4 @@ To run as a block producer, set `--port 3001` and pass `0o600` pool credentials 
 
 When `--metrics-addr` is set, Aorta serves a live operator dashboard at `/` and `/dashboard`, JSON telemetry at `/api/status`, Prometheus metrics at `/metrics`, and health probes at `/healthz` and `/readyz`. The Spatter indexer writes blocks, transaction hashes, and rollback counters to `<database-path>/index.sqlite` and rewinds atomically on rollbacks.
 
-Available subcommands are `run`, `mithril` (`list`, `verify`, `bootstrap`), `probe-peer`, `query` (over the NtC Unix socket), `kes-agent`, `devnet-init`, `version`, and `help`.
+Available subcommands are `run`, `mithril` (`list`, `verify`, `bootstrap`), `probe-peer`, `query` (`tip`, `era`, `epoch`, `utxo-count`, `mempool`, `pparams`, `utxos <ADDR>`, `pool <ID>`, `account <STAKE>`, `submit-tx <FILE>` over the NtC Unix socket), `register-pool` (native Conway pool registration, stake registration, and stake delegation over NtC), `kes-agent`, `devnet-init`, `version`, and `help`.

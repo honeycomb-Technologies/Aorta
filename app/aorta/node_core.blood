@@ -3465,6 +3465,112 @@ pub const LOCAL_QUERY_ERA: str = "get-current-era"
 pub const LOCAL_QUERY_EPOCH: str = "get-epoch-no"
 pub const LOCAL_QUERY_UTXO_COUNT: str = "get-utxo-count"
 pub const LOCAL_QUERY_BLOCK_NO: str = "get-block-no"
+pub const LOCAL_QUERY_PPARAMS: str = "get-pparams"
+pub const LOCAL_QUERY_UTXOS_PREFIX: str = "get-utxos:"
+pub const LOCAL_QUERY_POOL_PREFIX: str = "get-pool:"
+pub const LOCAL_QUERY_ACCOUNT_PREFIX: str = "get-account:"
+
+priv fn slice_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0u64..a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn query_live_utxos_by_addr(
+    mut core: NodeCore,
+    target_addr: [u8],
+) -> Result<Vec<(aorta_ledger.LedgerUtxoKey, aorta_codec.TxOut)>, str> needs { std.sys.Fs } {
+    let skip_utxos: std.Set<aorta_ledger.LedgerUtxoKey> = core.ledger.disk_spent_utxos.clone()
+    let found: Vec<(aorta_ledger.LedgerUtxoKey, aorta_codec.TxOut)> = Vec.new()
+    core.ledger.utxos.for_each(|k: aorta_ledger.LedgerUtxoKey, tx_out: aorta_codec.TxOut| {
+        let _ = skip_utxos.insert(k)
+        if slice_eq(tx_out.address.view_of(), target_addr) {
+            found.push((k, tx_out.clone()))
+        }
+    })
+    if core.ledger.mode == .DiskBackedFull {
+        let tomb_res: Result<Vec<aorta_storage.UtxoKey>, aorta_storage.StorageError> = try {
+            Result.Ok(core.chain_db.list_tombstoned_utxo_keys()?)
+        } catch {
+            err => Result.Err(err),
+        }
+        let .Ok(tombs) = tomb_res else {
+            return .Err("failed to list tombstoned UTxOs")
+        }
+        for sk in tombs {
+            let _ = skip_utxos.insert(aorta_ledger.LedgerUtxoKey {
+                tx_id: sk.tx_id,
+                output_index: sk.output_index,
+            })
+        }
+        let ov_res: Result<u64, aorta_storage.StorageError> = try {
+            Result.Ok(core.chain_db.scan_overlay_utxos_decoded_each(|sk: aorta_storage.UtxoKey, tx_out: aorta_codec.TxOut| {
+                let lk = aorta_ledger.LedgerUtxoKey {
+                    tx_id: sk.tx_id,
+                    output_index: sk.output_index,
+                }
+                if !skip_utxos.contains(lk) {
+                    let _ = skip_utxos.insert(lk)
+                    if slice_eq(tx_out.address.view_of(), target_addr) {
+                        found.push((lk, tx_out.clone()))
+                    }
+                }
+            })?)
+        } catch {
+            err => Result.Err(err),
+        }
+        if ov_res is .Err(_) {
+            return .Err("failed to scan overlay UTxOs")
+        }
+        let base_res: Result<Vec<(aorta_storage.UtxoKey, aorta_codec.TxOut)>, aorta_storage.StorageError> = try {
+            Result.Ok(core.chain_db.scan_base_utxos_by_address(target_addr)?)
+        } catch {
+            err => Result.Err(err),
+        }
+        let .Ok(base_hits) = base_res else {
+            return .Err("failed to scan base UTxOs")
+        }
+        for pair in base_hits {
+            let (sk, tx_out) = pair
+            let lk = aorta_ledger.LedgerUtxoKey {
+                tx_id: sk.tx_id,
+                output_index: sk.output_index,
+            }
+            if !skip_utxos.contains(lk) {
+                let _ = skip_utxos.insert(lk)
+                found.push((lk, tx_out.clone()))
+            }
+        }
+    }
+    .Ok(move found)
+}
+
+priv fn strip_str_prefix(s: str, prefix: str) -> Option<str> {
+    if !s.starts_with(prefix) {
+        return .None
+    }
+    let sb = std.bytes.of_str(s)
+    let pb = std.bytes.of_str(prefix)
+    let tail = std.bytes.Bytes.with_capacity(sb.len() - pb.len())
+    for i in pb.len()..sb.len() {
+        tail.push_byte(sb[i])
+    }
+    let res: Result<str, std.Malformed> = try {
+        Result.Ok(tail.into_str()?)
+    } catch {
+        err => Result.Err(err),
+    }
+    match res {
+        .Ok(t) => .Some(t),
+        .Err(_) => .None,
+    }
+}
 
 /// Next ChainSync step computed by `NodeCore.on_next_header_after`.
 @derive(Eq)
@@ -3491,7 +3597,11 @@ pub enum ChainSyncStep {
 /// - `"get-epoch-no"` -> `u64`
 /// - `"get-utxo-count"` -> `u64`
 /// - `"get-block-no"` -> `u64`
-pub fn NodeCore.on_local_query(core: NodeCore, query_cbor: [u8]) -> Vec<u8> {
+/// - `"get-pparams"` -> `[min_fee_a, min_fee_b, key_deposit, pool_deposit, min_pool_cost, coins_per_utxo_byte, max_tx_size, network_id, proto_major, proto_minor, tip_slot, epoch]`
+/// - `"get-utxos:<addr_hex>"` -> `[[tx_id_32, output_index, lovelace, has_multiasset], ...]`
+/// - `"get-pool:<pool_id_hex>"` -> `[0]` or `[1, operator, vrf_keyhash, pledge, cost, margin_num, margin_den, reward_account, retiring_epoch_or_null, deposit, owners_count, relays_count]`
+/// - `"get-account:<stake_kh_hex>"` -> `[0]` or `[1, registered, deposit, reward_balance, delegated_pool_or_null]`
+pub fn NodeCore.on_local_query(mut core: NodeCore, query_cbor: [u8]) -> Vec<u8> needs { std.sys.Fs } {
     let q_str: Option<str> = {
         let d_res: Result<cbor.Decoder, cbor.Error> = try {
             Result.Ok(cbor.Decoder.new(query_cbor, cbor.Options.standard())?)
@@ -3538,6 +3648,146 @@ pub fn NodeCore.on_local_query(core: NodeCore, query_cbor: [u8]) -> Vec<u8> {
                 enc.u64(core.ledger.live_utxo_count())
             } else if q == LOCAL_QUERY_BLOCK_NO {
                 enc.u64(core.ledger.tip.block_no.raw)
+            } else if q == LOCAL_QUERY_PPARAMS {
+                let pp = core.ledger.pparams
+                let net_u64: u64 = match core.ledger.network_id {
+                    .Testnet => 0u64,
+                    .Mainnet => 1u64,
+                }
+                let tip_slot: u64 = match core.ledger.tip.point {
+                    .Origin => 0u64,
+                    .Block { slot, .. } => slot.raw,
+                }
+                enc.array(12u64)
+                enc.u64(pp.min_fee_a.lovelace)
+                enc.u64(pp.min_fee_b.lovelace)
+                enc.u64(pp.key_deposit.lovelace)
+                enc.u64(pp.pool_deposit.lovelace)
+                enc.u64(pp.min_pool_cost.lovelace)
+                enc.u64(pp.coins_per_utxo_byte.lovelace)
+                enc.u64(pp.max_tx_size)
+                enc.u64(net_u64)
+                enc.u64(pp.protocol_version.major)
+                enc.u64(pp.protocol_version.minor)
+                enc.u64(tip_slot)
+                enc.u64(core.ledger.current_epoch.raw)
+            } else if strip_str_prefix(q, LOCAL_QUERY_UTXOS_PREFIX) is .Some(addr_hex) {
+                match decode_hex_bytes(addr_hex) {
+                    .Some(addr_bs) if !addr_bs.is_empty() => {
+                        match query_live_utxos_by_addr(mut core, addr_bs.view_of()) {
+                            .Ok(hits) => {
+                                enc.array(hits.len())
+                                for pair in hits {
+                                    let (uk, tx_out) = pair
+                                    enc.array(4u64)
+                                    enc.bytes(uk.tx_id.hash.bytes)
+                                    enc.u64(uk.output_index)
+                                    enc.u64(tx_out.value.coin.lovelace)
+                                    enc.bool(!tx_out.value.multi_asset.is_empty())
+                                }
+                            }
+                            .Err(msg) => {
+                                enc.array(2u64)
+                                enc.text("error")
+                                enc.text(msg)
+                            }
+                        }
+                    }
+                    _ => {
+                        enc.array(2u64)
+                        enc.text("error")
+                        enc.text("invalid-address-hex")
+                    }
+                }
+            } else if strip_str_prefix(q, LOCAL_QUERY_POOL_PREFIX) is .Some(pool_hex) {
+                match decode_hex_bytes(pool_hex) {
+                    .Some(bs) if bs.len() == 28u64 => {
+                        let hb: [u8; 28] = [0u8; 28]
+                        for i in 0u64..28u64 {
+                            hb[i] = bs[i]
+                        }
+                        let pid = aorta_types.PoolId { hash: aorta_types.Hash28 { bytes: hb } }
+                        match core.ledger.pools.get_view(pid) {
+                            .None => {
+                                enc.array(1u64)
+                                enc.u64(0u64)
+                            }
+                            .Some(rec) => {
+                                enc.array(12u64)
+                                enc.u64(1u64)
+                                enc.bytes(rec.params.operator.hash.bytes)
+                                enc.bytes(rec.params.vrf_keyhash.hash.bytes)
+                                enc.u64(rec.params.pledge.lovelace)
+                                enc.u64(rec.params.cost.lovelace)
+                                enc.u64(rec.params.margin.numerator)
+                                enc.u64(rec.params.margin.denominator)
+                                enc.bytes(rec.params.reward_account.view_of())
+                                match rec.retiring_epoch {
+                                    .Some(ep) => enc.u64(ep.raw),
+                                    .None => enc.null(),
+                                }
+                                enc.u64(rec.deposit.lovelace)
+                                enc.u64(rec.params.pool_owners.len())
+                                enc.u64(rec.params.relays.len())
+                            }
+                        }
+                    }
+                    _ => {
+                        enc.array(2u64)
+                        enc.text("error")
+                        enc.text("invalid-pool-id-hex")
+                    }
+                }
+            } else if strip_str_prefix(q, LOCAL_QUERY_ACCOUNT_PREFIX) is .Some(kh_hex) {
+                match decode_hex_bytes(kh_hex) {
+                    .Some(bs) if bs.len() == 28u64 => {
+                        let hb: [u8; 28] = [0u8; 28]
+                        for i in 0u64..28u64 {
+                            hb[i] = bs[i]
+                        }
+                        let cred = aorta_codec.Credential.Key(aorta_types.KeyHash {
+                            hash: aorta_types.Hash28 { bytes: hb },
+                        })
+                        let acct_opt: Option<aorta_ledger.StakeAccount> = match core.ledger.accounts.get_cloned(cred) {
+                            .Some(a) => .Some(a),
+                            .None => {
+                                if core.ledger.mode == .DiskBackedFull {
+                                    let k29 = aorta_ledger.encode_credential_key29(cred)
+                                    read_effective_disk_account(
+                                        mut core.chain_db,
+                                        k29,
+                                        false,
+                                        core.ledger.base_rewards_applied,
+                                    )
+                                } else {
+                                    .None
+                                }
+                            }
+                        }
+                        match acct_opt {
+                            .None => {
+                                enc.array(1u64)
+                                enc.u64(0u64)
+                            }
+                            .Some(acc) => {
+                                enc.array(5u64)
+                                enc.u64(1u64)
+                                enc.bool(acc.registered)
+                                enc.u64(acc.deposit.lovelace)
+                                enc.u64(acc.reward_balance.lovelace)
+                                match acc.delegated_pool {
+                                    .Some(pid) => enc.bytes(pid.hash.bytes),
+                                    .None => enc.null(),
+                                }
+                            }
+                        }
+                    }
+                    _ => {
+                        enc.array(2u64)
+                        enc.text("error")
+                        enc.text("invalid-stake-keyhash-hex")
+                    }
+                }
             } else {
                 enc.array(2u64)
                 enc.text("error")
