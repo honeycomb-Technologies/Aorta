@@ -4,7 +4,7 @@ Aorta is a Conway-first Cardano block-producing node written in [Blood](https://
 
 ## Features
 
-- **Conway PV 11 consensus and ledger**: Praos VRF leadership (`vrf03` + `vrf05`), Sum6KES header signing and verification, operational certificate checks, multi-epoch stake snapshots (`Mark`/`Set`/`Go`), Conway `RUPD` reward settlement, Plutus V1/V2/V3 evaluation, and atomic rollback across epoch boundaries.
+- **Conway PV 11 consensus and ledger**: Praos VRF leadership (`vrf03` + `vrf13`), Sum6KES header signing and verification, operational certificate checks, multi-epoch stake snapshots (`Mark`/`Set`/`Go`), Conway `RUPD` reward settlement, Plutus V1/V2/V3 evaluation, and atomic rollback across epoch boundaries.
 - **Ouroboros networking (NtN & NtC)**: Non-blocking multiplexed bearer (`KeepAlive`, `ChainSync`, `BlockFetch`, `TxSubmission2`, `PeerSharing`, `LocalChainSync`, `LocalTxSubmission`, `LocalStateQuery`, `LocalTxMonitor`).
 - **Full-duplex NAT diffusion**: Outbound NtN connections negotiate `InitiatorAndResponder` (`initiator_only_diffusion_mode: false`) and serve `KeepAlive`, `ChainSync`, `BlockFetch`, and `TxSubmission` back over outbound sockets alongside inbound `--port` listening.
 - **Dynamic PeerGovernor & RollBackward handling**: Deterministic `PeerGovernor` + `ConnManager` drive a bounded outbound worker pool with exponential backoff and SIGHUP topology refresh. Peer `RollBackward` messages are verified against the canonical chain and trigger re-intersection on divergence.
@@ -106,7 +106,7 @@ Supply pool credentials with `0o600` file permissions (either direct local key f
   --log-format json
 ```
 
-For isolated KES signing, start `aorta kes-agent` with `--kes-key` and `--socket`, then pass `--kes-agent-socket` instead of `--shelley-kes-key`.
+For isolated KES signing, start `aorta kes-agent` with `--socket-path`, `--shelley-kes-key`, and `--shelley-operational-certificate`, then pass `--kes-agent-socket` and `--pool-cold-vkey` instead of `--shelley-kes-key`.
 
 Send `SIGHUP` to reload credentials and `topology.json` atomically without restarting the node.
 

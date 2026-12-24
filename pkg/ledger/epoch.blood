@@ -301,6 +301,7 @@ priv fn distribute_conway_disk_epoch_rewards(
     )
     let reward_pot: u64 = r_pot - delta_t1
     let paid_to_accounts: u64 = 0u64
+    let unreg_to_treasury: u64 = 0u64
 
     if reward_pot > 0u64
         && blocks_total > 0u64
@@ -385,7 +386,8 @@ priv fn distribute_conway_disk_epoch_rewards(
             let cost: u64 = pool_rec.params.cost.lovelace
             let margin = unit_interval_to_rat_or(pool_rec.params.margin, rational.Rational.zero())
             let one_minus_m = rational.Rational.one().sub(margin)
-            let denom_stake: u64 = if delegator_sum > go_stake { delegator_sum } else { go_stake }
+            // Per Shelley/Conway spec, divide member/owner shares by the pool's active `go` stake.
+            let denom_stake: u64 = if go_stake > 0u64 { go_stake } else { delegator_sum }
 
             let leader_raw: u64 = if pool_r <= cost {
                 pool_r
@@ -421,7 +423,14 @@ priv fn distribute_conway_disk_epoch_rewards(
                         )
                         pool_paid = pool_paid + leader_reward
                         paid_to_accounts = paid_to_accounts + leader_reward
+                    } else {
+                        // Unregistered reward account payouts go to treasury (not reserves).
+                        pool_paid = pool_paid + leader_reward
+                        unreg_to_treasury = unreg_to_treasury + leader_reward
                     }
+                } else {
+                    pool_paid = pool_paid + leader_reward
+                    unreg_to_treasury = unreg_to_treasury + leader_reward
                 }
             }
 
@@ -432,7 +441,7 @@ priv fn distribute_conway_disk_epoch_rewards(
                     let del_st = del.1
                     let m_raw: u64 = rat_floor_u64(excess_rat.mul(rat_from_u64_ratio(del_st, denom_stake)))
                     let pool_avail: u64 = pool_r - pool_paid
-                    let global_avail: u64 = reward_pot - paid_to_accounts
+                    let global_avail: u64 = reward_pot - paid_to_accounts - unreg_to_treasury
                     let cap1: u64 = if m_raw > pool_avail { pool_avail } else { m_raw }
                     let pay: u64 = if cap1 > global_avail { global_avail } else { cap1 }
                     if pay > 0u64 {
@@ -452,6 +461,9 @@ priv fn distribute_conway_disk_epoch_rewards(
                             )
                             pool_paid = pool_paid + pay
                             paid_to_accounts = paid_to_accounts + pay
+                        } else {
+                            pool_paid = pool_paid + pay
+                            unreg_to_treasury = unreg_to_treasury + pay
                         }
                     }
                 }
@@ -459,12 +471,12 @@ priv fn distribute_conway_disk_epoch_rewards(
         }
     }
 
-    let unspent: u64 = r_pot - delta_t1 - paid_to_accounts
+    let unspent: u64 = r_pot - delta_t1 - paid_to_accounts - unreg_to_treasury
     state.treasury.reserves = aorta_types.Coin {
         lovelace: (reserves - delta_r1) + unspent,
     }
     state.treasury.treasury = aorta_types.Coin {
-        lovelace: state.treasury.treasury.lovelace + delta_t1,
+        lovelace: state.treasury.treasury.lovelace + delta_t1 + unreg_to_treasury,
     }
     state.prev_epoch_fee_pot = 0u64
 }
@@ -890,7 +902,33 @@ priv fn drep_approves(
     rat_from_u64_ratio(yes_stake, total_stake).ge(threshold)
 }
 
+/// CIP-1694 governance action priority order for ratification.
+priv fn gov_action_priority(action: aorta_codec.GovAction) -> u64 {
+    match action {
+        .NoConfidence { .. } => 0u64,
+        .UpdateCommittee { .. } => 1u64,
+        .NewConstitution { .. } => 2u64,
+        .HardForkInitiation { .. } => 3u64,
+        .ParameterChange { .. } => 4u64,
+        .TreasuryWithdrawals { .. } => 5u64,
+        .InfoAction => 6u64,
+    }
+}
+
+/// Returns `true` for CIP-1694 delaying actions whose enactment defers remaining actions to next epoch.
+priv fn gov_action_is_delaying(action: aorta_codec.GovAction) -> bool {
+    match action {
+        .NoConfidence { .. }
+        | .UpdateCommittee { .. }
+        | .NewConstitution { .. }
+        | .HardForkInitiation { .. } => true,
+        _ => false,
+    }
+}
+
 /// Evaluates whether SPOs approve `gas` under the live pool stake snapshot.
+/// Honors explicit SPO votes first, then the pool reward account's default DRep
+/// delegation (`AlwaysAbstain` / `AlwaysNoConfidence`) per CIP-1694.
 priv fn spo_approves(
     state: LedgerState,
     gas: GovActionState,
@@ -900,6 +938,7 @@ priv fn spo_approves(
     let .Some(threshold) = spo_threshold_for_action(state.pparams, gas.proposal.gov_action, in_no_confidence) else {
         return true
     }
+    let is_no_conf = gas.proposal.gov_action is .NoConfidence { .. }
     let yes_stake: u64 = 0u64
     let total_stake: u64 = 0u64
 
@@ -919,8 +958,33 @@ priv fn spo_approves(
                 yes_stake = yes_stake + st
                 total_stake = total_stake + st
             },
-            _ => {
+            .Some(.No) => {
                 total_stake = total_stake + st
+            },
+            .None => {
+                // Fall back to pool reward account's default vote delegation per CIP-1694.
+                let default_drep: Option<aorta_codec.DRep> = match state.pools.get_view(pid) {
+                    .Some(rec) => match parse_reward_account_opt(rec.params.reward_account.view_of()) {
+                        .Some(rp) => match state.accounts.get_view(rp.1) {
+                            .Some(acc) => acc.delegated_drep,
+                            .None => .None,
+                        },
+                        .None => .None,
+                    },
+                    .None => .None,
+                }
+                match default_drep {
+                    .Some(.AlwaysAbstain) => {},
+                    .Some(.AlwaysNoConfidence) => {
+                        if is_no_conf {
+                            yes_stake = yes_stake + st
+                        }
+                        total_stake = total_stake + st
+                    },
+                    _ => {
+                        total_stake = total_stake + st
+                    },
+                }
             },
         }
     }
@@ -1083,7 +1147,13 @@ priv fn ratify_and_enact_proposals(mut state: LedgerState, new_epoch: aorta_type
     let eval_epoch = state.current_epoch
 
     let pending = std.mem.replace(mut state.proposals, Vec.new())
+    pending.sort_by(|a: GovActionState, b: GovActionState| -> std.Ordering {
+        let pa = gov_action_priority(a.proposal.gov_action)
+        let pb = gov_action_priority(b.proposal.gov_action)
+        if pa < pb { .Less } else if pa > pb { .Greater } else { .Equal }
+    })
     let surviving: Vec<GovActionState> = Vec.new()
+    let ratify_delayed: bool = false
 
     for gas in move pending {
         let active_cc = state.committee.active_member_count(eval_epoch)
@@ -1093,7 +1163,10 @@ priv fn ratify_and_enact_proposals(mut state: LedgerState, new_epoch: aorta_type
         let drep_ok = drep_approves(state, gas, drep_stakes, always_no_conf_stake, in_no_confidence, eval_epoch)
         let spo_ok = spo_approves(state, gas, spo_snap, in_no_confidence)
 
-        if cc_ok && drep_ok && spo_ok && enact_gov_action(mut state, gas.proposal.gov_action) {
+        if !ratify_delayed && cc_ok && drep_ok && spo_ok && enact_gov_action(mut state, gas.proposal.gov_action) {
+            if gov_action_is_delaying(gas.proposal.gov_action) {
+                ratify_delayed = true
+            }
             credit_reward_account_or_treasury(
                 mut state,
                 gas.proposal.reward_account.view_of(),
@@ -1160,7 +1233,13 @@ priv fn ratify_and_enact_proposals_disk(
     let eval_epoch = state.current_epoch
 
     let pending = std.mem.replace(mut state.proposals, Vec.new())
+    pending.sort_by(|a: GovActionState, b: GovActionState| -> std.Ordering {
+        let pa = gov_action_priority(a.proposal.gov_action)
+        let pb = gov_action_priority(b.proposal.gov_action)
+        if pa < pb { .Less } else if pa > pb { .Greater } else { .Equal }
+    })
     let surviving: Vec<GovActionState> = Vec.new()
+    let ratify_delayed: bool = false
 
     for gas in move pending {
         let active_cc = state.committee.active_member_count(eval_epoch)
@@ -1170,7 +1249,7 @@ priv fn ratify_and_enact_proposals_disk(
         let drep_ok = drep_approves(state, gas, drep_stakes, always_no_conf_stake, in_no_confidence, eval_epoch)
         let spo_ok = spo_approves(state, gas, spo_snap, in_no_confidence)
 
-        if cc_ok && drep_ok && spo_ok {
+        if !ratify_delayed && cc_ok && drep_ok && spo_ok {
             if gas.proposal.gov_action is .TreasuryWithdrawals { withdrawals, .. } {
                 for w in withdrawals {
                     if parse_reward_account_opt(w.reward_account.view_of()) is .Some(pair) {
@@ -1179,6 +1258,9 @@ priv fn ratify_and_enact_proposals_disk(
                 }
             }
             if enact_gov_action(mut state, gas.proposal.gov_action) {
+                if gov_action_is_delaying(gas.proposal.gov_action) {
+                    ratify_delayed = true
+                }
                 credit_reward_account_or_treasury_disk(
                     mut state,
                     rollover,
@@ -1210,23 +1292,10 @@ priv fn ratify_and_enact_proposals_disk(
     state.proposals = move surviving
 }
 
-/// Expires inactive DReps whose `expiry_epoch < new_epoch` and conserves their deposits
-/// by crediting their stake account (if registered) or the treasury.
-priv fn expire_inactive_dreps(mut state: LedgerState, new_epoch: aorta_types.EpochNo) {
-    let expired: Vec<(aorta_codec.Credential, u64)> = Vec.new()
-    state.dreps.for_each(|cred: aorta_codec.Credential, rec: DRepRecord| {
-        if new_epoch.raw > rec.expiry_epoch.raw {
-            expired.push((cred, rec.deposit.lovelace))
-        }
-    })
-    let net_byte = network_id_byte(state.network_id)
-    for item in expired {
-        let cred = item.0
-        let dep = item.1
-        state_remove_drep(mut state, cred)
-        let reward_acct = encode_reward_account(net_byte, cred)
-        credit_reward_account_or_treasury(mut state, reward_acct.view_of(), dep)
-    }
+/// Per CIP-1694, inactive (expired) DReps remain registered with their deposits locked;
+/// they are only excluded from active voting stake in `drep_approves` until reactivated
+/// by casting a vote or submitting a `DRepUpdate` certificate.
+priv fn expire_inactive_dreps(_state: LedgerState, _new_epoch: aorta_types.EpochNo) {
 }
 
 /// Executes `POOLREAP`: removes pools scheduled to retire at or before `new_epoch`,
@@ -1300,29 +1369,49 @@ pub fn tick_epoch(mut state: LedgerState, new_epoch: aorta_types.EpochNo) {
                 // 2. Conway ratification, enactment, and proposal expiry.
                 ratify_and_enact_proposals(mut state, ep_no)
 
-                // 3. Inactive DRep expiry (preserving exact lovelace conservation).
-                expire_inactive_dreps(mut state, ep_no)
+                // 3. Inactive DReps stay registered with locked deposits per CIP-1694.
+                expire_inactive_dreps(state, ep_no)
 
-                // 4. POOLREAP: retire scheduled pools and refund deposits.
-                let _ = reap_retiring_pools(mut state, ep_no)
-
-                // 5. SNAP: rotate Mark -> Set -> Go and take fresh Mark snapshot.
+                // 4. SNAP: rotate Mark -> Set -> Go and take fresh Mark snapshot BEFORE POOLREAP.
                 let new_mark = snapshot_active_stake(state.utxos, state.accounts, state.pools)
                 let prev_mark = std.mem.replace(mut state.snapshots.mark, move new_mark)
                 let prev_set = std.mem.replace(mut state.snapshots.set, move prev_mark)
                 state.snapshots.go = move prev_set
+
+                // 5. POOLREAP: retire scheduled pools and refund deposits.
+                let _ = reap_retiring_pools(mut state, ep_no)
             }
             .DiskBackedFull => {
-                // Apply pre-computed Mithril snapshot `NES[4]` rewards when crossing `base_reward_epoch`:
-                // credit any prefetched registered accounts in `state.accounts` and activate on-demand
-                // `acct_base + rew_base` merging for all untouched disk accounts.
+                // Apply pre-computed Mithril snapshot `NES[4]` rewards and deltaT/deltaR/deltaF
+                // when crossing `base_reward_epoch`.
                 let applied_base_rew_now: bool = false
                 if !state.base_rewards_applied
                     && state.base_reward_epoch is .Some(re)
                     && ep_no.raw >= re.raw
                 {
                     state.base_rewards_applied = true
-                    applied_base_rew_now = true
+                    applied_base_rew_now = state.has_base_rew_deltas
+                    if state.has_base_rew_deltas {
+                        let t_cur = state.treasury.treasury.lovelace.to_i64()
+                        let t_next = t_cur + state.base_rew_delta_t
+                        state.treasury.treasury = aorta_types.Coin {
+                            lovelace: if t_next > 0i64 { t_next.to_u64() } else { 0u64 },
+                        }
+                        let r_cur = state.treasury.reserves.lovelace.to_i64()
+                        let r_next = r_cur + state.base_rew_delta_r
+                        state.treasury.reserves = aorta_types.Coin {
+                            lovelace: if r_next > 0i64 { r_next.to_u64() } else { 0u64 },
+                        }
+                        let f_cur = state.treasury.fee_pot.lovelace.to_i64()
+                        let f_next = f_cur + state.base_rew_delta_f
+                        state.treasury.fee_pot = aorta_types.Coin {
+                            lovelace: if f_next > 0i64 { f_next.to_u64() } else { 0u64 },
+                        }
+                        state.has_base_rew_deltas = false
+                        state.base_rew_delta_t = 0i64
+                        state.base_rew_delta_r = 0i64
+                        state.base_rew_delta_f = 0i64
+                    }
                     let rew_items: Vec<(aorta_codec.Credential, u64)> =
                         Vec.with_capacity(state.pending_base_rewards.len())
                     state.pending_base_rewards.for_each(|c: aorta_codec.Credential, amt: u64| {
@@ -1362,19 +1451,28 @@ pub fn tick_epoch(mut state: LedgerState, new_epoch: aorta_types.EpochNo) {
                         // 2. Ratify/enact/expire Conway governance proposals.
                         ratify_and_enact_proposals_disk(mut state, rollover, ep_no)
 
-                        // 3. Expire inactive DReps and refund deposits to materialized accounts or treasury.
-                        let exp_drep_creds: Vec<aorta_codec.Credential> = Vec.new()
-                        state.dreps.for_each(|cred: aorta_codec.Credential, rec: DRepRecord| {
-                            if ep_no.raw > rec.expiry_epoch.raw {
-                                exp_drep_creds.push(cred)
-                            }
-                        })
-                        for dc in exp_drep_creds {
-                            materialize_disk_account_if_needed(mut state, rollover, dc)
-                        }
-                        expire_inactive_dreps(mut state, ep_no)
+                        // 3. Inactive DReps stay registered with locked deposits per CIP-1694.
+                        expire_inactive_dreps(state, ep_no)
 
-                        // 4. POOLREAP: retire scheduled pools and refund deposits.
+                        // 4. Save finishing epoch's `go` stake, block counts, and fee pot for next epoch's `RUPD`
+                        //    BEFORE `SNAP` rotates `prev_set -> go`.
+                        state.prev_go_snapshot = state.snapshots.go.clone()
+                        state.prev_epoch_blocks = capture_epoch_blocks_made(state.pools)
+                        state.prev_epoch_fee_pot = state.treasury.fee_pot.lovelace
+                        state.treasury.fee_pot = aorta_types.Coin { lovelace: 0u64 }
+
+                        // 5. Sync pre-POOLREAP account changes and compute fresh `SNAP` BEFORE `POOLREAP`.
+                        let pre_reap_accounts = build_synced_registered_accounts(state, rollover.registered_accounts)
+                        let fresh_snap = snapshot_active_stake_from_disk_rollover(
+                            rollover.utxo_stake_by_cred,
+                            pre_reap_accounts,
+                            state.pools,
+                        )
+                        let prev_set = std.mem.replace(mut state.snapshots.set, fresh_snap.clone())
+                        state.snapshots.mark = move fresh_snap
+                        state.snapshots.go = move prev_set
+
+                        // 6. POOLREAP: retire scheduled pools and refund deposits.
                         let ret_pool_creds: Vec<aorta_codec.Credential> = Vec.new()
                         state.pools.for_each(|_pid: aorta_types.PoolId, rec: PoolRecord| {
                             if rec.retiring_epoch is .Some(re) && re.raw <= ep_no.raw {
@@ -1388,26 +1486,8 @@ pub fn tick_epoch(mut state: LedgerState, new_epoch: aorta_types.EpochNo) {
                         }
                         let _ = reap_retiring_pools(mut state, ep_no)
 
-                        // 5. Sync post-reward/post-refund account changes into rollover map for SNAP
-                        //    and any subsequent epochs stepped in this same `tick_epoch` call.
+                        // 7. Sync post-refund account changes for any subsequent epochs stepped in this call.
                         let synced_accounts = build_synced_registered_accounts(state, rollover.registered_accounts)
-
-                        // 6. Save finishing epoch's `go` stake, block counts, and fee pot for next epoch's `RUPD`.
-                        state.prev_go_snapshot = state.snapshots.go.clone()
-                        state.prev_epoch_blocks = capture_epoch_blocks_made(state.pools)
-                        state.prev_epoch_fee_pot = state.treasury.fee_pot.lovelace
-                        state.treasury.fee_pot = aorta_types.Coin { lovelace: 0u64 }
-
-                        // 7. Compute fresh `SNAP` from disk-backed UTxOs + synced accounts + live pools
-                        //    and rotate `prev_set -> go`, `fresh_snap -> set & mark`.
-                        let fresh_snap = snapshot_active_stake_from_disk_rollover(
-                            rollover.utxo_stake_by_cred,
-                            synced_accounts,
-                            state.pools,
-                        )
-                        let prev_set = std.mem.replace(mut state.snapshots.set, fresh_snap.clone())
-                        state.snapshots.mark = move fresh_snap
-                        state.snapshots.go = move prev_set
 
                         let DiskEpochRolloverInput { utxo_stake_by_cred, registered_accounts: _ } =
                             move rollover
@@ -1418,7 +1498,7 @@ pub fn tick_epoch(mut state: LedgerState, new_epoch: aorta_types.EpochNo) {
                     },
                     .None => {
                         // Fallback when no disk rollover view was prefilled (lightweight unit tests).
-                        expire_inactive_dreps(mut state, ep_no)
+                        expire_inactive_dreps(state, ep_no)
                         let _ = reap_retiring_pools(mut state, ep_no)
                         state.prev_go_snapshot = state.snapshots.go.clone()
                         state.prev_epoch_blocks = capture_epoch_blocks_made(state.pools)
