@@ -1109,3 +1109,384 @@ test "Mithril CLI subcommands and run --mithril-bootstrap flags validate strictl
     } catch { err => Result.Err(err) }
     assert bad_orphan is .Err(.ConflictingFlags { .. })
 }
+
+// ============================================================================
+// 8. MithrilImmutableAnchor & Post-Epoch-3 Bootstrap Regression Tests
+// ============================================================================
+
+priv fn stored_block_from_envelope(
+    envelope_wire: Vec<u8>,
+) -> aorta_storage.StoredBlock needs { aorta_crypto.Sodium, aorta_crypto.PraosVrf } fails { NodeError } {
+    let env = try {
+        aorta_codec.EraBlockEnvelope.decode(envelope_wire.view_of())?
+    } catch {
+        err => fail NodeError.Codec { err },
+    }
+    let blk = try {
+        aorta_codec.ConwayBlock.decode(env.block_bytes.view_of())?
+    } catch {
+        err => fail NodeError.Codec { err },
+    }
+    let summary = header_summary_from_header(blk.header)?
+    let meta = aorta_storage.StoredBlockMeta {
+        point: aorta_types.Point.Block { slot: summary.slot, hash: summary.hash },
+        prev_hash: summary.prev_hash,
+        block_no: summary.block_no,
+        era: .Conway,
+        is_ebb: false,
+        body_size: blk.header.body.block_body_size,
+    }
+    aorta_storage.StoredBlock.new(meta, envelope_wire.clone())
+}
+
+test "MithrilImmutableAnchor boots non-genesis slice, rejects tampered blocks, switches volatile forks, blocks forging, and recovers on restart" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.Clock.Live,
+        std.sys.SystemProcess,
+        std.sys.Net.Live,
+        std.sys.Unix.Live,
+        std.sys.Dns.Live,
+        std.sys.Poll.Live,
+        std.sys.SystemEnv,
+        std.sys.SystemStdio,
+        aorta_crypto.Sodium,
+        aorta_crypto.PraosVrf,
+        aorta_crypto.Secp256k1,
+        aorta_crypto.Bls12381,
+    } {
+        let td = std.r#test.TempDir.with_prefix("aorta_mithril_anchor")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.join(td, "devnet")?
+
+        let manifest = run_devnet_init(DevnetInitArgs {
+            out_dir: root,
+            pools: 2u64,
+            magic: aorta_types.NetworkMagic { raw: 42u32 },
+            slot_length_ms: 100u64,
+            epoch_length: 20u64,
+            slots_per_kes_period: 20u64,
+            base_port: 39600u16,
+        })?
+        let p0 = manifest.pools[0]
+        let p1 = manifest.pools[1]
+
+        // 1. Forge 4 real Conway blocks b0 -> b1 -> b2 -> b3 using Pool 0.
+        let m0 = std.sync.Shared.new(NodeMetrics.new(true))
+        defer m0.release()
+        let bp0_args = RunArgs {
+            config_path: p0.config_path.clone(),
+            topology_path: p0.topology_path.clone(),
+            database_path: p0.db_path.clone(),
+            socket_path: .None,
+            host_addr: "127.0.0.1",
+            port: 0u16,
+            credentials: .LocalFiles {
+                paths: aorta_keys.KeyPaths {
+                    vrf_skey_path: p0.vrf_skey_path.clone(),
+                    kes_skey_path: p0.kes_skey_path.clone(),
+                    opcert_path: p0.opcert_path.clone(),
+                },
+            },
+            metrics_addr: .None,
+            log_level: .Error,
+            log_format: .Json,
+            validate_db: true,
+            max_slots: .None,
+            slot_length_ms: .Some(100u64),
+            system_start_now: true,
+            disable_peer_sync: true,
+        }
+        let bp0 = NodeCore.open(bp0_args, m0.share(), NodeLogger.new(.Error, .Json))?
+        let forged_chain: Vec<Vec<u8>> = Vec.new()
+        let last_slot: u64 = 0u64
+        for s in 1u64..80u64 {
+            let (next_bp0, out) = bp0.on_slot_tick(aorta_types.SlotNo { raw: s })
+            bp0 = move next_bp0
+            if out is .ForgedAndAdopted { envelope_wire, slot, .. } {
+                forged_chain.push(envelope_wire)
+                last_slot = slot.raw
+                if forged_chain.len() >= 4u64 {
+                    break
+                }
+            }
+        }
+        bp0.close()
+        assert forged_chain.len() == 4u64
+
+        // 2. Forge a strictly taller 2-block fork (b3_alt -> b4_alt) extending b2 using Pool 1.
+        let m1 = std.sync.Shared.new(NodeMetrics.new(true))
+        defer m1.release()
+        let bp1_args = RunArgs {
+            config_path: p1.config_path.clone(),
+            topology_path: p1.topology_path.clone(),
+            database_path: p1.db_path.clone(),
+            socket_path: .None,
+            host_addr: "127.0.0.1",
+            port: 0u16,
+            credentials: .LocalFiles {
+                paths: aorta_keys.KeyPaths {
+                    vrf_skey_path: p1.vrf_skey_path.clone(),
+                    kes_skey_path: p1.kes_skey_path.clone(),
+                    opcert_path: p1.opcert_path.clone(),
+                },
+            },
+            metrics_addr: .None,
+            log_level: .Error,
+            log_format: .Json,
+            validate_db: true,
+            max_slots: .None,
+            slot_length_ms: .Some(100u64),
+            system_start_now: true,
+            disable_peer_sync: true,
+        }
+        let bp1 = NodeCore.open(bp1_args, m1.share(), NodeLogger.new(.Error, .Json))?
+        assert bp1.on_inbound_block(forged_chain[0].clone()) is .Adopted { .. }
+        assert bp1.on_inbound_block(forged_chain[1].clone()) is .Adopted { .. }
+        assert bp1.on_inbound_block(forged_chain[2].clone()) is .Adopted { .. }
+        let fork_blocks: Vec<Vec<u8>> = Vec.new()
+        for s in (last_slot + 1u64)..(last_slot + 80u64) {
+            let (next_bp1, out) = bp1.on_slot_tick(aorta_types.SlotNo { raw: s })
+            bp1 = move next_bp1
+            if out is .ForgedAndAdopted { envelope_wire, .. } {
+                fork_blocks.push(envelope_wire)
+                if fork_blocks.len() >= 2u64 {
+                    break
+                }
+            }
+        }
+        bp1.close()
+        assert fork_blocks.len() == 2u64
+
+        // 3. Seed an independent anchor DB's ImmutableDb with ONLY the non-genesis slice [b1, b2].
+        let anchor_db = std.r#test.TempDir.join(td, "anchor-db")?
+        let imm_dir = std.path.join(anchor_db, "immutable")
+        let imm_db = aorta_storage.ImmutableDb.open(
+            imm_dir,
+            aorta_storage.ChainDbConfig.default_config().slots_per_chunk,
+        )?
+        let sb1 = stored_block_from_envelope(forged_chain[1].clone())?
+        let sb2 = stored_block_from_envelope(forged_chain[2].clone())?
+        let sb3 = stored_block_from_envelope(forged_chain[3].clone())?
+        let sb4_alt = stored_block_from_envelope(fork_blocks[1].clone())?
+        assert sb1.meta.prev_hash is .Some(_)
+        imm_db.append_block(sb1)?
+        imm_db.append_block(sb2)?
+
+        let anchor_args = RunArgs {
+            config_path: p0.config_path.clone(),
+            topology_path: p0.topology_path.clone(),
+            database_path: anchor_db.clone(),
+            socket_path: .None,
+            host_addr: "127.0.0.1",
+            port: 0u16,
+            credentials: .LocalFiles {
+                paths: aorta_keys.KeyPaths {
+                    vrf_skey_path: p0.vrf_skey_path.clone(),
+                    kes_skey_path: p0.kes_skey_path.clone(),
+                    opcert_path: p0.opcert_path.clone(),
+                },
+            },
+            metrics_addr: .None,
+            log_level: .Error,
+            log_format: .Json,
+            validate_db: true,
+            max_slots: .None,
+            slot_length_ms: .Some(100u64),
+            system_start_now: true,
+            disable_peer_sync: true,
+        }
+
+        // Negative test: non-genesis immutable DB WITHOUT mithril/state.json must fail cleanly.
+        let m_fail = std.sync.Shared.new(NodeMetrics.new(true))
+        defer m_fail.release()
+        let no_anchor_res: Result<NodeCore, NodeError> = try {
+            Result.Ok(NodeCore.open(anchor_args, m_fail.share(), NodeLogger.new(.Error, .Json))?)
+        } catch {
+            err => Result.Err(err),
+        }
+        let no_anchor_failed: bool = match move no_anchor_res {
+            .Err(.InvalidState { .. }) => true,
+            .Ok(c) => {
+                c.close()
+                false
+            }
+            .Err(_) => false,
+        }
+        assert no_anchor_failed
+
+        // 4. Write mithril/state.json and open NodeCore in MithrilImmutableAnchor mode.
+        let mithril_dir = std.path.join(anchor_db, "mithril")
+        std.sys.Fs.make_dir_all(mithril_dir)?
+        let b2_slot_raw: u64 = match sb2.meta.point {
+            .Origin => 0u64,
+            .Block { slot, .. } => slot.raw,
+        }
+        let mstate = aorta_mithril.MithrilBootstrapState {
+            snapshot_hash: "snap_test_anchor_01",
+            epoch: 1520u64,
+            immutable_file_number: 30416u64,
+            merkle_root: "0000",
+            certificate_hash: "cert_tip",
+            genesis_certificate_hash: "cert_gen",
+            genesis_vkey_fingerprint: "fp_test",
+            chain_length: 2u64,
+            range_start: 30416u64,
+            range_end: 30416u64,
+            chunks_verified: 1u64,
+            blocks_verified: 2u64,
+            conway_blocks_imported: 2u64,
+            last_verified_slot: .Some(b2_slot_raw),
+            last_verified_hash_hex: .None,
+        }
+        let state_json = aorta_mithril.encode_bootstrap_state_json(mstate)
+        std.sys.Fs.write(std.path.join(mithril_dir, "state.json"), std.bytes.of_str(state_json))?
+
+        // Prepare tampered KES and tampered body-hash variants of b3 before opening linear `anc`.
+        let env3 = aorta_codec.EraBlockEnvelope.decode(forged_chain[3].view_of())?
+        let bad_kes_blk = aorta_codec.ConwayBlock.decode(env3.block_bytes.view_of())?
+        bad_kes_blk.header.body_signature[0u64] = bad_kes_blk.header.body_signature[0u64] ^ 0xffu8
+        bad_kes_blk.header.raw_header = Vec.new()
+        let bad_kes_wire = aorta_codec.EraBlockEnvelope {
+            era: .Conway,
+            is_ebb: false,
+            block_bytes: bad_kes_blk.encode(),
+        }.encode()?
+
+        let bad_bh_blk = aorta_codec.ConwayBlock.decode(env3.block_bytes.view_of())?
+        bad_bh_blk.header.body.block_body_hash.bytes[0u64] =
+            bad_bh_blk.header.body.block_body_hash.bytes[0u64] ^ 0x55u8
+        bad_bh_blk.header.raw_header = Vec.new()
+        bad_bh_blk.header.raw_body = Vec.new()
+        let bad_bh_wire = aorta_codec.EraBlockEnvelope {
+            era: .Conway,
+            is_ebb: false,
+            block_bytes: bad_bh_blk.encode(),
+        }.encode()?
+
+        let m_anc = std.sync.Shared.new(NodeMetrics.new(true))
+        defer m_anc.release()
+        let anc = NodeCore.open(anchor_args, m_anc.share(), NodeLogger.new(.Error, .Json))?
+        assert anc.state_mode is .MithrilImmutableAnchor { .. }
+        assert anc.ledger.tip.point == sb2.meta.point
+        assert anc.canonical_chain.len() == 2u64
+        assert anc.chain_db.ledger_tip().point == sb2.meta.point
+
+        // Forging and tx submission must be refused safely in MithrilImmutableAnchor mode.
+        let (anc2, tick_out) = anc.on_slot_tick(aorta_types.SlotNo { raw: last_slot + 100u64 })
+        anc = move anc2
+        assert tick_out is .ForgeSkipped { reason: "mithril-anchor-no-ledger-snapshot", .. }
+        assert anc.on_submit_tx(6u16, Vec.new()) is .Err(_)
+
+        // Tampered KES signature and tampered body hash must both be rejected.
+        assert anc.on_inbound_block(bad_kes_wire) is .Rejected { reason: "kes-or-opcert-invalid" }
+        assert anc.on_inbound_block(bad_bh_wire) is .Rejected { reason: "body-hash-mismatch" }
+
+        // Valid live Conway extension b3 must be adopted.
+        let adopt_b3 = anc.on_inbound_block(forged_chain[3].clone())
+        assert adopt_b3 is .Adopted { rolled_back: 0u64, .. }
+        assert anc.ledger.tip.point == sb3.meta.point
+        assert anc.canonical_chain.len() == 3u64
+
+        // Competing 2-block fork (b3_alt -> b4_alt) off Mithril anchor b2 must roll back b3 and switch!
+        let _s1 = anc.on_inbound_block(fork_blocks[0].clone())
+        let s2 = anc.on_inbound_block(fork_blocks[1].clone())
+        assert s2 is .Adopted { .. }
+        assert anc.ledger.tip.point == sb4_alt.meta.point
+        assert anc.canonical_chain.len() == 4u64
+        anc.close()
+
+        // 5. Reopen with `--validate-db`: must cleanly recover immutable [b1, b2] + volatile [b3_alt, b4_alt].
+        let m_rec = std.sync.Shared.new(NodeMetrics.new(true))
+        defer m_rec.release()
+        let rec = NodeCore.open(anchor_args, m_rec.share(), NodeLogger.new(.Error, .Json))?
+        assert rec.state_mode is .MithrilImmutableAnchor { .. }
+        assert rec.ledger.tip.point == sb4_alt.meta.point
+        assert rec.canonical_chain.len() == 4u64
+        rec.close()
+    }
+}
+
+test "Devnet bootstrap pools persist active stake and forge valid Conway blocks past epoch 3 (post-SNAP rollover)" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.Clock.Live,
+        std.sys.SystemProcess,
+        std.sys.Net.Live,
+        std.sys.Unix.Live,
+        std.sys.Dns.Live,
+        std.sys.Poll.Live,
+        std.sys.SystemEnv,
+        std.sys.SystemStdio,
+        aorta_crypto.Sodium,
+        aorta_crypto.PraosVrf,
+        aorta_crypto.Secp256k1,
+        aorta_crypto.Bls12381,
+    } {
+        let td = std.r#test.TempDir.with_prefix("aorta_post_ep3")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.join(td, "devnet")?
+
+        let manifest = run_devnet_init(DevnetInitArgs {
+            out_dir: root,
+            pools: 1u64,
+            magic: aorta_types.NetworkMagic { raw: 42u32 },
+            slot_length_ms: 100u64,
+            epoch_length: 10u64,
+            slots_per_kes_period: 20u64,
+            base_port: 39650u16,
+        })?
+        let p0 = manifest.pools[0]
+
+        let m = std.sync.Shared.new(NodeMetrics.new(true))
+        defer m.release()
+        let args = RunArgs {
+            config_path: p0.config_path.clone(),
+            topology_path: p0.topology_path.clone(),
+            database_path: p0.db_path.clone(),
+            socket_path: .None,
+            host_addr: "127.0.0.1",
+            port: 0u16,
+            credentials: .LocalFiles {
+                paths: aorta_keys.KeyPaths {
+                    vrf_skey_path: p0.vrf_skey_path.clone(),
+                    kes_skey_path: p0.kes_skey_path.clone(),
+                    opcert_path: p0.opcert_path.clone(),
+                },
+            },
+            metrics_addr: .None,
+            log_level: .Error,
+            log_format: .Json,
+            validate_db: true,
+            max_slots: .None,
+            slot_length_ms: .Some(100u64),
+            system_start_now: true,
+            disable_peer_sync: true,
+        }
+
+        let core = NodeCore.open(args, m.share(), NodeLogger.new(.Error, .Json))?
+        let max_supply: u64 = core.ledger.treasury.max_lovelace_supply
+        assert aorta_ledger.total_lovelace_in_ledger(core.ledger) == max_supply
+        assert core.ledger.utxos.len() == 2u64
+
+        // Advance past the 3-epoch Mark -> Set -> Go snapshot pipeline to Epoch 5 (slot 50).
+        let ep5 = aorta_forger.ledger_for_slot(core.ledger, aorta_types.SlotNo { raw: 50u64 })
+        assert ep5.current_epoch.raw == 5u64
+        assert ep5.snapshots.go.total_active_stake > 0u64
+        assert aorta_ledger.total_lovelace_in_ledger(ep5) == max_supply
+
+        // Forge real Conway blocks directly in Epoch 5+ (slots 50..70).
+        let forged_count: u64 = 0u64
+        for s in 50u64..70u64 {
+            let (next_core, out) = core.on_slot_tick(aorta_types.SlotNo { raw: s })
+            core = move next_core
+            if out is .ForgedAndAdopted { .. } {
+                forged_count += 1u64
+            }
+        }
+        assert forged_count >= 2u64
+        assert core.ledger.current_epoch.raw >= 5u64
+        assert aorta_ledger.total_lovelace_in_ledger(core.ledger) == max_supply
+        core.close()
+    }
+}

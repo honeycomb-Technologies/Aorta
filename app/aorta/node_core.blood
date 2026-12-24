@@ -109,6 +109,24 @@ pub enum InboundBlockOutcome {
     Rejected { reason: str },
 }
 
+/// Explicit consensus/ledger validation mode owned by `NodeCore`.
+@derive(Eq)
+pub enum ChainStateMode {
+    /// Full genesis-replayed UTxO, stake-snapshot, governance, and Praos ledger state.
+    /// Required for block forging and full Phase-1/Phase-2 transaction execution.
+    FullLedger,
+    /// Cryptographically anchored at a Mithril-verified immutable chunk prefix
+    /// without a historical ledger state snapshot. Live blocks are validated via
+    /// Conway decoding, 4-section Blake2b-256 body hash & size, OpCert cold Ed25519
+    /// signature, Sum6KES header signature, and Praos/Genesis fork choice; block
+    /// forging is refused.
+    MithrilImmutableAnchor {
+        snapshot_hash: str,
+        anchor_slot: u64,
+        anchor_epoch: u64,
+    },
+}
+
 /// Single-owner linear node core holding all persistent and cryptographic state.
 pub linear struct NodeCore {
     pub config: NodeConfig,
@@ -119,6 +137,7 @@ pub linear struct NodeCore {
     pub chain_db: aorta_storage.ChainDb,
     pub ledger: aorta_ledger.LedgerState,
     pub selector: aorta_consensus.ChainSelector,
+    pub state_mode: ChainStateMode,
     pub mempool: aorta_mempool.Mempool,
     pub signer: ForgingSigner,
     pub peer_gov: aorta_net.PeerGovernor,
@@ -130,6 +149,50 @@ pub linear struct NodeCore {
     pub prev_ledger_before_tip: Option<aorta_ledger.LedgerState>,
     pub immutable_count_cached: u64,
     pub max_kes_evolutions: u64,
+}
+
+priv fn tip_only_storage_delta(tip: aorta_types.Tip) -> aorta_storage.LedgerBlockDelta {
+    aorta_storage.LedgerBlockDelta {
+        point: tip.point,
+        block_no: tip.block_no,
+        spent: Vec.new(),
+        created: Vec.new(),
+        pool_updates: Vec.new(),
+        new_epoch_state: .None,
+    }
+}
+
+priv fn epoch_no_for_slot(clock: SlotClock, slot: aorta_types.SlotNo) -> aorta_types.EpochNo {
+    if clock.epoch_length == 0u64 {
+        aorta_types.EpochNo { raw: 0u64 }
+    } else {
+        aorta_types.EpochNo { raw: slot.raw / clock.epoch_length }
+    }
+}
+
+/// Validates a Conway block in `MithrilImmutableAnchor` mode using genesis-invariant
+/// cryptographic and structural rules (4-section Blake2b-256 body hash & size, KES period
+/// bounds, cold Ed25519 OpCert signature, and Sum6KES header signature).
+priv fn validate_anchored_conway_block(
+    blk: aorta_codec.ConwayBlock,
+    params: aorta_consensus.PraosParams,
+) -> Result<(), str> needs { aorta_crypto.Sodium } {
+    let (body_hash, body_size) = aorta_ledger.compute_block_body_hash_and_size(blk)
+    if body_hash != blk.header.body.block_body_hash {
+        return .Err("body-hash-mismatch")
+    }
+    if body_size != blk.header.body.block_body_size {
+        return .Err("body-size-mismatch")
+    }
+    let kes_res: Result<u64, aorta_consensus.ConsensusError> = try {
+        Result.Ok(aorta_consensus.validate_header_opcert_and_kes(blk.header, params)?)
+    } catch {
+        err => Result.Err(err),
+    }
+    match kes_res {
+        .Ok(_) => .Ok(()),
+        .Err(_) => .Err("kes-or-opcert-invalid"),
+    }
 }
 
 /// Bridges `aorta_ledger.BlockStorageDelta` to `aorta_storage.LedgerBlockDelta` at the
@@ -268,21 +331,57 @@ priv fn apply_bootstrap_state(
         )
     }
 
-    // 2. Populate Mark / Set / Go stake snapshots + pool registry for Conway-from-genesis devnets.
+    // 2. Register bootstrap pools and delegated stake accounts while conserving exact lovelace
+    // supply against reserves, then derive Mark / Set / Go snapshots via `snapshot_active_stake`
+    // so stake persists across arbitrary epoch rollovers (epochs 3+).
     if !bs.pools.is_empty() {
-        let pool_stakes: Vec<(aorta_types.PoolId, u64)> = Vec.with_capacity(bs.pools.len())
-        let pool_vrf_hashes: Vec<(aorta_types.PoolId, aorta_types.VrfKeyHash)> = Vec.with_capacity(bs.pools.len())
-        let total_stake: u64 = 0u64
+        let reward_hdr: u8 = if ledger.network_id == .Mainnet { 0xe1u8 } else { 0xe0u8 }
         for p in bs.pools {
-            pool_stakes.push((p.pool_id, p.stake))
-            pool_vrf_hashes.push((p.pool_id, p.vrf_key_hash))
-            total_stake += p.stake
+            if p.stake > ledger.treasury.reserves.lovelace {
+                fail NodeError.InvalidState { message: "bootstrap pool stake exceeds shelley reserves" }
+            }
+            ledger.treasury.reserves = aorta_types.Coin {
+                lovelace: ledger.treasury.reserves.lovelace - p.stake,
+            }
+            let reward_acct: Vec<u8> = Vec.with_capacity(29u64)
+            reward_acct.push(reward_hdr)
+            for b in p.pool_id.hash.bytes {
+                reward_acct.push(b)
+            }
+            let owner_kh = aorta_types.KeyHash { hash: p.pool_id.hash }
+            let pool_params = aorta_codec.PoolParams {
+                operator: p.pool_id,
+                vrf_keyhash: p.vrf_key_hash,
+                pledge: aorta_types.Coin { lovelace: 0u64 },
+                cost: aorta_types.Coin { lovelace: 0u64 },
+                margin: aorta_codec.UnitInterval { numerator: 0u64, denominator: 1u64 },
+                reward_account: reward_acct,
+                pool_owners: [owner_kh],
+                relays: Vec.new(),
+                pool_metadata: .None,
+            }
+            ledger.pools.insert(
+                p.pool_id,
+                aorta_ledger.PoolRecord {
+                    params: pool_params,
+                    retiring_epoch: .None,
+                    last_ocert_counter: .None,
+                    blocks_minted_in_epoch: 0u64,
+                    deposit: aorta_types.Coin { lovelace: 0u64 },
+                },
+            )
+            ledger.accounts.insert(
+                aorta_codec.Credential.Key(owner_kh),
+                aorta_ledger.StakeAccount {
+                    registered: true,
+                    deposit: aorta_types.Coin { lovelace: 0u64 },
+                    reward_balance: aorta_types.Coin { lovelace: p.stake },
+                    delegated_pool: .Some(p.pool_id),
+                    delegated_drep: .None,
+                },
+            )
         }
-        let snap = aorta_ledger.StakeSnapshot {
-            pool_stakes,
-            pool_vrf_hashes,
-            total_active_stake: total_stake,
-        }
+        let snap = aorta_ledger.snapshot_active_stake(ledger.utxos, ledger.accounts, ledger.pools)
         ledger.snapshots.go = snap.clone()
         ledger.snapshots.set = snap.clone()
         ledger.snapshots.mark = snap
@@ -546,6 +645,7 @@ pub fn NodeCore.open(
     let init_res: Result<(
         aorta_ledger.LedgerState,
         aorta_consensus.ChainSelector,
+        ChainStateMode,
         Vec<CanonicalBlockRecord>,
         std.Map<aorta_types.Hash32, Vec<u8>>,
         u64,
@@ -558,49 +658,122 @@ pub fn NodeCore.open(
             }
         }
 
+        let mithril_state_opt: Option<aorta_mithril.MithrilBootstrapState> = try {
+            aorta_mithril.load_bootstrap_state(args.database_path)?
+        } catch {
+            err => fail NodeError.Mithril { err },
+        }
+
+        let state_mode: ChainStateMode = .FullLedger
         let canonical_chain: Vec<CanonicalBlockRecord> = Vec.new()
         let volatile_envelopes: std.Map<aorta_types.Hash32, Vec<u8>> = std.Map.new()
         let imm_tip = chain_db.immutable_tip()
         let imm_count: u64 = 0u64
 
-        // Replay persisted immutable blocks in canonical order.
-        if imm_tip.point is .Block { .. } {
+        // Replay persisted immutable blocks in canonical order, detecting Mithril non-genesis anchors.
+        if imm_tip.point is .Block { slot: imm_tip_slot, .. } {
             let imm_blocks: Vec<aorta_storage.StoredBlock> = try {
                 chain_db.stream_immutable_range(.Origin, imm_tip.point)?
             } catch {
                 err => fail NodeError.Storage { err },
             }
-            for sb in imm_blocks {
-                let env = try {
-                    aorta_codec.EraBlockEnvelope.decode(sb.raw_envelope.view_of())?
-                } catch {
-                    err => fail NodeError.Codec { err },
+            let is_non_genesis_prefix: bool =
+                !imm_blocks.is_empty() && imm_blocks[0].meta.prev_hash is .Some(_)
+
+            if is_non_genesis_prefix {
+                let .Some(mstate) = mithril_state_opt else {
+                    fail NodeError.InvalidState {
+                        message: "non-genesis immutable DB missing mithril/state.json anchor",
+                    }
                 }
-                let blk = try {
-                    aorta_codec.ConwayBlock.decode(env.block_bytes.view_of())?
-                } catch {
-                    err => fail NodeError.Codec { err },
+                state_mode = .MithrilImmutableAnchor {
+                    snapshot_hash: mstate.snapshot_hash.clone(),
+                    anchor_slot: imm_tip_slot.raw,
+                    anchor_epoch: mstate.epoch,
                 }
-                let summary = header_summary_from_header(blk.header)?
-                let _applied = try {
-                    aorta_ledger.apply_block(mut ledger, blk, true)?
-                } catch {
-                    err => fail NodeError.Ledger { err },
+                let imm_summaries: Vec<aorta_consensus.HeaderSummary> =
+                    Vec.with_capacity(imm_blocks.len())
+                for sb in imm_blocks {
+                    let env = try {
+                        aorta_codec.EraBlockEnvelope.decode(sb.raw_envelope.view_of())?
+                    } catch {
+                        err => fail NodeError.Codec { err },
+                    }
+                    let blk = try {
+                        aorta_codec.ConwayBlock.decode(env.block_bytes.view_of())?
+                    } catch {
+                        err => fail NodeError.Codec { err },
+                    }
+                    if validate_anchored_conway_block(blk, ledger.praos_params) is .Err(reason) {
+                        fail NodeError.InvalidState {
+                            message: "Mithril immutable block failed validation: ${reason}",
+                        }
+                    }
+                    let summary = header_summary_from_header(blk.header)?
+                    imm_summaries.push(summary.clone())
+                    canonical_chain.push(CanonicalBlockRecord {
+                        point: aorta_types.Point.Block { slot: summary.slot, hash: summary.hash },
+                        hash: summary.hash,
+                        prev_hash: summary.prev_hash,
+                        block_no: summary.block_no,
+                        hfc_header_cbor: wrap_conway_hfc_header(blk.header.raw_header.view_of()),
+                        summary,
+                    })
+                    imm_count += 1u64
                 }
-                let _sw = try {
-                    selector.add_header(summary)?
+                try {
+                    selector.seed_immutable_prefix(imm_summaries.view_of())?
                 } catch {
-                    _ => fail NodeError.InvalidState { message: "corrupted immutable chain order" },
+                    _ => fail NodeError.InvalidState {
+                        message: "corrupted Mithril immutable chain order",
+                    },
                 }
-                canonical_chain.push(CanonicalBlockRecord {
-                    point: aorta_types.Point.Block { slot: summary.slot, hash: summary.hash },
-                    hash: summary.hash,
-                    prev_hash: summary.prev_hash,
-                    block_no: summary.block_no,
-                    hfc_header_cbor: wrap_conway_hfc_header(blk.header.raw_header.view_of()),
-                    summary,
-                })
-                imm_count += 1u64
+                ledger.tip = imm_tip
+                ledger.current_epoch = epoch_no_for_slot(slot_clock, imm_tip_slot)
+                // Anchor LedgerDb tip to `imm_tip` on first boot after Mithril import so
+                // future volatile fork rollbacks and `--validate-db` stay consistent.
+                if chain_db.ledger_tip().point is .Origin {
+                    try {
+                        chain_db.apply_ledger_delta(tip_only_storage_delta(imm_tip))?
+                    } catch {
+                        err => fail NodeError.Storage { err },
+                    }
+                }
+            } else {
+                for sb in imm_blocks {
+                    let env = try {
+                        aorta_codec.EraBlockEnvelope.decode(sb.raw_envelope.view_of())?
+                    } catch {
+                        err => fail NodeError.Codec { err },
+                    }
+                    let blk = try {
+                        aorta_codec.ConwayBlock.decode(env.block_bytes.view_of())?
+                    } catch {
+                        err => fail NodeError.Codec { err },
+                    }
+                    let summary = header_summary_from_header(blk.header)?
+                    let _applied = try {
+                        aorta_ledger.apply_block(mut ledger, blk, true)?
+                    } catch {
+                        err => fail NodeError.Ledger { err },
+                    }
+                    let _sw = try {
+                        selector.add_header(summary)?
+                    } catch {
+                        _ => fail NodeError.InvalidState {
+                            message: "corrupted immutable chain order",
+                        },
+                    }
+                    canonical_chain.push(CanonicalBlockRecord {
+                        point: aorta_types.Point.Block { slot: summary.slot, hash: summary.hash },
+                        hash: summary.hash,
+                        prev_hash: summary.prev_hash,
+                        block_no: summary.block_no,
+                        hfc_header_cbor: wrap_conway_hfc_header(blk.header.raw_header.view_of()),
+                        summary,
+                    })
+                    imm_count += 1u64
+                }
             }
         }
 
@@ -633,10 +806,26 @@ pub fn NodeCore.open(
                             err => fail NodeError.Codec { err },
                         }
                         let summary = header_summary_from_header(blk.header)?
-                        let _applied = try {
-                            aorta_ledger.apply_block(mut ledger, blk, true)?
-                        } catch {
-                            err => fail NodeError.Ledger { err },
+                        match state_mode {
+                            .FullLedger => {
+                                let _applied = try {
+                                    aorta_ledger.apply_block(mut ledger, blk, true)?
+                                } catch {
+                                    err => fail NodeError.Ledger { err },
+                                }
+                            }
+                            .MithrilImmutableAnchor { .. } => {
+                                if validate_anchored_conway_block(blk, ledger.praos_params) is .Err(reason) {
+                                    fail NodeError.InvalidState {
+                                        message: "volatile block failed anchored validation: ${reason}",
+                                    }
+                                }
+                                ledger.tip = aorta_types.Tip {
+                                    point: aorta_types.Point.Block { slot: summary.slot, hash: summary.hash },
+                                    block_no: summary.block_no,
+                                }
+                                ledger.current_epoch = epoch_no_for_slot(slot_clock, summary.slot)
+                            }
                         }
                         let _sw = try {
                             selector.add_header(summary)?
@@ -657,12 +846,19 @@ pub fn NodeCore.open(
             }
         }
 
-        Result.Ok((ledger, selector, canonical_chain, volatile_envelopes, imm_count))
+        Result.Ok((ledger, selector, state_mode, canonical_chain, volatile_envelopes, imm_count))
     } catch {
         err => Result.Err(err),
     }
 
-    let (recovered_ledger, recovered_selector, canonical_chain, volatile_envelopes, imm_count) =
+    let (
+        recovered_ledger,
+        recovered_selector,
+        state_mode,
+        canonical_chain,
+        volatile_envelopes,
+        imm_count,
+    ) =
         match init_res {
             .Ok(v) => v,
             .Err(err) => {
@@ -721,6 +917,24 @@ pub fn NodeCore.open(
         cur_slot,
     )
 
+    if state_mode is .MithrilImmutableAnchor { snapshot_hash, anchor_slot, .. }
+        && signer.is_block_producer()
+    {
+        logger.warn(
+            "forger",
+            "block forging disabled in Mithril immutable-anchor mode (no ledger state snapshot)",
+            [
+                kv_str("snapshot_hash", snapshot_hash),
+                kv_u64("anchor_slot", anchor_slot),
+            ],
+        )
+    }
+
+    let chain_mode_label: str = match state_mode {
+        .FullLedger => "full-ledger",
+        .MithrilImmutableAnchor { .. } => "mithril-anchor",
+    }
+
     logger.info(
         "node",
         "initialized node core",
@@ -729,6 +943,7 @@ pub fn NodeCore.open(
             kv_u64("recovered_blocks", canonical_chain.len()),
             kv_u64("tip_block_no", recovered_ledger.tip.block_no.raw),
             kv_u64("utxo_count", recovered_ledger.utxos.len()),
+            kv_str("chain_mode", chain_mode_label),
             kv_str("mode", if signer.is_block_producer() { "block-producer" } else { "relay" }),
         ],
     )
@@ -742,6 +957,7 @@ pub fn NodeCore.open(
         chain_db,
         ledger: recovered_ledger,
         selector: recovered_selector,
+        state_mode,
         mempool: mp,
         signer,
         peer_gov,
@@ -888,6 +1104,20 @@ pub fn NodeCore.on_slot_tick(
         return (move core, .RelayTick)
     }
 
+    if core.state_mode is .MithrilImmutableAnchor { .. } {
+        sync_metrics_from_state(
+            core.metrics,
+            core.ledger,
+            core.chain_db,
+            core.mempool,
+            core.slot_clock,
+            core.signer,
+            core.max_kes_evolutions,
+            slot,
+        )
+        return (move core, .ForgeSkipped { slot, reason: "mithril-anchor-no-ledger-snapshot" })
+    }
+
     // Determine normal extension vs same-slot battle parent context.
     let active_tip: aorta_types.Tip = core.ledger.tip
     let is_battle: bool = match active_tip.point {
@@ -960,6 +1190,7 @@ pub fn NodeCore.on_slot_tick(
         chain_db,
         ledger,
         selector,
+        state_mode,
         mempool,
         signer,
         peer_gov,
@@ -1129,6 +1360,7 @@ pub fn NodeCore.on_slot_tick(
         chain_db,
         ledger,
         selector,
+        state_mode,
         mempool,
         signer: next_signer,
         peer_gov,
@@ -1274,63 +1506,139 @@ pub fn NodeCore.on_inbound_block(
     }
 
     if extends_tip {
-        let prev_snapshot = core.ledger.clone()
-        let stage_ledger = core.ledger.clone()
-        let app_res: Result<aorta_ledger.AppliedBlock, aorta_ledger.LedgerError> = try {
-            Result.Ok(aorta_ledger.apply_block(mut stage_ledger, blk, true)?)
-        } catch {
-            err => Result.Err(err),
-        }
-        let .Ok(applied) = app_res else {
-            return .Rejected { reason: "ledger-apply-failed" }
-        }
-        let sel_res: Result<Option<aorta_consensus.SwitchPlan>, aorta_consensus.ChainSelectorError> = try {
-            Result.Ok(core.selector.add_header(summary)?)
-        } catch {
-            err => Result.Err(err),
-        }
-        if sel_res is .Err(_) {
-            return .Rejected { reason: "chain-selector-rejected-header" }
-        }
-        let delta_res: Result<(), aorta_storage.StorageError> = try {
-            core.chain_db.apply_ledger_delta(bridge_ledger_storage_delta(applied.storage_delta))?
-            Result.Ok(())
-        } catch {
-            err => Result.Err(err),
-        }
-        if delta_res is .Err(_) {
-            return .Rejected { reason: "ledger-db-apply-failed" }
-        }
+        match core.state_mode {
+            .MithrilImmutableAnchor { .. } => {
+                if validate_anchored_conway_block(blk, core.ledger.praos_params) is .Err(reason) {
+                    return .Rejected { reason }
+                }
+                let sel_res: Result<Option<aorta_consensus.SwitchPlan>, aorta_consensus.ChainSelectorError> = try {
+                    Result.Ok(core.selector.add_header(summary)?)
+                } catch {
+                    err => Result.Err(err),
+                }
+                if sel_res is .Err(_) {
+                    return .Rejected { reason: "chain-selector-rejected-header" }
+                }
+                let new_tip = aorta_types.Tip {
+                    point: aorta_types.Point.Block { slot: summary.slot, hash: summary.hash },
+                    block_no: summary.block_no,
+                }
+                let delta_res: Result<(), aorta_storage.StorageError> = try {
+                    core.chain_db.apply_ledger_delta(tip_only_storage_delta(new_tip))?
+                    Result.Ok(())
+                } catch {
+                    err => Result.Err(err),
+                }
+                if delta_res is .Err(_) {
+                    return .Rejected { reason: "ledger-db-apply-failed" }
+                }
+                core.prev_ledger_before_tip = .None
+                core.ledger.tip = new_tip
+                core.ledger.current_epoch = epoch_no_for_slot(core.slot_clock, summary.slot)
+                core.canonical_chain.push(CanonicalBlockRecord {
+                    point: new_tip.point,
+                    hash: summary.hash,
+                    prev_hash: summary.prev_hash,
+                    block_no: summary.block_no,
+                    hfc_header_cbor: wrap_conway_hfc_header(blk.header.raw_header.view_of()),
+                    summary: summary.clone(),
+                })
+                promote_finalized_prefix(mut core)
+                core.metrics.with(|m| { let _ = m.inbound_blocks_total.fetch_add(1u64, .Relaxed) })
+                sync_metrics_from_state(
+                    core.metrics,
+                    core.ledger,
+                    core.chain_db,
+                    core.mempool,
+                    core.slot_clock,
+                    core.signer,
+                    core.max_kes_evolutions,
+                    summary.slot,
+                )
+                core.logger.info(
+                    "chain",
+                    "adopted inbound block",
+                    [
+                        kv_u64("slot", summary.slot.raw),
+                        kv_u64("block_no", summary.block_no.raw),
+                        kv_str("hash", summary.hash.hex()),
+                        kv_u64("txs", blk.tx_bodies.len()),
+                    ],
+                )
+                return .Adopted {
+                    slot: summary.slot,
+                    block_no: summary.block_no,
+                    header_hash: summary.hash,
+                    rolled_back: 0u64,
+                }
+            }
+            .FullLedger => {
+                let prev_snapshot = core.ledger.clone()
+                let stage_ledger = core.ledger.clone()
+                let app_res: Result<aorta_ledger.AppliedBlock, aorta_ledger.LedgerError> = try {
+                    Result.Ok(aorta_ledger.apply_block(mut stage_ledger, blk, true)?)
+                } catch {
+                    err => Result.Err(err),
+                }
+                let .Ok(applied) = app_res else {
+                    return .Rejected { reason: "ledger-apply-failed" }
+                }
+                let sel_res: Result<Option<aorta_consensus.SwitchPlan>, aorta_consensus.ChainSelectorError> = try {
+                    Result.Ok(core.selector.add_header(summary)?)
+                } catch {
+                    err => Result.Err(err),
+                }
+                if sel_res is .Err(_) {
+                    return .Rejected { reason: "chain-selector-rejected-header" }
+                }
+                let delta_res: Result<(), aorta_storage.StorageError> = try {
+                    core.chain_db.apply_ledger_delta(bridge_ledger_storage_delta(applied.storage_delta))?
+                    Result.Ok(())
+                } catch {
+                    err => Result.Err(err),
+                }
+                if delta_res is .Err(_) {
+                    return .Rejected { reason: "ledger-db-apply-failed" }
+                }
 
-        core.prev_ledger_before_tip = .Some(prev_snapshot)
-        core.ledger = stage_ledger
-        core.canonical_chain.push(CanonicalBlockRecord {
-            point: aorta_types.Point.Block { slot: summary.slot, hash: summary.hash },
-            hash: summary.hash,
-            prev_hash: summary.prev_hash,
-            block_no: summary.block_no,
-            hfc_header_cbor: wrap_conway_hfc_header(blk.header.raw_header.view_of()),
-            summary: summary.clone(),
-        })
-        let next_eval_slot = aorta_types.SlotNo { raw: summary.slot.raw + 1u64 }
-        let _ = core.mempool.sync_with_ledger(core.ledger, next_eval_slot)
-        promote_finalized_prefix(mut core)
-        core.metrics.with(|m| { let _ = m.inbound_blocks_total.fetch_add(1u64, .Relaxed) })
-        sync_metrics_from_state(
-            core.metrics,
-            core.ledger,
-            core.chain_db,
-            core.mempool,
-            core.slot_clock,
-            core.signer,
-            core.max_kes_evolutions,
-            summary.slot,
-        )
-        return .Adopted {
-            slot: summary.slot,
-            block_no: summary.block_no,
-            header_hash: summary.hash,
-            rolled_back: 0u64,
+                core.prev_ledger_before_tip = .Some(prev_snapshot)
+                core.ledger = stage_ledger
+                core.canonical_chain.push(CanonicalBlockRecord {
+                    point: aorta_types.Point.Block { slot: summary.slot, hash: summary.hash },
+                    hash: summary.hash,
+                    prev_hash: summary.prev_hash,
+                    block_no: summary.block_no,
+                    hfc_header_cbor: wrap_conway_hfc_header(blk.header.raw_header.view_of()),
+                    summary: summary.clone(),
+                })
+                let next_eval_slot = aorta_types.SlotNo { raw: summary.slot.raw + 1u64 }
+                let _ = core.mempool.sync_with_ledger(core.ledger, next_eval_slot)
+                promote_finalized_prefix(mut core)
+                core.metrics.with(|m| { let _ = m.inbound_blocks_total.fetch_add(1u64, .Relaxed) })
+                sync_metrics_from_state(
+                    core.metrics,
+                    core.ledger,
+                    core.chain_db,
+                    core.mempool,
+                    core.slot_clock,
+                    core.signer,
+                    core.max_kes_evolutions,
+                    summary.slot,
+                )
+                return .Adopted {
+                    slot: summary.slot,
+                    block_no: summary.block_no,
+                    header_hash: summary.hash,
+                    rolled_back: 0u64,
+                }
+            }
+        }
+    }
+
+    // In anchored mode, validate the candidate block cryptographically BEFORE considering fork selection.
+    if core.state_mode is .MithrilImmutableAnchor { .. } {
+        if validate_anchored_conway_block(blk, core.ledger.praos_params) is .Err(reason) {
+            return .Rejected { reason }
         }
     }
 
@@ -1347,15 +1655,18 @@ pub fn NodeCore.on_inbound_block(
         return .StoredFork { hash: summary.hash }
     }
 
-    // Stage the rollback + roll-forward in a cloned LedgerState first (atomic validation!).
+    // Stage the rollback + roll-forward before mutating ChainDb (atomic validation!).
     let stage_ledger = core.ledger.clone()
-    let rb_stage_res: Result<u64, aorta_ledger.LedgerError> = try {
-        Result.Ok(aorta_ledger.rollback_to(mut stage_ledger, plan.intersection)?)
-    } catch {
-        err => Result.Err(err),
-    }
-    if rb_stage_res is .Err(_) {
-        return .Rejected { reason: "ledger-rollback-failed" }
+    let is_anchored: bool = core.state_mode is .MithrilImmutableAnchor { .. }
+    if !is_anchored {
+        let rb_stage_res: Result<u64, aorta_ledger.LedgerError> = try {
+            Result.Ok(aorta_ledger.rollback_to(mut stage_ledger, plan.intersection)?)
+        } catch {
+            err => Result.Err(err),
+        }
+        if rb_stage_res is .Err(_) {
+            return .Rejected { reason: "ledger-rollback-failed" }
+        }
     }
 
     let staged_deltas: Vec<aorta_storage.LedgerBlockDelta> = Vec.with_capacity(plan.roll_forward.len())
@@ -1400,18 +1711,31 @@ pub fn NodeCore.on_inbound_block(
         }
         let .Ok(f_sum) = f_sum_res else { return .Rejected { reason: "bad-fork-header" } }
 
-        if i + 1u64 == plan.roll_forward.len() {
-            pre_tip_ledger = .Some(stage_ledger.clone())
+        if is_anchored {
+            if validate_anchored_conway_block(f_blk, core.ledger.praos_params) is .Err(reason) {
+                return .Rejected { reason }
+            }
+            let f_tip = aorta_types.Tip {
+                point: aorta_types.Point.Block { slot: f_sum.slot, hash: f_sum.hash },
+                block_no: f_sum.block_no,
+            }
+            stage_ledger.tip = f_tip
+            stage_ledger.current_epoch = epoch_no_for_slot(core.slot_clock, f_sum.slot)
+            staged_deltas.push(tip_only_storage_delta(f_tip))
+        } else {
+            if i + 1u64 == plan.roll_forward.len() {
+                pre_tip_ledger = .Some(stage_ledger.clone())
+            }
+            let f_app_res: Result<aorta_ledger.AppliedBlock, aorta_ledger.LedgerError> = try {
+                Result.Ok(aorta_ledger.apply_block(mut stage_ledger, f_blk, true)?)
+            } catch {
+                err => Result.Err(err),
+            }
+            let .Ok(f_app) = f_app_res else {
+                return .Rejected { reason: "invalid-fork-block" }
+            }
+            staged_deltas.push(bridge_ledger_storage_delta(f_app.storage_delta))
         }
-        let f_app_res: Result<aorta_ledger.AppliedBlock, aorta_ledger.LedgerError> = try {
-            Result.Ok(aorta_ledger.apply_block(mut stage_ledger, f_blk, true)?)
-        } catch {
-            err => Result.Err(err),
-        }
-        let .Ok(f_app) = f_app_res else {
-            return .Rejected { reason: "invalid-fork-block" }
-        }
-        staged_deltas.push(bridge_ledger_storage_delta(f_app.storage_delta))
         staged_records.push(CanonicalBlockRecord {
             point: aorta_types.Point.Block { slot: f_sum.slot, hash: f_sum.hash },
             hash: f_sum.hash,
@@ -1480,7 +1804,7 @@ pub fn NodeCore.on_inbound_block(
     }
     core.metrics.with(|m| { let _ = m.inbound_blocks_total.fetch_add(1u64, .Relaxed) })
     let _ = core.mempool.sync_with_ledger(core.ledger, aorta_types.SlotNo { raw: summary.slot.raw + 1u64 })
-    if !orphaned_hashes.is_empty() {
+    if !is_anchored && !orphaned_hashes.is_empty() {
         reinsert_orphaned_block_txs(mut core, orphaned_hashes.view_of())
     }
     promote_finalized_prefix(mut core)
@@ -1522,6 +1846,9 @@ pub fn NodeCore.on_submit_tx(
     aorta_crypto.Secp256k1,
     aorta_crypto.Bls12381,
 } {
+    if core.state_mode is .MithrilImmutableAnchor { .. } {
+        return .Err("tx submission unavailable in Mithril immutable-anchor mode (no ledger state snapshot)")
+    }
     if era_id != 6u16 {
         return .Err("unsupported era id ${era_id}; expected Conway (6)")
     }
@@ -1799,6 +2126,7 @@ pub fn NodeCore.on_hot_reload(
         chain_db,
         ledger,
         selector,
+        state_mode,
         mempool,
         signer,
         peer_gov,
@@ -1899,6 +2227,7 @@ pub fn NodeCore.on_hot_reload(
             chain_db,
             ledger,
             selector,
+            state_mode,
             mempool,
             signer: next_signer,
             peer_gov: next_gov,
