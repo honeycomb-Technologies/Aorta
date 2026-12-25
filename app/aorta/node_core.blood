@@ -26,6 +26,7 @@ pub linear enum ForgingSigner {
         vrf_sk: aorta_crypto.VrfSecretKey,
         cold_vkey: aorta_crypto.Ed25519PublicKey,
         pool_id: aorta_types.PoolId,
+        vrf_key_hash: aorta_types.VrfKeyHash,
         opcert: aorta_codec.OperationalCert,
         agent_socket: str,
         vrf_skey_path: str,
@@ -118,6 +119,21 @@ pub enum ChainStateMode {
     },
 }
 
+@derive(Eq)
+pub struct IncrementalScheduleScan {
+    pub epoch: u64,
+    pub rollback_seq: u64,
+    pub epoch_nonce: aorta_consensus.Nonce,
+    pub pool_id: aorta_types.PoolId,
+    pub vrf_key_hash: aorta_types.VrfKeyHash,
+    pub pool_stake: u64,
+    pub total_active_stake: u64,
+    pub start_slot: u64,
+    pub epoch_len: u64,
+    pub next_offset: u64,
+    pub wins: Vec<u64>,
+}
+
 pub linear struct NodeCore {
     pub config: NodeConfig,
     pub topology: aorta_net.TopologyConfig,
@@ -142,6 +158,7 @@ pub linear struct NodeCore {
     pub max_kes_evolutions: u64,
     pub epoch_preview_cache: Option<(aorta_types.Tip, u64, aorta_ledger.LedgerState)> = .None,
     pub last_forge_warn_slot: u64 = 0u64,
+    pub schedule_inc_scan: Option<IncrementalScheduleScan> = .None,
 }
 
 priv fn tip_only_storage_delta(tip: aorta_types.Tip) -> aorta_storage.LedgerBlockDelta {
@@ -1118,10 +1135,13 @@ priv fn load_forging_signer(
                     fail NodeError.Key { err }
                 }
             }
+            let vrf_pk = aorta_crypto.vrf_public_key(vrf_sk)
+            let vrf_key_hash = aorta_crypto.vrf_key_hash(vrf_pk)
             .RemoteAgent {
                 vrf_sk,
                 cold_vkey: loaded_oc.cold_vkey,
                 pool_id: aorta_crypto.pool_id_from_vkey(loaded_oc.cold_vkey),
+                vrf_key_hash,
                 opcert: loaded_oc.opcert,
                 agent_socket: agent_socket.clone(),
                 vrf_skey_path: vrf_skey_path.clone(),
@@ -1248,6 +1268,25 @@ priv fn refresh_chain_and_storage_metrics(
     }
 }
 
+priv fn lookup_snapshot_pool_stake(
+    snap: aorta_ledger.StakeSnapshot,
+    pid: aorta_types.PoolId,
+    vrf_kh: aorta_types.VrfKeyHash,
+) -> (u64, u64, bool) {
+    let vrf_ok: bool = for pair in snap.pool_vrf_hashes {
+        if pair.0 == pid {
+            break pair.1 == vrf_kh
+        }
+    } else {
+        false
+    }
+    if !vrf_ok {
+        return (0u64, snap.total_active_stake, false)
+    }
+    let st: u64 = aorta_ledger.pool_stake(snap, pid)
+    (st, snap.total_active_stake, true)
+}
+
 priv fn sync_metrics_from_state(
     shared_metrics: std.sync.Shared<NodeMetrics>,
     ledger: aorta_ledger.LedgerState,
@@ -1327,6 +1366,54 @@ priv fn sync_metrics_from_state(
             creds_valid = 1u64
         }
     }
+
+    let (sched_is_bp, sched_pid, sched_cvk, sched_vkh, sched_vrf_path): (
+        bool,
+        aorta_types.PoolId,
+        aorta_crypto.Ed25519PublicKey,
+        aorta_types.VrfKeyHash,
+        str,
+    ) = match signer {
+        .Relay => (
+            false,
+            aorta_types.PoolId { hash: aorta_types.Hash28 { bytes: [0u8; 28] } },
+            aorta_crypto.Ed25519PublicKey { bytes: [0u8; 32] },
+            aorta_types.VrfKeyHash { hash: aorta_types.Hash32 { bytes: [0u8; 32] } },
+            "",
+        ),
+        .Local { creds, paths } => {
+            let pinfo = creds.public_info()
+            (true, pinfo.pool_id, pinfo.cold_vkey, pinfo.vrf_key_hash, paths.vrf_skey_path.clone())
+        }
+        .RemoteAgent { cold_vkey, pool_id, vrf_key_hash, vrf_skey_path, .. } => (
+            true,
+            pool_id,
+            cold_vkey,
+            vrf_key_hash,
+            vrf_skey_path.clone(),
+        ),
+    }
+    let (cur_stake, cur_total, cur_in_go): (u64, u64, bool) = if sched_is_bp {
+        lookup_snapshot_pool_stake(ledger.snapshots.go, sched_pid, sched_vkh)
+    } else {
+        (0u64, ledger.snapshots.go.total_active_stake, false)
+    }
+    let (next_stake, next_total, next_in_go): (u64, u64, bool) = if sched_is_bp {
+        lookup_snapshot_pool_stake(ledger.snapshots.set, sched_pid, sched_vkh)
+    } else {
+        (0u64, ledger.snapshots.set.total_active_stake, false)
+    }
+    let next_epoch_nonce: aorta_consensus.Nonce = aorta_consensus.Nonce.combine(
+        ledger.nonce_state.candidate_nonce,
+        ledger.nonce_state.prev_epoch_last_block_nonce,
+    )
+    let tip_slot = aorta_types.SlotNo { raw: tip_slot_raw }
+    let eval_slot_raw: u64 = if current_slot.raw > tip_slot_raw {
+        current_slot.raw
+    } else {
+        tip_slot_raw
+    }
+
     shared_metrics.with(|m| {
         m.block_num.store(tip_block_raw, .Relaxed)
         m.slot_num.store(tip_slot_raw, .Relaxed)
@@ -1366,6 +1453,36 @@ priv fn sync_metrics_from_state(
         } else {
             m.kes_remaining_slots.store(0u64, .Relaxed)
         }
+        let is_syncing: bool = m.syncing.load(.Relaxed) != 0u64
+        let next_locked: bool = is_next_epoch_nonce_locked(
+            ledger.praos_params,
+            epoch_raw,
+            tip_slot,
+            current_slot,
+            is_syncing,
+        )
+        m.publish_schedule_input(ScheduleInputUpdate {
+            is_bp: sched_is_bp,
+            current_epoch: epoch_raw,
+            current_slot: eval_slot_raw,
+            praos_params: ledger.praos_params.clone(),
+            slot_clock,
+            pool_id: sched_pid,
+            cold_vkey: sched_cvk,
+            vrf_key_hash: sched_vkh,
+            vrf_skey_path: sched_vrf_path.clone(),
+            cur_epoch_nonce: ledger.nonce_state.epoch_nonce,
+            cur_pool_stake: cur_stake,
+            cur_total_stake: cur_total,
+            cur_in_go: cur_in_go,
+            next_locked,
+            next_epoch_nonce,
+            next_pool_stake: next_stake,
+            next_total_stake: next_total,
+            next_in_go: next_in_go,
+            bump_generation: false,
+            bump_reload: false,
+        })
     })
 }
 
@@ -2145,6 +2262,7 @@ pub fn NodeCore.open(
         loaded.shelley.max_kes_evolutions,
         cur_slot,
     )
+    prewarm_small_epoch_schedules(metrics, recovered_ledger, signer)
     refresh_chain_and_storage_metrics(
         args.database_path,
         canonical_chain.view_of(),
@@ -2261,6 +2379,7 @@ pub fn NodeCore.open(
         max_kes_evolutions: loaded.shelley.max_kes_evolutions,
         epoch_preview_cache: .None,
         last_forge_warn_slot: 0u64,
+        schedule_inc_scan: .None,
     }
 }
 
@@ -2570,6 +2689,7 @@ pub fn NodeCore.on_slot_tick(
         max_kes_evolutions,
         epoch_preview_cache,
         last_forge_warn_slot,
+        schedule_inc_scan,
     } = move core
 
     let (vrf_win_res, next_signer_mid, is_leader_check): (
@@ -2596,7 +2716,7 @@ pub fn NodeCore.on_slot_tick(
             }
             (win_res, .Local { creds, paths }, true)
         }
-        .RemoteAgent { vrf_sk, cold_vkey, pool_id, opcert, agent_socket, vrf_skey_path, opcert_path } => {
+        .RemoteAgent { vrf_sk, cold_vkey, pool_id, vrf_key_hash, opcert, agent_socket, vrf_skey_path, opcert_path } => {
             let win_res: Result<Option<aorta_forger.SlotLeaderWin>, aorta_forger.ForgerError> = try {
                 if is_battle {
                     let battle_eval = aorta_forger.ledger_for_slot(parent_ledger, slot)
@@ -2614,7 +2734,7 @@ pub fn NodeCore.on_slot_tick(
             }
             (
                 win_res,
-                .RemoteAgent { vrf_sk, cold_vkey, pool_id, opcert, agent_socket, vrf_skey_path, opcert_path },
+                .RemoteAgent { vrf_sk, cold_vkey, pool_id, vrf_key_hash, opcert, agent_socket, vrf_skey_path, opcert_path },
                 true,
             )
         }
@@ -2714,13 +2834,13 @@ pub fn NodeCore.on_slot_tick(
                                 }
                             }
                         }
-                        .RemoteAgent { vrf_sk, cold_vkey, pool_id, opcert, agent_socket, vrf_skey_path, opcert_path } => {
+                        .RemoteAgent { vrf_sk, cold_vkey, pool_id, vrf_key_hash, opcert, agent_socket, vrf_skey_path, opcert_path } => {
                             if rival_summary is .Some(rival_hdr)
                                 && !aorta_forger.would_win_slot_battle(win, rival_hdr, opcert.sequence_number)
                             {
                                 metrics.with(|m| { let _ = m.forge_didnt_adopt.fetch_add(1u64, .Relaxed) })
                                 (
-                                    .RemoteAgent { vrf_sk, cold_vkey, pool_id, opcert, agent_socket, vrf_skey_path, opcert_path },
+                                    .RemoteAgent { vrf_sk, cold_vkey, pool_id, vrf_key_hash, opcert, agent_socket, vrf_skey_path, opcert_path },
                                     .None,
                                     .Some(.LostSlotBattle { slot }),
                                 )
@@ -2744,14 +2864,14 @@ pub fn NodeCore.on_slot_tick(
                                 }
                                 match f_res {
                                     .Ok(fb) => (
-                                        .RemoteAgent { vrf_sk, cold_vkey, pool_id, opcert, agent_socket, vrf_skey_path, opcert_path },
+                                        .RemoteAgent { vrf_sk, cold_vkey, pool_id, vrf_key_hash, opcert, agent_socket, vrf_skey_path, opcert_path },
                                         .Some(fb),
                                         .None,
                                     ),
                                     .Err(fe) => {
                                         metrics.with(|m| { let _ = m.forge_didnt_adopt.fetch_add(1u64, .Relaxed) })
                                         (
-                                            .RemoteAgent { vrf_sk, cold_vkey, pool_id, opcert, agent_socket, vrf_skey_path, opcert_path },
+                                            .RemoteAgent { vrf_sk, cold_vkey, pool_id, vrf_key_hash, opcert, agent_socket, vrf_skey_path, opcert_path },
                                             .None,
                                             .Some(.ForgeSkipped { slot, reason: "${fe}" }),
                                         )
@@ -2788,6 +2908,7 @@ pub fn NodeCore.on_slot_tick(
         max_kes_evolutions,
         epoch_preview_cache,
         last_forge_warn_slot,
+        schedule_inc_scan,
     }
 
     if early_outcome is .Some(out) {
@@ -2801,10 +2922,12 @@ pub fn NodeCore.on_slot_tick(
             rebuilt.max_kes_evolutions,
             slot,
         )
+        step_incremental_schedule_scan(mut rebuilt, 256u64)
         return (move rebuilt, out)
     }
 
     let .Some(forged) = forged_opt else {
+        step_incremental_schedule_scan(mut rebuilt, 256u64)
         return (move rebuilt, .NotLeader { slot })
     }
 
@@ -2827,6 +2950,7 @@ pub fn NodeCore.on_slot_tick(
                     kv_u64("txs", forged.included_tx_count),
                 ],
             )
+            step_incremental_schedule_scan(mut rebuilt, 256u64)
             (
                 move rebuilt,
                 .ForgedAndAdopted {
@@ -2840,6 +2964,7 @@ pub fn NodeCore.on_slot_tick(
         }
         _ => {
             rebuilt.metrics.with(|m| { let _ = m.forge_didnt_adopt.fetch_add(1u64, .Relaxed) })
+            step_incremental_schedule_scan(mut rebuilt, 256u64)
             (move rebuilt, .ForgeSkipped { slot, reason: "forged-block-not-adopted" })
         }
     }
@@ -3084,6 +3209,9 @@ priv fn NodeCore.on_inbound_block_inner(
                 core.volatile_envelopes.insert(summary.hash, envelope_wire.clone())
                 core.selector = move staged_sel
                 core.epoch_preview_cache = .None
+                if stage_ledger.current_epoch.raw != prev_epoch_raw {
+                    core.schedule_inc_scan = .None
+                }
                 if stage_ledger.mode == .DiskBackedFull {
                     let cnt = committed_utxo_count_or(core.chain_db, stage_ledger.disk_utxo_count)
                     stage_ledger.evict_disk_cache(cnt)
@@ -3382,7 +3510,11 @@ priv fn NodeCore.on_inbound_block_inner(
 
     let rolled_back_count: u64 = plan.roll_back.len()
     if rolled_back_count > 0u64 {
-        core.metrics.with(|m| { let _ = m.rollbacks_total.fetch_add(1u64, .Relaxed) })
+        core.schedule_inc_scan = .None
+        core.metrics.with(|m| {
+            let _ = m.rollbacks_total.fetch_add(1u64, .Relaxed)
+            m.invalidate_schedule_on_rollback(core.ledger.current_epoch.raw)
+        })
     }
     let fork_adopted_ms: u64 = wall_unix_ms()
     let fork_slot_clock: SlotClock = core.slot_clock
@@ -3495,6 +3627,349 @@ pub fn NodeCore.on_submit_tx(
     }
 }
 
+priv fn parse_decimal_u64(s: str) -> Option<u64> {
+    let raw: Vec<u8> = std.bytes.of_str(s)
+    if raw.is_empty() {
+        return .None
+    }
+    let acc: u64 = 0u64
+    let max_u64: u64 = 18_446_744_073_709_551_615u64
+    for i in 0u64..raw.len() {
+        let b: u8 = raw[i]
+        if b < 48u8 || b > 57u8 {
+            return .None
+        }
+        let d: u64 = (b - 48u8).to_u64()
+        if acc > (max_u64 - d) / 10u64 {
+            return .None
+        }
+        acc = acc * 10u64 + d
+    }
+    .Some(acc)
+}
+
+priv fn encode_schedule_cbor(mut enc: cbor.Encoder, snap: ScheduleSnapshot) {
+    enc.array(16u64)
+    enc.text("ok")
+    enc.text("schedule")
+    enc.text(snap.status.as_str())
+    enc.u64(snap.epoch)
+    enc.u64(snap.current_epoch)
+    enc.bool(snap.nonce_locked)
+    enc.text(snap.epoch_nonce_hex)
+    enc.text(snap.pool_id_hex)
+    enc.u64(snap.pool_stake)
+    enc.u64(snap.total_active_stake)
+    enc.u64(snap.progress_permille)
+    enc.u64(snap.total_wins)
+    enc.bool(snap.truncated)
+    enc.text(snap.reason)
+    enc.array(5u64)
+    enc.u64(snap.next_epoch.epoch)
+    enc.text(snap.next_epoch.status.as_str())
+    enc.bool(snap.next_epoch.nonce_locked)
+    enc.u64(snap.next_epoch.total_wins)
+    enc.u64(snap.next_epoch.progress_permille)
+    enc.array(snap.slots.len())
+    for item in snap.slots {
+        enc.array(4u64)
+        enc.u64(item.slot)
+        enc.u64(item.slot_in_epoch)
+        enc.i64(item.utc_ms)
+        enc.text(item.utc_iso)
+    }
+}
+
+priv fn check_signer_leadership_for_slot_params(
+    signer: ForgingSigner,
+    slot: aorta_types.SlotNo,
+    epoch_nonce: aorta_consensus.Nonce,
+    pool_stake: u64,
+    total_active_stake: u64,
+    praos_params: aorta_consensus.PraosParams,
+) -> bool needs { aorta_crypto.PraosVrf } {
+    match signer {
+        .Relay => false,
+        .Local { creds, .. } => {
+            let res: Result<aorta_consensus.LeadershipOutcome, aorta_consensus.ConsensusError> = try {
+                Result.Ok(creds.check_leadership_with_params(
+                    slot,
+                    epoch_nonce,
+                    pool_stake,
+                    total_active_stake,
+                    praos_params,
+                )?)
+            } catch {
+                err => Result.Err(err),
+            }
+            res is .Ok(.Leader { .. })
+        }
+        .RemoteAgent { vrf_sk, .. } => {
+            let res: Result<aorta_consensus.LeadershipOutcome, aorta_consensus.ConsensusError> = try {
+                Result.Ok(aorta_consensus.check_slot_leadership(
+                    slot,
+                    epoch_nonce,
+                    vrf_sk,
+                    pool_stake,
+                    total_active_stake,
+                    praos_params.active_slots_coeff,
+                )?)
+            } catch {
+                err => Result.Err(err),
+            }
+            res is .Ok(.Leader { .. })
+        }
+    }
+}
+
+priv fn select_incremental_target(
+    m: NodeMetrics,
+    inp: ScheduleWorkerInput,
+) -> Option<(u64, aorta_consensus.Nonce, u64, u64)> {
+    if inp.cur_in_go && inp.cur_pool_stake > 0u64 && inp.cur_total_stake > 0u64 {
+        let cur_ok: bool = match m.read_schedule_cache(inp.current_epoch) {
+            .Some(entry) => entry.epoch == inp.current_epoch
+                && entry.epoch_nonce == inp.cur_epoch_nonce
+                && entry.pool_id == inp.pool_id
+                && entry.vrf_key_hash == inp.vrf_key_hash
+                && entry.pool_stake == inp.cur_pool_stake
+                && entry.total_active_stake == inp.cur_total_stake
+                && !(entry.rollback_seq < inp.rollback_seq && inp.current_epoch >= inp.rollback_epoch),
+            .None => false,
+        }
+        if !cur_ok {
+            return .Some((inp.current_epoch, inp.cur_epoch_nonce, inp.cur_pool_stake, inp.cur_total_stake))
+        }
+    }
+    if inp.next_locked && inp.next_in_go && inp.next_pool_stake > 0u64 && inp.next_total_stake > 0u64 {
+        let next_ep: u64 = inp.current_epoch + 1u64
+        let next_ok: bool = match m.read_schedule_cache(next_ep) {
+            .Some(entry) => entry.epoch == next_ep
+                && entry.epoch_nonce == inp.next_epoch_nonce
+                && entry.pool_id == inp.pool_id
+                && entry.vrf_key_hash == inp.vrf_key_hash
+                && entry.pool_stake == inp.next_pool_stake
+                && entry.total_active_stake == inp.next_total_stake
+                && !(entry.rollback_seq < inp.rollback_seq && next_ep >= inp.rollback_epoch),
+            .None => false,
+        }
+        if !next_ok {
+            return .Some((next_ep, inp.next_epoch_nonce, inp.next_pool_stake, inp.next_total_stake))
+        }
+    }
+    .None
+}
+
+priv fn step_incremental_schedule_scan(
+    mut core: NodeCore,
+    batch_slots: u64,
+) needs { aorta_crypto.PraosVrf } {
+    if !core.signer.is_block_producer() {
+        core.schedule_inc_scan = .None
+        return ()
+    }
+    let worker_active: bool = core.metrics.with(|m| m.schedule_is_worker_active())
+    if worker_active {
+        core.schedule_inc_scan = .None
+        return ()
+    }
+    let inp_opt: Option<ScheduleWorkerInput> = core.metrics.with(|m| m.read_schedule_input())
+    let .Some(inp) = inp_opt else {
+        return ()
+    }
+    let target_opt: Option<(u64, aorta_consensus.Nonce, u64, u64)> = core.metrics.with(|m| {
+        select_incremental_target(m, inp)
+    })
+    let .Some((target_ep, ep_nonce, p_stake, tot_stake)) = target_opt else {
+        core.schedule_inc_scan = .None
+        return ()
+    }
+    let .Some(start_slot) = aorta_forger.epoch_start_slot(
+        core.ledger.praos_params,
+        aorta_types.EpochNo { raw: target_ep },
+    ) else {
+        core.schedule_inc_scan = .None
+        return ()
+    }
+    let ep_len: u64 = core.ledger.praos_params.epoch_length
+    if ep_len == 0u64 {
+        core.schedule_inc_scan = .None
+        return ()
+    }
+
+    let scan: IncrementalScheduleScan = match core.schedule_inc_scan {
+        .Some(prev) if prev.epoch == target_ep
+            && prev.rollback_seq == inp.rollback_seq
+            && prev.epoch_nonce == ep_nonce
+            && prev.pool_id == inp.pool_id
+            && prev.vrf_key_hash == inp.vrf_key_hash
+            && prev.pool_stake == p_stake
+            && prev.total_active_stake == tot_stake
+            && prev.start_slot == start_slot
+            && prev.epoch_len == ep_len => prev.clone(),
+        _ => IncrementalScheduleScan {
+            epoch: target_ep,
+            rollback_seq: inp.rollback_seq,
+            epoch_nonce: ep_nonce,
+            pool_id: inp.pool_id,
+            vrf_key_hash: inp.vrf_key_hash,
+            pool_stake: p_stake,
+            total_active_stake: tot_stake,
+            start_slot,
+            epoch_len: ep_len,
+            next_offset: 0u64,
+            wins: Vec.new(),
+        },
+    }
+    core.schedule_inc_scan = .None
+
+    let end_off: u64 = if scan.next_offset + batch_slots < scan.epoch_len {
+        scan.next_offset + batch_slots
+    } else {
+        scan.epoch_len
+    }
+    for off in scan.next_offset..end_off {
+        let sl = aorta_types.SlotNo { raw: scan.start_slot + off }
+        if check_signer_leadership_for_slot_params(
+            core.signer,
+            sl,
+            scan.epoch_nonce,
+            scan.pool_stake,
+            scan.total_active_stake,
+            core.ledger.praos_params,
+        ) {
+            scan.wins.push(sl.raw)
+        }
+    }
+    scan.next_offset = end_off
+
+    if scan.next_offset >= scan.epoch_len {
+        core.metrics.with(|m| {
+            m.write_schedule_cache(
+                scan.epoch,
+                scan.rollback_seq,
+                scan.epoch_nonce,
+                scan.pool_id,
+                scan.vrf_key_hash,
+                scan.pool_stake,
+                scan.total_active_stake,
+                scan.wins.view_of(),
+            )
+            m.set_schedule_computing_progress(false, scan.epoch, 1_000u64)
+        })
+        core.schedule_inc_scan = .None
+    } else {
+        let pm: u64 = (scan.next_offset * 1_000u64) / scan.epoch_len
+        let scan_ep: u64 = scan.epoch
+        core.metrics.with(|m| m.set_schedule_computing_progress(true, scan_ep, pm))
+        core.schedule_inc_scan = .Some(move scan)
+    }
+}
+
+priv fn compute_schedule_for_small_epoch(
+    metrics: std.sync.Shared<NodeMetrics>,
+    ledger: aorta_ledger.LedgerState,
+    signer: ForgingSigner,
+    target_ep: u64,
+    expected_nonce: aorta_consensus.Nonce,
+    p_stake: u64,
+    tot_stake: u64,
+    in_go: bool,
+    inp: ScheduleWorkerInput,
+) needs { aorta_crypto.PraosVrf } {
+    if !in_go || p_stake == 0u64 || tot_stake == 0u64 {
+        return ()
+    }
+    let already: bool = metrics.with(|m| {
+        match m.read_schedule_cache(target_ep) {
+            .Some(entry) => entry.epoch == target_ep
+                && entry.epoch_nonce == expected_nonce
+                && entry.pool_id == inp.pool_id
+                && entry.vrf_key_hash == inp.vrf_key_hash
+                && entry.pool_stake == p_stake
+                && entry.total_active_stake == tot_stake
+                && !(entry.rollback_seq < inp.rollback_seq && target_ep >= inp.rollback_epoch),
+            .None => false,
+        }
+    })
+    if already {
+        return ()
+    }
+    let ep = aorta_types.EpochNo { raw: target_ep }
+    let sched_res: Result<aorta_forger.EpochLeaderSchedule, aorta_forger.ForgerError> = try {
+        match signer {
+            .Local { creds, .. } => Result.Ok(aorta_forger.compute_epoch_schedule(ledger, creds, ep, .None)?),
+            .RemoteAgent { vrf_sk, cold_vkey, .. } => {
+                Result.Ok(aorta_forger.compute_epoch_schedule_for_keys(ledger, cold_vkey, vrf_sk, ep, .None)?)
+            }
+            .Relay => fail aorta_forger.ForgerError.PoolNotInGoSnapshot,
+        }
+    } catch {
+        err => Result.Err(err),
+    }
+    if sched_res is .Ok(sched) {
+        let win_raw: Vec<u64> = Vec.with_capacity(sched.wins.len())
+        for w in sched.wins {
+            win_raw.push(w.slot.raw)
+        }
+        metrics.with(|m| {
+            m.write_schedule_cache(
+                target_ep,
+                inp.rollback_seq,
+                expected_nonce,
+                inp.pool_id,
+                inp.vrf_key_hash,
+                p_stake,
+                tot_stake,
+                win_raw.view_of(),
+            )
+        })
+    }
+}
+
+priv fn prewarm_small_epoch_schedules(
+    metrics: std.sync.Shared<NodeMetrics>,
+    ledger: aorta_ledger.LedgerState,
+    signer: ForgingSigner,
+) needs { aorta_crypto.PraosVrf } {
+    if !signer.is_block_producer() {
+        return ()
+    }
+    if ledger.praos_params.epoch_length == 0u64 || ledger.praos_params.epoch_length > 2_000u64 {
+        return ()
+    }
+    let inp_opt: Option<ScheduleWorkerInput> = metrics.with(|m| m.read_schedule_input())
+    let .Some(inp) = inp_opt else {
+        return ()
+    }
+    if inp.current_epoch >= inp.praos_params.shelley_start_epoch {
+        compute_schedule_for_small_epoch(
+            metrics,
+            ledger,
+            signer,
+            inp.current_epoch,
+            inp.cur_epoch_nonce,
+            inp.cur_pool_stake,
+            inp.cur_total_stake,
+            inp.cur_in_go,
+            inp,
+        )
+    }
+    if inp.next_locked {
+        compute_schedule_for_small_epoch(
+            metrics,
+            ledger,
+            signer,
+            inp.current_epoch + 1u64,
+            inp.next_epoch_nonce,
+            inp.next_pool_stake,
+            inp.next_total_stake,
+            inp.next_in_go,
+            inp,
+        )
+    }
+}
+
 pub const LOCAL_QUERY_TIP: str = "get-tip"
 pub const LOCAL_QUERY_ERA: str = "get-current-era"
 pub const LOCAL_QUERY_EPOCH: str = "get-epoch-no"
@@ -3504,6 +3979,8 @@ pub const LOCAL_QUERY_PPARAMS: str = "get-pparams"
 pub const LOCAL_QUERY_UTXOS_PREFIX: str = "get-utxos:"
 pub const LOCAL_QUERY_POOL_PREFIX: str = "get-pool:"
 pub const LOCAL_QUERY_ACCOUNT_PREFIX: str = "get-account:"
+pub const LOCAL_QUERY_SCHEDULE: str = "schedule"
+pub const LOCAL_QUERY_SCHEDULE_PREFIX: str = "schedule:"
 
 priv fn slice_eq(a: [u8], b: [u8]) -> bool {
     if a.len() != b.len() {
@@ -3818,6 +4295,56 @@ pub fn NodeCore.on_local_query(mut core: NodeCore, query_cbor: [u8]) -> Vec<u8> 
                         enc.array(2u64)
                         enc.text("error")
                         enc.text("invalid-stake-keyhash-hex")
+                    }
+                }
+            } else if q == LOCAL_QUERY_SCHEDULE {
+                let has_inp: bool = core.metrics.with(|m| m.read_schedule_input() is .Some(_))
+                if !has_inp {
+                    let tip_slot: aorta_types.SlotNo = match core.ledger.tip.point {
+                        .Origin => aorta_types.SlotNo { raw: 0u64 },
+                        .Block { slot, .. } => slot,
+                    }
+                    sync_metrics_from_state(
+                        core.metrics,
+                        core.ledger,
+                        core.chain_db,
+                        core.mempool,
+                        core.slot_clock,
+                        core.signer,
+                        core.max_kes_evolutions,
+                        tip_slot,
+                    )
+                }
+                let snap = core.metrics.with(|m| m.snapshot_schedule(.None))
+                encode_schedule_cbor(mut enc, snap)
+            } else if strip_str_prefix(q, LOCAL_QUERY_SCHEDULE_PREFIX) is .Some(ep_str) {
+                match parse_decimal_u64(ep_str) {
+                    .Some(ep) => {
+                        let has_inp: bool = core.metrics.with(|m| m.read_schedule_input() is .Some(_))
+                        if !has_inp {
+                            let tip_slot: aorta_types.SlotNo = match core.ledger.tip.point {
+                                .Origin => aorta_types.SlotNo { raw: 0u64 },
+                                .Block { slot, .. } => slot,
+                            }
+                            sync_metrics_from_state(
+                                core.metrics,
+                                core.ledger,
+                                core.chain_db,
+                                core.mempool,
+                                core.slot_clock,
+                                core.signer,
+                                core.max_kes_evolutions,
+                                tip_slot,
+                            )
+                        }
+                        core.metrics.with(|m| m.set_schedule_requested_epoch(.Some(ep)))
+                        let snap = core.metrics.with(|m| m.snapshot_schedule(.Some(ep)))
+                        encode_schedule_cbor(mut enc, snap)
+                    }
+                    .None => {
+                        enc.array(2u64)
+                        enc.text("error")
+                        enc.text("invalid-schedule-epoch")
                     }
                 }
             } else {
@@ -4185,6 +4712,7 @@ pub fn NodeCore.on_hot_reload(
         max_kes_evolutions,
         epoch_preview_cache,
         last_forge_warn_slot,
+        schedule_inc_scan,
     } = move core
 
     let (next_signer, creds_ok): (ForgingSigner, bool) = match move signer {
@@ -4199,20 +4727,22 @@ pub fn NodeCore.on_hot_reload(
                 }
             }
         }
-        .RemoteAgent { vrf_sk, cold_vkey, pool_id, opcert, agent_socket, vrf_skey_path, opcert_path } => {
+        .RemoteAgent { vrf_sk, cold_vkey, pool_id, vrf_key_hash, opcert, agent_socket, vrf_skey_path, opcert_path } => {
             let vrf_res: Result<aorta_crypto.VrfSecretKey, aorta_keys.KeyError> = try {
                 Result.Ok(aorta_keys.load_vrf_skey_file(vrf_skey_path)?)
             } catch {
                 err => Result.Err(err),
             }
-            let next_vrf = match move vrf_res {
+            let (next_vrf, next_vrf_kh): (aorta_crypto.VrfSecretKey, aorta_types.VrfKeyHash) = match move vrf_res {
                 .Ok(loaded_vrf) => {
+                    let pk = aorta_crypto.vrf_public_key(loaded_vrf)
+                    let kh = aorta_crypto.vrf_key_hash(pk)
                     vrf_sk.wipe()
-                    loaded_vrf
+                    (loaded_vrf, kh)
                 },
                 .Err(err) => {
                     logger.warn("keys", "remote vrf hot reload failed; preserved existing vrf key", [kv_str("error", "${err}")])
-                    vrf_sk
+                    (vrf_sk, vrf_key_hash)
                 }
             }
             let oc_res: Result<aorta_keys.LoadedOpCert, aorta_keys.KeyError> = try {
@@ -4226,6 +4756,7 @@ pub fn NodeCore.on_hot_reload(
                         vrf_sk: next_vrf,
                         cold_vkey: loaded_oc.cold_vkey,
                         pool_id: aorta_crypto.pool_id_from_vkey(loaded_oc.cold_vkey),
+                        vrf_key_hash: next_vrf_kh,
                         opcert: loaded_oc.opcert,
                         agent_socket,
                         vrf_skey_path,
@@ -4235,7 +4766,7 @@ pub fn NodeCore.on_hot_reload(
                 ),
                 .Err(err) => {
                     logger.warn("keys", "remote opcert hot reload failed; preserved existing opcert", [kv_str("error", "${err}")])
-                    (.RemoteAgent { vrf_sk: next_vrf, cold_vkey, pool_id, opcert, agent_socket, vrf_skey_path, opcert_path }, false)
+                    (.RemoteAgent { vrf_sk: next_vrf, cold_vkey, pool_id, vrf_key_hash: next_vrf_kh, opcert, agent_socket, vrf_skey_path, opcert_path }, false)
                 }
             }
         }
@@ -4266,7 +4797,10 @@ pub fn NodeCore.on_hot_reload(
 
     let ok: bool = creds_ok && topo_ok
     if ok {
-        metrics.with(|m| { let _ = m.hot_reloads_total.fetch_add(1u64, .Relaxed) })
+        metrics.with(|m| {
+            let _ = m.hot_reloads_total.fetch_add(1u64, .Relaxed)
+            m.invalidate_schedule_on_rollback(ledger.current_epoch.raw)
+        })
         logger.info("node", "hot reload succeeded", [kv_u64("kes_period", cur_kes.raw)])
     }
     sync_metrics_from_state(
@@ -4305,6 +4839,7 @@ pub fn NodeCore.on_hot_reload(
             max_kes_evolutions,
             epoch_preview_cache,
             last_forge_warn_slot,
+            schedule_inc_scan: .None,
         },
         ok,
     )

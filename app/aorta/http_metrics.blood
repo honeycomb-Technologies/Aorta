@@ -15,6 +15,7 @@ priv const LINUX_CLK_TCK: u64 = 100u64
 pub struct HttpRequestLine {
     pub method: str,
     pub path: str,
+    pub query: str = "",
 }
 
 pub fn parse_http_request_line(raw: [u8]) -> Option<HttpRequestLine> {
@@ -52,6 +53,14 @@ pub fn parse_http_request_line(raw: [u8]) -> Option<HttpRequestLine> {
     for i in 0u64..first_sp { m_vec.push(raw[i]) }
     let p_vec: Vec<u8> = Vec.with_capacity(path_end - (first_sp + 1u64))
     for i in (first_sp + 1u64)..path_end { p_vec.push(raw[i]) }
+    let q_vec: Vec<u8> = if path_end < second_sp && raw[path_end] == 0x3fu8 {
+        let q_start: u64 = path_end + 1u64
+        let qv: Vec<u8> = Vec.with_capacity(second_sp - q_start)
+        for i in q_start..second_sp { qv.push(raw[i]) }
+        qv
+    } else {
+        Vec.new()
+    }
     let m_res: Result<str, std.Malformed> = try {
         Result.Ok(std.text.from_utf8(m_vec)?)
     } catch {
@@ -64,7 +73,13 @@ pub fn parse_http_request_line(raw: [u8]) -> Option<HttpRequestLine> {
         err => Result.Err(err),
     }
     let .Ok(path) = p_res else { return .None }
-    .Some(HttpRequestLine { method, path })
+    let q_res: Result<str, std.Malformed> = try {
+        Result.Ok(std.text.from_utf8(q_vec)?)
+    } catch {
+        err => Result.Err(err),
+    }
+    let .Ok(query) = q_res else { return .None }
+    .Some(HttpRequestLine { method, path, query })
 }
 
 priv fn parse_ascii_u64_slice(raw: [u8], start: u64, end: u64) -> Option<u64> {
@@ -254,11 +269,32 @@ pub fn build_http_response_no_cache(status: str, content_type: str, body: str, i
     "HTTP/1.1 ${status}\r\nContent-Type: ${content_type}\r\nCache-Control: no-store\r\nContent-Length: ${body_len}\r\nConnection: close\r\n\r\n${body}"
 }
 
-pub fn route_metrics_http_with_history(
+pub fn parse_schedule_epoch_query(query: str) -> Result<Option<u64>, str> {
+    if query.is_empty() {
+        return .Ok(.None)
+    }
+    let parts: Vec<str> = query.split("&")
+    for part in parts {
+        if part.starts_with("epoch=") {
+            let bs: [u8] = std.bytes.of_str(part).view_of()
+            if bs.len() <= 6u64 {
+                return .Err("invalid epoch parameter")
+            }
+            let .Some(ep) = parse_ascii_u64_slice(bs, 6u64, bs.len()) else {
+                return .Err("invalid epoch parameter")
+            }
+            return .Ok(.Some(ep))
+        }
+    }
+    .Ok(.None)
+}
+
+pub fn route_metrics_http_with_schedule(
     req: Option<HttpRequestLine>,
     snap: MetricsSnapshot,
     proc_stats: ProcessTelemetry,
     hist: DashboardHistory,
+    sched_override: Option<ScheduleSnapshot>,
 ) -> str {
     let .Some(r) = req else {
         return build_http_response("400 Bad Request", "text/plain; charset=utf-8", "bad request\n")
@@ -278,6 +314,30 @@ pub fn route_metrics_http_with_history(
     if r.path == "/api/status" {
         let body: str = snap.render_status_json(proc_stats)
         return build_http_response_no_cache("200 OK", "application/json; charset=utf-8", body, is_head)
+    }
+    if r.path == "/api/schedule" {
+        match parse_schedule_epoch_query(r.query) {
+            .Err(msg) => {
+                return build_http_response_no_cache(
+                    "400 Bad Request",
+                    "application/json; charset=utf-8",
+                    "{\"error\":\"${json_escape(msg)}\"}\n",
+                    is_head,
+                )
+            }
+            .Ok(_) => {
+                let sched: ScheduleSnapshot = match sched_override {
+                    .Some(s) => s,
+                    .None => snap.schedule,
+                }
+                return build_http_response_no_cache(
+                    "200 OK",
+                    "application/json; charset=utf-8",
+                    sched.render_json(),
+                    is_head,
+                )
+            }
+        }
     }
     if r.path == "/metrics" {
         let body: str = snap.render_prometheus()
@@ -299,6 +359,15 @@ pub fn route_metrics_http_with_history(
         return build_http_response_no_cache(code, "application/json", snap.render_health_json(), is_head)
     }
     build_http_response("404 Not Found", "text/plain; charset=utf-8", "not found\n")
+}
+
+pub fn route_metrics_http_with_history(
+    req: Option<HttpRequestLine>,
+    snap: MetricsSnapshot,
+    proc_stats: ProcessTelemetry,
+    hist: DashboardHistory,
+) -> str {
+    route_metrics_http_with_schedule(req, snap, proc_stats, hist, .None)
 }
 
 pub fn route_metrics_http_with_proc(
@@ -412,6 +481,16 @@ priv fn step_http_conn_read(
     }
     let _ = closed
     let req = parse_http_request_line(c.req_bytes.view_of())
+    let sched_override: Option<ScheduleSnapshot> = match req {
+        .Some(r) if r.path == "/api/schedule" => match parse_schedule_epoch_query(r.query) {
+            .Ok(.Some(ep)) => .Some(metrics.with(|m| {
+                m.set_schedule_requested_epoch(.Some(ep))
+                m.snapshot_schedule(.Some(ep))
+            })),
+            _ => .None,
+        },
+        _ => .None,
+    }
     let snap: MetricsSnapshot = metrics.with(|m| m.snapshot())
     let needs_proc: bool = match req {
         .Some(r) => {
@@ -427,7 +506,10 @@ priv fn step_http_conn_read(
     } else {
         ProcessTelemetry.empty()
     }
-    let resp: str = route_metrics_http_with_history(req, snap, proc_stats, hist)
+    let resp: str = match sched_override {
+        .Some(_) => route_metrics_http_with_schedule(req, snap, proc_stats, hist, sched_override),
+        .None => route_metrics_http_with_history(req, snap, proc_stats, hist),
+    }
     c.resp_bytes = std.bytes.Bytes.from_vec(std.bytes.of_str(resp))
     c.send_off = 0u64
     c.phase = .Writing
@@ -473,11 +555,222 @@ priv fn step_http_conn_write(mut c: HttpConn, now_ns: u64) -> bool needs { std.s
     false
 }
 
+priv fn worker_sleep_ms(ms: i64) -> bool needs { std.tasks.Tasks } {
+    let slp: Result<(), std.tasks.Cancelled> = try {
+        std.tasks.sleep(std.time.millis(ms))?
+        Result.Ok(())
+    } catch {
+        err => Result.Err(err),
+    }
+    slp is .Ok(())
+}
+
+priv fn worker_pick_pending_target(
+    m: NodeMetrics,
+    inp: ScheduleWorkerInput,
+) -> Option<(u64, aorta_consensus.Nonce, u64, u64)> {
+    if !inp.is_bp || inp.praos_params.epoch_length == 0u64 {
+        return .None
+    }
+    let req_opt = m.get_schedule_requested_epoch()
+    if req_opt is .Some(req_ep) {
+        if req_ep == inp.current_epoch + 1u64
+            && inp.next_locked
+            && inp.next_in_go
+            && inp.next_pool_stake > 0u64
+            && inp.next_total_stake > 0u64
+        {
+            let snap_next = m.snapshot_schedule(.Some(req_ep))
+            if snap_next.status == .Computing {
+                return .Some((req_ep, inp.next_epoch_nonce, inp.next_pool_stake, inp.next_total_stake))
+            }
+        }
+    }
+    if inp.current_epoch >= inp.praos_params.shelley_start_epoch
+        && inp.cur_in_go
+        && inp.cur_pool_stake > 0u64
+        && inp.cur_total_stake > 0u64
+    {
+        let snap_cur = m.snapshot_schedule(.Some(inp.current_epoch))
+        if snap_cur.status == .Computing {
+            return .Some((inp.current_epoch, inp.cur_epoch_nonce, inp.cur_pool_stake, inp.cur_total_stake))
+        }
+    }
+    if inp.next_locked
+        && inp.next_in_go
+        && inp.next_pool_stake > 0u64
+        && inp.next_total_stake > 0u64
+    {
+        let next_ep: u64 = inp.current_epoch + 1u64
+        let snap_next = m.snapshot_schedule(.Some(next_ep))
+        if snap_next.status == .Computing {
+            return .Some((next_ep, inp.next_epoch_nonce, inp.next_pool_stake, inp.next_total_stake))
+        }
+    }
+    .None
+}
+
+priv fn run_schedule_background_worker(
+    metrics: std.sync.Shared<NodeMetrics>,
+    worker_stop: std.sync.Atomic<u64>,
+    shutdown_flag: std.sync.Atomic<u64>,
+) needs { std.sys.Fs, std.tasks.Tasks, aorta_crypto.PraosVrf } {
+    metrics.with(|m| m.schedule_set_worker_active(1u64))
+    defer metrics.with(|m| {
+        m.set_schedule_computing_progress(false, 0u64, 0u64)
+        m.schedule_set_worker_active(0u64)
+    })
+
+    while worker_stop.load(.Relaxed) == 0u64 && shutdown_flag.load(.Relaxed) == 0u64 {
+        let inp_opt: Option<ScheduleWorkerInput> = metrics.with(|m| m.read_schedule_input())
+        let .Some(inp) = inp_opt else {
+            if !worker_sleep_ms(25i64) {
+                break
+            }
+            continue
+        }
+        if !inp.is_bp || inp.vrf_skey_path.is_empty() || inp.praos_params.epoch_length == 0u64 {
+            if !worker_sleep_ms(25i64) {
+                break
+            }
+            continue
+        }
+
+        let target_opt: Option<(u64, aorta_consensus.Nonce, u64, u64)> =
+            metrics.with(|m| worker_pick_pending_target(m, inp))
+        let .Some((target_ep, target_nonce, target_pool_stake, target_total_stake)) = target_opt else {
+            if !worker_sleep_ms(25i64) {
+                break
+            }
+            continue
+        }
+
+        let .Some(start_slot) = aorta_forger.epoch_start_slot(
+            inp.praos_params,
+            aorta_types.EpochNo { raw: target_ep },
+        ) else {
+            if !worker_sleep_ms(50i64) {
+                break
+            }
+            continue
+        }
+
+        let sk_res: Result<aorta_crypto.VrfSecretKey, aorta_keys.KeyError> = try {
+            Result.Ok(aorta_keys.load_vrf_skey_file(inp.vrf_skey_path)?)
+        } catch {
+            err => Result.Err(err),
+        }
+        let .Ok(sk) = move sk_res else {
+            if !worker_sleep_ms(250i64) {
+                break
+            }
+            continue
+        }
+        defer sk.wipe()
+
+        let epoch_len: u64 = inp.praos_params.epoch_length
+        let wins: Vec<u64> = Vec.new()
+        let aborted: bool = false
+        let offset: u64 = 0u64
+
+        metrics.with(|m| m.set_schedule_computing_progress(true, target_ep, 0u64))
+
+        while offset < epoch_len {
+            if worker_stop.load(.Relaxed) != 0u64 || shutdown_flag.load(.Relaxed) != 0u64 {
+                aborted = true
+                break
+            }
+            let latest_opt: Option<ScheduleWorkerInput> = metrics.with(|m| m.read_schedule_input())
+            let .Some(latest) = latest_opt else {
+                aborted = true
+                break
+            }
+            if latest.rollback_seq != inp.rollback_seq || latest.reload_seq != inp.reload_seq {
+                aborted = true
+                break
+            }
+            let still_valid: bool = if target_ep == latest.current_epoch {
+                latest.cur_epoch_nonce == target_nonce
+                    && latest.cur_pool_stake == target_pool_stake
+                    && latest.cur_total_stake == target_total_stake
+            } else if target_ep == latest.current_epoch + 1u64 {
+                latest.next_locked
+                    && latest.next_epoch_nonce == target_nonce
+                    && latest.next_pool_stake == target_pool_stake
+                    && latest.next_total_stake == target_total_stake
+            } else {
+                false
+            }
+            if !still_valid {
+                aborted = true
+                break
+            }
+
+            let chunk_end: u64 = if offset + 128u64 < epoch_len {
+                offset + 128u64
+            } else {
+                epoch_len
+            }
+            let chunk_failed: bool = for s_off in offset..chunk_end {
+                let slot = aorta_types.SlotNo { raw: start_slot + s_off }
+                let win_res: Result<Option<aorta_forger.SlotLeaderWin>, aorta_forger.ForgerError> = try {
+                    Result.Ok(aorta_forger.check_vrf_leadership_with_params(
+                        slot,
+                        target_nonce,
+                        sk,
+                        inp.pool_id,
+                        target_pool_stake,
+                        target_total_stake,
+                        inp.praos_params.active_slots_coeff,
+                    )?)
+                } catch {
+                    err => Result.Err(err),
+                }
+                match win_res {
+                    .Ok(.Some(w)) => wins.push(w.slot.raw),
+                    .Ok(.None) => {},
+                    .Err(_) => break true,
+                }
+            } else {
+                false
+            }
+            if chunk_failed {
+                aborted = true
+                break
+            }
+            offset = chunk_end
+            let pm: u64 = (offset * 1_000u64) / epoch_len
+            metrics.with(|m| m.set_schedule_computing_progress(true, target_ep, pm))
+        }
+
+        if !aborted {
+            metrics.with(|m| {
+                m.write_schedule_cache(
+                    target_ep,
+                    inp.rollback_seq,
+                    target_nonce,
+                    inp.pool_id,
+                    inp.vrf_key_hash,
+                    target_pool_stake,
+                    target_total_stake,
+                    wins.view_of(),
+                )
+                m.set_schedule_computing_progress(false, target_ep, 1_000u64)
+                if m.get_schedule_requested_epoch() == .Some(target_ep) {
+                    m.set_schedule_requested_epoch(.None)
+                }
+            })
+        } else {
+            metrics.with(|m| m.set_schedule_computing_progress(false, target_ep, 0u64))
+        }
+    }
+}
+
 pub fn run_metrics_http_server(
     move listener: std.os.Fd,
     metrics: std.sync.Shared<NodeMetrics>,
     shutdown_flag: std.sync.Atomic<u64>,
-) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs } {
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.tasks.Tasks, aorta_crypto.PraosVrf } {
     defer std.sys.Net.close_quiet(move listener)
     let nb_res: Result<(), std.sys.IoError> = try {
         std.sys.Net.set_nonblocking(listener, true)?
@@ -513,141 +806,87 @@ pub fn run_metrics_http_server(
         return ()
     }
 
-    let conns: std.sync.Channel<HttpConn> = std.sync.Channel.new<HttpConn>(HTTP_MAX_CONNS)
-    let conn_count: u64 = 0u64
-    let next_id: u64 = 1u64
-    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(32u64)
-    let read_chunk: std.bytes.Bytes = std.bytes.Bytes.with_capacity(512u64)
-    let dash_hist: DashboardHistory = DashboardHistory.new()
-    dash_hist.last_sample_ns = std.sys.Clock.now()
-    dash_hist.record_sample(
-        read_linux_self_telemetry(),
-        metrics.with(|m| m.mempool_bytes.load(.Relaxed)),
-    )
+    let worker_stop = std.sync.Atomic.new(0u64)
+    scope {
+            let sched_worker = fork {
+                let mw = metrics.share()
+                defer mw.release()
+                run_schedule_background_worker(mw, worker_stop, shutdown_flag)
+            }
 
-    while shutdown_flag.load(.Relaxed) == 0u64 {
-        events.clear()
-        let pr: Result<u64, std.sys.IoError> = try {
-            Result.Ok(std.sys.Poll.wait(mut poller, mut events, .Some(HTTP_POLL_STEP_NS))?)
-        } catch {
-            err => Result.Err(err),
-        }
-        let now_ns: u64 = std.sys.Clock.now()
-        if now_ns >= dash_hist.last_sample_ns + DASHBOARD_SAMPLE_STEP_NS {
-            dash_hist.last_sample_ns = now_ns
+            let conns: std.sync.Channel<HttpConn> = std.sync.Channel.new<HttpConn>(HTTP_MAX_CONNS)
+            let conn_count: u64 = 0u64
+            let next_id: u64 = 1u64
+            let events: Vec<std.sys.PollEvent> = Vec.with_capacity(32u64)
+            let read_chunk: std.bytes.Bytes = std.bytes.Bytes.with_capacity(512u64)
+            let dash_hist: DashboardHistory = DashboardHistory.new()
+            dash_hist.last_sample_ns = std.sys.Clock.now()
             dash_hist.record_sample(
                 read_linux_self_telemetry(),
                 metrics.with(|m| m.mempool_bytes.load(.Relaxed)),
             )
-        }
 
-        let accept_ready: bool = false
-        if pr is .Ok(_) {
-            for ev in events {
-                if ev.token.raw == HTTP_LISTENER_TOKEN.raw {
-                    accept_ready = true
-                }
-            }
-        }
-
-        if conn_count > 0u64 {
-            let scan_n: u64 = conn_count
-            let next_count: u64 = 0u64
-            for _ in 0u64..scan_n {
-                let recv_res = conns.try_recv()
-                let .Ok(c) = move recv_res else { break }
-                let tok_raw: u64 = HTTP_CONN_TOKEN_BASE + c.id
-                let is_ready: bool = false
-                let has_err: bool = false
-                if pr is .Ok(_) {
-                    for ev in events {
-                        if ev.token.raw == tok_raw {
-                            if ev.error {
-                                has_err = true
-                            }
-                            if (c.phase == .Reading && (ev.readable || ev.hangup))
-                                || (c.phase == .Writing && ev.writable)
-                            {
-                                is_ready = true
-                            }
-                        }
-                    }
-                }
-                let alive: bool = if has_err || now_ns >= c.deadline_ns {
-                    false
-                } else if is_ready {
-                    match c.phase {
-                        .Reading => step_http_conn_read(mut c, mut poller, metrics, dash_hist, mut read_chunk, now_ns),
-                        .Writing => step_http_conn_write(mut c, now_ns),
-                    }
-                } else {
-                    true
-                }
-                if alive {
-                    match conns.try_send(move c) {
-                        .Ok(()) => next_count += 1u64,
-                        .Err(.Full { item }) => item.close_quiet(mut poller),
-                        .Err(.Closed { item }) => item.close_quiet(mut poller),
-                    }
-                } else {
-                    c.close_quiet(mut poller)
-                }
-            }
-            conn_count = next_count
-        }
-
-        if accept_ready {
-            loop {
-                if shutdown_flag.load(.Relaxed) != 0u64 {
-                    break
-                }
-                let acc: Result<std.os.Fd, std.sys.IoError> = try {
-                    Result.Ok(std.sys.Net.accept_nonblocking(listener)?)
+            while shutdown_flag.load(.Relaxed) == 0u64 {
+                events.clear()
+                let pr: Result<u64, std.sys.IoError> = try {
+                    Result.Ok(std.sys.Poll.wait(mut poller, mut events, .Some(HTTP_POLL_STEP_NS))?)
                 } catch {
                     err => Result.Err(err),
                 }
-                match move acc {
-                    .Ok(conn_fd) => {
-                        if conn_count >= HTTP_MAX_CONNS {
-                            std.sys.Net.close_quiet(move conn_fd)
-                            continue
+                let now_ns: u64 = std.sys.Clock.now()
+                if now_ns >= dash_hist.last_sample_ns + DASHBOARD_SAMPLE_STEP_NS {
+                    dash_hist.last_sample_ns = now_ns
+                    dash_hist.record_sample(
+                        read_linux_self_telemetry(),
+                        metrics.with(|m| m.mempool_bytes.load(.Relaxed)),
+                    )
+                }
+
+                let accept_ready: bool = false
+                if pr is .Ok(_) {
+                    for ev in events {
+                        if ev.token.raw == HTTP_LISTENER_TOKEN.raw {
+                            accept_ready = true
                         }
-                        let cnb: Result<(), std.sys.IoError> = try {
-                            std.sys.Net.set_nonblocking(conn_fd, true)?
-                            Result.Ok(())
-                        } catch {
-                            err => Result.Err(err),
+                    }
+                }
+
+                if conn_count > 0u64 {
+                    let scan_n: u64 = conn_count
+                    let next_count: u64 = 0u64
+                    for _ in 0u64..scan_n {
+                        let recv_res = conns.try_recv()
+                        let .Ok(c) = move recv_res else { break }
+                        let tok_raw: u64 = HTTP_CONN_TOKEN_BASE + c.id
+                        let is_ready: bool = false
+                        let has_err: bool = false
+                        if pr is .Ok(_) {
+                            for ev in events {
+                                if ev.token.raw == tok_raw {
+                                    if ev.error {
+                                        has_err = true
+                                    }
+                                    if (c.phase == .Reading && (ev.readable || ev.hangup))
+                                        || (c.phase == .Writing && ev.writable)
+                                    {
+                                        is_ready = true
+                                    }
+                                }
+                            }
                         }
-                        if cnb is .Err(_) {
-                            std.sys.Net.close_quiet(move conn_fd)
-                            continue
+                        let alive: bool = if has_err || now_ns >= c.deadline_ns {
+                            false
+                        } else if is_ready {
+                            match c.phase {
+                                .Reading => step_http_conn_read(mut c, mut poller, metrics, dash_hist, mut read_chunk, now_ns),
+                                .Writing => step_http_conn_write(mut c, now_ns),
+                            }
+                        } else {
+                            true
                         }
-                        let cid: u64 = next_id
-                        next_id = if next_id == 0xffff_ffffu64 { 1u64 } else { next_id + 1u64 }
-                        let tok = std.sys.Token { raw: HTTP_CONN_TOKEN_BASE + cid }
-                        let rreg: Result<(), std.sys.IoError> = try {
-                            std.sys.Poll.register_fd(mut poller, conn_fd.borrow(), tok, std.sys.Interest.of(.Readable))?
-                            Result.Ok(())
-                        } catch {
-                            err => Result.Err(err),
-                        }
-                        if rreg is .Err(_) {
-                            std.sys.Net.close_quiet(move conn_fd)
-                            continue
-                        }
-                        let c = HttpConn {
-                            id: cid,
-                            fd: move conn_fd,
-                            phase: .Reading,
-                            deadline_ns: std.sys.Clock.now() + HTTP_READ_TIMEOUT_NS,
-                            req_bytes: Vec.with_capacity(512u64),
-                            resp_bytes: std.bytes.Bytes.new(),
-                            send_off: 0u64,
-                        }
-                        let keep: bool = step_http_conn_read(mut c, mut poller, metrics, dash_hist, mut read_chunk, std.sys.Clock.now())
-                        if keep {
+                        if alive {
                             match conns.try_send(move c) {
-                                .Ok(()) => conn_count += 1u64,
+                                .Ok(()) => next_count += 1u64,
                                 .Err(.Full { item }) => item.close_quiet(mut poller),
                                 .Err(.Closed { item }) => item.close_quiet(mut poller),
                             }
@@ -655,16 +894,81 @@ pub fn run_metrics_http_server(
                             c.close_quiet(mut poller)
                         }
                     }
-                    .Err(err) => {
-                        if err.is_interrupted() {
-                            continue
+                    conn_count = next_count
+                }
+
+                if accept_ready {
+                    loop {
+                        if shutdown_flag.load(.Relaxed) != 0u64 {
+                            break
                         }
-                        break
+                        let acc: Result<std.os.Fd, std.sys.IoError> = try {
+                            Result.Ok(std.sys.Net.accept_nonblocking(listener)?)
+                        } catch {
+                            err => Result.Err(err),
+                        }
+                        match move acc {
+                            .Ok(conn_fd) => {
+                                if conn_count >= HTTP_MAX_CONNS {
+                                    std.sys.Net.close_quiet(move conn_fd)
+                                    continue
+                                }
+                                let cnb: Result<(), std.sys.IoError> = try {
+                                    std.sys.Net.set_nonblocking(conn_fd, true)?
+                                    Result.Ok(())
+                                } catch {
+                                    err => Result.Err(err),
+                                }
+                                if cnb is .Err(_) {
+                                    std.sys.Net.close_quiet(move conn_fd)
+                                    continue
+                                }
+                                let cid: u64 = next_id
+                                next_id = if next_id == 0xffff_ffffu64 { 1u64 } else { next_id + 1u64 }
+                                let tok = std.sys.Token { raw: HTTP_CONN_TOKEN_BASE + cid }
+                                let rreg: Result<(), std.sys.IoError> = try {
+                                    std.sys.Poll.register_fd(mut poller, conn_fd.borrow(), tok, std.sys.Interest.of(.Readable))?
+                                    Result.Ok(())
+                                } catch {
+                                    err => Result.Err(err),
+                                }
+                                if rreg is .Err(_) {
+                                    std.sys.Net.close_quiet(move conn_fd)
+                                    continue
+                                }
+                                let c = HttpConn {
+                                    id: cid,
+                                    fd: move conn_fd,
+                                    phase: .Reading,
+                                    deadline_ns: std.sys.Clock.now() + HTTP_READ_TIMEOUT_NS,
+                                    req_bytes: Vec.with_capacity(512u64),
+                                    resp_bytes: std.bytes.Bytes.new(),
+                                    send_off: 0u64,
+                                }
+                                let keep: bool = step_http_conn_read(mut c, mut poller, metrics, dash_hist, mut read_chunk, std.sys.Clock.now())
+                                if keep {
+                                    match conns.try_send(move c) {
+                                        .Ok(()) => conn_count += 1u64,
+                                        .Err(.Full { item }) => item.close_quiet(mut poller),
+                                        .Err(.Closed { item }) => item.close_quiet(mut poller),
+                                    }
+                                } else {
+                                    c.close_quiet(mut poller)
+                                }
+                            }
+                            .Err(err) => {
+                                if err.is_interrupted() {
+                                    continue
+                                }
+                                break
+                            }
+                        }
                     }
                 }
             }
-        }
-    }
 
-    std.sync.Channel.close_drain(move conns, |move c| c.close_quiet(mut poller))
+            std.sync.Channel.close_drain(move conns, |move c| c.close_quiet(mut poller))
+            worker_stop.store(1u64, .Relaxed)
+            std.tasks.Task.join_ok(move sched_worker)
+        }
 }
