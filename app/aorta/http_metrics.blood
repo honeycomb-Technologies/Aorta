@@ -9,6 +9,7 @@ namespace aorta
 
 priv const HTTP_MAX_REQUEST_BYTES: u64 = 4_096u64
 priv const HTTP_POLL_STEP_NS: u64 = 50_000_000u64
+priv const DASHBOARD_SAMPLE_STEP_NS: u64 = 2_000_000_000u64
 priv const HTTP_READ_TIMEOUT_NS: u64 = 2_000_000_000u64
 priv const HTTP_SEND_TIMEOUT_NS: u64 = 4_000_000_000u64
 priv const HTTP_MAX_CONNS: u64 = 32u64
@@ -265,11 +266,13 @@ pub fn build_http_response_no_cache(status: str, content_type: str, body: str, i
     "HTTP/1.1 ${status}\r\nContent-Type: ${content_type}\r\nCache-Control: no-store\r\nContent-Length: ${body_len}\r\nConnection: close\r\n\r\n${body}"
 }
 
-/// Routes a parsed HTTP request against a lock-free `MetricsSnapshot` and OS `ProcessTelemetry`.
-pub fn route_metrics_http_with_proc(
+/// Routes a parsed HTTP request against a lock-free `MetricsSnapshot`, OS `ProcessTelemetry`,
+/// and rolling pure-Blood `DashboardHistory`.
+pub fn route_metrics_http_with_history(
     req: Option<HttpRequestLine>,
     snap: MetricsSnapshot,
     proc_stats: ProcessTelemetry,
+    hist: DashboardHistory,
 ) -> str {
     let .Some(r) = req else {
         return build_http_response("400 Bad Request", "text/plain; charset=utf-8", "bad request\n")
@@ -279,7 +282,11 @@ pub fn route_metrics_http_with_proc(
     }
     let is_head: bool = r.method == "HEAD"
     if r.path == "/" || r.path == "/dashboard" {
-        let html: str = render_dashboard_html()
+        let html: str = render_dashboard_html_with_state(snap, proc_stats, hist)
+        return build_http_response_no_cache("200 OK", "text/html; charset=utf-8", html, is_head)
+    }
+    if r.path == "/dashboard/partial" {
+        let html: str = render_dashboard_live(snap, proc_stats, hist)
         return build_http_response_no_cache("200 OK", "text/html; charset=utf-8", html, is_head)
     }
     if r.path == "/api/status" {
@@ -306,6 +313,15 @@ pub fn route_metrics_http_with_proc(
         return build_http_response_no_cache(code, "application/json", snap.render_health_json(), is_head)
     }
     build_http_response("404 Not Found", "text/plain; charset=utf-8", "not found\n")
+}
+
+/// Routes a parsed HTTP request against a lock-free `MetricsSnapshot` and OS `ProcessTelemetry`.
+pub fn route_metrics_http_with_proc(
+    req: Option<HttpRequestLine>,
+    snap: MetricsSnapshot,
+    proc_stats: ProcessTelemetry,
+) -> str {
+    route_metrics_http_with_history(req, snap, proc_stats, DashboardHistory.new())
 }
 
 /// Routes a parsed HTTP request against a lock-free `MetricsSnapshot`.
@@ -366,6 +382,7 @@ priv fn step_http_conn_read(
     mut c: HttpConn,
     mut poller: std.sys.Poller,
     metrics: std.sync.Shared<NodeMetrics>,
+    hist: DashboardHistory,
     mut chunk: std.bytes.Bytes,
     now_ns: u64,
 ) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs } {
@@ -413,7 +430,12 @@ priv fn step_http_conn_read(
     let req = parse_http_request_line(c.req_bytes.view_of())
     let snap: MetricsSnapshot = metrics.with(|m| m.snapshot())
     let needs_proc: bool = match req {
-        .Some(r) => r.path == "/api/status",
+        .Some(r) => {
+            r.path == "/"
+                || r.path == "/dashboard"
+                || r.path == "/dashboard/partial"
+                || r.path == "/api/status"
+        }
         .None => false,
     }
     let proc_stats: ProcessTelemetry = if needs_proc {
@@ -421,7 +443,7 @@ priv fn step_http_conn_read(
     } else {
         ProcessTelemetry.empty()
     }
-    let resp: str = route_metrics_http_with_proc(req, snap, proc_stats)
+    let resp: str = route_metrics_http_with_history(req, snap, proc_stats, hist)
     c.resp_bytes = std.bytes.Bytes.from_vec(std.bytes.of_str(resp))
     c.send_off = 0u64
     c.phase = .Writing
@@ -515,6 +537,12 @@ pub fn run_metrics_http_server(
     let next_id: u64 = 1u64
     let events: Vec<std.sys.PollEvent> = Vec.with_capacity(32u64)
     let read_chunk: std.bytes.Bytes = std.bytes.Bytes.with_capacity(512u64)
+    let dash_hist: DashboardHistory = DashboardHistory.new()
+    dash_hist.last_sample_ns = std.sys.Clock.now()
+    dash_hist.record_sample(
+        read_linux_self_telemetry(),
+        metrics.with(|m| m.mempool_bytes.load(.Relaxed)),
+    )
 
     while shutdown_flag.load(.Relaxed) == 0u64 {
         events.clear()
@@ -524,6 +552,13 @@ pub fn run_metrics_http_server(
             err => Result.Err(err),
         }
         let now_ns: u64 = std.sys.Clock.now()
+        if now_ns >= dash_hist.last_sample_ns + DASHBOARD_SAMPLE_STEP_NS {
+            dash_hist.last_sample_ns = now_ns
+            dash_hist.record_sample(
+                read_linux_self_telemetry(),
+                metrics.with(|m| m.mempool_bytes.load(.Relaxed)),
+            )
+        }
 
         let accept_ready: bool = false
         if pr is .Ok(_) {
@@ -562,7 +597,7 @@ pub fn run_metrics_http_server(
                     false
                 } else if is_ready {
                     match c.phase {
-                        .Reading => step_http_conn_read(mut c, mut poller, metrics, mut read_chunk, now_ns),
+                        .Reading => step_http_conn_read(mut c, mut poller, metrics, dash_hist, mut read_chunk, now_ns),
                         .Writing => step_http_conn_write(mut c, now_ns),
                     }
                 } else {
@@ -630,7 +665,7 @@ pub fn run_metrics_http_server(
                             resp_bytes: std.bytes.Bytes.new(),
                             send_off: 0u64,
                         }
-                        let keep: bool = step_http_conn_read(mut c, mut poller, metrics, mut read_chunk, std.sys.Clock.now())
+                        let keep: bool = step_http_conn_read(mut c, mut poller, metrics, dash_hist, mut read_chunk, std.sys.Clock.now())
                         if keep {
                             match conns.try_send(move c) {
                                 .Ok(()) => conn_count += 1u64,
