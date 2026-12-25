@@ -42,6 +42,7 @@ pub linear enum ForgingSigner {
     RemoteAgent {
         vrf_sk: aorta_crypto.VrfSecretKey,
         cold_vkey: aorta_crypto.Ed25519PublicKey,
+        pool_id: aorta_types.PoolId,
         opcert: aorta_codec.OperationalCert,
         agent_socket: str,
         vrf_skey_path: str,
@@ -64,6 +65,15 @@ pub fn ForgingSigner.is_block_producer(s: ForgingSigner) -> bool {
         .Relay => false,
         .Local { .. } => true,
         .RemoteAgent { .. } => true,
+    }
+}
+
+/// Returns the loaded stake pool id when running as a block producer.
+pub fn ForgingSigner.pool_id(s: ForgingSigner) -> Option<aorta_types.PoolId> {
+    match s {
+        .Relay => .None,
+        .Local { creds, .. } => .Some(creds.pool_id()),
+        .RemoteAgent { pool_id, .. } => .Some(pool_id),
     }
 }
 
@@ -154,6 +164,7 @@ pub linear struct NodeCore {
     pub config: NodeConfig,
     pub topology: aorta_net.TopologyConfig,
     pub topology_path: str,
+    pub db_path: str,
     pub network_magic: aorta_types.NetworkMagic,
     pub slot_clock: SlotClock,
     pub chain_db: aorta_storage.ChainDb,
@@ -1199,6 +1210,7 @@ priv fn load_forging_signer(
             .RemoteAgent {
                 vrf_sk,
                 cold_vkey: loaded_oc.cold_vkey,
+                pool_id: aorta_crypto.pool_id_from_vkey(loaded_oc.cold_vkey),
                 opcert: loaded_oc.opcert,
                 agent_socket: agent_socket.clone(),
                 vrf_skey_path: vrf_skey_path.clone(),
@@ -1255,6 +1267,78 @@ priv fn wall_unix_ms() -> u64 needs { std.sys.Clock } {
     }
 }
 
+priv fn file_regular_bytes(path: str) -> u64 needs { std.sys.Fs } {
+    let st_res: Result<std.sys.Stat, std.sys.IoError> = try {
+        Result.Ok(std.sys.Fs.lstat(path)?)
+    } catch {
+        err => Result.Err(err),
+    }
+    match st_res {
+        .Ok(st) => if st.kind is .File { st.len } else { 0u64 },
+        .Err(_) => 0u64,
+    }
+}
+
+priv fn sum_dir_regular_bytes(dir: str) -> u64 needs { std.sys.Fs } {
+    let ls_res: Result<Vec<std.sys.DirEntry>, std.sys.IoError> = try {
+        Result.Ok(std.sys.Fs.list(dir)?)
+    } catch {
+        err => Result.Err(err),
+    }
+    let .Ok(entries) = ls_res else { return 0u64 }
+    let total: u64 = 0u64
+    for i in 0u64..entries.len() {
+        let full: str = std.path.join(dir, entries[i].name)
+        total += file_regular_bytes(full)
+    }
+    total
+}
+
+priv fn refresh_chain_and_storage_metrics(
+    db_path: str,
+    canonical_chain: [CanonicalBlockRecord],
+    shared_metrics: std.sync.Shared<NodeMetrics>,
+    refresh_disk: bool,
+) needs { std.sys.Fs } {
+    let n: u64 = canonical_chain.len()
+    let density_ppm: u64 = 0u64
+    let has_density: bool = false
+    if n >= 2u64 {
+        let end_idx: u64 = n - 1u64
+        let window: u64 = 2_160u64
+        let start_idx: u64 = if end_idx > window { end_idx - window } else { 0u64 }
+        let start_slot: u64 = canonical_chain[start_idx].summary.slot.raw
+        let end_slot: u64 = canonical_chain[end_idx].summary.slot.raw
+        if end_slot > start_slot {
+            let blk_span: u64 = end_idx - start_idx
+            density_ppm = (blk_span * 1_000_000u64) / (end_slot - start_slot)
+            has_density = true
+        }
+    }
+    if refresh_disk {
+        let imm_dir: str = std.path.join(std.path.join(db_path, "immutable"), "chunks")
+        let vol_dir: str = std.path.join(db_path, "volatile")
+        let led_dir: str = std.path.join(db_path, "ledger")
+        let chain_bytes: u64 = sum_dir_regular_bytes(imm_dir) + sum_dir_regular_bytes(vol_dir)
+        let ledger_bytes: u64 = sum_dir_regular_bytes(led_dir)
+        let sql_bytes: u64 = file_regular_bytes(std.path.join(db_path, "index.sqlite"))
+            + file_regular_bytes(std.path.join(db_path, "index.sqlite-wal"))
+            + file_regular_bytes(std.path.join(db_path, "index.sqlite-shm"))
+        shared_metrics.with(|m| {
+            if has_density {
+                m.chain_density_ppm.store(density_ppm, .Relaxed)
+            }
+            m.db_chain_bytes.store(chain_bytes, .Relaxed)
+            m.db_ledger_bytes.store(ledger_bytes, .Relaxed)
+            m.db_sql_bytes.store(sql_bytes, .Relaxed)
+        })
+    } else if has_density {
+        shared_metrics.with(|m| {
+            m.chain_density_ppm.store(density_ppm, .Relaxed)
+        })
+    }
+}
+
 priv fn sync_metrics_from_state(
     shared_metrics: std.sync.Shared<NodeMetrics>,
     ledger: aorta_ledger.LedgerState,
@@ -1277,6 +1361,7 @@ priv fn sync_metrics_from_state(
     let utxo_cnt: u64 = ledger.live_utxo_count()
     let mp_len: u64 = mempool.len()
     let mp_bytes: u64 = mempool.total_bytes()
+    let mp_cap: u64 = mempool.capacity_bytes()
     let proto_maj: u64 = ledger.pparams.protocol_version.major
     let proto_min: u64 = ledger.pparams.protocol_version.minor
     let active_stake: u64 = ledger.snapshots.go.total_active_stake
@@ -1284,6 +1369,7 @@ priv fn sync_metrics_from_state(
     let reserves_lov: u64 = ledger.treasury.reserves.lovelace
     let fee_pot_lov: u64 = ledger.treasury.fee_pot.lovelace
     let cur_kes: u64 = slot_clock.kes_period_of_slot(current_slot).raw
+    let slots_per_kes: u64 = slot_clock.slots_per_kes_period
     let (has_oc, start_p, exp_p, seq_no, rem_p): (bool, u64, u64, u64, u64) = match signer {
         .Relay => (false, 0u64, 0u64, 0u64, 0u64),
         .Local { creds, .. } => {
@@ -1300,6 +1386,30 @@ priv fn sync_metrics_from_state(
             (true, sp, exp, opcert.sequence_number, rem)
         }
     }
+    let pool_mark: u64 = 0u64
+    let pool_set: u64 = 0u64
+    let pool_go: u64 = 0u64
+    let pool_blocks_ep: u64 = 0u64
+    let onchain_present: u64 = 0u64
+    let onchain_seq: u64 = 0u64
+    let creds_valid: u64 = 0u64
+    if signer.pool_id() is .Some(pid) {
+        pool_mark = aorta_ledger.pool_stake(ledger.snapshots.mark, pid)
+        pool_set = aorta_ledger.pool_stake(ledger.snapshots.set, pid)
+        pool_go = aorta_ledger.pool_stake(ledger.snapshots.go, pid)
+        if ledger.pools.get_view(pid) is .Some(prec) {
+            pool_blocks_ep = prec.blocks_minted_in_epoch
+            if prec.last_ocert_counter is .Some(cnt) {
+                onchain_present = 1u64
+                onchain_seq = cnt
+            }
+        }
+        let kes_ok: bool = has_oc && cur_kes >= start_p && cur_kes < exp_p
+        let oc_ok: bool = onchain_present == 0u64 || (seq_no >= onchain_seq && seq_no <= onchain_seq + 1u64)
+        if kes_ok && oc_ok {
+            creds_valid = 1u64
+        }
+    }
     shared_metrics.with(|m| {
         m.block_num.store(tip_block_raw, .Relaxed)
         m.slot_num.store(tip_slot_raw, .Relaxed)
@@ -1310,12 +1420,21 @@ priv fn sync_metrics_from_state(
         m.utxo_count.store(utxo_cnt, .Relaxed)
         m.txs_in_mempool.store(mp_len, .Relaxed)
         m.mempool_bytes.store(mp_bytes, .Relaxed)
+        m.mempool_capacity_bytes.store(mp_cap, .Relaxed)
         m.protocol_major.store(proto_maj, .Relaxed)
         m.protocol_minor.store(proto_min, .Relaxed)
         m.active_stake_lovelace.store(active_stake, .Relaxed)
         m.treasury_lovelace.store(treasury_lov, .Relaxed)
         m.reserves_lovelace.store(reserves_lov, .Relaxed)
         m.fee_pot_lovelace.store(fee_pot_lov, .Relaxed)
+        m.slots_per_kes_period.store(slots_per_kes, .Relaxed)
+        m.pool_stake_mark_lovelace.store(pool_mark, .Relaxed)
+        m.pool_stake_set_lovelace.store(pool_set, .Relaxed)
+        m.pool_stake_go_lovelace.store(pool_go, .Relaxed)
+        m.pool_blocks_epoch.store(pool_blocks_ep, .Relaxed)
+        m.opcert_onchain_present.store(onchain_present, .Relaxed)
+        m.opcert_onchain_issue_no.store(onchain_seq, .Relaxed)
+        m.credentials_valid.store(creds_valid, .Relaxed)
         if tip_hash_opt is .Some(h) {
             m.set_tip_hash(h)
         }
@@ -2119,6 +2238,12 @@ pub fn NodeCore.open(
         loaded.shelley.max_kes_evolutions,
         cur_slot,
     )
+    refresh_chain_and_storage_metrics(
+        args.database_path,
+        canonical_chain.view_of(),
+        metrics,
+        true,
+    )
 
     match state_mode {
         .MithrilImmutableAnchor { snapshot_hash, anchor_slot, .. } => {
@@ -2209,6 +2334,7 @@ pub fn NodeCore.open(
         config,
         topology,
         topology_path: args.topology_path.clone(),
+        db_path: args.database_path.clone(),
         network_magic: loaded.shelley.network_magic,
         slot_clock,
         chain_db,
@@ -2539,6 +2665,7 @@ pub fn NodeCore.on_slot_tick(
         config,
         topology,
         topology_path,
+        db_path,
         network_magic,
         slot_clock,
         chain_db,
@@ -2585,7 +2712,7 @@ pub fn NodeCore.on_slot_tick(
             }
             (win_res, .Local { creds, paths }, true)
         }
-        .RemoteAgent { vrf_sk, cold_vkey, opcert, agent_socket, vrf_skey_path, opcert_path } => {
+        .RemoteAgent { vrf_sk, cold_vkey, pool_id, opcert, agent_socket, vrf_skey_path, opcert_path } => {
             let win_res: Result<Option<aorta_forger.SlotLeaderWin>, aorta_forger.ForgerError> = try {
                 if is_battle {
                     let battle_eval = aorta_forger.ledger_for_slot(parent_ledger, slot)
@@ -2603,7 +2730,7 @@ pub fn NodeCore.on_slot_tick(
             }
             (
                 win_res,
-                .RemoteAgent { vrf_sk, cold_vkey, opcert, agent_socket, vrf_skey_path, opcert_path },
+                .RemoteAgent { vrf_sk, cold_vkey, pool_id, opcert, agent_socket, vrf_skey_path, opcert_path },
                 true,
             )
         }
@@ -2699,13 +2826,13 @@ pub fn NodeCore.on_slot_tick(
                                 }
                             }
                         }
-                        .RemoteAgent { vrf_sk, cold_vkey, opcert, agent_socket, vrf_skey_path, opcert_path } => {
+                        .RemoteAgent { vrf_sk, cold_vkey, pool_id, opcert, agent_socket, vrf_skey_path, opcert_path } => {
                             if rival_summary is .Some(rival_hdr)
                                 && !aorta_forger.would_win_slot_battle(win, rival_hdr, opcert.sequence_number)
                             {
                                 metrics.with(|m| { let _ = m.forge_didnt_adopt.fetch_add(1u64, .Relaxed) })
                                 (
-                                    .RemoteAgent { vrf_sk, cold_vkey, opcert, agent_socket, vrf_skey_path, opcert_path },
+                                    .RemoteAgent { vrf_sk, cold_vkey, pool_id, opcert, agent_socket, vrf_skey_path, opcert_path },
                                     .None,
                                     .Some(.LostSlotBattle { slot }),
                                 )
@@ -2729,14 +2856,14 @@ pub fn NodeCore.on_slot_tick(
                                 }
                                 match f_res {
                                     .Ok(fb) => (
-                                        .RemoteAgent { vrf_sk, cold_vkey, opcert, agent_socket, vrf_skey_path, opcert_path },
+                                        .RemoteAgent { vrf_sk, cold_vkey, pool_id, opcert, agent_socket, vrf_skey_path, opcert_path },
                                         .Some(fb),
                                         .None,
                                     ),
                                     .Err(fe) => {
                                         metrics.with(|m| { let _ = m.forge_didnt_adopt.fetch_add(1u64, .Relaxed) })
                                         (
-                                            .RemoteAgent { vrf_sk, cold_vkey, opcert, agent_socket, vrf_skey_path, opcert_path },
+                                            .RemoteAgent { vrf_sk, cold_vkey, pool_id, opcert, agent_socket, vrf_skey_path, opcert_path },
                                             .None,
                                             .Some(.ForgeSkipped { slot, reason: "${fe}" }),
                                         )
@@ -2753,6 +2880,7 @@ pub fn NodeCore.on_slot_tick(
         config,
         topology,
         topology_path,
+        db_path,
         network_magic,
         slot_clock,
         chain_db,
@@ -2986,6 +3114,12 @@ priv fn NodeCore.on_inbound_block_inner(
                     core.max_kes_evolutions,
                     summary.slot,
                 )
+                refresh_chain_and_storage_metrics(
+                    core.db_path,
+                    core.canonical_chain.view_of(),
+                    core.metrics,
+                    core.ledger.tip.block_no.raw % 10u64 == 0u64,
+                )
                 core.logger.info(
                     "chain",
                     "adopted inbound block",
@@ -3124,6 +3258,12 @@ priv fn NodeCore.on_inbound_block_inner(
                     core.signer,
                     core.max_kes_evolutions,
                     summary.slot,
+                )
+                refresh_chain_and_storage_metrics(
+                    core.db_path,
+                    core.canonical_chain.view_of(),
+                    core.metrics,
+                    core.ledger.tip.block_no.raw % 10u64 == 0u64,
                 )
                 core.logger.info(
                     "chain",
@@ -3402,6 +3542,12 @@ priv fn NodeCore.on_inbound_block_inner(
         core.signer,
         core.max_kes_evolutions,
         summary.slot,
+    )
+    refresh_chain_and_storage_metrics(
+        core.db_path,
+        core.canonical_chain.view_of(),
+        core.metrics,
+        core.ledger.tip.block_no.raw % 10u64 == 0u64,
     )
     core.logger.info(
         "chain",
@@ -4185,6 +4331,7 @@ pub fn NodeCore.on_hot_reload(
         config,
         topology,
         topology_path,
+        db_path,
         network_magic,
         slot_clock,
         chain_db,
@@ -4218,7 +4365,7 @@ pub fn NodeCore.on_hot_reload(
                 }
             }
         }
-        .RemoteAgent { vrf_sk, cold_vkey, opcert, agent_socket, vrf_skey_path, opcert_path } => {
+        .RemoteAgent { vrf_sk, cold_vkey, pool_id, opcert, agent_socket, vrf_skey_path, opcert_path } => {
             let vrf_res: Result<aorta_crypto.VrfSecretKey, aorta_keys.KeyError> = try {
                 Result.Ok(aorta_keys.load_vrf_skey_file(vrf_skey_path)?)
             } catch {
@@ -4244,6 +4391,7 @@ pub fn NodeCore.on_hot_reload(
                     .RemoteAgent {
                         vrf_sk: next_vrf,
                         cold_vkey: loaded_oc.cold_vkey,
+                        pool_id: aorta_crypto.pool_id_from_vkey(loaded_oc.cold_vkey),
                         opcert: loaded_oc.opcert,
                         agent_socket,
                         vrf_skey_path,
@@ -4253,7 +4401,7 @@ pub fn NodeCore.on_hot_reload(
                 ),
                 .Err(err) => {
                     logger.warn("keys", "remote opcert hot reload failed; preserved existing opcert", [kv_str("error", "${err}")])
-                    (.RemoteAgent { vrf_sk: next_vrf, cold_vkey, opcert, agent_socket, vrf_skey_path, opcert_path }, false)
+                    (.RemoteAgent { vrf_sk: next_vrf, cold_vkey, pool_id, opcert, agent_socket, vrf_skey_path, opcert_path }, false)
                 }
             }
         }
@@ -4303,6 +4451,7 @@ pub fn NodeCore.on_hot_reload(
             config,
             topology: next_topology,
             topology_path,
+            db_path,
             network_magic,
             slot_clock,
             chain_db,
