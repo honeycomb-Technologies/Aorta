@@ -837,6 +837,19 @@ pub fn PeerSharingClientSession.request_peers(
     }
 }
 
+pub fn PeerSharingClientSession.request_peers_filtered(
+    mut s: PeerSharingClientSession,
+    mut b: MuxBearer,
+    amount: u8,
+    allow_loopback: bool,
+) -> Vec<aorta_ouroboros.PeerAddress>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { NetError }
+{
+    let raw: Vec<aorta_ouroboros.PeerAddress> = s.request_peers(mut b, amount)?
+    aorta_ouroboros.bound_shared_peers(raw.view_of(), amount, allow_loopback)
+}
+
 pub fn PeerSharingClientSession.done(
     mut s: PeerSharingClientSession,
     mut b: MuxBearer,
@@ -907,6 +920,291 @@ pub fn PeerSharingServerSession.serve_next(
         }
         .Done => .Done,
     }
+}
+
+pub fn PeerSharingServerSession.serve_next_filtered(
+    mut s: PeerSharingServerSession,
+    mut b: MuxBearer,
+    available_peers: [aorta_ouroboros.PeerAddress],
+    allow_loopback: bool,
+) -> PeerSharingServed
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { NetError }
+{
+    match s.recv_request(mut b)? {
+        .ShareRequest { amount } => {
+            let selected: Vec<aorta_ouroboros.PeerAddress> = aorta_ouroboros.bound_shared_peers(
+                available_peers,
+                amount,
+                allow_loopback,
+            )
+            let sent: u64 = selected.len()
+            s.send_peers(mut b, move selected)?
+            .Shared { requested: amount, sent }
+        }
+        .Done => .Done,
+    }
+}
+
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum PeerSessionPhase {
+    Cold,
+    Warm,
+    Hot,
+}
+
+@derive(Eq, Show)
+pub struct PeerSession {
+    pub phase: PeerSessionPhase,
+    pub peer_sharing_mode: aorta_ouroboros.PeerSharingMode,
+    pub keep_alive: KeepAliveClientSession,
+    pub peer_sharing: PeerSharingClientSession,
+    pub chain_sync: ChainSyncClientSession,
+    pub block_fetch: BlockFetchClientSession,
+    pub tx_submission: TxSubmissionClientSession,
+    pub chain_sync_stopping: bool,
+    pub tx_submission_stopping: bool,
+}
+
+pub fn PeerSession.new_warm(
+    peer_sharing_mode: aorta_ouroboros.PeerSharingMode,
+    timeout_ns: Option<u64>,
+) -> PeerSession {
+    PeerSession {
+        phase: .Warm,
+        peer_sharing_mode,
+        keep_alive: KeepAliveClientSession.new().with_timeout(timeout_ns),
+        peer_sharing: PeerSharingClientSession.new().with_timeout(timeout_ns),
+        chain_sync: ChainSyncClientSession.new_ntn().with_timeout(timeout_ns),
+        block_fetch: BlockFetchClientSession.new().with_timeout(timeout_ns),
+        tx_submission: TxSubmissionClientSession.new().with_timeout(timeout_ns),
+        chain_sync_stopping: false,
+        tx_submission_stopping: false,
+    }
+}
+
+pub fn PeerSession.is_warm_or_hot(s: PeerSession) -> bool {
+    !(s.phase is .Cold)
+}
+
+pub fn PeerSession.is_hot(s: PeerSession) -> bool {
+    s.phase is .Hot
+}
+
+pub fn PeerSession.active_protocols(s: PeerSession) -> Vec<aorta_ouroboros.MiniProtocolId> {
+    let protos: Vec<aorta_ouroboros.MiniProtocolId> = Vec.with_capacity(5u64)
+    match s.phase {
+        .Cold => {},
+        .Warm => {
+            protos.push(.KeepAlive)
+            if s.peer_sharing_mode == .Enabled && s.peer_sharing.state == .Idle {
+                protos.push(.PeerSharing)
+            }
+            if s.chain_sync_stopping {
+                protos.push(.ChainSync)
+            }
+            if s.tx_submission_stopping {
+                protos.push(.TxSubmission)
+            }
+        }
+        .Hot => {
+            protos.push(.KeepAlive)
+            protos.push(.ChainSync)
+            protos.push(.BlockFetch)
+            protos.push(.TxSubmission)
+            if s.peer_sharing_mode == .Enabled && s.peer_sharing.state == .Idle {
+                protos.push(.PeerSharing)
+            }
+        }
+    }
+    protos
+}
+
+pub fn PeerSession.ping_keep_alive(
+    mut s: PeerSession,
+    mut b: MuxBearer,
+    cookie: u16,
+) -> u16
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { NetError }
+{
+    if s.phase is .Cold {
+        fail NetError.ProtocolError { err: .UnexpectedMessage }
+    }
+    s.keep_alive.ping(mut b, cookie)?
+}
+
+pub fn PeerSession.request_peer_share(
+    mut s: PeerSession,
+    mut b: MuxBearer,
+    amount: u8,
+    allow_loopback: bool,
+) -> Vec<aorta_ouroboros.PeerAddress>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { NetError }
+{
+    if s.phase is .Cold || s.peer_sharing_mode != .Enabled {
+        fail NetError.ProtocolError { err: .UnexpectedMessage }
+    }
+    s.peer_sharing.request_peers_filtered(mut b, amount, allow_loopback)?
+}
+
+pub fn PeerSession.promote_warm_to_hot(
+    mut s: PeerSession,
+    mut b: MuxBearer,
+    move locator_points: Vec<aorta_types.Point>,
+    timeout_ns: Option<u64>,
+) -> IntersectOutcome
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { NetError }
+{
+    if s.phase is .Cold {
+        fail NetError.ProtocolError { err: .UnexpectedMessage }
+    }
+    s.chain_sync_stopping = false
+    s.tx_submission_stopping = false
+    if s.chain_sync.state == .Done {
+        s.chain_sync = ChainSyncClientSession.new_ntn().with_timeout(timeout_ns)
+    }
+    let outcome: IntersectOutcome = if s.chain_sync.state == .Idle {
+        s.chain_sync.find_intersect(mut b, move locator_points)?
+    } else {
+        let zero_tip = aorta_types.Tip {
+            point: .Origin,
+            block_no: aorta_types.BlockNo { raw: 0u64 },
+        }
+        .Found { point: .Origin, tip: zero_tip }
+    }
+    s.block_fetch = BlockFetchClientSession.new().with_timeout(timeout_ns)
+    if s.tx_submission.state is .Init || s.tx_submission.state is .Done {
+        s.tx_submission = TxSubmissionClientSession.new().with_timeout(timeout_ns)
+        s.tx_submission.init(mut b)?
+    }
+    s.phase = .Hot
+    outcome
+}
+
+pub fn PeerSession.demote_hot_to_warm(
+    mut s: PeerSession,
+    mut b: MuxBearer,
+)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { NetError }
+{
+    if !(s.phase is .Hot) {
+        fail NetError.ProtocolError { err: .UnexpectedMessage }
+    }
+    if s.block_fetch.state == .Idle {
+        s.block_fetch.done(mut b)?
+    }
+    if s.chain_sync.state == .Idle {
+        s.chain_sync.done(mut b)?
+        s.chain_sync_stopping = false
+    } else if s.chain_sync.state == .Done {
+        s.chain_sync_stopping = false
+    } else {
+        s.chain_sync_stopping = true
+    }
+    if s.tx_submission.state is .TxIdsBlocking { .. } {
+        s.tx_submission.done(mut b)?
+        s.tx_submission_stopping = false
+    } else if s.tx_submission.state is .Init || s.tx_submission.state is .Done {
+        s.tx_submission_stopping = false
+    } else {
+        s.tx_submission_stopping = true
+    }
+    s.phase = .Warm
+}
+
+pub fn PeerSession.poll_warm_drain(
+    mut s: PeerSession,
+    mut b: MuxBearer,
+)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { NetError }
+{
+    if !(s.phase is .Warm) {
+        return ()
+    }
+    if s.chain_sync_stopping {
+        if s.chain_sync.state == .Idle {
+            s.chain_sync.done(mut b)?
+            s.chain_sync_stopping = false
+        } else if s.chain_sync.state == .Done {
+            s.chain_sync_stopping = false
+        } else {
+            let _ = s.chain_sync.poll_next_duplex(mut b)?
+            if s.chain_sync.state == .Idle {
+                s.chain_sync.done(mut b)?
+                s.chain_sync_stopping = false
+            }
+        }
+    }
+    if s.tx_submission_stopping {
+        if s.tx_submission.state is .TxIdsBlocking { .. } {
+            s.tx_submission.done(mut b)?
+            s.tx_submission_stopping = false
+        } else if s.tx_submission.state is .Init || s.tx_submission.state is .Done {
+            s.tx_submission_stopping = false
+        } else if s.tx_submission.state is .TxIdsNonBlocking { .. } {
+            s.tx_submission.reply_tx_ids(mut b, Vec.new())?
+        } else if s.tx_submission.state is .Txs { .. } {
+            s.tx_submission.reply_txs(mut b, Vec.new())?
+        } else if b.has_complete_cbor_mode(.TxSubmission, b.rx_mode()) {
+            match s.tx_submission.recv_request(mut b)? {
+                .RequestTxIds { blocking, .. } => {
+                    if blocking {
+                        s.tx_submission.done(mut b)?
+                        s.tx_submission_stopping = false
+                    } else {
+                        s.tx_submission.reply_tx_ids(mut b, Vec.new())?
+                    }
+                }
+                .RequestTxs { .. } => {
+                    s.tx_submission.reply_txs(mut b, Vec.new())?
+                }
+            }
+        }
+    }
+}
+
+pub fn PeerSession.demote_warm_to_cold(
+    mut s: PeerSession,
+    mut b: MuxBearer,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if s.phase is .Cold {
+        return ()
+    }
+    if s.phase is .Hot {
+        let _dh: Result<(), NetError> = try {
+            s.demote_hot_to_warm(mut b)?
+            Result.Ok(())
+        } catch {
+            err => Result.Err(err),
+        }
+        let _ = _dh is .Ok(_)
+    }
+    if s.keep_alive.state == .Client {
+        let _ka: Result<(), NetError> = try {
+            s.keep_alive.done(mut b)?
+            Result.Ok(())
+        } catch {
+            err => Result.Err(err),
+        }
+        let _ = _ka is .Ok(_)
+    }
+    if s.peer_sharing_mode == .Enabled && s.peer_sharing.state == .Idle {
+        let _ps: Result<(), NetError> = try {
+            s.peer_sharing.done(mut b)?
+            Result.Ok(())
+        } catch {
+            err => Result.Err(err),
+        }
+        let _ = _ps is .Ok(_)
+    }
+    s.chain_sync_stopping = false
+    s.tx_submission_stopping = false
+    s.phase = .Cold
 }
 
 pub enum LocalTxSubmitOutcome {

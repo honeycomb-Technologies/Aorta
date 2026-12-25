@@ -7,6 +7,8 @@ priv const RUNTIME_HANDSHAKE_TIMEOUT_NS: u64 = 5_000_000_000u64
 priv const OUTBOUND_KEEPALIVE_INTERVAL_NS: u64 = 20_000_000_000u64
 priv const OUTBOUND_HEALTHY_SESSION_NS: u64 = 5_000_000_000u64
 priv const OUTBOUND_TX_PULL_INTERVAL_NS: u64 = 5_000_000_000u64
+priv const OUTBOUND_PEER_SHARE_COOLDOWN_NS: u64 = 30_000_000_000u64
+priv const OUTBOUND_PEER_SHARE_AMOUNT: u8 = 32u8
 priv const OUTBOUND_GOV_STEP_MS: u64 = 500u64
 priv const OUTBOUND_WORKER_COUNT: u64 = 6u64
 priv const NTN_ACCEPT_TOKEN: std.sys.Token = std.sys.Token { raw: 101u64 }
@@ -385,9 +387,20 @@ pub fn parse_bind_addr(raw: str) -> Option<std.sys.SocketAddr> {
     }
 }
 
+priv fn build_ntn_server_protos(ps_active: bool) -> Vec<aorta_ouroboros.MiniProtocolId> {
+    if ps_active {
+        [.KeepAlive, .ChainSync, .BlockFetch, .TxSubmission, .PeerSharing]
+    } else {
+        [.KeepAlive, .ChainSync, .BlockFetch, .TxSubmission]
+    }
+}
+
 priv fn handle_ntn_connection(
     move fd: std.os.Fd,
     magic: aorta_types.NetworkMagic,
+    local_ps_mode: aorta_ouroboros.PeerSharingMode,
+    allow_loopback: bool,
+    shared_peers: std.sync.Shared<std.sync.Mutex<Vec<aorta_ouroboros.PeerAddress>>>,
     cmd_sink: std.sync.Sink<NodeCommand>,
     metrics: std.sync.Shared<NodeMetrics>,
     shutdown_flag: std.sync.Atomic<u64>,
@@ -403,7 +416,7 @@ priv fn handle_ntn_connection(
     let ntn_data = aorta_ouroboros.NtnVersionData {
         network_magic: magic,
         initiator_only_diffusion_mode: false,
-        peer_sharing: .Disabled,
+        peer_sharing: local_ps_mode,
         query: false,
     }
     let offers = aorta_ouroboros.default_ntn_offers(ntn_data)
@@ -414,6 +427,8 @@ priv fn handle_ntn_connection(
     }
     let .Ok(negotiated) = hs_res else { return () }
     let is_duplex: bool = !negotiated.data.initiator_only_diffusion_mode
+    let ps_negotiated: bool = negotiated.data.peer_sharing == .Enabled
+    let ps_active: bool = ps_negotiated
 
     metrics.with(|m| {
         let _ = m.connected_peers.fetch_add(1u64, .Relaxed)
@@ -430,8 +445,8 @@ priv fn handle_ntn_connection(
         }
     })
 
-    let protos: [aorta_ouroboros.MiniProtocolId; 4] = [.KeepAlive, .ChainSync, .BlockFetch, .TxSubmission]
     let ka_srv = aorta_net.KeepAliveServerSession.new().with_timeout(.Some(RUNTIME_RPC_TIMEOUT_NS))
+    let ps_srv = aorta_net.PeerSharingServerSession.new().with_timeout(.Some(RUNTIME_RPC_TIMEOUT_NS))
     let cs_srv = aorta_net.ChainSyncServerSession.new_ntn().with_timeout(.Some(RUNTIME_RPC_TIMEOUT_NS))
     let bf_srv = aorta_net.BlockFetchServerSession.new().with_timeout(.Some(RUNTIME_RPC_TIMEOUT_NS))
     let tx_srv = aorta_net.TxSubmissionServerSession.new().with_timeout(.Some(RUNTIME_RPC_TIMEOUT_NS))
@@ -486,9 +501,10 @@ priv fn handle_ntn_connection(
             }
         }
 
+        let protos = build_ntn_server_protos(ps_active)
         let wait_ns: u64 = if cs_awaiting { 20_000_000u64 } else { RUNTIME_NET_STEP_NS }
         let ready_res: Result<aorta_ouroboros.MiniProtocolId, aorta_net.NetError> = try {
-            Result.Ok(bearer.wait_ready_proto(protos, .Some(wait_ns))?)
+            Result.Ok(bearer.wait_ready_proto(protos.view_of(), .Some(wait_ns))?)
         } catch {
             err => Result.Err(err),
         }
@@ -505,7 +521,29 @@ priv fn handle_ntn_connection(
                 } catch {
                     err => Result.Err(err),
                 }
-                if r is .Err(_) { break }
+                match r {
+                    .Ok(.Done) => break,
+                    .Ok(_) => {},
+                    .Err(_) => break,
+                }
+            }
+            .PeerSharing => {
+                if !ps_negotiated {
+                    break
+                }
+                let avail: Vec<aorta_ouroboros.PeerAddress> = shared_peers.with_mutex(|mut p| p.clone())
+                let r: Result<aorta_net.PeerSharingServed, aorta_net.NetError> = try {
+                    Result.Ok(ps_srv.serve_next_filtered(mut bearer, avail.view_of(), allow_loopback)?)
+                } catch {
+                    err => Result.Err(err),
+                }
+                match r {
+                    .Ok(.Done) => {
+                        ps_active = false
+                    }
+                    .Ok(_) => {},
+                    .Err(_) => break,
+                }
             }
             .ChainSync => {
                 let req_res: Result<aorta_net.ChainSyncRequest, aorta_net.NetError> = try {
@@ -562,7 +600,11 @@ priv fn handle_ntn_connection(
                         }
                         if s_res is .Err(_) { break }
                     }
-                    .Done => break,
+                    .Done => {
+                        cs_srv = aorta_net.ChainSyncServerSession.new_ntn().with_timeout(.Some(RUNTIME_RPC_TIMEOUT_NS))
+                        cs_cursor = .Origin
+                        cs_awaiting = false
+                    }
                 }
             }
             .BlockFetch => {
@@ -591,10 +633,15 @@ priv fn handle_ntn_connection(
                             metrics.with(|m| { let _ = m.blocks_served_total.fetch_add(served_n, .Relaxed) })
                         }
                     }
-                    .ClientDone => break,
+                    .ClientDone => {
+                        bf_srv = aorta_net.BlockFetchServerSession.new().with_timeout(.Some(RUNTIME_RPC_TIMEOUT_NS))
+                    }
                 }
             }
             .TxSubmission => {
+                if tx_srv.state == .Done {
+                    tx_srv = aorta_net.TxSubmissionServerSession.new().with_timeout(.Some(RUNTIME_RPC_TIMEOUT_NS))
+                }
                 if tx_srv.state == .Init {
                     let init_res: Result<(), aorta_net.NetError> = try {
                         tx_srv.recv_init(mut bearer)?
@@ -615,13 +662,16 @@ priv fn handle_ntn_connection(
 priv fn run_ntn_worker(
     conn_ch: std.sync.Channel<std.os.Fd>,
     magic: aorta_types.NetworkMagic,
+    local_ps_mode: aorta_ouroboros.PeerSharingMode,
+    allow_loopback: bool,
+    shared_peers: std.sync.Shared<std.sync.Mutex<Vec<aorta_ouroboros.PeerAddress>>>,
     cmd_sink: std.sync.Sink<NodeCommand>,
     metrics: std.sync.Shared<NodeMetrics>,
     shutdown_flag: std.sync.Atomic<u64>,
 ) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     while shutdown_flag.load(.Relaxed) == 0u64 {
         match conn_ch.recv_timeout(RUNTIME_POLL_STEP_NS) {
-            .Ok(fd) => handle_ntn_connection(move fd, magic, cmd_sink, metrics, shutdown_flag),
+            .Ok(fd) => handle_ntn_connection(move fd, magic, local_ps_mode, allow_loopback, shared_peers, cmd_sink, metrics, shutdown_flag),
             .Err(.Timeout) => continue,
             .Err(.Closed) => break,
         }
@@ -631,6 +681,9 @@ priv fn run_ntn_worker(
 priv fn run_ntn_tcp_server(
     move listener: std.os.Fd,
     magic: aorta_types.NetworkMagic,
+    local_ps_mode: aorta_ouroboros.PeerSharingMode,
+    allow_loopback: bool,
+    shared_peers: std.sync.Shared<std.sync.Mutex<Vec<aorta_ouroboros.PeerAddress>>>,
     cmd_sink: std.sync.Sink<NodeCommand>,
     metrics: std.sync.Shared<NodeMetrics>,
     shutdown_flag: std.sync.Atomic<u64>,
@@ -677,28 +730,36 @@ priv fn run_ntn_tcp_server(
             defer std.sync.Sink.release(move s)
             let m = metrics.share()
             defer m.release()
-            run_ntn_worker(conn_ch, magic, s, m, shutdown_flag)
+            let sp = shared_peers.share()
+            defer std.sync.Shared.release_mutex(move sp)
+            run_ntn_worker(conn_ch, magic, local_ps_mode, allow_loopback, sp, s, m, shutdown_flag)
         }
         let w1 = fork {
             let s = std.sync.Sink.share(cmd_sink)
             defer std.sync.Sink.release(move s)
             let m = metrics.share()
             defer m.release()
-            run_ntn_worker(conn_ch, magic, s, m, shutdown_flag)
+            let sp = shared_peers.share()
+            defer std.sync.Shared.release_mutex(move sp)
+            run_ntn_worker(conn_ch, magic, local_ps_mode, allow_loopback, sp, s, m, shutdown_flag)
         }
         let w2 = fork {
             let s = std.sync.Sink.share(cmd_sink)
             defer std.sync.Sink.release(move s)
             let m = metrics.share()
             defer m.release()
-            run_ntn_worker(conn_ch, magic, s, m, shutdown_flag)
+            let sp = shared_peers.share()
+            defer std.sync.Shared.release_mutex(move sp)
+            run_ntn_worker(conn_ch, magic, local_ps_mode, allow_loopback, sp, s, m, shutdown_flag)
         }
         let w3 = fork {
             let s = std.sync.Sink.share(cmd_sink)
             defer std.sync.Sink.release(move s)
             let m = metrics.share()
             defer m.release()
-            run_ntn_worker(conn_ch, magic, s, m, shutdown_flag)
+            let sp = shared_peers.share()
+            defer std.sync.Shared.release_mutex(move sp)
+            run_ntn_worker(conn_ch, magic, local_ps_mode, allow_loopback, sp, s, m, shutdown_flag)
         }
 
         while shutdown_flag.load(.Relaxed) == 0u64 {
@@ -1163,9 +1224,50 @@ priv fn run_ntc_unix_server(
 }
 
 @derive(Eq)
+priv enum PeerWorkerCmd {
+    StartWarm {
+        peer: aorta_net.PeerEndpoint,
+        peer_sharing_mode: aorta_ouroboros.PeerSharingMode,
+        allow_loopback: bool,
+    },
+    PromoteHot,
+    DemoteWarm,
+    DemoteCold,
+    RequestPeerShare {
+        amount: u8,
+    },
+}
+
+@derive(Eq)
 priv enum PeerSessionEvent {
-    Connected { peer: aorta_net.PeerEndpoint },
-    Finished { peer: aorta_net.PeerEndpoint, was_healthy: bool },
+    WarmEstablished {
+        slot: u64,
+        peer: aorta_net.PeerEndpoint,
+        negotiated_peer_sharing: aorta_ouroboros.PeerSharingMode,
+    },
+    WarmFailed {
+        slot: u64,
+        peer: aorta_net.PeerEndpoint,
+    },
+    HotActivated {
+        slot: u64,
+        peer: aorta_net.PeerEndpoint,
+    },
+    DemotedToWarm {
+        slot: u64,
+        peer: aorta_net.PeerEndpoint,
+    },
+    PeerShareResult {
+        slot: u64,
+        peer: aorta_net.PeerEndpoint,
+        peers: Vec<aorta_net.PeerEndpoint>,
+        ok: bool,
+    },
+    Finished {
+        slot: u64,
+        peer: aorta_net.PeerEndpoint,
+        was_healthy: bool,
+    },
 }
 
 priv fn sleep_interruptible(total_ms: u64, shutdown_flag: std.sync.Atomic<u64>) needs { std.sys.Clock } {
@@ -1199,12 +1301,16 @@ priv fn serve_duplex_responder_turn(
     mut bearer: aorta_net.MuxBearer,
     proto: aorta_ouroboros.MiniProtocolId,
     mut ka_srv: aorta_net.KeepAliveServerSession,
+    mut ps_srv: aorta_net.PeerSharingServerSession,
     mut cs_srv: aorta_net.ChainSyncServerSession,
     mut bf_srv: aorta_net.BlockFetchServerSession,
     mut tx_srv: aorta_net.TxSubmissionServerSession,
     mut cs_cursor: aorta_types.Point,
     mut cs_awaiting: bool,
     mut is_block_puller: bool,
+    ps_negotiated: bool,
+    allow_loopback: bool,
+    shared_peers: std.sync.Shared<std.sync.Mutex<Vec<aorta_ouroboros.PeerAddress>>>,
     cmd_sink: std.sync.Sink<NodeCommand>,
     metrics: std.sync.Shared<NodeMetrics>,
 ) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
@@ -1217,7 +1323,33 @@ priv fn serve_duplex_responder_turn(
             } catch {
                 err => Result.Err(err),
             }
-            r is .Ok(_)
+            match r {
+                .Ok(.Done) => {
+                    ka_srv = aorta_net.KeepAliveServerSession.new().with_timeout(.Some(RUNTIME_RPC_TIMEOUT_NS))
+                    false
+                }
+                .Ok(_) => true,
+                .Err(_) => false,
+            }
+        }
+        .PeerSharing => {
+            if !ps_negotiated {
+                return false
+            }
+            let avail: Vec<aorta_ouroboros.PeerAddress> = shared_peers.with_mutex(|mut p| p.clone())
+            let r: Result<aorta_net.PeerSharingServed, aorta_net.NetError> = try {
+                Result.Ok(ps_srv.serve_next_filtered(mut bearer, avail.view_of(), allow_loopback)?)
+            } catch {
+                err => Result.Err(err),
+            }
+            match r {
+                .Ok(.Done) => {
+                    ps_srv = aorta_net.PeerSharingServerSession.new().with_timeout(.Some(RUNTIME_RPC_TIMEOUT_NS))
+                    true
+                }
+                .Ok(_) => true,
+                .Err(_) => false,
+            }
         }
         .ChainSync => {
             let req_res: Result<aorta_net.ChainSyncRequest, aorta_net.NetError> = try {
@@ -1272,7 +1404,12 @@ priv fn serve_duplex_responder_turn(
                     }
                     s_res is .Ok(_)
                 }
-                .Done => false,
+                .Done => {
+                    cs_srv = aorta_net.ChainSyncServerSession.new_ntn().with_timeout(.Some(RUNTIME_RPC_TIMEOUT_NS))
+                    cs_cursor = .Origin
+                    cs_awaiting = false
+                    true
+                }
             }
         }
         .BlockFetch => {
@@ -1301,10 +1438,16 @@ priv fn serve_duplex_responder_turn(
                     }
                     s_res is .Ok(_)
                 }
-                .ClientDone => false,
+                .ClientDone => {
+                    bf_srv = aorta_net.BlockFetchServerSession.new().with_timeout(.Some(RUNTIME_RPC_TIMEOUT_NS))
+                    true
+                }
             }
         }
         .TxSubmission => {
+            if tx_srv.state == .Done {
+                tx_srv = aorta_net.TxSubmissionServerSession.new().with_timeout(.Some(RUNTIME_RPC_TIMEOUT_NS))
+            }
             if tx_srv.state == .Init {
                 let init_res: Result<(), aorta_net.NetError> = try {
                     tx_srv.recv_init(mut bearer)?
@@ -1519,27 +1662,35 @@ priv fn step_tx_submission_server(
     }
 }
 
-priv fn sync_one_peer_session(
+priv fn run_peer_session(
+    slot: u64,
     peer: aorta_net.PeerEndpoint,
     addr: std.sys.SocketAddr,
     magic: aorta_types.NetworkMagic,
+    local_ps_mode: aorta_ouroboros.PeerSharingMode,
+    allow_loopback: bool,
+    worker_cmd_ch: std.sync.Channel<PeerWorkerCmd>,
     event_sink: std.sync.Sink<PeerSessionEvent>,
     cmd_sink: std.sync.Sink<NodeCommand>,
     metrics: std.sync.Shared<NodeMetrics>,
+    shared_peers: std.sync.Shared<std.sync.Mutex<Vec<aorta_ouroboros.PeerAddress>>>,
     shutdown_flag: std.sync.Atomic<u64>,
-) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let b_res: Result<aorta_net.MuxBearer, aorta_net.NetError> = try {
         Result.Ok(aorta_net.MuxBearer.connect_tcp_duplex(addr, .Some(2_000_000_000u64))?)
     } catch {
         err => Result.Err(err),
     }
-    let .Ok(bearer) = move b_res else { return false }
+    let .Ok(bearer) = move b_res else {
+        let _ = event_sink.try_send(.WarmFailed { slot, peer: peer.clone() })
+        return ()
+    }
     defer aorta_net.MuxBearer.close_quiet(move bearer)
 
     let ntn_data = aorta_ouroboros.NtnVersionData {
         network_magic: magic,
         initiator_only_diffusion_mode: false,
-        peer_sharing: .Disabled,
+        peer_sharing: local_ps_mode,
         query: false,
     }
     let offers = aorta_ouroboros.default_ntn_offers(ntn_data)
@@ -1548,9 +1699,17 @@ priv fn sync_one_peer_session(
     } catch {
         err => Result.Err(err),
     }
-    let .Ok(negotiated) = hs_res else { return false }
+    let .Ok(negotiated) = hs_res else {
+        let _ = event_sink.try_send(.WarmFailed { slot, peer: peer.clone() })
+        return ()
+    }
     let is_duplex: bool = !negotiated.data.initiator_only_diffusion_mode
-    let _ = event_sink.try_send(.Connected { peer: peer.clone() })
+    let ps_negotiated: bool = negotiated.data.peer_sharing == .Enabled
+    let _ = event_sink.try_send(.WarmEstablished {
+        slot,
+        peer: peer.clone(),
+        negotiated_peer_sharing: negotiated.data.peer_sharing,
+    })
 
     metrics.with(|m| {
         let _ = m.connected_peers.fetch_add(1u64, .Relaxed)
@@ -1568,11 +1727,9 @@ priv fn sync_one_peer_session(
     })
 
     let session_start_ns: u64 = std.sys.Clock.now()
-    let ka_cli = aorta_net.KeepAliveClientSession.new().with_timeout(.Some(RUNTIME_RPC_TIMEOUT_NS))
-    let cs_cli = aorta_net.ChainSyncClientSession.new_ntn().with_timeout(.Some(RUNTIME_RPC_TIMEOUT_NS))
-    let bf_cli = aorta_net.BlockFetchClientSession.new().with_timeout(.Some(RUNTIME_RPC_TIMEOUT_NS))
-    let tx_cli = aorta_net.TxSubmissionClientSession.new().with_timeout(.Some(RUNTIME_RPC_TIMEOUT_NS))
+    let sess = aorta_net.PeerSession.new_warm(negotiated.data.peer_sharing, .Some(RUNTIME_RPC_TIMEOUT_NS))
     let ka_srv = aorta_net.KeepAliveServerSession.new().with_timeout(.Some(RUNTIME_RPC_TIMEOUT_NS))
+    let ps_srv = aorta_net.PeerSharingServerSession.new().with_timeout(.Some(RUNTIME_RPC_TIMEOUT_NS))
     let cs_srv = aorta_net.ChainSyncServerSession.new_ntn().with_timeout(.Some(RUNTIME_RPC_TIMEOUT_NS))
     let bf_srv = aorta_net.BlockFetchServerSession.new().with_timeout(.Some(RUNTIME_RPC_TIMEOUT_NS))
     let tx_srv = aorta_net.TxSubmissionServerSession.new().with_timeout(.Some(RUNTIME_RPC_TIMEOUT_NS))
@@ -1590,37 +1747,155 @@ priv fn sync_one_peer_session(
     let tx_srv_ack: u16 = 0u16
     let advertised_txs: Vec<aorta_types.TxId> = Vec.new()
     let pending_blocking_tx_req: Option<u16> = .None
-
-    let pts: Vec<aorta_types.Point> = match rpc_get_locator_points(cmd_sink) {
-        .Some(rep) => rep.points,
-        .None => [.Origin],
-    }
-    let isect_res: Result<aorta_net.IntersectOutcome, aorta_net.NetError> = try {
-        Result.Ok(cs_cli.find_intersect(mut bearer, move pts)?)
-    } catch {
-        err => Result.Err(err),
-    }
-    let .Ok(isect) = isect_res else { return false }
-    if isect is .NotFound { .. } {
-        return false
-    }
-
-    let tx_init_res: Result<(), aorta_net.NetError> = try {
-        tx_cli.init(mut bearer)?
-        Result.Ok(())
-    } catch {
-        err => Result.Err(err),
-    }
-    if tx_init_res is .Err(_) {
-        return false
-    }
-
     let last_ka_ns: u64 = session_start_ns
     let ka_cookie: u16 = 1u16
     let last_tx_pull_ns: u64 = session_start_ns
-    let protos: [aorta_ouroboros.MiniProtocolId; 4] = [.KeepAlive, .ChainSync, .BlockFetch, .TxSubmission]
+    let demoted_cleanly: bool = false
 
     while shutdown_flag.load(.Relaxed) == 0u64 {
+        let cmd_break: bool = false
+        loop {
+            match worker_cmd_ch.try_recv() {
+                .Ok(.StartWarm { .. }) => {},
+                .Ok(.PromoteHot) => {
+                    if sess.phase is .Warm {
+                        let pts: Vec<aorta_types.Point> = match rpc_get_locator_points(cmd_sink) {
+                            .Some(rep) => rep.points,
+                            .None => [.Origin],
+                        }
+                        let isect_res: Result<aorta_net.IntersectOutcome, aorta_net.NetError> = try {
+                            Result.Ok(sess.promote_warm_to_hot(mut bearer, move pts, .Some(RUNTIME_RPC_TIMEOUT_NS))?)
+                        } catch {
+                            err => Result.Err(err),
+                        }
+                        match isect_res {
+                            .Ok(.Found { .. }) => {
+                                last_tx_pull_ns = std.sys.Clock.now()
+                                cs_can_await_since_ns = 0u64
+                                let _ = event_sink.try_send(.HotActivated { slot, peer: peer.clone() })
+                            }
+                            .Ok(.NotFound { .. }) | .Err(_) => {
+                                cmd_break = true
+                                break
+                            }
+                        }
+                    }
+                }
+                .Ok(.DemoteWarm) => {
+                    if sess.phase is .Hot {
+                        let dw_res: Result<(), aorta_net.NetError> = try {
+                            sess.demote_hot_to_warm(mut bearer)?
+                            Result.Ok(())
+                        } catch {
+                            err => Result.Err(err),
+                        }
+                        if dw_res is .Err(_) {
+                            cmd_break = true
+                            break
+                        }
+                        pending_blocking_tx_req = .None
+                        advertised_txs.clear()
+                        let _ = event_sink.try_send(.DemotedToWarm { slot, peer: peer.clone() })
+                    }
+                }
+                .Ok(.DemoteCold) => {
+                    demoted_cleanly = true
+                    sess.demote_warm_to_cold(mut bearer)
+                    cmd_break = true
+                    break
+                }
+                .Ok(.RequestPeerShare { amount }) => {
+                    let ps_res: Result<Vec<aorta_ouroboros.PeerAddress>, aorta_net.NetError> = try {
+                        Result.Ok(sess.request_peer_share(mut bearer, amount, allow_loopback)?)
+                    } catch {
+                        err => Result.Err(err),
+                    }
+                    match ps_res {
+                        .Ok(addrs) => {
+                            let eps: Vec<aorta_net.PeerEndpoint> = Vec.with_capacity(addrs.len())
+                            for a in addrs {
+                                eps.push(aorta_net.PeerEndpoint.from_peer_address(a))
+                            }
+                            let _ = event_sink.try_send(.PeerShareResult {
+                                slot,
+                                peer: peer.clone(),
+                                peers: eps,
+                                ok: true,
+                            })
+                        }
+                        .Err(_) => {
+                            let _ = event_sink.try_send(.PeerShareResult {
+                                slot,
+                                peer: peer.clone(),
+                                peers: Vec.new(),
+                                ok: false,
+                            })
+                            if !(sess.peer_sharing.state is .Idle) {
+                                cmd_break = true
+                                break
+                            }
+                        }
+                    }
+                }
+                .Err(.Closed) => {
+                    cmd_break = true
+                    break
+                }
+                .Err(_) => break,
+            }
+        }
+        if cmd_break {
+            break
+        }
+
+        let resp_failed: bool = false
+        while bearer.has_complete_cbor_mode(.KeepAlive, .Initiator) {
+            if !serve_duplex_responder_turn(mut bearer, .KeepAlive, mut ka_srv, mut ps_srv, mut cs_srv, mut bf_srv, mut tx_srv, mut srv_cs_cursor, mut srv_cs_awaiting, mut is_block_puller, ps_negotiated, allow_loopback, shared_peers, cmd_sink, metrics) {
+                resp_failed = true
+                break
+            }
+        }
+        if resp_failed { break }
+        if ps_negotiated {
+            while bearer.has_complete_cbor_mode(.PeerSharing, .Initiator) {
+                if !serve_duplex_responder_turn(mut bearer, .PeerSharing, mut ka_srv, mut ps_srv, mut cs_srv, mut bf_srv, mut tx_srv, mut srv_cs_cursor, mut srv_cs_awaiting, mut is_block_puller, ps_negotiated, allow_loopback, shared_peers, cmd_sink, metrics) {
+                    resp_failed = true
+                    break
+                }
+            }
+            if resp_failed { break }
+        }
+
+        if sess.phase is .Warm {
+            let drain_res: Result<(), aorta_net.NetError> = try {
+                sess.poll_warm_drain(mut bearer)?
+                Result.Ok(())
+            } catch {
+                err => Result.Err(err),
+            }
+            if drain_res is .Err(_) { break }
+
+            let now_ns: u64 = std.sys.Clock.now()
+            if now_ns >= last_ka_ns && (now_ns - last_ka_ns) >= OUTBOUND_KEEPALIVE_INTERVAL_NS {
+                let ping_res: Result<(), aorta_net.NetError> = try {
+                    let _rtt = sess.ping_keep_alive(mut bearer, ka_cookie)?
+                    Result.Ok(())
+                } catch {
+                    err => Result.Err(err),
+                }
+                if ping_res is .Err(_) {
+                    break
+                }
+                last_ka_ns = now_ns
+                ka_cookie = if ka_cookie == 65_535u16 { 1u16 } else { ka_cookie + 1u16 }
+            }
+            let protos = sess.active_protocols()
+            if !wait_ready_ignore_timeout(mut bearer, protos.view_of()) {
+                break
+            }
+            continue
+        }
+
         if srv_cs_awaiting {
             let cur_seq: u64 = metrics.with(|m| m.recent_seq.load(.Acquire) + m.rollbacks_total.load(.Acquire))
             let check_ns: u64 = std.sys.Clock.now()
@@ -1670,17 +1945,9 @@ priv fn sync_one_peer_session(
             }
         }
 
-        let resp_failed: bool = false
-        while bearer.has_complete_cbor_mode(.KeepAlive, .Initiator) {
-            if !serve_duplex_responder_turn(mut bearer, .KeepAlive, mut ka_srv, mut cs_srv, mut bf_srv, mut tx_srv, mut srv_cs_cursor, mut srv_cs_awaiting, mut is_block_puller, cmd_sink, metrics) {
-                resp_failed = true
-                break
-            }
-        }
-        if resp_failed { break }
         while bearer.has_complete_cbor_mode(.ChainSync, .Initiator) {
             let was_awaiting: bool = srv_cs_awaiting
-            if !serve_duplex_responder_turn(mut bearer, .ChainSync, mut ka_srv, mut cs_srv, mut bf_srv, mut tx_srv, mut srv_cs_cursor, mut srv_cs_awaiting, mut is_block_puller, cmd_sink, metrics) {
+            if !serve_duplex_responder_turn(mut bearer, .ChainSync, mut ka_srv, mut ps_srv, mut cs_srv, mut bf_srv, mut tx_srv, mut srv_cs_cursor, mut srv_cs_awaiting, mut is_block_puller, ps_negotiated, allow_loopback, shared_peers, cmd_sink, metrics) {
                 resp_failed = true
                 break
             }
@@ -1691,15 +1958,15 @@ priv fn sync_one_peer_session(
         }
         if resp_failed { break }
         while bearer.has_complete_cbor_mode(.BlockFetch, .Initiator) {
-            if !serve_duplex_responder_turn(mut bearer, .BlockFetch, mut ka_srv, mut cs_srv, mut bf_srv, mut tx_srv, mut srv_cs_cursor, mut srv_cs_awaiting, mut is_block_puller, cmd_sink, metrics) {
+            if !serve_duplex_responder_turn(mut bearer, .BlockFetch, mut ka_srv, mut ps_srv, mut cs_srv, mut bf_srv, mut tx_srv, mut srv_cs_cursor, mut srv_cs_awaiting, mut is_block_puller, ps_negotiated, allow_loopback, shared_peers, cmd_sink, metrics) {
                 resp_failed = true
                 break
             }
         }
         if resp_failed { break }
         if bearer.has_complete_cbor_mode(.TxSubmission, .Initiator) {
-            if tx_srv.state == .Init {
-                if !serve_duplex_responder_turn(mut bearer, .TxSubmission, mut ka_srv, mut cs_srv, mut bf_srv, mut tx_srv, mut srv_cs_cursor, mut srv_cs_awaiting, mut is_block_puller, cmd_sink, metrics) {
+            if tx_srv.state == .Init || tx_srv.state == .Done {
+                if !serve_duplex_responder_turn(mut bearer, .TxSubmission, mut ka_srv, mut ps_srv, mut cs_srv, mut bf_srv, mut tx_srv, mut srv_cs_cursor, mut srv_cs_awaiting, mut is_block_puller, ps_negotiated, allow_loopback, shared_peers, cmd_sink, metrics) {
                     break
                 }
             } else {
@@ -1713,25 +1980,25 @@ priv fn sync_one_peer_session(
         }
 
         while bearer.has_complete_cbor_mode(.TxSubmission, .Responder) {
-            if !serve_tx_submission_client_turn(mut bearer, mut tx_cli, mut advertised_txs, mut pending_blocking_tx_req, cmd_sink, metrics) {
+            if !serve_tx_submission_client_turn(mut bearer, mut sess.tx_submission, mut advertised_txs, mut pending_blocking_tx_req, cmd_sink, metrics) {
                 resp_failed = true
                 break
             }
         }
         if resp_failed { break }
         if pending_blocking_tx_req is .Some(_) {
-            if !serve_tx_submission_client_turn(mut bearer, mut tx_cli, mut advertised_txs, mut pending_blocking_tx_req, cmd_sink, metrics) {
+            if !serve_tx_submission_client_turn(mut bearer, mut sess.tx_submission, mut advertised_txs, mut pending_blocking_tx_req, cmd_sink, metrics) {
                 break
             }
         }
 
         let next_res: Result<Option<aorta_net.ChainSyncNext>, aorta_net.NetError> = try {
-            Result.Ok(cs_cli.poll_next_duplex(mut bearer)?)
+            Result.Ok(sess.chain_sync.poll_next_duplex(mut bearer)?)
         } catch {
             err => Result.Err(err),
         }
         let now_ns: u64 = std.sys.Clock.now()
-        if cs_cli.state == .CanAwait {
+        if sess.chain_sync.state == .CanAwait {
             if cs_can_await_since_ns == 0u64 {
                 cs_can_await_since_ns = now_ns
             } else if now_ns >= cs_can_await_since_ns && (now_ns - cs_can_await_since_ns) >= RUNTIME_RPC_TIMEOUT_NS {
@@ -1744,7 +2011,7 @@ priv fn sync_one_peer_session(
             .Ok(.None) => {
                 if now_ns >= last_ka_ns && (now_ns - last_ka_ns) >= OUTBOUND_KEEPALIVE_INTERVAL_NS {
                     let ping_res: Result<(), aorta_net.NetError> = try {
-                        let _rtt = ka_cli.ping(mut bearer, ka_cookie)?
+                        let _rtt = sess.ping_keep_alive(mut bearer, ka_cookie)?
                         Result.Ok(())
                     } catch {
                         err => Result.Err(err),
@@ -1764,7 +2031,8 @@ priv fn sync_one_peer_session(
                     }
                     last_tx_pull_ns = now_ns
                 }
-                if !wait_ready_ignore_timeout(mut bearer, protos) {
+                let protos = sess.active_protocols()
+                if !wait_ready_ignore_timeout(mut bearer, protos.view_of()) {
                     break
                 }
                 continue
@@ -1789,7 +2057,7 @@ priv fn sync_one_peer_session(
                             let hdr_hash: aorta_types.Hash32 = aorta_crypto.blake2b_256(raw_hdr.view_of())
                             let pt = aorta_types.Point.Block { slot: hdr.body.slot, hash: hdr_hash }
                             let bf_res: Result<aorta_net.BlockFetchBatch, aorta_net.NetError> = try {
-                                Result.Ok(bf_cli.request_range_collect(mut bearer, pt, pt)?)
+                                Result.Ok(sess.block_fetch.request_range_collect(mut bearer, pt, pt)?)
                             } catch {
                                 err => Result.Err(err),
                             }
@@ -1815,13 +2083,18 @@ priv fn sync_one_peer_session(
         }
     }
     let end_ns: u64 = std.sys.Clock.now()
-    end_ns >= session_start_ns && (end_ns - session_start_ns) >= OUTBOUND_HEALTHY_SESSION_NS
+    let was_healthy: bool = demoted_cleanly
+        || (end_ns >= session_start_ns && (end_ns - session_start_ns) >= OUTBOUND_HEALTHY_SESSION_NS)
+    let _ = event_sink.try_send(.Finished { slot, peer: peer.clone(), was_healthy })
 }
 
 priv fn wait_ready_ignore_timeout(
     mut bearer: aorta_net.MuxBearer,
     protos: [aorta_ouroboros.MiniProtocolId],
 ) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if protos.is_empty() {
+        return true
+    }
     let r: Result<(aorta_ouroboros.MiniProtocolId, aorta_types.MuxMode), aorta_net.NetError> = try {
         Result.Ok(bearer.wait_ready_duplex(protos, .Some(20_000_000u64))?)
     } catch {
@@ -1834,23 +2107,40 @@ priv fn wait_ready_ignore_timeout(
     }
 }
 
-priv fn run_outbound_peer_worker(
-    dial_ch: std.sync.Channel<aorta_net.PeerEndpoint>,
+priv fn run_outbound_slot_worker(
+    slot: u64,
+    worker_cmd_ch: std.sync.Channel<PeerWorkerCmd>,
     done_sink: std.sync.Sink<PeerSessionEvent>,
     magic: aorta_types.NetworkMagic,
     cmd_sink: std.sync.Sink<NodeCommand>,
     metrics: std.sync.Shared<NodeMetrics>,
+    shared_peers: std.sync.Shared<std.sync.Mutex<Vec<aorta_ouroboros.PeerAddress>>>,
     shutdown_flag: std.sync.Atomic<u64>,
 ) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock } {
     while shutdown_flag.load(.Relaxed) == 0u64 {
-        match dial_ch.recv_timeout(RUNTIME_POLL_STEP_NS) {
-            .Ok(peer) => {
-                let was_healthy: bool = match resolve_peer_socket_addr(peer.address, peer.port) {
-                    .Some(addr) => sync_one_peer_session(peer, addr, magic, done_sink, cmd_sink, metrics, shutdown_flag),
-                    .None => false,
+        match worker_cmd_ch.recv_timeout(RUNTIME_POLL_STEP_NS) {
+            .Ok(.StartWarm { peer, peer_sharing_mode, allow_loopback }) => {
+                match resolve_peer_socket_addr(peer.address, peer.port) {
+                    .Some(addr) => run_peer_session(
+                        slot,
+                        peer,
+                        addr,
+                        magic,
+                        peer_sharing_mode,
+                        allow_loopback,
+                        worker_cmd_ch,
+                        done_sink,
+                        cmd_sink,
+                        metrics,
+                        shared_peers,
+                        shutdown_flag,
+                    ),
+                    .None => {
+                        let _ = done_sink.try_send(.WarmFailed { slot, peer: peer.clone() })
+                    }
                 }
-                let _ = done_sink.try_send(.Finished { peer: peer.clone(), was_healthy })
             }
+            .Ok(_) => {},
             .Err(.Timeout) => continue,
             .Err(.Closed) => break,
         }
@@ -1868,6 +2158,83 @@ priv fn sync_peer_gov_metrics(
         m.peer_hot.store(gov.hot_count(), .Relaxed)
         m.peer_established.store(gov.established_count(), .Relaxed)
     })
+}
+
+priv fn is_advertised_local_root(topo: aorta_net.TopologyConfig, ep: aorta_net.PeerEndpoint) -> bool {
+    for grp in topo.local_roots {
+        if !grp.advertise {
+            continue
+        }
+        for ap in grp.access_points {
+            if ap.address == ep.address && ap.port == ep.port {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn collect_shareable_peer_addresses(
+    gov: aorta_net.PeerGovernor,
+    topo: aorta_net.TopologyConfig,
+    allow_loopback: bool,
+) -> Vec<aorta_ouroboros.PeerAddress> {
+    let out: Vec<aorta_ouroboros.PeerAddress> = Vec.new()
+    for rec in gov.peers_view() {
+        if out.len() >= aorta_ouroboros.PEER_SHARING_MAX_SHARED_PEERS {
+            break
+        }
+        let eligible: bool = match rec.source {
+            .PublicRoot | .Bootstrap | .PeerSharing => true,
+            .LocalRoot { .. } => is_advertised_local_root(topo, rec.endpoint),
+        }
+        if !eligible {
+            continue
+        }
+        if rec.endpoint.to_peer_address() is .Some(addr) {
+            if addr.is_valid_shared(allow_loopback) {
+                let dup: bool = for existing in out {
+                    if existing == addr {
+                        break true
+                    }
+                } else {
+                    false
+                }
+                if !dup {
+                    out.push(addr)
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn sync_shared_peers_cache(
+    gov: aorta_net.PeerGovernor,
+    topo: aorta_net.TopologyConfig,
+    allow_loopback: bool,
+    shared_peers: std.sync.Shared<std.sync.Mutex<Vec<aorta_ouroboros.PeerAddress>>>,
+) {
+    let addrs = collect_shareable_peer_addresses(gov, topo, allow_loopback)
+    shared_peers.with_mutex(|mut p| {
+        p = addrs
+    })
+}
+
+priv fn seed_initial_shared_peers(
+    topo: aorta_net.TopologyConfig,
+    allow_loopback: bool,
+    shared_peers: std.sync.Shared<std.sync.Mutex<Vec<aorta_ouroboros.PeerAddress>>>,
+) {
+    let targets = aorta_net.GovernorTargets {
+        target_known: 64u64,
+        target_established: OUTBOUND_WORKER_COUNT,
+        target_active: OUTBOUND_WORKER_COUNT,
+        max_backoff_ns: 30_000_000_000u64,
+        base_backoff_ns: 500_000_000u64,
+    }
+    let gov = aorta_net.PeerGovernor.from_topology(topo, targets)
+    sync_shared_peers_cache(gov, topo, allow_loopback, shared_peers)
 }
 
 priv fn demote_peer_cold(
@@ -1891,27 +2258,64 @@ priv fn demote_peer_cold(
     } catch { err => Result.Err(err) }
 }
 
-priv fn dispatch_peer_dial(
-    mut cm: aorta_net.ConnManager,
-    dial_sink: std.sync.Sink<aorta_net.PeerEndpoint>,
-    ep: aorta_net.PeerEndpoint,
-) {
-    let r_res: Result<(), aorta_net.NetError> = try {
-        cm.reserve_outbound(ep)?
-        Result.Ok(())
-    } catch { err => Result.Err(err) }
-    if r_res is .Ok(_) {
-        match dial_sink.try_send(ep.clone()) {
-            .Ok(()) => {},
-            .Err(_) => {
-                let _c: Result<(), aorta_net.NetError> = try {
-                    cm.begin_terminating(ep)?
-                    cm.finish_terminating(ep)?
-                    cm.reap_terminated(ep)?
-                    Result.Ok(())
-                } catch { err => Result.Err(err) }
-            },
+priv fn send_slot_cmd(
+    slot: u64,
+    s0: std.sync.Sink<PeerWorkerCmd>,
+    s1: std.sync.Sink<PeerWorkerCmd>,
+    s2: std.sync.Sink<PeerWorkerCmd>,
+    s3: std.sync.Sink<PeerWorkerCmd>,
+    s4: std.sync.Sink<PeerWorkerCmd>,
+    s5: std.sync.Sink<PeerWorkerCmd>,
+    move cmd: PeerWorkerCmd,
+) -> bool {
+    let res = if slot == 0u64 {
+        s0.try_send(move cmd)
+    } else if slot == 1u64 {
+        s1.try_send(move cmd)
+    } else if slot == 2u64 {
+        s2.try_send(move cmd)
+    } else if slot == 3u64 {
+        s3.try_send(move cmd)
+    } else if slot == 4u64 {
+        s4.try_send(move cmd)
+    } else if slot == 5u64 {
+        s5.try_send(move cmd)
+    } else {
+        return false
+    }
+    res is .Ok(())
+}
+
+priv fn find_peer_slot(worker_peers: [Option<aorta_net.PeerEndpoint>], ep: aorta_net.PeerEndpoint) -> Option<u64> {
+    for i in 0u64..worker_peers.len {
+        if worker_peers[i] is .Some(wp) && wp == ep {
+            return .Some(i)
         }
+    }
+    .None
+}
+
+priv fn find_free_worker_slot(worker_peers: [Option<aorta_net.PeerEndpoint>]) -> Option<u64> {
+    for i in 0u64..worker_peers.len {
+        if worker_peers[i] is .None {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn is_peer_share_eligible(
+    ep: aorta_net.PeerEndpoint,
+    now_ns: u64,
+    ps_negotiated: std.Map<aorta_net.PeerEndpoint, bool>,
+    last_ps_ns: std.Map<aorta_net.PeerEndpoint, u64>,
+) -> bool {
+    let .Some(true) = ps_negotiated.lookup(ep) else {
+        return false
+    }
+    match last_ps_ns.lookup(ep) {
+        .None => true,
+        .Some(prev_ns) => now_ns >= prev_ns && (now_ns - prev_ns) >= OUTBOUND_PEER_SHARE_COOLDOWN_NS,
     }
 }
 
@@ -1931,97 +2335,243 @@ priv fn seed_discovered_peers(
     }
 }
 
+priv fn handle_peer_session_event(
+    ev: PeerSessionEvent,
+    now_ns: u64,
+    current_topo: aorta_net.TopologyConfig,
+    allow_loopback: bool,
+    shared_peers: std.sync.Shared<std.sync.Mutex<Vec<aorta_ouroboros.PeerAddress>>>,
+    mut gov: aorta_net.PeerGovernor,
+    mut cm: aorta_net.ConnManager,
+    mut worker_peers: Vec<Option<aorta_net.PeerEndpoint>>,
+    mut worker_phases: Vec<aorta_net.PeerSessionPhase>,
+    mut worker_promoting_hot: Vec<bool>,
+    mut worker_closing: Vec<bool>,
+    mut ps_negotiated: std.Map<aorta_net.PeerEndpoint, bool>,
+) {
+    match ev {
+        .WarmEstablished { slot, peer, negotiated_peer_sharing } => {
+            if cm.state_of(peer) == .OutboundReserved {
+                let _e1: Result<(), aorta_net.NetError> = try {
+                    cm.establish_outbound(peer)?
+                    Result.Ok(())
+                } catch { err => Result.Err(err) }
+            }
+            let _pw: Result<(), aorta_net.NetError> = try {
+                gov.record_promoted_warm(peer)?
+                Result.Ok(())
+            } catch { err => Result.Err(err) }
+            if slot < OUTBOUND_WORKER_COUNT {
+                worker_phases[slot] = .Warm
+                worker_promoting_hot[slot] = false
+                worker_closing[slot] = false
+            }
+            ps_negotiated.insert(peer.clone(), negotiated_peer_sharing == .Enabled)
+        }
+        .WarmFailed { slot, peer } => {
+            if slot < OUTBOUND_WORKER_COUNT {
+                worker_peers[slot] = .None
+                worker_phases[slot] = .Cold
+                worker_promoting_hot[slot] = false
+                worker_closing[slot] = false
+            }
+            if cm.state_of(peer) == .OutboundReserved {
+                let _ab: Result<(), aorta_net.NetError> = try {
+                    cm.abort_outbound(peer)?
+                    cm.reap_terminated(peer)?
+                    Result.Ok(())
+                } catch { err => Result.Err(err) }
+            } else {
+                let _bt: Result<(), aorta_net.NetError> = try {
+                    cm.begin_terminating(peer)?
+                    cm.finish_terminating(peer)?
+                    cm.reap_terminated(peer)?
+                    Result.Ok(())
+                } catch { err => Result.Err(err) }
+            }
+            let _df: Result<(), aorta_net.NetError> = try {
+                gov.record_connect_failure(peer, now_ns)?
+                Result.Ok(())
+            } catch { err => Result.Err(err) }
+        }
+        .HotActivated { slot, peer } => {
+            if slot < OUTBOUND_WORKER_COUNT {
+                worker_phases[slot] = .Hot
+                worker_promoting_hot[slot] = false
+            }
+            let _ph: Result<(), aorta_net.NetError> = try {
+                gov.record_promoted_hot(peer)?
+                Result.Ok(())
+            } catch { err => Result.Err(err) }
+        }
+        .DemotedToWarm { slot, peer: _ } => {
+            if slot < OUTBOUND_WORKER_COUNT {
+                worker_phases[slot] = .Warm
+                worker_promoting_hot[slot] = false
+            }
+        }
+        .PeerShareResult { slot: _, peer, peers, ok } => {
+            if ok && !peers.is_empty() {
+                gov.record_peer_share(peers.view_of())
+                sync_shared_peers_cache(gov, current_topo, allow_loopback, shared_peers)
+            }
+            let _pc: Result<(), aorta_net.NetError> = try {
+                gov.record_peer_share_completed(peer)?
+                Result.Ok(())
+            } catch { err => Result.Err(err) }
+        }
+        .Finished { slot, peer, was_healthy } => {
+            if slot < OUTBOUND_WORKER_COUNT {
+                worker_peers[slot] = .None
+                worker_phases[slot] = .Cold
+                worker_promoting_hot[slot] = false
+                worker_closing[slot] = false
+            }
+            let _pc: Result<(), aorta_net.NetError> = try {
+                gov.record_peer_share_completed(peer)?
+                Result.Ok(())
+            } catch { err => Result.Err(err) }
+            if cm.state_of(peer) == .Terminating {
+                let _reap: Result<(), aorta_net.NetError> = try {
+                    cm.finish_terminating(peer)?
+                    cm.reap_terminated(peer)?
+                    Result.Ok(())
+                } catch { err => Result.Err(err) }
+            } else {
+                demote_peer_cold(mut gov, mut cm, peer)
+                if !was_healthy {
+                    let _df: Result<(), aorta_net.NetError> = try {
+                        gov.record_connect_failure(peer, now_ns)?
+                        Result.Ok(())
+                    } catch { err => Result.Err(err) }
+                }
+            }
+        }
+    }
+}
+
 priv fn run_peer_governor_loop(
     initial_topo: aorta_net.TopologyConfig,
     magic: aorta_types.NetworkMagic,
+    local_ps_mode: aorta_ouroboros.PeerSharingMode,
+    allow_loopback: bool,
+    targets_override: Option<aorta_net.GovernorTargets>,
+    shared_peers: std.sync.Shared<std.sync.Mutex<Vec<aorta_ouroboros.PeerAddress>>>,
     cmd_sink: std.sync.Sink<NodeCommand>,
     metrics: std.sync.Shared<NodeMetrics>,
     shutdown_flag: std.sync.Atomic<u64>,
 ) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
-    let targets = aorta_net.GovernorTargets {
-        target_known: 64u64,
-        target_established: OUTBOUND_WORKER_COUNT,
-        target_active: OUTBOUND_WORKER_COUNT,
-        max_backoff_ns: 30_000_000_000u64,
-        base_backoff_ns: 500_000_000u64,
+    let targets = match targets_override {
+        .Some(t) => t,
+        .None => aorta_net.GovernorTargets {
+            target_known: 64u64,
+            target_established: OUTBOUND_WORKER_COUNT,
+            target_active: OUTBOUND_WORKER_COUNT,
+            max_backoff_ns: 30_000_000_000u64,
+            base_backoff_ns: 500_000_000u64,
+        },
     }
-    let gov = aorta_net.PeerGovernor.from_topology(initial_topo, targets)
-    seed_discovered_peers(mut gov, initial_topo, cmd_sink)
+    let current_topo = initial_topo.clone()
+    let gov = aorta_net.PeerGovernor.from_topology(current_topo, targets)
+    seed_discovered_peers(mut gov, current_topo, cmd_sink)
+    sync_shared_peers_cache(gov, current_topo, allow_loopback, shared_peers)
     let cm = aorta_net.ConnManager.new(16u64, OUTBOUND_WORKER_COUNT)
     sync_peer_gov_metrics(gov, metrics)
 
-    let dial_ch = std.sync.Channel.new<aorta_net.PeerEndpoint>(16u64)
-    let dial_sink = dial_ch.sink()
-    let done_ch = std.sync.Channel.new<PeerSessionEvent>(32u64)
+    let c0 = std.sync.Channel.new<PeerWorkerCmd>(16u64)
+    let c1 = std.sync.Channel.new<PeerWorkerCmd>(16u64)
+    let c2 = std.sync.Channel.new<PeerWorkerCmd>(16u64)
+    let c3 = std.sync.Channel.new<PeerWorkerCmd>(16u64)
+    let c4 = std.sync.Channel.new<PeerWorkerCmd>(16u64)
+    let c5 = std.sync.Channel.new<PeerWorkerCmd>(16u64)
+    let s0 = c0.sink()
+    let s1 = c1.sink()
+    let s2 = c2.sink()
+    let s3 = c3.sink()
+    let s4 = c4.sink()
+    let s5 = c5.sink()
+
+    let done_ch = std.sync.Channel.new<PeerSessionEvent>(64u64)
     let done_sink = done_ch.sink()
 
+    let worker_peers: Vec<Option<aorta_net.PeerEndpoint>> = [.None, .None, .None, .None, .None, .None]
+    let worker_phases: Vec<aorta_net.PeerSessionPhase> = [.Cold, .Cold, .Cold, .Cold, .Cold, .Cold]
+    let worker_promoting_hot: Vec<bool> = [false, false, false, false, false, false]
+    let worker_closing: Vec<bool> = [false, false, false, false, false, false]
+    let ps_negotiated: std.Map<aorta_net.PeerEndpoint, bool> = Map.new()
+    let last_ps_ns: std.Map<aorta_net.PeerEndpoint, u64> = Map.new()
+
     let last_topo_refresh_ns: u64 = std.sys.Clock.now()
+    let last_gov_step_ns: u64 = 0u64
+    let force_step: bool = true
 
     scope {
         let w0 = fork {
             let ds = std.sync.Sink.share(done_sink); defer std.sync.Sink.release(move ds)
             let s = std.sync.Sink.share(cmd_sink); defer std.sync.Sink.release(move s)
             let m = metrics.share(); defer m.release()
-            run_outbound_peer_worker(dial_ch, ds, magic, s, m, shutdown_flag)
+            let sp = shared_peers.share(); defer std.sync.Shared.release_mutex(move sp)
+            run_outbound_slot_worker(0u64, c0, ds, magic, s, m, sp, shutdown_flag)
         }
         let w1 = fork {
             let ds = std.sync.Sink.share(done_sink); defer std.sync.Sink.release(move ds)
             let s = std.sync.Sink.share(cmd_sink); defer std.sync.Sink.release(move s)
             let m = metrics.share(); defer m.release()
-            run_outbound_peer_worker(dial_ch, ds, magic, s, m, shutdown_flag)
+            let sp = shared_peers.share(); defer std.sync.Shared.release_mutex(move sp)
+            run_outbound_slot_worker(1u64, c1, ds, magic, s, m, sp, shutdown_flag)
         }
         let w2 = fork {
             let ds = std.sync.Sink.share(done_sink); defer std.sync.Sink.release(move ds)
             let s = std.sync.Sink.share(cmd_sink); defer std.sync.Sink.release(move s)
             let m = metrics.share(); defer m.release()
-            run_outbound_peer_worker(dial_ch, ds, magic, s, m, shutdown_flag)
+            let sp = shared_peers.share(); defer std.sync.Shared.release_mutex(move sp)
+            run_outbound_slot_worker(2u64, c2, ds, magic, s, m, sp, shutdown_flag)
         }
         let w3 = fork {
             let ds = std.sync.Sink.share(done_sink); defer std.sync.Sink.release(move ds)
             let s = std.sync.Sink.share(cmd_sink); defer std.sync.Sink.release(move s)
             let m = metrics.share(); defer m.release()
-            run_outbound_peer_worker(dial_ch, ds, magic, s, m, shutdown_flag)
+            let sp = shared_peers.share(); defer std.sync.Shared.release_mutex(move sp)
+            run_outbound_slot_worker(3u64, c3, ds, magic, s, m, sp, shutdown_flag)
         }
         let w4 = fork {
             let ds = std.sync.Sink.share(done_sink); defer std.sync.Sink.release(move ds)
             let s = std.sync.Sink.share(cmd_sink); defer std.sync.Sink.release(move s)
             let m = metrics.share(); defer m.release()
-            run_outbound_peer_worker(dial_ch, ds, magic, s, m, shutdown_flag)
+            let sp = shared_peers.share(); defer std.sync.Shared.release_mutex(move sp)
+            run_outbound_slot_worker(4u64, c4, ds, magic, s, m, sp, shutdown_flag)
         }
         let w5 = fork {
             let ds = std.sync.Sink.share(done_sink); defer std.sync.Sink.release(move ds)
             let s = std.sync.Sink.share(cmd_sink); defer std.sync.Sink.release(move s)
             let m = metrics.share(); defer m.release()
-            run_outbound_peer_worker(dial_ch, ds, magic, s, m, shutdown_flag)
+            let sp = shared_peers.share(); defer std.sync.Shared.release_mutex(move sp)
+            run_outbound_slot_worker(5u64, c5, ds, magic, s, m, sp, shutdown_flag)
         }
 
         while shutdown_flag.load(.Relaxed) == 0u64 {
             let now_ns: u64 = std.sys.Clock.now()
+            let got_state_event: bool = force_step
+            force_step = false
 
             loop {
                 match done_ch.try_recv() {
-                    .Ok(.Connected { peer }) => {
-                        let _e1: Result<(), aorta_net.NetError> = try {
-                            cm.establish_outbound(peer)?
-                            Result.Ok(())
-                        } catch { err => Result.Err(err) }
-                        let _pw: Result<(), aorta_net.NetError> = try {
-                            gov.record_promoted_warm(peer)?
-                            Result.Ok(())
-                        } catch { err => Result.Err(err) }
-                        let _ph: Result<(), aorta_net.NetError> = try {
-                            gov.record_promoted_hot(peer)?
-                            Result.Ok(())
-                        } catch { err => Result.Err(err) }
-                    }
-                    .Ok(.Finished { peer, was_healthy }) => {
-                        demote_peer_cold(mut gov, mut cm, peer)
-                        if !was_healthy {
-                            let _df: Result<(), aorta_net.NetError> = try {
-                                gov.record_connect_failure(peer, now_ns)?
-                                Result.Ok(())
-                            } catch { err => Result.Err(err) }
-                        }
+                    .Ok(ev) => {
+                        got_state_event = true
+                        handle_peer_session_event(
+                            ev,
+                            now_ns,
+                            current_topo,
+                            allow_loopback,
+                            shared_peers,
+                            mut gov,
+                            mut cm,
+                            mut worker_peers,
+                            mut worker_phases,
+                            mut worker_promoting_hot,
+                            mut worker_closing,
+                            mut ps_negotiated,
+                        )
                     }
                     .Err(_) => break,
                 }
@@ -2029,41 +2579,174 @@ priv fn run_peer_governor_loop(
 
             if now_ns >= last_topo_refresh_ns && (now_ns - last_topo_refresh_ns) >= 15_000_000_000u64 {
                 if rpc_get_topology(cmd_sink) is .Some(new_topo) {
-                    let new_eps = extract_topology_peers(new_topo)
+                    current_topo = new_topo
+                    let new_eps = extract_topology_peers(current_topo)
                     gov.record_peer_share(new_eps.view_of())
-                    seed_discovered_peers(mut gov, new_topo, cmd_sink)
+                    seed_discovered_peers(mut gov, current_topo, cmd_sink)
+                    sync_shared_peers_cache(gov, current_topo, allow_loopback, shared_peers)
                 }
                 last_topo_refresh_ns = now_ns
             }
 
-            let actions = gov.step(now_ns)
-            for act in actions {
-                match act {
-                    .PromoteColdToWarm(ep) => dispatch_peer_dial(mut cm, dial_sink, ep),
-                    .PromoteWarmToHot(ep) => dispatch_peer_dial(mut cm, dial_sink, ep),
-                    .ForgetColdPeer(ep) => {
-                        let _f: Result<(), aorta_net.NetError> = try {
-                            gov.record_forget_cold(ep)?
-                            Result.Ok(())
-                        } catch { err => Result.Err(err) }
+            let step_due: bool = got_state_event
+                || last_gov_step_ns == 0u64
+                || (now_ns >= last_gov_step_ns && (now_ns - last_gov_step_ns) >= OUTBOUND_GOV_STEP_MS * 1_000_000u64)
+            if step_due {
+                last_gov_step_ns = now_ns
+                let actions = gov.step(now_ns)
+                for act in actions {
+                    match act {
+                        .PromoteColdToWarm(ep) => {
+                            if find_peer_slot(worker_peers.view_of(), ep) is .None {
+                                if find_free_worker_slot(worker_peers.view_of()) is .Some(slot) {
+                                    let r_res: Result<(), aorta_net.NetError> = try {
+                                        cm.reserve_outbound(ep)?
+                                        Result.Ok(())
+                                    } catch { err => Result.Err(err) }
+                                    if r_res is .Ok(_) {
+                                        let sent = send_slot_cmd(
+                                            slot,
+                                            s0, s1, s2, s3, s4, s5,
+                                            .StartWarm {
+                                                peer: ep.clone(),
+                                                peer_sharing_mode: local_ps_mode,
+                                                allow_loopback,
+                                            },
+                                        )
+                                        if sent {
+                                            worker_peers[slot] = .Some(ep.clone())
+                                            worker_phases[slot] = .Cold
+                                            worker_promoting_hot[slot] = false
+                                            worker_closing[slot] = false
+                                        } else {
+                                            let _c: Result<(), aorta_net.NetError> = try {
+                                                cm.abort_outbound(ep)?
+                                                cm.reap_terminated(ep)?
+                                                Result.Ok(())
+                                            } catch { err => Result.Err(err) }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        .PromoteWarmToHot(ep) => {
+                            if find_peer_slot(worker_peers.view_of(), ep) is .Some(slot) {
+                                if !worker_closing[slot] && (worker_phases[slot] is .Warm) && !worker_promoting_hot[slot] {
+                                    if send_slot_cmd(slot, s0, s1, s2, s3, s4, s5, .PromoteHot) {
+                                        worker_promoting_hot[slot] = true
+                                    }
+                                }
+                            }
+                        }
+                        .ForgetColdPeer(ep) => {
+                            let _f: Result<(), aorta_net.NetError> = try {
+                                gov.record_forget_cold(ep)?
+                                Result.Ok(())
+                            } catch { err => Result.Err(err) }
+                        }
+                        .DemoteHotToWarm(ep) => {
+                            let _dw: Result<(), aorta_net.NetError> = try {
+                                gov.record_demoted_warm(ep)?
+                                Result.Ok(())
+                            } catch { err => Result.Err(err) }
+                            if find_peer_slot(worker_peers.view_of(), ep) is .Some(slot) {
+                                worker_phases[slot] = .Warm
+                                worker_promoting_hot[slot] = false
+                                let _ = send_slot_cmd(slot, s0, s1, s2, s3, s4, s5, .DemoteWarm)
+                            }
+                        }
+                        .DemoteWarmToCold(ep) => {
+                            let _dc: Result<(), aorta_net.NetError> = try {
+                                gov.record_demoted_cold(ep)?
+                                Result.Ok(())
+                            } catch { err => Result.Err(err) }
+                            let _bt: Result<(), aorta_net.NetError> = try {
+                                cm.begin_terminating(ep)?
+                                Result.Ok(())
+                            } catch { err => Result.Err(err) }
+                            if find_peer_slot(worker_peers.view_of(), ep) is .Some(slot) {
+                                worker_closing[slot] = true
+                                worker_phases[slot] = .Cold
+                                worker_promoting_hot[slot] = false
+                                let _ = send_slot_cmd(slot, s0, s1, s2, s3, s4, s5, .DemoteCold)
+                            }
+                        }
+                        .RequestPeerShare(ep) => {
+                            let chosen: Option<(u64, aorta_net.PeerEndpoint)> = {
+                                if is_peer_share_eligible(ep, now_ns, ps_negotiated, last_ps_ns) {
+                                    match find_peer_slot(worker_peers.view_of(), ep) {
+                                        .Some(slot) if !worker_closing[slot] && !(worker_phases[slot] is .Cold) => .Some((slot, ep.clone())),
+                                        _ => .None,
+                                    }
+                                } else {
+                                    let alt: Option<(u64, aorta_net.PeerEndpoint)> = .None
+                                    for rec in gov.peers_view() {
+                                        if rec.status is .Cold || rec.peer_share_requested {
+                                            continue
+                                        }
+                                        if !is_peer_share_eligible(rec.endpoint, now_ns, ps_negotiated, last_ps_ns) {
+                                            continue
+                                        }
+                                        if find_peer_slot(worker_peers.view_of(), rec.endpoint) is .Some(slot) {
+                                            if !worker_closing[slot] && !(worker_phases[slot] is .Cold) {
+                                                alt = .Some((slot, rec.endpoint.clone()))
+                                                break
+                                            }
+                                        }
+                                    }
+                                    alt
+                                }
+                            }
+                            if chosen is .Some((slot, target_ep)) {
+                                let req_res: Result<(), aorta_net.NetError> = try {
+                                    gov.record_peer_share_requested(target_ep)?
+                                    Result.Ok(())
+                                } catch { err => Result.Err(err) }
+                                if req_res is .Ok(_) {
+                                    last_ps_ns.insert(target_ep.clone(), now_ns)
+                                    if !send_slot_cmd(slot, s0, s1, s2, s3, s4, s5, .RequestPeerShare { amount: OUTBOUND_PEER_SHARE_AMOUNT }) {
+                                        let _pc: Result<(), aorta_net.NetError> = try {
+                                            gov.record_peer_share_completed(target_ep)?
+                                            Result.Ok(())
+                                        } catch { err => Result.Err(err) }
+                                    }
+                                }
+                            }
+                        }
                     }
-                    .DemoteHotToWarm(ep) => {
-                        let _dw: Result<(), aorta_net.NetError> = try {
-                            gov.record_demoted_warm(ep)?
-                            Result.Ok(())
-                        } catch { err => Result.Err(err) }
-                    }
-                    .DemoteWarmToCold(ep) => demote_peer_cold(mut gov, mut cm, ep),
-                    .RequestPeerShare(_) => {},
                 }
             }
 
             sync_peer_gov_metrics(gov, metrics)
-            sleep_interruptible(OUTBOUND_GOV_STEP_MS, shutdown_flag)
+            match done_ch.recv_timeout(50_000_000u64) {
+                .Ok(ev) => {
+                    handle_peer_session_event(
+                        ev,
+                        std.sys.Clock.now(),
+                        current_topo,
+                        allow_loopback,
+                        shared_peers,
+                        mut gov,
+                        mut cm,
+                        mut worker_peers,
+                        mut worker_phases,
+                        mut worker_promoting_hot,
+                        mut worker_closing,
+                        mut ps_negotiated,
+                    )
+                    force_step = true
+                }
+                .Err(.Timeout) => {},
+                .Err(.Closed) => break,
+            }
         }
 
-        std.sync.Sink.close(dial_sink)
-        std.sync.Sink.release(move dial_sink)
+        std.sync.Sink.close(s0); std.sync.Sink.release(move s0)
+        std.sync.Sink.close(s1); std.sync.Sink.release(move s1)
+        std.sync.Sink.close(s2); std.sync.Sink.release(move s2)
+        std.sync.Sink.close(s3); std.sync.Sink.release(move s3)
+        std.sync.Sink.close(s4); std.sync.Sink.release(move s4)
+        std.sync.Sink.close(s5); std.sync.Sink.release(move s5)
         std.tasks.Task.join_ok(move w0)
         std.tasks.Task.join_ok(move w1)
         std.tasks.Task.join_ok(move w2)
@@ -2072,7 +2755,12 @@ priv fn run_peer_governor_loop(
         std.tasks.Task.join_ok(move w5)
     }
     std.sync.Sink.release(move done_sink)
-    std.sync.Channel.close_drain(move dial_ch, |move _| {})
+    std.sync.Channel.close_drain(move c0, |move _| {})
+    std.sync.Channel.close_drain(move c1, |move _| {})
+    std.sync.Channel.close_drain(move c2, |move _| {})
+    std.sync.Channel.close_drain(move c3, |move _| {})
+    std.sync.Channel.close_drain(move c4, |move _| {})
+    std.sync.Channel.close_drain(move c5, |move _| {})
     std.sync.Channel.close_drain(move done_ch, |move _| {})
 }
 
@@ -2359,7 +3047,13 @@ pub fn run_node_with_shutdown(
     let magic = core.network_magic
     let slot_clock = core.slot_clock
     let initial_topo: aorta_net.TopologyConfig = core.topology.clone()
+    let local_ps_mode = effective_peer_sharing_mode(core.config, initial_topo)
+    let allow_loopback_ps: bool = args.allow_loopback_peer_sharing
+    let governor_targets_opt: Option<aorta_net.GovernorTargets> = args.governor_targets
     let enable_peer_sync: bool = !args.disable_peer_sync
+    let shared_peers = std.sync.Shared.new_mutex(Vec.new<aorta_ouroboros.PeerAddress>())
+    defer std.sync.Shared.release_mutex(move shared_peers)
+    seed_initial_shared_peers(initial_topo, allow_loopback_ps, shared_peers)
 
     let ntn_listener: Option<std.os.Fd> = if args.port > 0u16 {
         let addr_res: Result<std.sys.SocketAddr, std.Malformed> = try {
@@ -2496,8 +3190,10 @@ pub fn run_node_with_shutdown(
             defer std.sync.Sink.release(move s)
             let m = root_metrics.share()
             defer m.release()
+            let sp = shared_peers.share()
+            defer std.sync.Shared.release_mutex(move sp)
             match ntn_fd_ch.try_recv() {
-                .Ok(fd) => run_ntn_tcp_server(move fd, magic, s, m, external_shutdown),
+                .Ok(fd) => run_ntn_tcp_server(move fd, magic, local_ps_mode, allow_loopback_ps, sp, s, m, external_shutdown),
                 .Err(_) => {},
             }
         }
@@ -2527,8 +3223,10 @@ pub fn run_node_with_shutdown(
             defer std.sync.Sink.release(move s)
             let m = root_metrics.share()
             defer m.release()
+            let sp = shared_peers.share()
+            defer std.sync.Shared.release_mutex(move sp)
             if enable_peer_sync {
-                run_peer_governor_loop(initial_topo, magic, s, m, external_shutdown)
+                run_peer_governor_loop(initial_topo, magic, local_ps_mode, allow_loopback_ps, governor_targets_opt, sp, s, m, external_shutdown)
             }
         }
 

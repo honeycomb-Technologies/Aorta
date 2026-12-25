@@ -62,6 +62,14 @@ priv fn http_get_once(port: u16, path: str) -> str needs { std.sys.Net } fails {
     }
 }
 
+priv fn try_http_get_once(port: u16, path: str) -> Result<str, NodeError> needs { std.sys.Net } {
+    try {
+        Result.Ok(http_get_once(port, path)?)
+    } catch {
+        err => Result.Err(err),
+    }
+}
+
 priv fn build_devnet_signed_tx(
     input_tx_id: aorta_types.TxId,
     input_idx: u64,
@@ -5107,5 +5115,444 @@ test "P2.3 CLI parser, HTTP /api/block and /api/tx endpoints, dashboard panel, a
         assert str_contains(http_blk, "HTTP/1.1 200 OK")
         assert str_contains(http_blk, "\"hash\":\"${tip_hash}\"")
         assert str_contains(q_miss, "\"error\":\"tx-not-found\"")
+    }
+}
+
+test "P2.4 PeerSharing config and topology negotiation controls live NtN handshake mode" {
+    provide { std.sys.Host, std.tasks.PoolTasks, aorta_crypto.Sodium, aorta_crypto.PraosVrf } {
+        let base_cfg_bytes = b"{\"Protocol\":\"Cardano\",\"RequiresNetworkMagic\":\"RequiresMagic\",\"ShelleyGenesisFile\":\"shelley.json\",\"AlonzoGenesisFile\":\"alonzo.json\",\"ConwayGenesisFile\":\"conway.json\"}"
+        let cfg_default = NodeConfig.from_json_bytes(base_cfg_bytes, "/etc/cardano")?
+        assert cfg_default.peer_sharing
+
+        let disabled_cfg_bytes = b"{\"Protocol\":\"Cardano\",\"RequiresNetworkMagic\":\"RequiresMagic\",\"ShelleyGenesisFile\":\"shelley.json\",\"AlonzoGenesisFile\":\"alonzo.json\",\"ConwayGenesisFile\":\"conway.json\",\"PeerSharing\":false}"
+        let cfg_disabled = NodeConfig.from_json_bytes(disabled_cfg_bytes, "/etc/cardano")?
+        assert !cfg_disabled.peer_sharing
+
+        let topo_none = aorta_net.TopologyConfig.from_json(std.bytes.of_str("{\"localRoots\":[],\"publicRoots\":[]}").view_of())?
+        assert topo_none.peer_sharing is .None
+        assert effective_peer_sharing_mode(cfg_default, topo_none) == .Enabled
+        assert effective_peer_sharing_mode(cfg_disabled, topo_none) == .Disabled
+
+        let topo_off = aorta_net.TopologyConfig.from_json(std.bytes.of_str("{\"localRoots\":[],\"publicRoots\":[],\"peerSharing\":false}").view_of())?
+        assert topo_off.peer_sharing == .Some(false)
+        assert effective_peer_sharing_mode(cfg_default, topo_off) == .Disabled
+
+        let topo_on = aorta_net.TopologyConfig.from_json(std.bytes.of_str("{\"localRoots\":[],\"publicRoots\":[],\"peerSharing\":true}").view_of())?
+        assert topo_on.peer_sharing == .Some(true)
+        assert effective_peer_sharing_mode(cfg_disabled, topo_on) == .Disabled
+        assert effective_peer_sharing_mode(cfg_default, topo_on) == .Enabled
+
+        let td = std.r#test.TempDir.with_prefix("p24_neg")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let manifest = run_devnet_init(DevnetInitArgs {
+            out_dir: td.path(),
+            pools: 1u64,
+            magic: aorta_types.NetworkMagic { raw: 42u32 },
+            slot_length_ms: 500u64,
+            epoch_length: 20u64,
+            slots_per_kes_period: 5u64,
+            base_port: 39710u16,
+        })?
+
+        let raw_cfg = std.sys.Fs.read_text(manifest.relay_config_path)?
+        let patched_vec: Vec<u8> = Vec.with_capacity(raw_cfg.len() + 32u64)
+        let raw_view = std.bytes.of_str(raw_cfg).view_of()
+        let trim_end: u64 = raw_view.len()
+        while trim_end > 0u64 && (raw_view[trim_end - 1u64] == 10u8 || raw_view[trim_end - 1u64] == 32u8 || raw_view[trim_end - 1u64] == 13u8) {
+            trim_end -= 1u64
+        }
+        if trim_end > 0u64 && raw_view[trim_end - 1u64] == 125u8 {
+            trim_end -= 1u64
+        }
+        for i in 0u64..trim_end {
+            patched_vec.push(raw_view[i])
+        }
+        for b in std.bytes.of_str(",\"PeerSharing\":false}").view_of() {
+            patched_vec.push(b)
+        }
+        let patched_str = std.text.from_utf8_slice(patched_vec.view_of()) catch {
+            std.Malformed { .. } => fail NodeError.InvalidState { message: "bad utf8 in patched config" },
+        }
+        let off_cfg_path = "${manifest.relay_config_path}.off.json"
+        std.sys.Fs.write(off_cfg_path, std.bytes.of_str(patched_str))?
+
+        let empty_topo_path = "${manifest.relay_topology_path}.empty.json"
+        std.sys.Fs.write(empty_topo_path, std.bytes.of_str("{\"localRoots\":[],\"publicRoots\":[]}"))?
+
+        let srv_port: u16 = 39715u16
+        let metrics_port: u16 = 39716u16
+        let node_args = RunArgs {
+            config_path: off_cfg_path,
+            topology_path: empty_topo_path,
+            database_path: manifest.relay_db_path.clone(),
+            socket_path: .None,
+            host_addr: "127.0.0.1",
+            port: srv_port,
+            credentials: .Relay,
+            metrics_addr: .Some("127.0.0.1:${metrics_port}"),
+            log_level: .Error,
+            log_format: .Json,
+            validate_db: false,
+            max_slots: .None,
+            slot_length_ms: .Some(500u64),
+            system_start_now: false,
+            disable_peer_sync: true,
+        }
+
+        let ext_stop = std.sync.Atomic.new(0u64)
+        let res: Result<(aorta_ouroboros.PeerSharingMode, NodeRunSummary), NodeError> = scope {
+            let node_task = fork {
+                let nr: Result<NodeRunSummary, NodeError> = try {
+                    Result.Ok(run_node_with_shutdown(node_args, ext_stop)?)
+                } catch {
+                    e => Result.Err(e),
+                }
+                nr
+            }
+
+            let probe_res: Result<aorta_ouroboros.PeerSharingMode, NodeError> = try {
+                if !wait_for_http_contains(metrics_port, "/metrics", "aorta_peers_known", 4_000u64) {
+                    fail NodeError.InvalidState { message: "metrics server did not start" }
+                }
+                let addr = try {
+                    std.sys.SocketAddr.parse_ip("127.0.0.1", srv_port)?
+                } catch {
+                    e => fail NodeError.Io { message: "bad addr: ${e}" },
+                }
+                let bearer = try {
+                    aorta_net.MuxBearer.connect_tcp(addr, .Some(3_000_000_000u64))?
+                } catch {
+                    e => fail NodeError.Io { message: "connect failed: ${e}" },
+                }
+                let offer = aorta_ouroboros.NtnOfferedVersion {
+                    version: 14u16,
+                    data: aorta_ouroboros.NtnVersionData {
+                        network_magic: aorta_types.NetworkMagic { raw: 42u32 },
+                        initiator_only_diffusion_mode: false,
+                        peer_sharing: .Enabled,
+                        query: false,
+                    },
+                }
+                let neg_res: Result<aorta_net.NegotiatedNtn, aorta_net.NetError> = try {
+                    Result.Ok(aorta_net.ntn_handshake_client(mut bearer, [offer], .Some(3_000_000_000u64))?)
+                } catch {
+                    e => Result.Err(e),
+                }
+                aorta_net.MuxBearer.close_quiet(move bearer)
+                let neg = match move neg_res {
+                    .Ok(n) => n,
+                    .Err(e) => fail NodeError.Io { message: "handshake failed: ${e}" },
+                }
+                Result.Ok(neg.data.peer_sharing)
+            } catch {
+                e => Result.Err(e),
+            }
+
+            ext_stop.store(1u64, .Relaxed)
+            let nr = std.tasks.Task.join_ok(move node_task)
+            try {
+                let m = probe_res?
+                let s = nr?
+                Result.Ok((m, s))
+            } catch {
+                e => Result.Err(e),
+            }
+        }
+
+        let (negotiated_mode, _summary) = res?
+        assert negotiated_mode == .Disabled
+    }
+}
+
+test "P2.4 live PeerSharing discovery and Warm-only vs Hot peer governor transitions" {
+    provide { std.sys.Host, std.tasks.PoolTasks, aorta_crypto.Sodium, aorta_crypto.PraosVrf } {
+        let td = std.r#test.TempDir.with_prefix("p24_live")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let manifest = run_devnet_init(DevnetInitArgs {
+            out_dir: td.path(),
+            pools: 1u64,
+            magic: aorta_types.NetworkMagic { raw: 42u32 },
+            slot_length_ms: 80u64,
+            epoch_length: 20u64,
+            slots_per_kes_period: 5u64,
+            base_port: 39720u16,
+        })?
+
+        let p0 = manifest.pools[0]
+        let port_a: u16 = 39731u16
+        let port_c: u16 = 39732u16
+        let port_b: u16 = 39733u16
+        let metrics_a: u16 = 39734u16
+        let metrics_b: u16 = 39735u16
+        let metrics_c: u16 = 39736u16
+
+        let db_a = std.r#test.TempDir.join(td, "db_a")?
+        let db_b = std.r#test.TempDir.join(td, "db_b")?
+        let db_c = std.r#test.TempDir.join(td, "db_c")?
+        let db_d = std.r#test.TempDir.join(td, "db_d")?
+        std.sys.Fs.make_dir_all(db_a)?
+        std.sys.Fs.make_dir_all(db_b)?
+        std.sys.Fs.make_dir_all(db_c)?
+        std.sys.Fs.make_dir_all(db_d)?
+
+        let topo_a_path = std.r#test.TempDir.join(td, "topo_a.json")?
+        let topo_a_json = "{\"localRoots\":[],\"publicRoots\":[{\"accessPoints\":[{\"address\":\"10.0.0.99\",\"port\":3001},{\"address\":\"192.168.1.10\",\"port\":3001},{\"address\":\"169.254.1.1\",\"port\":3001},{\"address\":\"224.0.0.1\",\"port\":3001},{\"address\":\"127.0.0.1\",\"port\":${port_c}}],\"advertise\":false}],\"peerSharing\":true}"
+        std.sys.Fs.write(topo_a_path, std.bytes.of_str(topo_a_json))?
+
+        let topo_c_path = std.r#test.TempDir.join(td, "topo_c.json")?
+        std.sys.Fs.write(topo_c_path, std.bytes.of_str("{\"localRoots\":[],\"publicRoots\":[],\"peerSharing\":true}"))?
+
+        let topo_b_path = std.r#test.TempDir.join(td, "topo_b.json")?
+        let topo_b_json = "{\"localRoots\":[],\"publicRoots\":[{\"accessPoints\":[{\"address\":\"127.0.0.1\",\"port\":${port_a}}],\"advertise\":false}],\"peerSharing\":true}"
+        std.sys.Fs.write(topo_b_path, std.bytes.of_str(topo_b_json))?
+
+        let args_a = RunArgs {
+            config_path: p0.config_path.clone(),
+            topology_path: topo_a_path.clone(),
+            database_path: db_a,
+            socket_path: .None,
+            host_addr: "127.0.0.1",
+            port: port_a,
+            credentials: .LocalFiles {
+                paths: aorta_keys.KeyPaths {
+                    vrf_skey_path: p0.vrf_skey_path.clone(),
+                    kes_skey_path: p0.kes_skey_path.clone(),
+                    opcert_path: p0.opcert_path.clone(),
+                },
+            },
+            metrics_addr: .Some("127.0.0.1:${metrics_a}"),
+            log_level: .Error,
+            log_format: .Json,
+            validate_db: false,
+            max_slots: .None,
+            slot_length_ms: .Some(80u64),
+            system_start_now: true,
+            disable_peer_sync: true,
+            allow_loopback_peer_sharing: true,
+        }
+
+        let args_c = RunArgs {
+            config_path: manifest.relay_config_path.clone(),
+            topology_path: topo_c_path,
+            database_path: db_c,
+            socket_path: .None,
+            host_addr: "127.0.0.1",
+            port: port_c,
+            credentials: .Relay,
+            metrics_addr: .Some("127.0.0.1:${metrics_c}"),
+            log_level: .Error,
+            log_format: .Json,
+            validate_db: false,
+            max_slots: .None,
+            slot_length_ms: .Some(80u64),
+            system_start_now: true,
+            disable_peer_sync: true,
+            allow_loopback_peer_sharing: true,
+        }
+
+        let args_b_warm = RunArgs {
+            config_path: manifest.relay_config_path.clone(),
+            topology_path: topo_b_path.clone(),
+            database_path: db_b,
+            socket_path: .None,
+            host_addr: "127.0.0.1",
+            port: port_b,
+            credentials: .Relay,
+            metrics_addr: .Some("127.0.0.1:${metrics_b}"),
+            log_level: .Error,
+            log_format: .Json,
+            validate_db: false,
+            max_slots: .None,
+            slot_length_ms: .Some(80u64),
+            system_start_now: true,
+            disable_peer_sync: false,
+            allow_loopback_peer_sharing: true,
+            governor_targets: .Some(aorta_net.GovernorTargets {
+                target_known: 64u64,
+                target_established: 2u64,
+                target_active: 0u64,
+                max_backoff_ns: 30_000_000_000u64,
+                base_backoff_ns: 500_000_000u64,
+            }),
+        }
+
+        let stop_a = std.sync.Atomic.new(0u64)
+        let stop_c = std.sync.Atomic.new(0u64)
+        let stop_b = std.sync.Atomic.new(0u64)
+
+        let warm_phase: Result<(str, NodeRunSummary, NodeRunSummary), NodeError> = scope {
+            let task_a = fork {
+                let nr: Result<NodeRunSummary, NodeError> = try {
+                    Result.Ok(run_node_with_shutdown(args_a, stop_a)?)
+                } catch {
+                    e => Result.Err(e),
+                }
+                nr
+            }
+            let task_c = fork {
+                let nr: Result<NodeRunSummary, NodeError> = try {
+                    Result.Ok(run_node_with_shutdown(args_c, stop_c)?)
+                } catch {
+                    e => Result.Err(e),
+                }
+                nr
+            }
+
+            let pre_ok: Result<(), NodeError> = try {
+                if !wait_for_http_contains(metrics_a, "/metrics", "cardano_node_metrics_blockNum_int ", 5_000u64) {
+                    fail NodeError.InvalidState { message: "node A metrics not ready" }
+                }
+                if !wait_for_http_contains(metrics_c, "/metrics", "aorta_peers_known", 5_000u64) {
+                    fail NodeError.InvalidState { message: "node C metrics not ready" }
+                }
+                let forged_ready: bool = false
+                let w: u64 = 0u64
+                while w < 5_000u64 {
+                    if try_http_get_once(metrics_a, "/metrics") is .Ok(mb) {
+                        if str_contains(mb, "cardano_node_metrics_Forge_adopted_int ") && !str_contains(mb, "cardano_node_metrics_Forge_adopted_int 0\n") {
+                            forged_ready = true
+                            break
+                        }
+                    }
+                    test_pause_ms(40u64)
+                    w += 40u64
+                }
+                if !forged_ready {
+                    fail NodeError.InvalidState { message: "node A did not forge any block" }
+                }
+                Result.Ok(())
+            } catch {
+                e => Result.Err(e),
+            }
+
+            let task_b = fork {
+                let nr: Result<NodeRunSummary, NodeError> = try {
+                    Result.Ok(run_node_with_shutdown(args_b_warm, stop_b)?)
+                } catch {
+                    e => Result.Err(e),
+                }
+                nr
+            }
+
+            let b_res: Result<str, NodeError> = try {
+                pre_ok?
+                let matched_body: Option<str> = .None
+                let waited: u64 = 0u64
+                while waited < 8_000u64 {
+                    if try_http_get_once(metrics_b, "/metrics") is .Ok(body) {
+                        if str_contains(body, "aorta_peers_known 2\n") && str_contains(body, "aorta_peers_warm 2\n") && str_contains(body, "aorta_peers_hot 0\n") {
+                            matched_body = .Some(body)
+                            break
+                        }
+                    }
+                    test_pause_ms(50u64)
+                    waited += 50u64
+                }
+                match matched_body {
+                    .Some(b) => Result.Ok(b),
+                    .None => {
+                        let snap = match try_http_get_once(metrics_b, "/metrics") {
+                            .Ok(s) => s,
+                            .Err(_) => "unreachable",
+                        }
+                        fail NodeError.InvalidState { message: "warm peer sharing did not reach known=2 warm=2 hot=0; metrics=${snap}" }
+                    }
+                }
+            } catch {
+                e => Result.Err(e),
+            }
+
+            test_pause_ms(200u64)
+            stop_b.store(1u64, .Relaxed)
+            let nb_res = std.tasks.Task.join_ok(move task_b)
+
+            let port_d: u16 = 39737u16
+            let metrics_d: u16 = 39738u16
+            let args_d_hot = RunArgs {
+                config_path: manifest.relay_config_path.clone(),
+                topology_path: topo_b_path,
+                database_path: db_d,
+                socket_path: .None,
+                host_addr: "127.0.0.1",
+                port: port_d,
+                credentials: .Relay,
+                metrics_addr: .Some("127.0.0.1:${metrics_d}"),
+                log_level: .Error,
+                log_format: .Json,
+                validate_db: false,
+                max_slots: .None,
+                slot_length_ms: .Some(80u64),
+                system_start_now: true,
+                disable_peer_sync: false,
+                allow_loopback_peer_sharing: false,
+                governor_targets: .Some(aorta_net.GovernorTargets {
+                    target_known: 64u64,
+                    target_established: 1u64,
+                    target_active: 1u64,
+                    max_backoff_ns: 30_000_000_000u64,
+                    base_backoff_ns: 500_000_000u64,
+                }),
+            }
+            let stop_d = std.sync.Atomic.new(0u64)
+            let task_d = fork {
+                let nr: Result<NodeRunSummary, NodeError> = try {
+                    Result.Ok(run_node_with_shutdown(args_d_hot, stop_d)?)
+                } catch {
+                    e => Result.Err(e),
+                }
+                nr
+            }
+
+            let d_ok: Result<(), NodeError> = try {
+                let synced: bool = false
+                let wd: u64 = 0u64
+                while wd < 8_000u64 {
+                    if try_http_get_once(metrics_d, "/metrics") is .Ok(body) {
+                        if str_contains(body, "aorta_peers_hot 1\n") && str_contains(body, "aorta_peers_known 1\n") && str_contains(body, "cardano_node_metrics_blockNum_int ") && !str_contains(body, "cardano_node_metrics_blockNum_int 0\n") {
+                            synced = true
+                            break
+                        }
+                    }
+                    test_pause_ms(50u64)
+                    wd += 50u64
+                }
+                if !synced {
+                    let snap_d = match try_http_get_once(metrics_d, "/metrics") {
+                        .Ok(s) => s,
+                        .Err(_) => "unreachable",
+                    }
+                    fail NodeError.InvalidState { message: "hot promotion did not sync blocks with loopback filtered; metrics=${snap_d}" }
+                }
+                Result.Ok(())
+            } catch {
+                e => Result.Err(e),
+            }
+
+            stop_d.store(1u64, .Relaxed)
+            let nd_res = std.tasks.Task.join_ok(move task_d)
+
+            stop_c.store(1u64, .Relaxed)
+            stop_a.store(1u64, .Relaxed)
+            let _nc = std.tasks.Task.join_ok(move task_c)
+            let _na = std.tasks.Task.join_ok(move task_a)
+
+            try {
+                let bm = b_res?
+                let sb = nb_res?
+                d_ok?
+                let sd = nd_res?
+                Result.Ok((bm, sb, sd))
+            } catch {
+                e => Result.Err(e),
+            }
+        }
+
+        let (warm_metrics, sum_b, sum_d) = warm_phase?
+        assert str_contains(warm_metrics, "aorta_peers_known 2\n")
+        assert str_contains(warm_metrics, "aorta_peers_warm 2\n")
+        assert str_contains(warm_metrics, "cardano_node_metrics_connectionManager_outgoingConns 2\n")
+        assert str_contains(warm_metrics, "aorta_peers_hot 0\n")
+        assert sum_b.canonical_blocks == 0u64
+        assert sum_d.canonical_blocks >= 1u64
     }
 }

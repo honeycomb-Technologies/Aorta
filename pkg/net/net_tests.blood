@@ -1082,3 +1082,279 @@ test "ChainSyncClientSession.poll_next_duplex returns None in MustReply without 
         }
     }
 }
+
+test "TopologyConfig parses peerSharing and PeerEndpoint converts IPv4/IPv6 to PeerAddress" {
+    let ps_true_json: str = "{\"localRoots\":[{\"accessPoints\":[{\"address\":\"1.2.3.4\",\"port\":3001}]}],\"peerSharing\":true}"
+    let ps_false_json: str = "{\"localRoots\":[{\"accessPoints\":[{\"address\":\"1.2.3.4\",\"port\":3001}]}],\"peerSharing\":0}"
+    let ps_default_json: str = "{\"localRoots\":[{\"accessPoints\":[{\"address\":\"1.2.3.4\",\"port\":3001}]}]}"
+
+    let c_true = TopologyConfig.from_json(std.bytes.of_str(ps_true_json).view_of())?
+    assert c_true.peer_sharing == .Some(true)
+    let c_false = TopologyConfig.from_json(std.bytes.of_str(ps_false_json).view_of())?
+    assert c_false.peer_sharing == .Some(false)
+    let c_def = TopologyConfig.from_json(std.bytes.of_str(ps_default_json).view_of())?
+    assert c_def.peer_sharing is .None
+
+    let ep4 = PeerEndpoint.new("1.2.3.4", 3001u16)
+    let pa4 = ep4.to_peer_address()
+    assert pa4 == .Some(aorta_ouroboros.PeerAddress.IPv4 { addr: [1u8, 2u8, 3u8, 4u8], port: 3001u16 })
+    let ep6 = PeerEndpoint.new("2001:4860:4860::8888", 6000u16)
+    let pa6 = ep6.to_peer_address()
+    assert pa6 is .Some(_)
+    if pa6 is .Some(a) {
+        assert PeerEndpoint.from_peer_address(a) == ep6
+    }
+    assert PeerEndpoint.new("relay.example.org", 3001u16).to_peer_address() is .None
+}
+
+test "Live TCP PeerSharing enforces min(amount, 230), filters bogons/loopback/private on egress and ingress, and updates PeerGovernor" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let listener: std.os.Fd = std.sys.Net.listen(
+            std.sys.SocketAddr.localhost(0u16),
+            std.sys.ListenOptions { backlog: 8 },
+        )?
+        defer std.sys.Net.close_quiet(move listener)
+        let port: u16 = std.sys.Net.local_port(listener)?
+        let timeout: Option<u64> = .Some(5_000_000_000u64)
+
+        let ntn_data = aorta_ouroboros.NtnVersionData {
+            network_magic: aorta_types.PREVIEW_MAGIC,
+            initiator_only_diffusion_mode: false,
+            peer_sharing: .Enabled,
+            query: false,
+        }
+
+        let many_with_bogons: Vec<aorta_ouroboros.PeerAddress> = Vec.with_capacity(260u64)
+        many_with_bogons.push(.IPv4 { addr: [127u8, 0u8, 0u8, 1u8], port: 3010u16 })
+        many_with_bogons.push(.IPv6 { words: [0u32, 0u32, 0u32, 1u32], port: 3011u16 })
+        many_with_bogons.push(.IPv4 { addr: [10u8, 0u8, 0u8, 1u8], port: 3001u16 })
+        many_with_bogons.push(.IPv4 { addr: [172u8, 16u8, 5u8, 5u8], port: 3001u16 })
+        many_with_bogons.push(.IPv4 { addr: [192u8, 168u8, 1u8, 10u8], port: 3001u16 })
+        many_with_bogons.push(.IPv4 { addr: [169u8, 254u8, 1u8, 2u8], port: 3001u16 })
+        many_with_bogons.push(.IPv4 { addr: [224u8, 0u8, 0u8, 1u8], port: 3001u16 })
+        many_with_bogons.push(.IPv4 { addr: [0u8, 0u8, 0u8, 0u8], port: 3001u16 })
+        many_with_bogons.push(.IPv4 { addr: [1u8, 2u8, 3u8, 4u8], port: 0u16 })
+        many_with_bogons.push(.IPv6 { words: [0xfc00_0000u32, 0u32, 0u32, 1u32], port: 3001u16 })
+        many_with_bogons.push(.IPv6 { words: [0xfe80_0000u32, 0u32, 0u32, 1u32], port: 3001u16 })
+        many_with_bogons.push(.IPv6 { words: [0xff02_0000u32, 0u32, 0u32, 1u32], port: 3001u16 })
+        many_with_bogons.push(.IPv6 { words: [0u32, 0u32, 0u32, 0u32], port: 3001u16 })
+        for i in 0u64..245u64 {
+            let b2: u8 = ((i / 240u64) + 1u64).to_u8()
+            let b3: u8 = ((i % 240u64) + 1u64).to_u8()
+            many_with_bogons.push(.IPv4 { addr: [198u8, 51u8, b2, b3], port: 3001u16 })
+        }
+
+        let srv_list = many_with_bogons.clone()
+        scope {
+            let srv = fork {
+                let sb = test_accept_tcp_bearer(listener)?
+                defer MuxBearer.close_quiet(move sb)
+                let _neg = ntn_handshake_server(mut sb, aorta_ouroboros.default_ntn_offers(ntn_data).view_of(), timeout)?
+                let ps_s = PeerSharingServerSession.new().with_timeout(timeout)
+                let s1 = ps_s.serve_next_filtered(mut sb, srv_list.view_of(), false)?
+                assert s1 == .Shared { requested: 250u8, sent: aorta_ouroboros.PEER_SHARING_MAX_SHARED_PEERS }
+                let s2 = ps_s.serve_next_filtered(mut sb, srv_list.view_of(), true)?
+                assert s2 == .Shared { requested: 3u8, sent: 3u64 }
+                assert ps_s.serve_next_filtered(mut sb, srv_list.view_of(), false)? == .Done
+            }
+            let cli = fork {
+                let cb = MuxBearer.connect_tcp(std.sys.SocketAddr.localhost(port), timeout)?
+                defer MuxBearer.close_quiet(move cb)
+                let _neg = ntn_handshake_client(mut cb, aorta_ouroboros.default_ntn_offers(ntn_data).view_of(), timeout)?
+
+                let seed_ep = PeerEndpoint.new("127.0.0.1", port)
+                let cfg = TopologyConfig {
+                    bootstrap_peers: [],
+                    local_roots: [],
+                    public_roots: [
+                        PublicRootGroup {
+                            access_points: [AccessPoint { address: "127.0.0.1", port }],
+                            advertise: true,
+                        },
+                    ],
+                    use_ledger_after_slot: .None,
+                }
+                let gov = PeerGovernor.from_topology(cfg, GovernorTargets {
+                    target_known: 300u64,
+                    target_established: 2u64,
+                    target_active: 1u64,
+                    max_backoff_ns: 40u64,
+                    base_backoff_ns: 10u64,
+                })
+                gov.record_promoted_warm(seed_ep)?
+                gov.record_peer_share_requested(seed_ep)?
+                assert gov.is_peer_share_requested(seed_ep)
+
+                let ps_c = PeerSharingClientSession.new().with_timeout(timeout)
+                let got_prod = ps_c.request_peers_filtered(mut cb, 250u8, false)?
+                assert got_prod.len() == 230u64
+                for a in got_prod {
+                    assert a.is_valid_shared(false)
+                }
+                gov.record_peer_share_addresses(got_prod.view_of(), false)
+                gov.record_peer_share_completed(seed_ep)?
+                assert !gov.is_peer_share_requested(seed_ep)
+                assert gov.known_count() == 231u64
+
+                gov.record_peer_share_requested(seed_ep)?
+                let got_loop = ps_c.request_peers_filtered(mut cb, 3u8, true)?
+                assert got_loop.len() == 3u64
+                assert got_loop[0] == .IPv4 { addr: [127u8, 0u8, 0u8, 1u8], port: 3010u16 }
+                assert got_loop[1] == .IPv6 { words: [0u32, 0u32, 0u32, 1u32], port: 3011u16 }
+                gov.record_peer_share_addresses(got_loop.view_of(), true)
+                gov.record_peer_share_completed(seed_ep)?
+                assert gov.known_count() == 233u64
+
+                ps_c.done(mut cb)?
+            }
+            join_two_net_tasks(move cli, move srv)?
+        }
+
+        let srv_raw = many_with_bogons.clone()
+        scope {
+            let srv = fork {
+                let sb = test_accept_tcp_bearer(listener)?
+                defer MuxBearer.close_quiet(move sb)
+                let _neg = ntn_handshake_server(mut sb, aorta_ouroboros.default_ntn_offers(ntn_data).view_of(), timeout)?
+                let ps_s = PeerSharingServerSession.new().with_timeout(timeout)
+                let _ = ps_s.serve_next(mut sb, srv_raw.view_of())?
+            }
+            let cli = fork {
+                let cb = MuxBearer.connect_tcp(std.sys.SocketAddr.localhost(port), timeout)?
+                defer MuxBearer.close_quiet(move cb)
+                let _neg = ntn_handshake_client(mut cb, aorta_ouroboros.default_ntn_offers(ntn_data).view_of(), timeout)?
+                let ps_c = PeerSharingClientSession.new().with_timeout(timeout)
+                let ingress_filtered = ps_c.request_peers_filtered(mut cb, 15u8, false)?
+                assert ingress_filtered.len() == 2u64
+                assert ingress_filtered[0] == .IPv4 { addr: [198u8, 51u8, 1u8, 1u8], port: 3001u16 }
+            }
+            join_two_net_tasks(move cli, move srv)?
+        }
+    }
+}
+
+test "Live TCP PeerSession separates Warm-only (KeepAlive+PeerSharing) from Hot (ChainSync+BlockFetch+TxSubmission) and DemoteHotToWarm/DemoteWarmToCold" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let listener: std.os.Fd = std.sys.Net.listen(
+            std.sys.SocketAddr.localhost(0u16),
+            std.sys.ListenOptions { backlog: 4 },
+        )?
+        defer std.sys.Net.close_quiet(move listener)
+        let port: u16 = std.sys.Net.local_port(listener)?
+        let timeout: Option<u64> = .Some(5_000_000_000u64)
+
+        let ntn_data = aorta_ouroboros.NtnVersionData {
+            network_magic: aorta_types.PREVIEW_MAGIC,
+            initiator_only_diffusion_mode: false,
+            peer_sharing: .Enabled,
+            query: false,
+        }
+        let tip0 = sample_tip(10u64, 1u64, 0x33u8)
+        let shared_peer = aorta_ouroboros.PeerAddress.IPv4 { addr: [127u8, 0u8, 0u8, 2u8], port: 3005u16 }
+        let hot_done_seen = Atomic.new<u64>(0u64)
+        let warm_ka_after_demote = Atomic.new<u64>(0u64)
+
+        scope {
+            let srv = fork {
+                let sb = test_accept_tcp_bearer(listener)?
+                defer MuxBearer.close_quiet(move sb)
+                let _neg = ntn_handshake_server(mut sb, aorta_ouroboros.default_ntn_offers(ntn_data).view_of(), timeout)?
+                let ka_s = KeepAliveServerSession.new().with_timeout(timeout)
+                let ps_s = PeerSharingServerSession.new().with_timeout(timeout)
+                let cs_s = ChainSyncServerSession.new_ntn().with_timeout(timeout)
+                let bf_s = BlockFetchServerSession.new().with_timeout(timeout)
+                let tx_s = TxSubmissionServerSession.new().with_timeout(timeout)
+                let protos: [aorta_ouroboros.MiniProtocolId; 5] = [
+                    .ChainSync,
+                    .BlockFetch,
+                    .TxSubmission,
+                    .PeerSharing,
+                    .KeepAlive,
+                ]
+                loop {
+                    let ready_r: Result<aorta_ouroboros.MiniProtocolId, NetError> = try {
+                        Result.Ok(sb.wait_ready_proto(protos, timeout)?)
+                    } catch {
+                        err => Result.Err(err),
+                    }
+                    let .Ok(ready) = ready_r else { break }
+                    match ready {
+                        .KeepAlive => {
+                            let k = ka_s.serve_next(mut sb)?
+                            if k is .Done {
+                                break
+                            }
+                            if hot_done_seen.load(std.sync.Ordering.SeqCst) == 1u64 {
+                                let _ = warm_ka_after_demote.fetch_add(1u64, std.sync.Ordering.SeqCst)
+                            }
+                        }
+                        .PeerSharing => {
+                            let p = ps_s.serve_next_filtered(mut sb, [shared_peer], true)?
+                            if p is .Done {
+                                ps_s = PeerSharingServerSession.new().with_timeout(timeout)
+                            }
+                        }
+                        .ChainSync => {
+                            match cs_s.recv_request(mut sb)? {
+                                .FindIntersect { .. } => cs_s.send_intersect_found(mut sb, tip0.point, tip0)?,
+                                .Done => {
+                                    let _ = hot_done_seen.fetch_add(1u64, std.sync.Ordering.SeqCst)
+                                    cs_s = ChainSyncServerSession.new_ntn().with_timeout(timeout)
+                                }
+                                _ => assert false,
+                            }
+                        }
+                        .BlockFetch => {
+                            match bf_s.recv_request(mut sb)? {
+                                .ClientDone => bf_s = BlockFetchServerSession.new().with_timeout(timeout),
+                                _ => assert false,
+                            }
+                        }
+                        .TxSubmission => {
+                            if tx_s.state == .Init {
+                                tx_s.recv_init(mut sb)?
+                            } else if tx_s.state is .Idle { .. } {
+                                match tx_s.request_tx_ids(mut sb, true, 0u16, 4u16)? {
+                                    .Done => tx_s = TxSubmissionServerSession.new().with_timeout(timeout),
+                                    .TxIds { .. } => assert false,
+                                }
+                            }
+                        }
+                        _ => break,
+                    }
+                }
+            }
+            let cli = fork {
+                let cb = MuxBearer.connect_tcp_duplex(std.sys.SocketAddr.localhost(port), timeout)?
+                defer MuxBearer.close_quiet(move cb)
+                let neg = ntn_handshake_client(mut cb, aorta_ouroboros.default_ntn_offers(ntn_data).view_of(), timeout)?
+                let sess = PeerSession.new_warm(neg.data.peer_sharing, timeout)
+                assert sess.phase == .Warm
+                let warm_protos = sess.active_protocols()
+                assert warm_protos.len() == 2u64
+                assert warm_protos[0] == .KeepAlive && warm_protos[1] == .PeerSharing
+
+                assert sess.ping_keep_alive(mut cb, 0x1111u16)? == 0x1111u16
+                let shared = sess.request_peer_share(mut cb, 5u8, true)?
+                assert shared.len() == 1u64 && shared[0] == shared_peer
+
+                let isect = sess.promote_warm_to_hot(mut cb, [.Origin], timeout)?
+                assert sess.phase == .Hot
+                assert isect == .Found { point: tip0.point, tip: tip0 }
+                assert sess.active_protocols().len() == 5u64
+
+                sess.demote_hot_to_warm(mut cb)?
+                assert sess.phase == .Warm
+                assert sess.ping_keep_alive(mut cb, 0x2222u16)? == 0x2222u16
+                let shared2 = sess.request_peer_share(mut cb, 5u8, true)?
+                assert shared2.len() == 1u64
+
+                sess.demote_warm_to_cold(mut cb)
+                assert sess.phase == .Cold
+            }
+            join_two_net_tasks(move cli, move srv)?
+        }
+        assert hot_done_seen.load(std.sync.Ordering.SeqCst) == 1u64
+        assert warm_ka_after_demote.load(std.sync.Ordering.SeqCst) == 1u64
+    }
+}
