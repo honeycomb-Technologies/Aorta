@@ -13,6 +13,9 @@ priv const BASE_IDX_HEADER_LEN: u64 = 76u64
 priv const BASE_BLOCK_HEADER_LEN: u64 = 10u64
 priv const BASE_BLOCK_MAX_ENTRIES: u64 = 64u64
 priv const BASE_BLOCK_SOFT_BYTES: u64 = 65_536u64
+priv const BASE_SPARSE_INDEX_MAX_BYTES: u64 = 1_048_576u64
+priv const BASE_STREAM_CHUNK_BYTES: u64 = 65_536u64
+priv const BASE_SCAN_IDX_BATCH_BLOCKS: u64 = 512u64
 
 @derive(Eq)
 pub struct SortedBaseMeta {
@@ -32,7 +35,9 @@ pub linear struct SortedBaseWriter {
     priv idx_tmp_path: str,
     priv idx_final_path: str,
     priv dat_fd: std.os.Fd,
+    priv idx_fd: std.os.Fd,
     priv dat_offset: u64,
+    priv idx_offset: u64,
     priv snapshot_slot: u64,
     priv key_len: u64,
     priv entry_count: u64,
@@ -43,14 +48,35 @@ pub linear struct SortedBaseWriter {
     priv block_first_key: Vec<u8>,
     priv block_entries: u64,
     priv block_payload: std.bytes.Bytes,
-    priv idx_records: std.bytes.Bytes,
+    priv idx_buf: std.bytes.Bytes,
 }
 
 pub linear struct SortedBaseReader {
     priv meta: SortedBaseMeta,
     priv stride: u64,
+    priv sparse_step: u64,
     priv idx_records: Vec<u8>,
+    priv idx_fd: std.os.Fd,
     priv dat_fd: std.os.Fd,
+}
+
+pub struct SortedBaseCursor {
+    priv stride: u64,
+    priv klen: u64,
+    priv total_blocks: u64,
+    priv total_entries: u64,
+    priv idx_batch_start: u64,
+    priv idx_batch_buf: Vec<u8>,
+    priv next_block: u64,
+    priv block_buf: Vec<u8>,
+    priv block_entry_idx: u64,
+    priv block_entry_cnt: u64,
+    priv block_pos: u64,
+    priv cur_key_start: u64,
+    priv cur_val_start: u64,
+    priv cur_val_len: u64,
+    priv seen_entries: u64,
+    priv valid: bool,
 }
 
 priv fn base_dat_path(dir: str, stem: str) -> str { "${dir}/${stem}.dat" }
@@ -92,6 +118,15 @@ priv fn base_write_all_at(fd: std.os.Fd, offset: u64, data: [u8]) needs { std.sy
     }
 }
 
+priv fn base_read_exact_at(fd: std.os.Fd, offset: u64, len: u64) -> Vec<u8> needs { std.sys.Fs } fails { StorageError } {
+    try {
+        std.sys.Fs.read_exact_at(fd, offset, len)?
+    } catch {
+        std.sys.IoError { kind: std.sys.IoKind.UnexpectedEof, .. } => fail .CorruptChunk,
+        _ => fail .IoError,
+    }
+}
+
 priv fn base_encode_dat_header(
     snapshot_slot: u64,
     entry_count: u64,
@@ -111,24 +146,26 @@ priv fn base_encode_dat_header(
     hdr.into_vec()
 }
 
-priv fn base_encode_idx_file(
-    meta: SortedBaseMeta,
-    records: [u8],
-) -> Vec<u8> {
-    let out = std.bytes.Bytes.with_capacity(BASE_IDX_HEADER_LEN + records.len() + 4u64)
-    out.push_bytes(BASE_IDX_MAGIC)
-    out.push_u64_be(meta.snapshot_slot)
-    out.push_u64_be(meta.entry_count)
-    out.push_u64_be(meta.total_lovelace)
-    out.push_u64_be(meta.block_count)
-    out.push_u32_be(meta.key_len)
-    out.push_bytes(meta.source_sha256.bytes)
-    if !records.is_empty() {
-        out.push_bytes(records)
+priv fn base_encode_idx_header(meta: SortedBaseMeta) -> Vec<u8> {
+    let hdr = std.bytes.Bytes.with_capacity(BASE_IDX_HEADER_LEN)
+    hdr.push_bytes(BASE_IDX_MAGIC)
+    hdr.push_u64_be(meta.snapshot_slot)
+    hdr.push_u64_be(meta.entry_count)
+    hdr.push_u64_be(meta.total_lovelace)
+    hdr.push_u64_be(meta.block_count)
+    hdr.push_u32_be(meta.key_len)
+    hdr.push_bytes(meta.source_sha256.bytes)
+    hdr.into_vec()
+}
+
+priv fn base_flush_idx_buf(mut w: SortedBaseWriter) needs { std.sys.Fs } fails { StorageError } {
+    if w.idx_buf.is_empty() {
+        return
     }
-    let csum: u32 = crc32c(out.view_of())
-    out.push_u32_be(csum)
-    out.into_vec()
+    let slice: [u8] = w.idx_buf.view_of()
+    base_write_all_at(w.idx_fd, w.idx_offset, slice)?
+    w.idx_offset = w.idx_offset + slice.len()
+    w.idx_buf.clear()
 }
 
 priv fn base_flush_current_block(mut w: SortedBaseWriter) needs { std.sys.Fs } fails { StorageError } {
@@ -155,10 +192,13 @@ priv fn base_flush_current_block(mut w: SortedBaseWriter) needs { std.sys.Fs } f
     base_write_all_at(w.dat_fd, block_offset, frame.view_of())?
     w.dat_offset = w.dat_offset + total_len
 
-    w.idx_records.push_bytes(w.block_first_key.view_of())
-    w.idx_records.push_u64_be(block_offset)
-    w.idx_records.push_u32_be(total_len.to_u32())
+    w.idx_buf.push_bytes(w.block_first_key.view_of())
+    w.idx_buf.push_u64_be(block_offset)
+    w.idx_buf.push_u32_be(total_len.to_u32())
     w.block_count = w.block_count + 1u64
+    if w.idx_buf.len() >= BASE_STREAM_CHUNK_BYTES {
+        base_flush_idx_buf(mut w)?
+    }
 
     w.block_entries = 0u64
     w.block_payload.clear()
@@ -183,10 +223,23 @@ pub fn SortedBaseWriter.create(
     fs_remove_durable(dat_tmp, dir)?
     fs_remove_durable(idx_tmp, dir)?
 
-    let fd: std.os.Fd = try {
+    let dat_fd: std.os.Fd = try {
         std.sys.Fs.open(dat_tmp, std.sys.OpenHow.ReadWriteCreateNoFollow)?
     } catch {
         _ => fail .IoError,
+    }
+    let idx_fd_res: Result<std.os.Fd, StorageError> = try {
+        Result.Ok(std.sys.Fs.open(idx_tmp, std.sys.OpenHow.ReadWriteCreateNoFollow)?)
+    } catch {
+        _ => Result.Err(StorageError.IoError),
+    }
+    let idx_fd: std.os.Fd = match move idx_fd_res {
+        .Ok(fd) => fd,
+        .Err(err) => {
+            let _ = (try std.sys.Fs.close(move dat_fd)).ok()
+            let _ = (try std.sys.Fs.remove(dat_tmp)).ok()
+            fail err
+        },
     }
 
     let zero_hdr: Vec<u8> = base_encode_dat_header(
@@ -196,15 +249,26 @@ pub fn SortedBaseWriter.create(
         key_len,
         aorta_types.Hash32 { bytes: [0u8; 32] },
     )
+    let zero_idx_hdr: Vec<u8> = base_encode_idx_header(SortedBaseMeta {
+        snapshot_slot,
+        entry_count: 0u64,
+        total_lovelace: 0u64,
+        block_count: 0u64,
+        key_len,
+        source_sha256: aorta_types.Hash32 { bytes: [0u8; 32] },
+    })
     let wr_res: Result<(), StorageError> = try {
-        base_write_all_at(fd, 0u64, zero_hdr.view_of())?
+        base_write_all_at(dat_fd, 0u64, zero_hdr.view_of())?
+        base_write_all_at(idx_fd, 0u64, zero_idx_hdr.view_of())?
         Result.Ok(())
     } catch {
         err => Result.Err(err),
     }
     if wr_res is .Err(err) {
-        let _ = (try std.sys.Fs.close(move fd)).ok()
+        let _ = (try std.sys.Fs.close(move dat_fd)).ok()
+        let _ = (try std.sys.Fs.close(move idx_fd)).ok()
         let _ = (try std.sys.Fs.remove(dat_tmp)).ok()
+        let _ = (try std.sys.Fs.remove(idx_tmp)).ok()
         fail err
     }
 
@@ -215,8 +279,10 @@ pub fn SortedBaseWriter.create(
         dat_final_path: dat_final,
         idx_tmp_path: idx_tmp,
         idx_final_path: idx_final,
-        dat_fd: fd,
+        dat_fd,
+        idx_fd,
         dat_offset: BASE_DAT_HEADER_LEN,
+        idx_offset: BASE_IDX_HEADER_LEN,
         snapshot_slot,
         key_len: key_len.to_u64(),
         entry_count: 0u64,
@@ -227,7 +293,7 @@ pub fn SortedBaseWriter.create(
         block_first_key: Vec.with_capacity(key_len.to_u64()),
         block_entries: 0u64,
         block_payload: std.bytes.Bytes.with_capacity(16_384u64),
-        idx_records: std.bytes.Bytes.with_capacity(65_536u64),
+        idx_buf: std.bytes.Bytes.with_capacity(BASE_STREAM_CHUNK_BYTES),
     }
 }
 
@@ -281,6 +347,7 @@ pub fn SortedBaseWriter.finish(
 ) -> SortedBaseMeta needs { std.sys.Fs } fails { StorageError } {
     let flush_res: Result<(), StorageError> = try {
         base_flush_current_block(mut w)?
+        base_flush_idx_buf(mut w)?
         Result.Ok(())
     } catch {
         err => Result.Err(err),
@@ -294,7 +361,9 @@ pub fn SortedBaseWriter.finish(
         idx_tmp_path,
         idx_final_path,
         dat_fd,
+        idx_fd,
         dat_offset: _,
+        idx_offset,
         snapshot_slot,
         key_len,
         entry_count,
@@ -305,11 +374,12 @@ pub fn SortedBaseWriter.finish(
         block_first_key: _,
         block_entries: _,
         block_payload: _,
-        idx_records,
+        idx_buf: _,
     } = move w
 
     if flush_res is .Err(err) {
         let _ = (try std.sys.Fs.close(move dat_fd)).ok()
+        let _ = (try std.sys.Fs.close(move idx_fd)).ok()
         let _ = (try std.sys.Fs.remove(dat_tmp_path)).ok()
         let _ = (try std.sys.Fs.remove(idx_tmp_path)).ok()
         fail err
@@ -338,19 +408,57 @@ pub fn SortedBaseWriter.finish(
     } catch {
         _ => Result.Err(StorageError.IoError),
     }
-    let close_ok: bool = (try std.sys.Fs.close(move dat_fd)).is_ok()
+    let dat_close_ok: bool = (try std.sys.Fs.close(move dat_fd)).is_ok()
     if dat_commit_res is .Err(err) {
+        let _ = (try std.sys.Fs.close(move idx_fd)).ok()
         let _ = (try std.sys.Fs.remove(dat_tmp_path)).ok()
+        let _ = (try std.sys.Fs.remove(idx_tmp_path)).ok()
         fail err
     }
-    if !close_ok {
+    if !dat_close_ok {
+        let _ = (try std.sys.Fs.close(move idx_fd)).ok()
         let _ = (try std.sys.Fs.remove(dat_tmp_path)).ok()
+        let _ = (try std.sys.Fs.remove(idx_tmp_path)).ok()
         fail .IoError
     }
 
-    let idx_bytes: Vec<u8> = base_encode_idx_file(meta, idx_records.view_of())
-    let idx_res: Result<(), StorageError> = try {
-        fs_write_durable(idx_tmp_path, idx_bytes.view_of())?
+    let idx_hdr: Vec<u8> = base_encode_idx_header(meta)
+    let idx_commit_res: Result<(), StorageError> = try {
+        base_write_all_at(idx_fd, 0u64, idx_hdr.view_of())?
+        let running_crc: u32 = crc32c(idx_hdr.view_of())
+        let off: u64 = BASE_IDX_HEADER_LEN
+        while off < idx_offset {
+            let take: u64 = if idx_offset - off > BASE_STREAM_CHUNK_BYTES {
+                BASE_STREAM_CHUNK_BYTES
+            } else {
+                idx_offset - off
+            }
+            let chunk: Vec<u8> = base_read_exact_at(idx_fd, off, take)?
+            running_crc = crc32c_extend(running_crc, chunk.view_of())
+            off = off + take
+        }
+        let csum_buf = std.bytes.Bytes.with_capacity(4u64)
+        csum_buf.push_u32_be(running_crc)
+        base_write_all_at(idx_fd, idx_offset, csum_buf.view_of())?
+        std.sys.Fs.sync(idx_fd, std.os.SyncMode.Stable)?
+        Result.Ok(())
+    } catch {
+        std.sys.IoError { .. } => Result.Err(StorageError.IoError),
+        err => Result.Err(err),
+    }
+    let idx_close_ok: bool = (try std.sys.Fs.close(move idx_fd)).is_ok()
+    if idx_commit_res is .Err(err) {
+        let _ = (try std.sys.Fs.remove(dat_tmp_path)).ok()
+        let _ = (try std.sys.Fs.remove(idx_tmp_path)).ok()
+        fail err
+    }
+    if !idx_close_ok {
+        let _ = (try std.sys.Fs.remove(dat_tmp_path)).ok()
+        let _ = (try std.sys.Fs.remove(idx_tmp_path)).ok()
+        fail .IoError
+    }
+
+    let ren_res: Result<(), StorageError> = try {
         std.sys.Fs.rename(dat_tmp_path, dat_final_path)?
         std.sys.Fs.rename(idx_tmp_path, idx_final_path)?
         fs_sync_dir(dir)?
@@ -358,7 +466,7 @@ pub fn SortedBaseWriter.finish(
     } catch {
         _ => Result.Err(StorageError.IoError),
     }
-    if idx_res is .Err(err) {
+    if ren_res is .Err(err) {
         let _ = (try std.sys.Fs.remove(dat_tmp_path)).ok()
         let _ = (try std.sys.Fs.remove(idx_tmp_path)).ok()
         fail err
@@ -375,7 +483,9 @@ pub fn SortedBaseWriter.abort(move w: SortedBaseWriter) needs { std.sys.Fs } {
         idx_tmp_path,
         idx_final_path: _,
         dat_fd,
+        idx_fd,
         dat_offset: _,
+        idx_offset: _,
         snapshot_slot: _,
         key_len: _,
         entry_count: _,
@@ -386,9 +496,10 @@ pub fn SortedBaseWriter.abort(move w: SortedBaseWriter) needs { std.sys.Fs } {
         block_first_key: _,
         block_entries: _,
         block_payload: _,
-        idx_records: _,
+        idx_buf: _,
     } = move w
     let _ = (try std.sys.Fs.close(move dat_fd)).ok()
+    let _ = (try std.sys.Fs.close(move idx_fd)).ok()
     let _ = (try std.sys.Fs.remove(dat_tmp_path)).ok()
     let _ = (try std.sys.Fs.remove(idx_tmp_path)).ok()
 }
@@ -401,49 +512,148 @@ priv fn read_hash32_slice(src: [u8], off: u64) -> aorta_types.Hash32 {
     aorta_types.Hash32 { bytes: b }
 }
 
+priv fn compute_sparse_step(block_count: u64, stride: u64, max_idx_bytes: u64) -> u64 {
+    if block_count == 0u64 || block_count * stride <= max_idx_bytes {
+        return 1u64
+    }
+    let max_entries: u64 = max_idx_bytes / stride
+    let cap_entries: u64 = if max_entries == 0u64 { 1u64 } else { max_entries }
+    let step: u64 = (block_count + cap_entries - 1u64) / cap_entries
+    if step < 2u64 { 2u64 } else { step }
+}
+
 pub fn SortedBaseReader.open_opt(
     dir: str,
     stem: str,
 ) -> Option<SortedBaseReader> needs { std.sys.Fs } fails { StorageError } {
+    SortedBaseReader.open_opt_with_max_index_bytes(dir, stem, BASE_SPARSE_INDEX_MAX_BYTES)?
+}
+
+pub fn SortedBaseReader.open_opt_with_max_index_bytes(
+    dir: str,
+    stem: str,
+    max_idx_bytes: u64,
+) -> Option<SortedBaseReader> needs { std.sys.Fs } fails { StorageError } {
     let idx_path = base_idx_path(dir, stem)
-    let .Some(idx_raw) = fs_read_file_opt(idx_path)? else {
+    let idx_fd_opt: Option<std.os.Fd> = try {
+        .Some(std.sys.Fs.open(idx_path, std.sys.OpenHow.ReadNonBlockNoFollow)?)
+    } catch {
+        std.sys.IoError { kind: std.sys.IoKind.NotFound, .. } => .None,
+        _ => fail .IoError,
+    }
+    let .Some(idx_fd) = idx_fd_opt else {
         return .None
     }
-    if idx_raw.len() < BASE_IDX_HEADER_LEN + 4u64 {
-        fail .CorruptChunk
-    }
-    let idx_slice: [u8] = idx_raw.view_of()
-    let body_end: u64 = idx_slice.len() - 4u64
-    let expected_crc: u32 = std.bytes.load_u32_be(idx_slice, body_end)
-    verify_crc32c(idx_slice[0u64..body_end], expected_crc)?
 
-    for i in 0u64..8u64 {
-        if idx_slice[i] != BASE_IDX_MAGIC[i] {
+    let idx_prep: Result<(SortedBaseMeta, u64, u64, Vec<u8>), StorageError> = try {
+        let st: std.sys.Stat = try {
+            std.sys.Fs.stat_fd(idx_fd)?
+        } catch {
+            _ => fail .IoError,
+        }
+        let idx_file_len: u64 = st.len
+        if idx_file_len < BASE_IDX_HEADER_LEN + 4u64 {
             fail .CorruptChunk
         }
-    }
-    let snapshot_slot: u64 = std.bytes.load_u64_be(idx_slice, 8u64)
-    let entry_count: u64 = std.bytes.load_u64_be(idx_slice, 16u64)
-    let total_lovelace: u64 = std.bytes.load_u64_be(idx_slice, 24u64)
-    let block_count: u64 = std.bytes.load_u64_be(idx_slice, 32u64)
-    let key_len_u32: u32 = std.bytes.load_u32_be(idx_slice, 40u64)
-    if key_len_u32 == 0u32 || key_len_u32 > 1024u32 {
-        fail .CorruptChunk
-    }
-    let source_sha256: aorta_types.Hash32 = read_hash32_slice(idx_slice, 44u64)
+        let hdr_bytes: Vec<u8> = base_read_exact_at(idx_fd, 0u64, BASE_IDX_HEADER_LEN)?
+        let h: [u8] = hdr_bytes.view_of()
+        for i in 0u64..8u64 {
+            if h[i] != BASE_IDX_MAGIC[i] {
+                fail .CorruptChunk
+            }
+        }
+        let snapshot_slot: u64 = std.bytes.load_u64_be(h, 8u64)
+        let entry_count: u64 = std.bytes.load_u64_be(h, 16u64)
+        let total_lovelace: u64 = std.bytes.load_u64_be(h, 24u64)
+        let block_count: u64 = std.bytes.load_u64_be(h, 32u64)
+        let key_len_u32: u32 = std.bytes.load_u32_be(h, 40u64)
+        if key_len_u32 == 0u32 || key_len_u32 > 1024u32 {
+            fail .CorruptChunk
+        }
+        let source_sha256: aorta_types.Hash32 = read_hash32_slice(h, 44u64)
+        let stride: u64 = key_len_u32.to_u64() + 12u64
+        let body_end: u64 = idx_file_len - 4u64
+        let rec_bytes_len: u64 = body_end - BASE_IDX_HEADER_LEN
+        if block_count > 0xffff_ffffu64 || rec_bytes_len != block_count * stride {
+            fail .CorruptChunk
+        }
 
-    let stride: u64 = key_len_u32.to_u64() + 12u64
-    let rec_bytes_len: u64 = body_end - BASE_IDX_HEADER_LEN
-    if block_count > 0xffff_ffffu64 || rec_bytes_len != block_count * stride {
-        fail .CorruptChunk
+        let sparse_step: u64 = compute_sparse_step(block_count, stride, max_idx_bytes)
+        let sparse_count: u64 = if block_count == 0u64 {
+            0u64
+        } else {
+            (block_count + sparse_step - 1u64) / sparse_step
+        }
+        let idx_records: Vec<u8> = Vec.with_capacity(sparse_count * stride)
+        let running_crc: u32 = crc32c(h)
+
+        let recs_per_chunk: u64 = BASE_STREAM_CHUNK_BYTES / stride
+        let batch_recs: u64 = if recs_per_chunk == 0u64 { 1u64 } else { recs_per_chunk }
+        let b_idx: u64 = 0u64
+        while b_idx < block_count {
+            let take_recs: u64 = if block_count - b_idx > batch_recs {
+                batch_recs
+            } else {
+                block_count - b_idx
+            }
+            let off: u64 = BASE_IDX_HEADER_LEN + b_idx * stride
+            let chunk: Vec<u8> = base_read_exact_at(idx_fd, off, take_recs * stride)?
+            let cs: [u8] = chunk.view_of()
+            running_crc = crc32c_extend(running_crc, cs)
+            if sparse_step == 1u64 {
+                idx_records.push_bytes(cs)
+            } else {
+                for local_i in 0u64..take_recs {
+                    let abs_b: u64 = b_idx + local_i
+                    if (abs_b % sparse_step) == 0u64 {
+                        let rec_off: u64 = local_i * stride
+                        idx_records.push_bytes(cs[rec_off..rec_off + stride])
+                    }
+                }
+            }
+            b_idx = b_idx + take_recs
+        }
+
+        let crc_tail: Vec<u8> = base_read_exact_at(idx_fd, body_end, 4u64)?
+        let expected_crc: u32 = std.bytes.load_u32_be(crc_tail.view_of(), 0u64)
+        if running_crc != expected_crc {
+            fail .ChecksumMismatch { expected: expected_crc, actual: running_crc }
+        }
+
+        let meta = SortedBaseMeta {
+            snapshot_slot,
+            entry_count,
+            total_lovelace,
+            block_count,
+            key_len: key_len_u32,
+            source_sha256,
+        }
+        Result.Ok((meta, stride, sparse_step, move idx_records))
+    } catch {
+        err => Result.Err(err),
+    }
+
+    let (meta, stride, sparse_step, idx_records) = match move idx_prep {
+        .Ok(v) => v,
+        .Err(err) => {
+            let _ = (try std.sys.Fs.close(move idx_fd)).ok()
+            fail err
+        },
     }
 
     let dat_path = base_dat_path(dir, stem)
-    let dat_fd: std.os.Fd = try {
-        std.sys.Fs.open(dat_path, std.sys.OpenHow.ReadNonBlockNoFollow)?
+    let dat_fd_res: Result<std.os.Fd, StorageError> = try {
+        Result.Ok(std.sys.Fs.open(dat_path, std.sys.OpenHow.ReadNonBlockNoFollow)?)
     } catch {
-        std.sys.IoError { kind: std.sys.IoKind.NotFound, .. } => fail .CorruptChunk,
-        _ => fail .IoError,
+        std.sys.IoError { kind: std.sys.IoKind.NotFound, .. } => Result.Err(StorageError.CorruptChunk),
+        _ => Result.Err(StorageError.IoError),
+    }
+    let dat_fd: std.os.Fd = match move dat_fd_res {
+        .Ok(fd) => fd,
+        .Err(err) => {
+            let _ = (try std.sys.Fs.close(move idx_fd)).ok()
+            fail err
+        },
     }
 
     let hdr_res: Result<Vec<u8>, StorageError> = try {
@@ -456,6 +666,7 @@ pub fn SortedBaseReader.open_opt(
         .Ok(h) => h,
         .Err(err) => {
             let _ = (try std.sys.Fs.close(move dat_fd)).ok()
+            let _ = (try std.sys.Fs.close(move idx_fd)).ok()
             fail err
         },
     }
@@ -473,11 +684,11 @@ pub fn SortedBaseReader.open_opt(
         let d_lov: u64 = std.bytes.load_u64_be(dh, 24u64)
         let d_klen: u32 = std.bytes.load_u32_be(dh, 32u64)
         let d_sha: aorta_types.Hash32 = read_hash32_slice(dh, 36u64)
-        if d_slot != snapshot_slot
-            || d_cnt != entry_count
-            || d_lov != total_lovelace
-            || d_klen != key_len_u32
-            || d_sha != source_sha256
+        if d_slot != meta.snapshot_slot
+            || d_cnt != meta.entry_count
+            || d_lov != meta.total_lovelace
+            || d_klen != meta.key_len
+            || d_sha != meta.source_sha256
         {
             fail .IntegrityError
         }
@@ -487,27 +698,25 @@ pub fn SortedBaseReader.open_opt(
     }
     if dat_crc_res is .Err(err) {
         let _ = (try std.sys.Fs.close(move dat_fd)).ok()
+        let _ = (try std.sys.Fs.close(move idx_fd)).ok()
         fail err
     }
 
-    let idx_records: Vec<u8> = clone_u8_vec(idx_slice[BASE_IDX_HEADER_LEN..body_end])
-    let meta = SortedBaseMeta {
-        snapshot_slot,
-        entry_count,
-        total_lovelace,
-        block_count,
-        key_len: key_len_u32,
-        source_sha256,
-    }
     .Some(SortedBaseReader {
         meta,
         stride,
+        sparse_step,
         idx_records,
+        idx_fd,
         dat_fd,
     })
 }
 
 pub fn SortedBaseReader.meta(r: SortedBaseReader) -> SortedBaseMeta { r.meta.clone() }
+
+pub fn SortedBaseReader.index_mem_bytes(r: SortedBaseReader) -> u64 { r.idx_records.len() }
+
+pub fn SortedBaseReader.sparse_step(r: SortedBaseReader) -> u64 { r.sparse_step }
 
 pub fn SortedBaseReader.get(
     r: SortedBaseReader,
@@ -518,12 +727,13 @@ pub fn SortedBaseReader.get(
         return .None
     }
     let idx: [u8] = r.idx_records.view_of()
-    if cmp_key_slices(key, idx[0u64..klen]) < 0i32 {
+    let sparse_cnt: u64 = idx.len() / r.stride
+    if sparse_cnt == 0u64 || cmp_key_slices(key, idx[0u64..klen]) < 0i32 {
         return .None
     }
 
     let lo: u64 = 0u64
-    let hi: u64 = r.meta.block_count - 1u64
+    let hi: u64 = sparse_cnt - 1u64
     while lo < hi {
         let mid: u64 = lo + (hi - lo + 1u64) / 2u64
         let moff: u64 = mid * r.stride
@@ -534,19 +744,58 @@ pub fn SortedBaseReader.get(
         }
     }
 
-    let rec_off: u64 = lo * r.stride
-    let block_offset: u64 = std.bytes.load_u64_be(idx, rec_off + klen)
-    let block_total_len: u64 = std.bytes.load_u32_be(idx, rec_off + klen + 8u64).to_u64()
+    let (block_offset, block_total_len): (u64, u64) = if r.sparse_step == 1u64 {
+        let rec_off: u64 = lo * r.stride
+        (
+            std.bytes.load_u64_be(idx, rec_off + klen),
+            std.bytes.load_u32_be(idx, rec_off + klen + 8u64).to_u64(),
+        )
+    } else {
+        let block_lo: u64 = lo * r.sparse_step
+        let next_start: u64 = (lo + 1u64) * r.sparse_step
+        let block_hi: u64 = if next_start < r.meta.block_count {
+            next_start - 1u64
+        } else {
+            r.meta.block_count - 1u64
+        }
+        if block_lo == block_hi {
+            let rec_off: u64 = lo * r.stride
+            (
+                std.bytes.load_u64_be(idx, rec_off + klen),
+                std.bytes.load_u32_be(idx, rec_off + klen + 8u64).to_u64(),
+            )
+        } else {
+            let span_cnt: u64 = block_hi - block_lo + 1u64
+            let page_buf: Vec<u8> = base_read_exact_at(
+                r.idx_fd,
+                BASE_IDX_HEADER_LEN + block_lo * r.stride,
+                span_cnt * r.stride,
+            )?
+            let pb: [u8] = page_buf.view_of()
+            let plo: u64 = 0u64
+            let phi: u64 = span_cnt - 1u64
+            while plo < phi {
+                let pmid: u64 = plo + (phi - plo + 1u64) / 2u64
+                let pmoff: u64 = pmid * r.stride
+                if cmp_key_slices(pb[pmoff..pmoff + klen], key) <= 0i32 {
+                    plo = pmid
+                } else {
+                    phi = pmid - 1u64
+                }
+            }
+            let rec_off: u64 = plo * r.stride
+            (
+                std.bytes.load_u64_be(pb, rec_off + klen),
+                std.bytes.load_u32_be(pb, rec_off + klen + 8u64).to_u64(),
+            )
+        }
+    }
+
     if block_total_len < BASE_BLOCK_HEADER_LEN {
         fail .CorruptChunk
     }
 
-    let block_buf: Vec<u8> = try {
-        std.sys.Fs.read_exact_at(r.dat_fd, block_offset, block_total_len)?
-    } catch {
-        std.sys.IoError { kind: std.sys.IoKind.UnexpectedEof, .. } => fail .CorruptChunk,
-        _ => fail .IoError,
-    }
+    let block_buf: Vec<u8> = base_read_exact_at(r.dat_fd, block_offset, block_total_len)?
     let bb: [u8] = block_buf.view_of()
     let payload_len: u64 = std.bytes.load_u32_be(bb, 0u64).to_u64()
     let entry_cnt: u64 = std.bytes.load_u16_be(bb, 4u64).to_u64()
@@ -598,57 +847,66 @@ pub fn SortedBaseReader.scan_each_while(
         }
         return 0u64
     }
-    let idx: [u8] = r.idx_records.view_of()
     let seen: u64 = 0u64
     let stopped: bool = false
-    for b in 0u64..r.meta.block_count {
-        let rec_off: u64 = b * r.stride
-        let block_offset: u64 = std.bytes.load_u64_be(idx, rec_off + klen)
-        let block_total_len: u64 = std.bytes.load_u32_be(idx, rec_off + klen + 8u64).to_u64()
-        if block_total_len < BASE_BLOCK_HEADER_LEN {
-            fail .CorruptChunk
+    let b: u64 = 0u64
+    while b < r.meta.block_count && !stopped {
+        let take_blocks: u64 = if r.meta.block_count - b > BASE_SCAN_IDX_BATCH_BLOCKS {
+            BASE_SCAN_IDX_BATCH_BLOCKS
+        } else {
+            r.meta.block_count - b
         }
-        let block_buf: Vec<u8> = try {
-            std.sys.Fs.read_exact_at(r.dat_fd, block_offset, block_total_len)?
-        } catch {
-            std.sys.IoError { kind: std.sys.IoKind.UnexpectedEof, .. } => fail .CorruptChunk,
-            _ => fail .IoError,
-        }
-        let bb: [u8] = block_buf.view_of()
-        let payload_len: u64 = std.bytes.load_u32_be(bb, 0u64).to_u64()
-        let entry_cnt: u64 = std.bytes.load_u16_be(bb, 4u64).to_u64()
-        let stored_crc: u32 = std.bytes.load_u32_be(bb, 6u64)
-        if BASE_BLOCK_HEADER_LEN + payload_len != block_total_len {
-            fail .CorruptChunk
-        }
-        let payload: [u8] = bb[BASE_BLOCK_HEADER_LEN..block_total_len]
-        verify_crc32c(payload, stored_crc)?
+        let idx_batch: Vec<u8> = base_read_exact_at(
+            r.idx_fd,
+            BASE_IDX_HEADER_LEN + b * r.stride,
+            take_blocks * r.stride,
+        )?
+        let idx: [u8] = idx_batch.view_of()
+        for local_b in 0u64..take_blocks {
+            let rec_off: u64 = local_b * r.stride
+            let block_offset: u64 = std.bytes.load_u64_be(idx, rec_off + klen)
+            let block_total_len: u64 = std.bytes.load_u32_be(idx, rec_off + klen + 8u64).to_u64()
+            if block_total_len < BASE_BLOCK_HEADER_LEN {
+                fail .CorruptChunk
+            }
+            let block_buf: Vec<u8> = base_read_exact_at(r.dat_fd, block_offset, block_total_len)?
+            let bb: [u8] = block_buf.view_of()
+            let payload_len: u64 = std.bytes.load_u32_be(bb, 0u64).to_u64()
+            let entry_cnt: u64 = std.bytes.load_u16_be(bb, 4u64).to_u64()
+            let stored_crc: u32 = std.bytes.load_u32_be(bb, 6u64)
+            if BASE_BLOCK_HEADER_LEN + payload_len != block_total_len {
+                fail .CorruptChunk
+            }
+            let payload: [u8] = bb[BASE_BLOCK_HEADER_LEN..block_total_len]
+            verify_crc32c(payload, stored_crc)?
 
-        let pos: u64 = 0u64
-        for _ in 0u64..entry_cnt {
-            if pos + klen + 4u64 > payload.len() {
-                fail .CorruptChunk
+            let pos: u64 = 0u64
+            for _ in 0u64..entry_cnt {
+                if pos + klen + 4u64 > payload.len() {
+                    fail .CorruptChunk
+                }
+                let ek: [u8] = payload[pos..pos + klen]
+                let vlen: u64 = std.bytes.load_u32_be(payload, pos + klen).to_u64()
+                let vstart: u64 = pos + klen + 4u64
+                if vlen > payload.len() - vstart {
+                    fail .CorruptChunk
+                }
+                seen = seen + 1u64
+                let cont: bool = each(ek, payload[vstart..vstart + vlen])
+                pos = vstart + vlen
+                if !cont {
+                    stopped = true
+                    break
+                }
             }
-            let ek: [u8] = payload[pos..pos + klen]
-            let vlen: u64 = std.bytes.load_u32_be(payload, pos + klen).to_u64()
-            let vstart: u64 = pos + klen + 4u64
-            if vlen > payload.len() - vstart {
-                fail .CorruptChunk
-            }
-            seen = seen + 1u64
-            let cont: bool = each(ek, payload[vstart..vstart + vlen])
-            pos = vstart + vlen
-            if !cont {
-                stopped = true
+            if stopped {
                 break
             }
+            if pos != payload.len() {
+                fail .CorruptChunk
+            }
         }
-        if stopped {
-            break
-        }
-        if pos != payload.len() {
-            fail .CorruptChunk
-        }
+        b = b + take_blocks
     }
     if !stopped && seen != r.meta.entry_count {
         fail .IntegrityError
@@ -666,18 +924,159 @@ pub fn SortedBaseReader.scan_each(
     })?
 }
 
+priv fn cursor_load_next_block(
+    mut c: SortedBaseCursor,
+    r: SortedBaseReader,
+) needs { std.sys.Fs } fails { StorageError } {
+    c.valid = false
+    while c.next_block < c.total_blocks {
+        let local_idx: u64 = c.next_block - c.idx_batch_start
+        let loaded_blocks: u64 = c.idx_batch_buf.len() / c.stride
+        if c.idx_batch_buf.is_empty() || c.next_block < c.idx_batch_start || local_idx >= loaded_blocks {
+            let take: u64 = if c.total_blocks - c.next_block > BASE_SCAN_IDX_BATCH_BLOCKS {
+                BASE_SCAN_IDX_BATCH_BLOCKS
+            } else {
+                c.total_blocks - c.next_block
+            }
+            c.idx_batch_start = c.next_block
+            c.idx_batch_buf = base_read_exact_at(
+                r.idx_fd,
+                BASE_IDX_HEADER_LEN + c.next_block * c.stride,
+                take * c.stride,
+            )?
+        }
+        let rec_off: u64 = (c.next_block - c.idx_batch_start) * c.stride
+        let idx_s: [u8] = c.idx_batch_buf.view_of()
+        let block_offset: u64 = std.bytes.load_u64_be(idx_s, rec_off + c.klen)
+        let block_total_len: u64 = std.bytes.load_u32_be(idx_s, rec_off + c.klen + 8u64).to_u64()
+        if block_total_len < BASE_BLOCK_HEADER_LEN {
+            fail .CorruptChunk
+        }
+        c.block_buf = base_read_exact_at(r.dat_fd, block_offset, block_total_len)?
+        let bb: [u8] = c.block_buf.view_of()
+        let payload_len: u64 = std.bytes.load_u32_be(bb, 0u64).to_u64()
+        let entry_cnt: u64 = std.bytes.load_u16_be(bb, 4u64).to_u64()
+        let stored_crc: u32 = std.bytes.load_u32_be(bb, 6u64)
+        if BASE_BLOCK_HEADER_LEN + payload_len != block_total_len {
+            fail .CorruptChunk
+        }
+        verify_crc32c(bb[BASE_BLOCK_HEADER_LEN..block_total_len], stored_crc)?
+        c.next_block = c.next_block + 1u64
+        if entry_cnt == 0u64 {
+            if payload_len != 0u64 {
+                fail .CorruptChunk
+            }
+            continue
+        }
+        c.block_entry_idx = 0u64
+        c.block_entry_cnt = entry_cnt
+        c.block_pos = BASE_BLOCK_HEADER_LEN
+        cursor_parse_current_entry(mut c)?
+        return
+    }
+    if c.seen_entries != c.total_entries {
+        fail .IntegrityError
+    }
+}
+
+priv fn cursor_parse_current_entry(mut c: SortedBaseCursor) fails { StorageError } {
+    let bb: [u8] = c.block_buf.view_of()
+    if c.block_pos + c.klen + 4u64 > bb.len() {
+        fail .CorruptChunk
+    }
+    let vlen: u64 = std.bytes.load_u32_be(bb, c.block_pos + c.klen).to_u64()
+    let vstart: u64 = c.block_pos + c.klen + 4u64
+    if vlen > bb.len() - vstart {
+        fail .CorruptChunk
+    }
+    c.cur_key_start = c.block_pos
+    c.cur_val_start = vstart
+    c.cur_val_len = vlen
+    c.block_pos = vstart + vlen
+    c.block_entry_idx = c.block_entry_idx + 1u64
+    c.seen_entries = c.seen_entries + 1u64
+    c.valid = true
+}
+
+pub fn SortedBaseCursor.open(r: SortedBaseReader) -> SortedBaseCursor needs { std.sys.Fs } fails { StorageError } {
+    let c = SortedBaseCursor {
+        stride: r.stride,
+        klen: r.meta.key_len.to_u64(),
+        total_blocks: r.meta.block_count,
+        total_entries: r.meta.entry_count,
+        idx_batch_start: 0u64,
+        idx_batch_buf: Vec.new(),
+        next_block: 0u64,
+        block_buf: Vec.new(),
+        block_entry_idx: 0u64,
+        block_entry_cnt: 0u64,
+        block_pos: 0u64,
+        cur_key_start: 0u64,
+        cur_val_start: 0u64,
+        cur_val_len: 0u64,
+        seen_entries: 0u64,
+        valid: false,
+    }
+    if r.meta.block_count == 0u64 {
+        if r.meta.entry_count != 0u64 {
+            fail .IntegrityError
+        }
+        return c
+    }
+    cursor_load_next_block(mut c, r)?
+    c
+}
+
+pub fn SortedBaseCursor.valid(c: SortedBaseCursor) -> bool { c.valid }
+
+pub fn SortedBaseCursor.key_view(c: SortedBaseCursor) -> [u8] from { c } {
+    c.block_buf.view_of()[c.cur_key_start..c.cur_key_start + c.klen]
+}
+
+pub fn SortedBaseCursor.val_view(c: SortedBaseCursor) -> [u8] from { c } {
+    c.block_buf.view_of()[c.cur_val_start..c.cur_val_start + c.cur_val_len]
+}
+
+pub fn SortedBaseCursor.next(
+    mut c: SortedBaseCursor,
+    r: SortedBaseReader,
+) needs { std.sys.Fs } fails { StorageError } {
+    if !c.valid {
+        return
+    }
+    if c.block_entry_idx < c.block_entry_cnt {
+        cursor_parse_current_entry(mut c)?
+        return
+    }
+    if c.block_pos != c.block_buf.len() {
+        fail .CorruptChunk
+    }
+    cursor_load_next_block(mut c, r)?
+}
+
 pub fn SortedBaseReader.close(move r: SortedBaseReader) needs { std.sys.Fs } fails { StorageError } {
-    let SortedBaseReader { meta: _, stride: _, idx_records: _, dat_fd } = move r
-    try {
+    let SortedBaseReader { meta: _, stride: _, sparse_step: _, idx_records: _, idx_fd, dat_fd } = move r
+    let dat_res: Result<(), std.sys.IoError> = try {
         std.sys.Fs.close(move dat_fd)?
+        Result.Ok(())
     } catch {
-        _ => fail .IoError,
+        e => Result.Err(e),
+    }
+    let idx_res: Result<(), std.sys.IoError> = try {
+        std.sys.Fs.close(move idx_fd)?
+        Result.Ok(())
+    } catch {
+        e => Result.Err(e),
+    }
+    if dat_res is .Err(_) || idx_res is .Err(_) {
+        fail .IoError
     }
 }
 
 pub fn SortedBaseReader.close_quiet(move r: SortedBaseReader) needs { std.sys.Fs } {
-    let SortedBaseReader { meta: _, stride: _, idx_records: _, dat_fd } = move r
+    let SortedBaseReader { meta: _, stride: _, sparse_step: _, idx_records: _, idx_fd, dat_fd } = move r
     let _ = (try std.sys.Fs.close(move dat_fd)).ok()
+    let _ = (try std.sys.Fs.close(move idx_fd)).ok()
 }
 
 pub fn remove_sorted_base(dir: str, stem: str) needs { std.sys.Fs } fails { StorageError } {

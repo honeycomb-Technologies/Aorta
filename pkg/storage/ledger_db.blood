@@ -20,6 +20,22 @@ priv const UNDO_STATE_NONE: u8 = 0u8
 priv const UNDO_STATE_VALUE: u8 = 1u8
 priv const UNDO_STATE_TOMBSTONE: u8 = 2u8
 
+priv const BASE_UTXO_CBOR_TAG: u8 = 0xfeu8
+priv const BASE_MANIFEST_FILE: str = "base_manifest"
+priv const BASE_MANIFEST_TMP_FILE: str = "base_manifest.tmp"
+priv const BASE_MANIFEST_MAGIC: [u8; 8] = [0x41u8, 0x42u8, 0x4du8, 0x47u8, 0x30u8, 0x30u8, 0x30u8, 0x31u8]
+priv const BASE_MANIFEST_LEN: u64 = 44u64
+priv const KV_CHUNK_LIMIT: u64 = 1024u64
+
+@derive(Copy, Eq)
+priv struct BaseManifest {
+    pub utxo_gen: u64,
+    pub acct_gen: u64,
+    pub drep_gen: u64,
+    pub rew_retired: bool,
+    pub purging_dirty: bool,
+}
+
 @derive(Copy, Eq, Hash)
 pub struct UtxoKey {
     pub tx_id: aorta_types.TxId,
@@ -74,6 +90,7 @@ pub linear struct LedgerDb {
     priv tip: aorta_types.Tip,
     priv undo_seq: u64,
     priv pruned_before_slot: Option<aorta_types.SlotNo>,
+    priv base_manifest: BaseManifest,
     priv utxo_base: Option<SortedBaseReader>,
     priv acct_base: Option<SortedBaseReader>,
     priv drep_base: Option<SortedBaseReader>,
@@ -694,6 +711,274 @@ priv fn close_opt_base(move opt: Option<SortedBaseReader>) needs { std.sys.Fs } 
     }
 }
 
+priv fn default_base_manifest() -> BaseManifest {
+    BaseManifest {
+        utxo_gen: 0u64,
+        acct_gen: 0u64,
+        drep_gen: 0u64,
+        rew_retired: false,
+        purging_dirty: false,
+    }
+}
+
+priv fn base_stem_for_gen(base_stem: str, gen: u64) -> str {
+    if gen == 0u64 {
+        base_stem.clone()
+    } else {
+        "${base_stem}_g${gen}"
+    }
+}
+
+priv fn encode_base_manifest(m: BaseManifest) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(BASE_MANIFEST_LEN)
+    out.push_bytes(BASE_MANIFEST_MAGIC)
+    out.push_u64_be(m.utxo_gen)
+    out.push_u64_be(m.acct_gen)
+    out.push_u64_be(m.drep_gen)
+    out.push_byte(if m.rew_retired { 1u8 } else { 0u8 })
+    out.push_byte(if m.purging_dirty { 1u8 } else { 0u8 })
+    for _ in 0u64..6u64 {
+        out.push_byte(0u8)
+    }
+    let csum: u32 = crc32c(out.view_of())
+    out.push_u32_be(csum)
+    out.into_vec()
+}
+
+priv fn decode_base_manifest(src: [u8]) -> BaseManifest fails { StorageError } {
+    if src.len() != BASE_MANIFEST_LEN {
+        fail .CorruptChunk
+    }
+    let body_end: u64 = BASE_MANIFEST_LEN - 4u64
+    let expected_crc: u32 = std.bytes.load_u32_be(src, body_end)
+    verify_crc32c(src[0u64..body_end], expected_crc)?
+    for i in 0u64..8u64 {
+        if src[i] != BASE_MANIFEST_MAGIC[i] {
+            fail .CorruptChunk
+        }
+    }
+    let utxo_gen: u64 = std.bytes.load_u64_be(src, 8u64)
+    let acct_gen: u64 = std.bytes.load_u64_be(src, 16u64)
+    let drep_gen: u64 = std.bytes.load_u64_be(src, 24u64)
+    let rew_b: u8 = src[32u64]
+    let purge_b: u8 = src[33u64]
+    if rew_b > 1u8 || purge_b > 1u8 {
+        fail .CorruptChunk
+    }
+    BaseManifest {
+        utxo_gen,
+        acct_gen,
+        drep_gen,
+        rew_retired: rew_b == 1u8,
+        purging_dirty: purge_b == 1u8,
+    }
+}
+
+priv fn load_base_manifest_opt(dir: str) -> BaseManifest needs { std.sys.Fs } fails { StorageError } {
+    let path: str = std.path.join(dir, BASE_MANIFEST_FILE)
+    match fs_read_file_opt(path)? {
+        .None => default_base_manifest(),
+        .Some(raw) => decode_base_manifest(raw.view_of())?,
+    }
+}
+
+priv fn save_base_manifest_atomic(dir: str, m: BaseManifest) needs { std.sys.Fs } fails { StorageError } {
+    let tmp_path: str = std.path.join(dir, BASE_MANIFEST_TMP_FILE)
+    let final_path: str = std.path.join(dir, BASE_MANIFEST_FILE)
+    let bytes: Vec<u8> = encode_base_manifest(m)
+    fs_write_durable(tmp_path, bytes.view_of())?
+    try {
+        std.sys.Fs.rename(tmp_path, final_path)?
+        fs_sync_dir(dir)?
+    } catch {
+        _ => {
+            let _ = (try std.sys.Fs.remove(tmp_path)).ok()
+            fail .IoError
+        },
+    }
+}
+
+priv fn parse_base_file_gen_opt(name: str, base_stem: str) -> Option<u64> {
+    let ext_len: u64 = 4u64
+    if name.len() < base_stem.len() + ext_len {
+        return .None
+    }
+    if !name.ends_with(".dat") && !name.ends_with(".idx") {
+        return .None
+    }
+    let stem_part: view str = name[0u64..name.len() - ext_len]
+    if stem_part == base_stem {
+        return .Some(0u64)
+    }
+    let prefix: str = "${base_stem}_g"
+    if !stem_part.starts_with(prefix) {
+        return .None
+    }
+    let num_part: view str = stem_part[prefix.len()..stem_part.len()]
+    parse_ascii_u64(num_part)
+}
+
+priv fn remove_dir_tree_best_effort(path: str) needs { std.sys.Fs } fails { StorageError } {
+    let entries: Vec<std.sys.DirEntry> = try {
+        std.sys.Fs.list(path)?
+    } catch {
+        std.sys.IoError { kind: std.sys.IoKind.NotFound, .. } => return,
+        _ => fail .IoError,
+    }
+    for e in entries {
+        let child: str = std.path.join(path, e.name)
+        if e.kind is std.sys.FileKind.Dir {
+            remove_dir_tree_best_effort(child)?
+        } else {
+            let _ = (try std.sys.Fs.remove(child)).ok()
+        }
+    }
+    let _ = (try std.sys.Fs.remove(path)).ok()
+}
+
+priv fn sweep_stale_base_files(dir: str, m: BaseManifest) needs { std.sys.Fs } fails { StorageError } {
+    let entries: Vec<std.sys.DirEntry> = try {
+        std.sys.Fs.list(dir)?
+    } catch {
+        std.sys.IoError { kind: std.sys.IoKind.NotFound, .. } => return,
+        _ => fail .IoError,
+    }
+    let removed_any: bool = false
+    for e in entries {
+        let name: str = e.name
+        let full: str = std.path.join(dir, name)
+        if name.starts_with(".snap_tmp") {
+            if e.kind is std.sys.FileKind.Dir {
+                remove_dir_tree_best_effort(full)?
+            } else {
+                let _ = (try std.sys.Fs.remove(full)).ok()
+            }
+            removed_any = true
+            continue
+        }
+        if name.ends_with(".tmp") {
+            let _ = (try std.sys.Fs.remove(full)).ok()
+            removed_any = true
+            continue
+        }
+        if parse_base_file_gen_opt(name, UTXO_BASE_STEM) is .Some(g) && g != m.utxo_gen {
+            let _ = (try std.sys.Fs.remove(full)).ok()
+            removed_any = true
+            continue
+        }
+        if parse_base_file_gen_opt(name, ACCT_BASE_STEM) is .Some(g) && g != m.acct_gen {
+            let _ = (try std.sys.Fs.remove(full)).ok()
+            removed_any = true
+            continue
+        }
+        if parse_base_file_gen_opt(name, DREP_BASE_STEM) is .Some(g) && g != m.drep_gen {
+            let _ = (try std.sys.Fs.remove(full)).ok()
+            removed_any = true
+            continue
+        }
+        if m.rew_retired && parse_base_file_gen_opt(name, REW_BASE_STEM) is .Some(_) {
+            let _ = (try std.sys.Fs.remove(full)).ok()
+            removed_any = true
+            continue
+        }
+    }
+    if removed_any {
+        fs_sync_dir(dir)?
+    }
+}
+
+priv fn extract_staking_cred_from_address(addr: [u8]) -> Option<aorta_codec.Credential> {
+    if addr.len() != 57u64 {
+        return .None
+    }
+    let addr_type: u8 = addr[0u64] >> 4u8
+    if addr_type > 3u8 {
+        return .None
+    }
+    let h_bytes: [u8; 28] = [0u8; 28]
+    for i in 0u64..28u64 {
+        h_bytes[i] = addr[29u64 + i]
+    }
+    let h = aorta_types.Hash28 { bytes: h_bytes }
+    if (addr_type & 2u8) == 0u8 {
+        .Some(.Key(aorta_types.KeyHash { hash: h }))
+    } else {
+        .Some(.Script(aorta_types.ScriptHash { hash: h }))
+    }
+}
+
+priv fn decode_base_utxo_txout(raw: [u8]) -> aorta_codec.TxOut fails { StorageError } {
+    if !raw.is_empty() && raw[0u64] == BASE_UTXO_CBOR_TAG {
+        return try {
+            aorta_codec.TxOut.decode(raw[1u64..raw.len()])?
+        } catch {
+            cause => fail .CodecError { cause },
+        }
+    }
+    try {
+        aorta_codec.decode_mempack_babbage_txout(raw)?
+    } catch {
+        cause => fail .CodecError { cause },
+    }
+}
+
+priv fn decode_base_utxo_cbor_bytes(raw: [u8]) -> Vec<u8> fails { StorageError } {
+    if !raw.is_empty() && raw[0u64] == BASE_UTXO_CBOR_TAG {
+        return clone_u8_vec(raw[1u64..raw.len()])
+    }
+    let tx_out = decode_base_utxo_txout(raw)?
+    tx_out.encode()
+}
+
+priv fn peek_base_utxo_stake_and_coin(raw: [u8]) -> (Option<aorta_codec.Credential>, u64) fails { StorageError } {
+    if !raw.is_empty() && raw[0u64] == BASE_UTXO_CBOR_TAG {
+        let tx_out: aorta_codec.TxOut = try {
+            aorta_codec.TxOut.decode(raw[1u64..raw.len()])?
+        } catch {
+            cause => fail .CodecError { cause },
+        }
+        let cred_opt = extract_staking_cred_from_address(tx_out.address.view_of())
+        return (cred_opt, tx_out.value.coin.lovelace)
+    }
+    try {
+        aorta_codec.peek_mempack_txout_stake_and_coin(raw)?
+    } catch {
+        cause => fail .CodecError { cause },
+    }
+}
+
+priv fn peek_base_utxo_coin(raw: [u8]) -> u64 fails { StorageError } {
+    if !raw.is_empty() && raw[0u64] == BASE_UTXO_CBOR_TAG {
+        let tx_out: aorta_codec.TxOut = try {
+            aorta_codec.TxOut.decode(raw[1u64..raw.len()])?
+        } catch {
+            cause => fail .CodecError { cause },
+        }
+        return tx_out.value.coin.lovelace
+    }
+    try {
+        aorta_codec.peek_mempack_txout_coin(raw)?
+    } catch {
+        cause => fail .CodecError { cause },
+    }
+}
+
+priv fn base_utxo_matches_addr(raw: [u8], target_addr: [u8]) -> bool fails { StorageError } {
+    if !raw.is_empty() && raw[0u64] == BASE_UTXO_CBOR_TAG {
+        let tx_out: aorta_codec.TxOut = try {
+            aorta_codec.TxOut.decode(raw[1u64..raw.len()])?
+        } catch {
+            cause => fail .CodecError { cause },
+        }
+        return std.bytes.eq(tx_out.address.view_of(), target_addr)
+    }
+    try {
+        aorta_codec.mempack_txout_matches_addr(raw, target_addr)?
+    } catch {
+        cause => fail .CodecError { cause },
+    }
+}
+
 priv fn ledger_load_and_recover(mut db: LedgerDb) needs { std.sys.Fs } fails { StorageError } {
     let tip_key: Vec<u8> = meta_tip_key()
     db.tip = match kv_get_wrapped(mut db.kv, tip_key.view_of())? {
@@ -733,8 +1018,23 @@ pub fn LedgerDb.open_with(dir: str, config: kv.Config) -> LedgerDb needs { std.s
     } catch {
         e => fail map_kv_err(e)
     }
+    let manifest_res: Result<BaseManifest, StorageError> = try {
+        let m = load_base_manifest_opt(dir)?
+        sweep_stale_base_files(dir, m)?
+        Result.Ok(m)
+    } catch {
+        err => Result.Err(err),
+    }
+    let base_manifest: BaseManifest = match manifest_res {
+        .Ok(m) => m,
+        .Err(err) => {
+            kv.KvDb.close_quiet(move kdb)
+            fail err
+        },
+    }
+    let utxo_stem: str = base_stem_for_gen(UTXO_BASE_STEM, base_manifest.utxo_gen)
     let ub_res: Result<Option<SortedBaseReader>, StorageError> = try {
-        Result.Ok(SortedBaseReader.open_opt(dir, UTXO_BASE_STEM)?)
+        Result.Ok(SortedBaseReader.open_opt(dir, utxo_stem)?)
     } catch {
         err => Result.Err(err),
     }
@@ -745,8 +1045,9 @@ pub fn LedgerDb.open_with(dir: str, config: kv.Config) -> LedgerDb needs { std.s
             fail err
         },
     }
+    let acct_stem: str = base_stem_for_gen(ACCT_BASE_STEM, base_manifest.acct_gen)
     let ab_res: Result<Option<SortedBaseReader>, StorageError> = try {
-        Result.Ok(SortedBaseReader.open_opt(dir, ACCT_BASE_STEM)?)
+        Result.Ok(SortedBaseReader.open_opt(dir, acct_stem)?)
     } catch {
         err => Result.Err(err),
     }
@@ -758,8 +1059,9 @@ pub fn LedgerDb.open_with(dir: str, config: kv.Config) -> LedgerDb needs { std.s
             fail err
         },
     }
+    let drep_stem: str = base_stem_for_gen(DREP_BASE_STEM, base_manifest.drep_gen)
     let db_res: Result<Option<SortedBaseReader>, StorageError> = try {
-        Result.Ok(SortedBaseReader.open_opt(dir, DREP_BASE_STEM)?)
+        Result.Ok(SortedBaseReader.open_opt(dir, drep_stem)?)
     } catch {
         err => Result.Err(err),
     }
@@ -772,10 +1074,14 @@ pub fn LedgerDb.open_with(dir: str, config: kv.Config) -> LedgerDb needs { std.s
             fail err
         },
     }
-    let rb_res: Result<Option<SortedBaseReader>, StorageError> = try {
-        Result.Ok(SortedBaseReader.open_opt(dir, REW_BASE_STEM)?)
-    } catch {
-        err => Result.Err(err),
+    let rb_res: Result<Option<SortedBaseReader>, StorageError> = if base_manifest.rew_retired {
+        .Ok(.None)
+    } else {
+        try {
+            Result.Ok(SortedBaseReader.open_opt(dir, REW_BASE_STEM)?)
+        } catch {
+            err => Result.Err(err),
+        }
     }
     let rew_base: Option<SortedBaseReader> = match move rb_res {
         .Ok(r) => r,
@@ -795,6 +1101,7 @@ pub fn LedgerDb.open_with(dir: str, config: kv.Config) -> LedgerDb needs { std.s
         tip: origin_tip(),
         undo_seq: 0u64,
         pruned_before_slot: .None,
+        base_manifest,
         utxo_base,
         acct_base,
         drep_base,
@@ -802,6 +1109,9 @@ pub fn LedgerDb.open_with(dir: str, config: kv.Config) -> LedgerDb needs { std.s
     }
     let init_res: Result<(), StorageError> = try {
         ledger_load_and_recover(mut db)?
+        if db.base_manifest.purging_dirty {
+            finish_pending_compaction_purge(mut db)?
+        }
         Result.Ok(())
     } catch {
         err => Result.Err(err)
@@ -825,9 +1135,12 @@ pub fn LedgerDb.reload_snapshot_bases(mut db: LedgerDb) needs { std.sys.Fs } fai
     close_opt_base_quiet(move old_d)
     close_opt_base_quiet(move old_r)
 
-    let ub = SortedBaseReader.open_opt(db.dir, UTXO_BASE_STEM)?
+    let m = load_base_manifest_opt(db.dir)?
+    db.base_manifest = m
+
+    let ub = SortedBaseReader.open_opt(db.dir, base_stem_for_gen(UTXO_BASE_STEM, m.utxo_gen))?
     let ab = try {
-        SortedBaseReader.open_opt(db.dir, ACCT_BASE_STEM)?
+        SortedBaseReader.open_opt(db.dir, base_stem_for_gen(ACCT_BASE_STEM, m.acct_gen))?
     } catch {
         err => {
             close_opt_base_quiet(move ub)
@@ -835,7 +1148,7 @@ pub fn LedgerDb.reload_snapshot_bases(mut db: LedgerDb) needs { std.sys.Fs } fai
         },
     }
     let drb = try {
-        SortedBaseReader.open_opt(db.dir, DREP_BASE_STEM)?
+        SortedBaseReader.open_opt(db.dir, base_stem_for_gen(DREP_BASE_STEM, m.drep_gen))?
     } catch {
         err => {
             close_opt_base_quiet(move ab)
@@ -843,15 +1156,19 @@ pub fn LedgerDb.reload_snapshot_bases(mut db: LedgerDb) needs { std.sys.Fs } fai
             fail err
         },
     }
-    let rwb = try {
-        SortedBaseReader.open_opt(db.dir, REW_BASE_STEM)?
-    } catch {
-        err => {
-            close_opt_base_quiet(move drb)
-            close_opt_base_quiet(move ab)
-            close_opt_base_quiet(move ub)
-            fail err
-        },
+    let rwb: Option<SortedBaseReader> = if m.rew_retired {
+        .None
+    } else {
+        try {
+            SortedBaseReader.open_opt(db.dir, REW_BASE_STEM)?
+        } catch {
+            err => {
+                close_opt_base_quiet(move drb)
+                close_opt_base_quiet(move ab)
+                close_opt_base_quiet(move ub)
+                fail err
+            },
+        }
     }
     let prev_u = std.mem.replace(mut db.utxo_base, move ub)
     let prev_a = std.mem.replace(mut db.acct_base, move ab)
@@ -861,6 +1178,13 @@ pub fn LedgerDb.reload_snapshot_bases(mut db: LedgerDb) needs { std.sys.Fs } fai
     close_opt_base_quiet(move prev_a)
     close_opt_base_quiet(move prev_d)
     close_opt_base_quiet(move prev_r)
+}
+
+pub fn LedgerDb.has_compacted_base(db: LedgerDb) -> bool {
+    db.base_manifest.utxo_gen > 0u64
+        || db.base_manifest.acct_gen > 0u64
+        || db.base_manifest.drep_gen > 0u64
+        || db.base_manifest.rew_retired
 }
 
 pub fn LedgerDb.seed_snapshot_tip(
@@ -1126,12 +1450,7 @@ pub fn LedgerDb.get_utxo(mut db: LedgerDb, key: UtxoKey) -> Option<Vec<u8>> need
         }
         if encode_utxo_base_key34(key) is .Some(k34) {
             if ub.get(k34)? is .Some(mp_bytes) {
-                let tx_out: aorta_codec.TxOut = try {
-                    aorta_codec.decode_mempack_babbage_txout(mp_bytes.view_of())?
-                } catch {
-                    cause => fail .CodecError { cause },
-                }
-                return .Some(tx_out.encode())
+                return .Some(decode_base_utxo_cbor_bytes(mp_bytes.view_of())?)
             }
         }
     }
@@ -1158,12 +1477,7 @@ pub fn LedgerDb.get_utxo_decoded(
         }
         if encode_utxo_base_key34(key) is .Some(k34) {
             if ub.get(k34)? is .Some(mp_bytes) {
-                let tx_out: aorta_codec.TxOut = try {
-                    aorta_codec.decode_mempack_babbage_txout(mp_bytes.view_of())?
-                } catch {
-                    cause => fail .CodecError { cause },
-                }
-                return .Some(tx_out)
+                return .Some(decode_base_utxo_txout(mp_bytes.view_of())?)
             }
         }
     }
@@ -1265,12 +1579,7 @@ pub fn LedgerDb.get_base_utxo_decoded(
     let .Some(ub) = db.utxo_base else { return .None }
     let .Some(k34) = encode_utxo_base_key34(key) else { return .None }
     let .Some(mp_bytes) = ub.get(k34)? else { return .None }
-    let tx_out: aorta_codec.TxOut = try {
-        aorta_codec.decode_mempack_babbage_txout(mp_bytes.view_of())?
-    } catch {
-        cause => fail .CodecError { cause },
-    }
-    .Some(tx_out)
+    .Some(decode_base_utxo_txout(mp_bytes.view_of())?)
 }
 
 pub fn LedgerDb.get_base_account_raw(
@@ -1403,29 +1712,33 @@ pub fn LedgerDb.scan_base_utxos_stake_and_coin_each(
     each: |UtxoKey, Option<aorta_codec.Credential>, u64| -> (),
 ) -> u64 needs { std.sys.Fs } fails { StorageError } {
     let .Some(ub) = db.utxo_base else { return 0u64 }
-    let err_opt: Option<aorta_types.CodecError> = .None
+    let err_opt: Option<StorageError> = .None
     let seen: u64 = ub.scan_each_while(|k: [u8], v: [u8]| -> bool {
-        let dec_res: Result<(UtxoKey, Option<aorta_codec.Credential>, u64), aorta_types.CodecError> = try {
-            let inp = aorta_codec.decode_mempack_txin(k)?
+        let dec_res: Result<(UtxoKey, Option<aorta_codec.Credential>, u64), StorageError> = try {
+            let inp = try {
+                aorta_codec.decode_mempack_txin(k)?
+            } catch {
+                cause => fail .CodecError { cause },
+            }
             let uk = UtxoKey { tx_id: inp.tx_id, output_index: inp.index }
-            let pair = aorta_codec.peek_mempack_txout_stake_and_coin(v)?
+            let pair = peek_base_utxo_stake_and_coin(v)?
             Result.Ok((uk, pair.0, pair.1))
         } catch {
-            cause => Result.Err(cause),
+            err => Result.Err(err),
         }
         match dec_res {
             .Ok((uk, cred_opt, coin)) => {
                 each(uk, cred_opt, coin)
                 true
             },
-            .Err(cause) => {
-                err_opt = .Some(cause)
+            .Err(err) => {
+                err_opt = .Some(err)
                 false
             },
         }
     })?
-    if err_opt is .Some(cause) {
-        fail .CodecError { cause }
+    if err_opt is .Some(err) {
+        fail err
     }
     seen
 }
@@ -1436,43 +1749,47 @@ pub fn LedgerDb.scan_base_utxos_by_address(
 ) -> Vec<(UtxoKey, aorta_codec.TxOut)> needs { std.sys.Fs } fails { StorageError } {
     let out: Vec<(UtxoKey, aorta_codec.TxOut)> = Vec.new()
     let .Some(ub) = db.utxo_base else { return out }
-    let err_opt: Option<aorta_types.CodecError> = .None
+    let err_opt: Option<StorageError> = .None
     let _seen: u64 = ub.scan_each_while(|k: [u8], v: [u8]| -> bool {
-        let m_res: Result<bool, aorta_types.CodecError> = try {
-            Result.Ok(aorta_codec.mempack_txout_matches_addr(v, target_addr)?)
+        let m_res: Result<bool, StorageError> = try {
+            Result.Ok(base_utxo_matches_addr(v, target_addr)?)
         } catch {
-            cause => Result.Err(cause),
+            err => Result.Err(err),
         }
         match m_res {
             .Ok(false) => true,
             .Ok(true) => {
-                let d_res: Result<(UtxoKey, aorta_codec.TxOut), aorta_types.CodecError> = try {
-                    let inp = aorta_codec.decode_mempack_txin(k)?
+                let d_res: Result<(UtxoKey, aorta_codec.TxOut), StorageError> = try {
+                    let inp = try {
+                        aorta_codec.decode_mempack_txin(k)?
+                    } catch {
+                        cause => fail .CodecError { cause },
+                    }
                     let uk = UtxoKey { tx_id: inp.tx_id, output_index: inp.index }
-                    let tx_out = aorta_codec.decode_mempack_babbage_txout(v)?
+                    let tx_out = decode_base_utxo_txout(v)?
                     Result.Ok((uk, move tx_out))
                 } catch {
-                    cause => Result.Err(cause),
+                    err => Result.Err(err),
                 }
                 match move d_res {
                     .Ok((uk, tx_out)) => {
                         out.push((uk, tx_out))
                         true
                     }
-                    .Err(cause) => {
-                        err_opt = .Some(cause)
+                    .Err(err) => {
+                        err_opt = .Some(err)
                         false
                     }
                 }
             }
-            .Err(cause) => {
-                err_opt = .Some(cause)
+            .Err(err) => {
+                err_opt = .Some(err)
                 false
             }
         }
     })?
-    if err_opt is .Some(cause) {
-        fail .CodecError { cause }
+    if err_opt is .Some(err) {
+        fail err
     }
     out
 }
@@ -1716,12 +2033,7 @@ pub fn LedgerDb.get_utxo_at(
         }
         if encode_utxo_base_key34(key) is .Some(k34) {
             if ub.get(k34)? is .Some(mp_bytes) {
-                let tx_out: aorta_codec.TxOut = try {
-                    aorta_codec.decode_mempack_babbage_txout(mp_bytes.view_of())?
-                } catch {
-                    cause => fail .CodecError { cause },
-                }
-                return .Some(tx_out.encode())
+                return .Some(decode_base_utxo_cbor_bytes(mp_bytes.view_of())?)
             }
         }
     }
@@ -1893,6 +2205,1080 @@ pub fn LedgerDb.fsck(db: LedgerDb) needs { std.sys.Fs } fails { StorageError } {
     if bad_key {
         fail .IntegrityError
     }
+}
+
+priv struct KvChunkedCursor {
+    priv hi_bound: [u8; 1],
+    priv next_from: Vec<u8>,
+    priv buf: Vec<(Vec<u8>, Vec<u8>)>,
+    priv idx: u64,
+    priv eof: bool,
+}
+
+priv fn kv_cursor_refill(mut c: KvChunkedCursor, kdb: kv.KvDb) needs { std.sys.Fs } fails { StorageError } {
+    let rows: Vec<(Vec<u8>, Vec<u8>)> = Vec.with_capacity(KV_CHUNK_LIMIT)
+    let stopped: bool = false
+    let next_k: Vec<u8> = Vec.new()
+    let _ = try {
+        kdb.scan_each_while(.Some(c.next_from.view_of()), .Some(c.hi_bound), |k: [u8], v: [u8]| -> bool {
+            if rows.len() >= KV_CHUNK_LIMIT {
+                next_k = clone_u8_vec(k)
+                stopped = true
+                return false
+            }
+            rows.push((clone_u8_vec(k), clone_u8_vec(v)))
+            true
+        })?
+    } catch {
+        e => fail map_kv_err(e),
+    }
+    c.buf = move rows
+    c.idx = 0u64
+    if stopped {
+        c.next_from = move next_k
+        c.eof = false
+    } else {
+        c.eof = true
+    }
+}
+
+priv fn kv_cursor_open(kdb: kv.KvDb, prefix: u8) -> KvChunkedCursor needs { std.sys.Fs } fails { StorageError } {
+    let c = KvChunkedCursor {
+        hi_bound: [prefix + 1u8],
+        next_from: [prefix],
+        buf: Vec.new(),
+        idx: 0u64,
+        eof: false,
+    }
+    kv_cursor_refill(mut c, kdb)?
+    c
+}
+
+priv fn kv_cursor_empty(prefix: u8) -> KvChunkedCursor {
+    KvChunkedCursor {
+        hi_bound: [prefix + 1u8],
+        next_from: [prefix],
+        buf: Vec.new(),
+        idx: 0u64,
+        eof: true,
+    }
+}
+
+priv fn kv_cursor_valid(c: KvChunkedCursor) -> bool {
+    c.idx < c.buf.len()
+}
+
+priv fn kv_cursor_key(c: KvChunkedCursor) -> [u8] from { c } {
+    c.buf[c.idx].0.view_of()
+}
+
+priv fn kv_cursor_val(c: KvChunkedCursor) -> [u8] from { c } {
+    c.buf[c.idx].1.view_of()
+}
+
+priv fn kv_cursor_next(mut c: KvChunkedCursor, kdb: kv.KvDb) needs { std.sys.Fs } fails { StorageError } {
+    if c.idx < c.buf.len() {
+        c.idx = c.idx + 1u64
+    }
+    if c.idx >= c.buf.len() && !c.eof {
+        kv_cursor_refill(mut c, kdb)?
+    }
+}
+
+priv fn cmp_bytes_lex(a: [u8], b: [u8]) -> i32 {
+    let n: u64 = if a.len() < b.len() { a.len() } else { b.len() }
+    for i in 0u64..n {
+        if a[i] < b[i] {
+            return -1i32
+        }
+        if a[i] > b[i] {
+            return 1i32
+        }
+    }
+    if a.len() < b.len() {
+        -1i32
+    } else if a.len() > b.len() {
+        1i32
+    } else {
+        0i32
+    }
+}
+
+priv fn utxo_base34_to_40(k34: [u8]) -> [u8; 40] {
+    let out: [u8; 40] = [0u8; 40]
+    for i in 0u64..32u64 {
+        out[i] = k34[i]
+    }
+    out[38u64] = k34[32u64]
+    out[39u64] = k34[33u64]
+    out
+}
+
+priv fn open_opt_base_cursor(
+    opt: Option<SortedBaseReader>,
+) -> Option<SortedBaseCursor> needs { std.sys.Fs } fails { StorageError } {
+    match opt {
+        .None => .None,
+        .Some(r) => {
+            let c = SortedBaseCursor.open(r)?
+            if c.valid() { .Some(move c) } else { .None }
+        },
+    }
+}
+
+priv fn advance_opt_base_cursor(
+    mut cur_opt: Option<SortedBaseCursor>,
+    base_opt: Option<SortedBaseReader>,
+) needs { std.sys.Fs } fails { StorageError } {
+    let taken: Option<SortedBaseCursor> = std.mem.replace(mut cur_opt, .None)
+    match move taken {
+        .None => (),
+        .Some(c) => {
+            if base_opt is .Some(r) {
+                c.next(r)?
+                if c.valid() {
+                    cur_opt = .Some(move c)
+                }
+            }
+        },
+    }
+}
+
+priv fn add_reward_to_stake_account_cbor(src: [u8], delta: u64) -> Vec<u8> fails { StorageError } {
+    if delta == 0u64 {
+        return clone_u8_vec(src)
+    }
+    let dec = try {
+        cbor.Decoder.new(src, cbor.Options.standard())?
+    } catch {
+        _ => fail .CorruptChunk,
+    }
+    let arr_len = try {
+        dec.array(src)?
+    } catch {
+        _ => fail .CorruptChunk,
+    }
+    let old_rew: u64 = try {
+        dec.u64(src)?
+    } catch {
+        _ => fail .CorruptChunk,
+    }
+    let tail_at: u64 = dec.at()
+    let enc = cbor.Encoder.new()
+    match arr_len {
+        .Some(n) => enc.array(n),
+        .None => fail .CorruptChunk,
+    }
+    enc.u64(old_rew + delta)
+    if tail_at < src.len() {
+        enc.raw(src[tail_at..src.len()])
+    }
+    enc.finish()
+}
+
+priv struct VolatileOverlayKeys {
+    pub utxos: std.Set<UtxoKey>,
+    pub accts: std.Set<CredKey29>,
+    pub dreps: std.Set<CredKey29>,
+}
+
+priv fn collect_volatile_overlay_keys(kdb: kv.KvDb) -> VolatileOverlayKeys needs { std.sys.Fs } fails { StorageError } {
+    let utxos: std.Set<UtxoKey> = std.Set.new()
+    let accts: std.Set<CredKey29> = std.Set.new()
+    let dreps: std.Set<CredKey29> = std.Set.new()
+    let dec_err: Option<StorageError> = .None
+    let _ = try {
+        kdb.scan_prefix_each_while([PREFIX_UNDO], |_k: [u8], v: [u8]| -> bool {
+            let u_res: Result<UndoBlock, StorageError> = try {
+                Result.Ok(decode_undo_block(v)?)
+            } catch {
+                err => Result.Err(err),
+            }
+            let u = match move u_res {
+                .Ok(val) => val,
+                .Err(err) => {
+                    dec_err = .Some(err)
+                    return false
+                },
+            }
+            for item in u.spent_utxos {
+                let _ = utxos.insert(item.0)
+            }
+            for k in u.created_utxos {
+                let _ = utxos.insert(k)
+            }
+            for k in u.spent_base_utxos {
+                let _ = utxos.insert(k)
+            }
+            for item in u.prev_accounts {
+                if decode_cred_key29(item.0.view_of()) is .Some(ck) {
+                    let _ = accts.insert(ck)
+                }
+            }
+            for item in u.prev_dreps {
+                if decode_cred_key29(item.0.view_of()) is .Some(ck) {
+                    let _ = dreps.insert(ck)
+                }
+            }
+            true
+        })?
+    } catch {
+        e => fail map_kv_err(e),
+    }
+    if dec_err is .Some(err) {
+        fail err
+    }
+    VolatileOverlayKeys { utxos, accts, dreps }
+}
+
+priv fn count_foldable_utxo_ops(
+    kdb: kv.KvDb,
+    volatile_utxos: std.Set<UtxoKey>,
+) -> u64 needs { std.sys.Fs } fails { StorageError } {
+    let cnt: u64 = 0u64
+    let bad: bool = false
+    let _ = try {
+        kdb.scan_prefix_each_while([PREFIX_UTXO], |k: [u8], _v: [u8]| -> bool {
+            let .Some(uk) = decode_prefixed_utxo_key(k) else {
+                bad = true
+                return false
+            }
+            if !volatile_utxos.contains(uk) && encode_utxo_base_key34(uk).is_some() {
+                cnt = cnt + 1u64
+            }
+            true
+        })?
+    } catch {
+        e => fail map_kv_err(e),
+    }
+    if bad {
+        fail .IntegrityError
+    }
+    let _ = try {
+        kdb.scan_prefix_each_while([PREFIX_UTXO_TOMBSTONE], |k: [u8], _v: [u8]| -> bool {
+            let .Some(uk) = decode_prefixed_utxo_key(k) else {
+                bad = true
+                return false
+            }
+            if !volatile_utxos.contains(uk) && encode_utxo_base_key34(uk).is_some() {
+                cnt = cnt + 1u64
+            }
+            true
+        })?
+    } catch {
+        e => fail map_kv_err(e),
+    }
+    if bad {
+        fail .IntegrityError
+    }
+    cnt
+}
+
+priv fn count_foldable_key29_ops(
+    kdb: kv.KvDb,
+    val_prefix: u8,
+    tomb_prefix: u8,
+    volatile_keys: std.Set<CredKey29>,
+) -> u64 needs { std.sys.Fs } fails { StorageError } {
+    let cnt: u64 = 0u64
+    let bad: bool = false
+    let _ = try {
+        kdb.scan_prefix_each_while([val_prefix], |k: [u8], _v: [u8]| -> bool {
+            if k.len() != 30u64 {
+                bad = true
+                return false
+            }
+            let .Some(ck) = decode_cred_key29(k[1u64..30u64]) else {
+                bad = true
+                return false
+            }
+            if !volatile_keys.contains(ck) {
+                cnt = cnt + 1u64
+            }
+            true
+        })?
+    } catch {
+        e => fail map_kv_err(e),
+    }
+    if bad {
+        fail .IntegrityError
+    }
+    let _ = try {
+        kdb.scan_prefix_each_while([tomb_prefix], |k: [u8], _v: [u8]| -> bool {
+            if k.len() != 30u64 {
+                bad = true
+                return false
+            }
+            let .Some(ck) = decode_cred_key29(k[1u64..30u64]) else {
+                bad = true
+                return false
+            }
+            if !volatile_keys.contains(ck) {
+                cnt = cnt + 1u64
+            }
+            true
+        })?
+    } catch {
+        e => fail map_kv_err(e),
+    }
+    if bad {
+        fail .IntegrityError
+    }
+    cnt
+}
+
+priv fn skip_nonfoldable_utxo_kv_cursor(
+    mut cur: KvChunkedCursor,
+    kdb: kv.KvDb,
+    volatile_utxos: std.Set<UtxoKey>,
+) needs { std.sys.Fs } fails { StorageError } {
+    while kv_cursor_valid(cur) {
+        let .Some(uk) = decode_prefixed_utxo_key(kv_cursor_key(cur)) else {
+            fail .IntegrityError
+        }
+        if !volatile_utxos.contains(uk) && encode_utxo_base_key34(uk).is_some() {
+            return
+        }
+        kv_cursor_next(mut cur, kdb)?
+    }
+}
+
+priv fn skip_nonfoldable_key29_kv_cursor(
+    mut cur: KvChunkedCursor,
+    kdb: kv.KvDb,
+    volatile_keys: std.Set<CredKey29>,
+) needs { std.sys.Fs } fails { StorageError } {
+    while kv_cursor_valid(cur) {
+        let k: [u8] = kv_cursor_key(cur)
+        if k.len() != 30u64 {
+            fail .IntegrityError
+        }
+        let .Some(ck) = decode_cred_key29(k[1u64..30u64]) else {
+            fail .IntegrityError
+        }
+        if !volatile_keys.contains(ck) {
+            return
+        }
+        kv_cursor_next(mut cur, kdb)?
+    }
+}
+
+priv fn compact_utxo_table(
+    db: LedgerDb,
+    new_gen: u64,
+    snapshot_slot: u64,
+    volatile_utxos: std.Set<UtxoKey>,
+) -> u64 needs { std.sys.Fs } fails { StorageError } {
+    let new_stem = base_stem_for_gen(UTXO_BASE_STEM, new_gen)
+    let source_sha = match db.utxo_base {
+        .Some(ub) => ub.meta().source_sha256,
+        .None => aorta_types.Hash32 { bytes: [0u8; 32] },
+    }
+    let w = SortedBaseWriter.create(db.dir, new_stem, snapshot_slot, 34u32)?
+    let write_res: Result<u64, StorageError> = try {
+        let base_cur = open_opt_base_cursor(db.utxo_base)?
+        let put_cur = kv_cursor_open(db.kv, PREFIX_UTXO)?
+        let tomb_cur = kv_cursor_open(db.kv, PREFIX_UTXO_TOMBSTONE)?
+        let kbuf: Vec<u8> = Vec.with_capacity(34u64)
+        let vbuf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64)
+
+        loop {
+            skip_nonfoldable_utxo_kv_cursor(mut put_cur, db.kv, volatile_utxos)?
+            skip_nonfoldable_utxo_kv_cursor(mut tomb_cur, db.kv, volatile_utxos)?
+
+            let has_base = base_cur.is_some()
+            let has_put = kv_cursor_valid(put_cur)
+            let has_tomb = kv_cursor_valid(tomb_cur)
+            if !has_base && !has_put && !has_tomb {
+                break
+            }
+
+            let min_k34: [u8; 34] = [0u8; 34]
+            let have_min: bool = false
+            if base_cur is .Some(bc) {
+                let bk: [u8] = bc.key_view()
+                for i in 0u64..34u64 {
+                    min_k34[i] = bk[i]
+                }
+                have_min = true
+            }
+            if has_put {
+                let .Some(uk_p) = decode_prefixed_utxo_key(kv_cursor_key(put_cur)) else {
+                    fail .IntegrityError
+                }
+                let .Some(pk34) = encode_utxo_base_key34(uk_p) else {
+                    fail .IntegrityError
+                }
+                if !have_min || cmp_bytes_lex(pk34, min_k34) < 0i32 {
+                    min_k34 = pk34
+                    have_min = true
+                }
+            }
+            if has_tomb {
+                let .Some(uk_t) = decode_prefixed_utxo_key(kv_cursor_key(tomb_cur)) else {
+                    fail .IntegrityError
+                }
+                let .Some(tk34) = encode_utxo_base_key34(uk_t) else {
+                    fail .IntegrityError
+                }
+                if !have_min || cmp_bytes_lex(tk34, min_k34) < 0i32 {
+                    min_k34 = tk34
+                }
+            }
+
+            let base_eq: bool = match base_cur {
+                .Some(bc) => cmp_bytes_lex(bc.key_view(), min_k34) == 0i32,
+                .None => false,
+            }
+            let put_eq: bool = if has_put {
+                let .Some(uk_p) = decode_prefixed_utxo_key(kv_cursor_key(put_cur)) else {
+                    fail .IntegrityError
+                }
+                let .Some(pk34) = encode_utxo_base_key34(uk_p) else {
+                    fail .IntegrityError
+                }
+                cmp_bytes_lex(pk34, min_k34) == 0i32
+            } else {
+                false
+            }
+            let tomb_eq: bool = if has_tomb {
+                let .Some(uk_t) = decode_prefixed_utxo_key(kv_cursor_key(tomb_cur)) else {
+                    fail .IntegrityError
+                }
+                let .Some(tk34) = encode_utxo_base_key34(uk_t) else {
+                    fail .IntegrityError
+                }
+                cmp_bytes_lex(tk34, min_k34) == 0i32
+            } else {
+                false
+            }
+
+            if tomb_eq {
+                kv_cursor_next(mut tomb_cur, db.kv)?
+                if put_eq {
+                    kv_cursor_next(mut put_cur, db.kv)?
+                }
+                if base_eq {
+                    advance_opt_base_cursor(mut base_cur, db.utxo_base)?
+                }
+            } else if put_eq {
+                let val_cbor: [u8] = kv_cursor_val(put_cur)
+                let tx_out: aorta_codec.TxOut = try {
+                    aorta_codec.TxOut.decode(val_cbor)?
+                } catch {
+                    cause => fail .CodecError { cause },
+                }
+                vbuf.clear()
+                vbuf.push_byte(BASE_UTXO_CBOR_TAG)
+                vbuf.push_bytes(val_cbor)
+                kbuf.clear()
+                kbuf.push_bytes(min_k34)
+                w.push_entry(kbuf.view_of(), vbuf.view_of(), tx_out.value.coin.lovelace)?
+                kv_cursor_next(mut put_cur, db.kv)?
+                if base_eq {
+                    advance_opt_base_cursor(mut base_cur, db.utxo_base)?
+                }
+            } else if base_eq {
+                if base_cur is .Some(bc) {
+                    let bv: [u8] = bc.val_view()
+                    let coin: u64 = peek_base_utxo_coin(bv)?
+                    w.push_entry(bc.key_view(), bv, coin)?
+                }
+                advance_opt_base_cursor(mut base_cur, db.utxo_base)?
+            }
+        }
+        Result.Ok(w.entry_count())
+    } catch {
+        err => Result.Err(err),
+    }
+    match write_res {
+        .Ok(cnt) => {
+            let _ = w.finish(source_sha)?
+            cnt
+        },
+        .Err(err) => {
+            w.abort()
+            fail err
+        },
+    }
+}
+
+priv fn compact_key29_table(
+    db: LedgerDb,
+    base_stem: str,
+    new_gen: u64,
+    snapshot_slot: u64,
+    use_acct: bool,
+    val_prefix: u8,
+    tomb_prefix: u8,
+    volatile_keys: std.Set<CredKey29>,
+    fold_rew: bool,
+) -> u64 needs { std.sys.Fs } fails { StorageError } {
+    let base_opt: view Option<SortedBaseReader> = if use_acct { db.acct_base } else { db.drep_base }
+    let new_stem = base_stem_for_gen(base_stem, new_gen)
+    let source_sha = match base_opt {
+        .Some(r) => r.meta().source_sha256,
+        .None => aorta_types.Hash32 { bytes: [0u8; 32] },
+    }
+    let w = SortedBaseWriter.create(db.dir, new_stem, snapshot_slot, 29u32)?
+    let write_res: Result<u64, StorageError> = try {
+        let base_cur = open_opt_base_cursor(base_opt)?
+        let put_cur = kv_cursor_open(db.kv, val_prefix)?
+        let tomb_cur = kv_cursor_open(db.kv, tomb_prefix)?
+        let rew_cur = if fold_rew { open_opt_base_cursor(db.rew_base)? } else { Option<SortedBaseCursor>.None }
+
+        loop {
+            skip_nonfoldable_key29_kv_cursor(mut put_cur, db.kv, volatile_keys)?
+            skip_nonfoldable_key29_kv_cursor(mut tomb_cur, db.kv, volatile_keys)?
+
+            let has_base = base_cur.is_some()
+            let has_put = kv_cursor_valid(put_cur)
+            let has_tomb = kv_cursor_valid(tomb_cur)
+            if !has_base && !has_put && !has_tomb {
+                break
+            }
+
+            let min_k: [u8; 29] = [0u8; 29]
+            let have_min: bool = false
+            if base_cur is .Some(bc) {
+                let bk: [u8] = bc.key_view()
+                for i in 0u64..29u64 {
+                    min_k[i] = bk[i]
+                }
+                have_min = true
+            }
+            if has_put {
+                let pk: [u8] = kv_cursor_key(put_cur)[1u64..30u64]
+                if !have_min || cmp_bytes_lex(pk, min_k) < 0i32 {
+                    for i in 0u64..29u64 {
+                        min_k[i] = pk[i]
+                    }
+                    have_min = true
+                }
+            }
+            if has_tomb {
+                let tk: [u8] = kv_cursor_key(tomb_cur)[1u64..30u64]
+                if !have_min || cmp_bytes_lex(tk, min_k) < 0i32 {
+                    for i in 0u64..29u64 {
+                        min_k[i] = tk[i]
+                    }
+                }
+            }
+
+            while rew_cur is .Some(rc) {
+                let c_rew = cmp_bytes_lex(rc.key_view(), min_k)
+                if c_rew < 0i32 {
+                    advance_opt_base_cursor(mut rew_cur, db.rew_base)?
+                } else {
+                    break
+                }
+            }
+
+            let base_eq: bool = match base_cur {
+                .Some(bc) => cmp_bytes_lex(bc.key_view(), min_k) == 0i32,
+                .None => false,
+            }
+            let put_eq: bool = has_put && cmp_bytes_lex(kv_cursor_key(put_cur)[1u64..30u64], min_k) == 0i32
+            let tomb_eq: bool = has_tomb && cmp_bytes_lex(kv_cursor_key(tomb_cur)[1u64..30u64], min_k) == 0i32
+            let rew_eq: bool = match rew_cur {
+                .Some(rc) => cmp_bytes_lex(rc.key_view(), min_k) == 0i32,
+                .None => false,
+            }
+
+            if tomb_eq {
+                kv_cursor_next(mut tomb_cur, db.kv)?
+                if put_eq {
+                    kv_cursor_next(mut put_cur, db.kv)?
+                }
+                if base_eq {
+                    advance_opt_base_cursor(mut base_cur, base_opt)?
+                }
+                if rew_eq {
+                    advance_opt_base_cursor(mut rew_cur, db.rew_base)?
+                }
+            } else if put_eq {
+                w.push_entry(min_k, kv_cursor_val(put_cur), 0u64)?
+                kv_cursor_next(mut put_cur, db.kv)?
+                if base_eq {
+                    advance_opt_base_cursor(mut base_cur, base_opt)?
+                }
+                if rew_eq {
+                    advance_opt_base_cursor(mut rew_cur, db.rew_base)?
+                }
+            } else if base_eq {
+                if base_cur is .Some(bc) {
+                    if rew_eq {
+                        let rew_amt: u64 = match rew_cur {
+                            .Some(rc) => {
+                                let rv: [u8] = rc.val_view()
+                                if rv.len() != 8u64 {
+                                    fail .IntegrityError
+                                }
+                                std.bytes.load_u64_be(rv, 0u64)
+                            },
+                            .None => 0u64,
+                        }
+                        let updated_val: Vec<u8> = add_reward_to_stake_account_cbor(bc.val_view(), rew_amt)?
+                        w.push_entry(min_k, updated_val.view_of(), 0u64)?
+                    } else {
+                        w.push_entry(min_k, bc.val_view(), 0u64)?
+                    }
+                }
+                advance_opt_base_cursor(mut base_cur, base_opt)?
+                if rew_eq {
+                    advance_opt_base_cursor(mut rew_cur, db.rew_base)?
+                }
+            }
+        }
+        Result.Ok(w.entry_count())
+    } catch {
+        err => Result.Err(err),
+    }
+    match write_res {
+        .Ok(cnt) => {
+            let _ = w.finish(source_sha)?
+            cnt
+        },
+        .Err(err) => {
+            w.abort()
+            fail err
+        },
+    }
+}
+
+priv fn purge_utxo_overlay_chunked(
+    mut db: LedgerDb,
+    volatile_utxos: std.Set<UtxoKey>,
+    prefix: u8,
+) -> u64 needs { std.sys.Fs } fails { StorageError } {
+    let purged: u64 = 0u64
+    let cur = kv_cursor_open(db.kv, prefix)?
+    let keys_to_del: Vec<Vec<u8>> = Vec.with_capacity(KV_CHUNK_LIMIT)
+    while kv_cursor_valid(cur) {
+        keys_to_del.clear()
+        for _ in 0u64..KV_CHUNK_LIMIT {
+            if !kv_cursor_valid(cur) {
+                break
+            }
+            let k_slice: [u8] = kv_cursor_key(cur)
+            if decode_prefixed_utxo_key(k_slice) is .Some(uk) {
+                if !volatile_utxos.contains(uk) && encode_utxo_base_key34(uk).is_some() {
+                    keys_to_del.push(clone_u8_vec(k_slice))
+                }
+            }
+            kv_cursor_next(mut cur, db.kv)?
+        }
+        if !keys_to_del.is_empty() {
+            let batch = kv.WriteBatch.new()
+            for dk in keys_to_del {
+                batch.delete(dk.view_of())
+                purged = purged + 1u64
+            }
+            kv_write_batch_wrapped(mut db.kv, batch, db.durability)?
+        }
+    }
+    purged
+}
+
+priv fn purge_key29_overlay_chunked(
+    mut db: LedgerDb,
+    volatile_keys: std.Set<CredKey29>,
+    prefix: u8,
+) -> u64 needs { std.sys.Fs } fails { StorageError } {
+    let purged: u64 = 0u64
+    let cur = kv_cursor_open(db.kv, prefix)?
+    let keys_to_del: Vec<Vec<u8>> = Vec.with_capacity(KV_CHUNK_LIMIT)
+    while kv_cursor_valid(cur) {
+        keys_to_del.clear()
+        for _ in 0u64..KV_CHUNK_LIMIT {
+            if !kv_cursor_valid(cur) {
+                break
+            }
+            let k_slice: [u8] = kv_cursor_key(cur)
+            if k_slice.len() == 30u64 {
+                if decode_cred_key29(k_slice[1u64..30u64]) is .Some(ck) {
+                    if !volatile_keys.contains(ck) {
+                        keys_to_del.push(clone_u8_vec(k_slice))
+                    }
+                }
+            }
+            kv_cursor_next(mut cur, db.kv)?
+        }
+        if !keys_to_del.is_empty() {
+            let batch = kv.WriteBatch.new()
+            for dk in keys_to_del {
+                batch.delete(dk.view_of())
+                purged = purged + 1u64
+            }
+            kv_write_batch_wrapped(mut db.kv, batch, db.durability)?
+        }
+    }
+    purged
+}
+
+priv fn purge_compacted_overlay_keys(
+    mut db: LedgerDb,
+    vol: VolatileOverlayKeys,
+) -> u64 needs { std.sys.Fs } fails { StorageError } {
+    let total: u64 = 0u64
+    total = total + purge_utxo_overlay_chunked(mut db, vol.utxos, PREFIX_UTXO)?
+    total = total + purge_utxo_overlay_chunked(mut db, vol.utxos, PREFIX_UTXO_TOMBSTONE)?
+    total = total + purge_key29_overlay_chunked(mut db, vol.accts, PREFIX_ACCT)?
+    total = total + purge_key29_overlay_chunked(mut db, vol.accts, PREFIX_ACCT_TOMBSTONE)?
+    total = total + purge_key29_overlay_chunked(mut db, vol.dreps, PREFIX_DREP)?
+    total = total + purge_key29_overlay_chunked(mut db, vol.dreps, PREFIX_DREP_TOMBSTONE)?
+    total
+}
+
+priv fn finish_pending_compaction_purge(mut db: LedgerDb) needs { std.sys.Fs } fails { StorageError } {
+    let vol = collect_volatile_overlay_keys(db.kv)?
+    let _ = purge_compacted_overlay_keys(mut db, vol)?
+    try {
+        db.kv.compact()?
+    } catch {
+        e => fail map_kv_err(e),
+    }
+    db.base_manifest.purging_dirty = false
+    save_base_manifest_atomic(db.dir, db.base_manifest)?
+    sweep_stale_base_files(db.dir, db.base_manifest)?
+}
+
+pub fn LedgerDb.compact_overlay(
+    mut db: LedgerDb,
+    fold_base_rewards: bool,
+) -> u64 needs { std.sys.Fs } fails { StorageError } {
+    let vol = collect_volatile_overlay_keys(db.kv)?
+    let utxo_ops: u64 = count_foldable_utxo_ops(db.kv, vol.utxos)?
+    let acct_ops: u64 = count_foldable_key29_ops(db.kv, PREFIX_ACCT, PREFIX_ACCT_TOMBSTONE, vol.accts)?
+    let drep_ops: u64 = count_foldable_key29_ops(db.kv, PREFIX_DREP, PREFIX_DREP_TOMBSTONE, vol.dreps)?
+    let fold_rew: bool = fold_base_rewards && db.rew_base.is_some()
+
+    let compact_u: bool = utxo_ops > 0u64
+    let compact_a: bool = acct_ops > 0u64 || fold_rew
+    let compact_d: bool = drep_ops > 0u64
+    if !compact_u && !compact_a && !compact_d {
+        return 0u64
+    }
+
+    let snapshot_slot: u64 = match db.tip.point {
+        .Origin => 0u64,
+        .Block { slot, .. } => slot.raw,
+    }
+
+    let next_u_gen: u64 = if compact_u { db.base_manifest.utxo_gen + 1u64 } else { db.base_manifest.utxo_gen }
+    let next_a_gen: u64 = if compact_a { db.base_manifest.acct_gen + 1u64 } else { db.base_manifest.acct_gen }
+    let next_d_gen: u64 = if compact_d { db.base_manifest.drep_gen + 1u64 } else { db.base_manifest.drep_gen }
+    let next_rew_retired: bool = db.base_manifest.rew_retired || fold_rew
+
+    let stage_res: Result<(), StorageError> = try {
+        if compact_u {
+            let _ = compact_utxo_table(db, next_u_gen, snapshot_slot, vol.utxos)?
+        }
+        if compact_a {
+            let _ = compact_key29_table(
+                db,
+                ACCT_BASE_STEM,
+                next_a_gen,
+                snapshot_slot,
+                true,
+                PREFIX_ACCT,
+                PREFIX_ACCT_TOMBSTONE,
+                vol.accts,
+                fold_rew,
+            )?
+        }
+        if compact_d {
+            let _ = compact_key29_table(
+                db,
+                DREP_BASE_STEM,
+                next_d_gen,
+                snapshot_slot,
+                false,
+                PREFIX_DREP,
+                PREFIX_DREP_TOMBSTONE,
+                vol.dreps,
+                false,
+            )?
+        }
+        Result.Ok(())
+    } catch {
+        err => Result.Err(err),
+    }
+    if stage_res is .Err(err) {
+        let _ = (try sweep_stale_base_files(db.dir, db.base_manifest)).ok()
+        fail err
+    }
+
+    let commit_manifest = BaseManifest {
+        utxo_gen: next_u_gen,
+        acct_gen: next_a_gen,
+        drep_gen: next_d_gen,
+        rew_retired: next_rew_retired,
+        purging_dirty: true,
+    }
+    save_base_manifest_atomic(db.dir, commit_manifest)?
+    db.base_manifest = commit_manifest
+
+    db.reload_snapshot_bases()?
+
+    let purged: u64 = purge_compacted_overlay_keys(mut db, vol)?
+    try {
+        db.kv.compact()?
+    } catch {
+        e => fail map_kv_err(e),
+    }
+
+    db.base_manifest.purging_dirty = false
+    save_base_manifest_atomic(db.dir, db.base_manifest)?
+    sweep_stale_base_files(db.dir, db.base_manifest)?
+    utxo_ops + acct_ops + drep_ops + purged
+}
+
+pub fn LedgerDb.scan_live_utxos_stake_and_coin_each(
+    db: LedgerDb,
+    base_only: bool,
+    each: |UtxoKey, Option<aorta_codec.Credential>, u64| -> (),
+) -> u64 needs { std.sys.Fs } fails { StorageError } {
+    let base_cur = open_opt_base_cursor(db.utxo_base)?
+    let put_cur = if base_only { kv_cursor_empty(PREFIX_UTXO) } else { kv_cursor_open(db.kv, PREFIX_UTXO)? }
+    let tomb_cur = if base_only { kv_cursor_empty(PREFIX_UTXO_TOMBSTONE) } else { kv_cursor_open(db.kv, PREFIX_UTXO_TOMBSTONE)? }
+    let seen: u64 = 0u64
+
+    loop {
+        let has_base = base_cur.is_some()
+        let has_put = kv_cursor_valid(put_cur)
+        let has_tomb = kv_cursor_valid(tomb_cur)
+        if !has_base && !has_put && !has_tomb {
+            break
+        }
+
+        let min_k40: [u8; 40] = [0u8; 40]
+        let have_min: bool = false
+        if base_cur is .Some(bc) {
+            let k40 = utxo_base34_to_40(bc.key_view())
+            min_k40 = k40
+            have_min = true
+        }
+        if has_put {
+            let pk: [u8] = kv_cursor_key(put_cur)
+            if pk.len() != UTXO_KEY_LEN {
+                fail .IntegrityError
+            }
+            let pk40: [u8] = pk[1u64..UTXO_KEY_LEN]
+            if !have_min || cmp_bytes_lex(pk40, min_k40) < 0i32 {
+                for i in 0u64..40u64 {
+                    min_k40[i] = pk40[i]
+                }
+                have_min = true
+            }
+        }
+        if has_tomb {
+            let tk: [u8] = kv_cursor_key(tomb_cur)
+            if tk.len() != UTXO_KEY_LEN {
+                fail .IntegrityError
+            }
+            let tk40: [u8] = tk[1u64..UTXO_KEY_LEN]
+            if !have_min || cmp_bytes_lex(tk40, min_k40) < 0i32 {
+                for i in 0u64..40u64 {
+                    min_k40[i] = tk40[i]
+                }
+            }
+        }
+
+        let base_eq: bool = match base_cur {
+            .Some(bc) => cmp_bytes_lex(utxo_base34_to_40(bc.key_view()), min_k40) == 0i32,
+            .None => false,
+        }
+        let put_eq: bool = has_put && cmp_bytes_lex(kv_cursor_key(put_cur)[1u64..UTXO_KEY_LEN], min_k40) == 0i32
+        let tomb_eq: bool = has_tomb && cmp_bytes_lex(kv_cursor_key(tomb_cur)[1u64..UTXO_KEY_LEN], min_k40) == 0i32
+
+        if tomb_eq {
+            kv_cursor_next(mut tomb_cur, db.kv)?
+            if put_eq {
+                kv_cursor_next(mut put_cur, db.kv)?
+            }
+            if base_eq {
+                advance_opt_base_cursor(mut base_cur, db.utxo_base)?
+            }
+        } else if put_eq {
+            let uk_h: [u8; 32] = [0u8; 32]
+            for i in 0u64..32u64 {
+                uk_h[i] = min_k40[i]
+            }
+            let uk = UtxoKey {
+                tx_id: aorta_types.TxId { hash: aorta_types.Hash32 { bytes: uk_h } },
+                output_index: std.bytes.load_u64_be(min_k40, 32u64),
+            }
+            let tx_out: aorta_codec.TxOut = try {
+                aorta_codec.TxOut.decode(kv_cursor_val(put_cur))?
+            } catch {
+                cause => fail .CodecError { cause },
+            }
+            let cred_opt = extract_staking_cred_from_address(tx_out.address.view_of())
+            each(uk, cred_opt, tx_out.value.coin.lovelace)
+            seen = seen + 1u64
+            kv_cursor_next(mut put_cur, db.kv)?
+            if base_eq {
+                advance_opt_base_cursor(mut base_cur, db.utxo_base)?
+            }
+        } else if base_eq {
+            if base_cur is .Some(bc) {
+                let uk_h: [u8; 32] = [0u8; 32]
+                for i in 0u64..32u64 {
+                    uk_h[i] = min_k40[i]
+                }
+                let uk = UtxoKey {
+                    tx_id: aorta_types.TxId { hash: aorta_types.Hash32 { bytes: uk_h } },
+                    output_index: std.bytes.load_u64_be(min_k40, 32u64),
+                }
+                let pair = peek_base_utxo_stake_and_coin(bc.val_view())?
+                each(uk, pair.0, pair.1)
+                seen = seen + 1u64
+            }
+            advance_opt_base_cursor(mut base_cur, db.utxo_base)?
+        }
+    }
+    seen
+}
+
+@derive(Copy)
+pub struct AccountScanOptions {
+    pub base_only: bool,
+    pub include_rewards: bool,
+}
+
+pub fn LedgerDb.scan_live_accounts_and_rewards_each(
+    db: LedgerDb,
+    options: AccountScanOptions,
+    each: |[u8], Option<[u8]>, bool, u64| -> (),
+) -> u64 needs { std.sys.Fs } fails { StorageError } {
+    let base_cur = open_opt_base_cursor(db.acct_base)?
+    let put_cur = if options.base_only { kv_cursor_empty(PREFIX_ACCT) } else { kv_cursor_open(db.kv, PREFIX_ACCT)? }
+    let tomb_cur = if options.base_only { kv_cursor_empty(PREFIX_ACCT_TOMBSTONE) } else { kv_cursor_open(db.kv, PREFIX_ACCT_TOMBSTONE)? }
+    let rew_cur: Option<SortedBaseCursor> = if options.include_rewards { open_opt_base_cursor(db.rew_base)? } else { .None }
+    let seen: u64 = 0u64
+
+    loop {
+        let has_base = base_cur.is_some()
+        let has_put = kv_cursor_valid(put_cur)
+        let has_tomb = kv_cursor_valid(tomb_cur)
+        let has_rew = rew_cur.is_some()
+        if !has_base && !has_put && !has_tomb && !has_rew {
+            break
+        }
+
+        let min_k: [u8; 29] = [0u8; 29]
+        let have_min: bool = false
+        if base_cur is .Some(bc) {
+            let bk: [u8] = bc.key_view()
+            for i in 0u64..29u64 {
+                min_k[i] = bk[i]
+            }
+            have_min = true
+        }
+        if has_put {
+            let pk: [u8] = kv_cursor_key(put_cur)
+            if pk.len() != 30u64 {
+                fail .IntegrityError
+            }
+            let pk29: [u8] = pk[1u64..30u64]
+            if !have_min || cmp_bytes_lex(pk29, min_k) < 0i32 {
+                for i in 0u64..29u64 {
+                    min_k[i] = pk29[i]
+                }
+                have_min = true
+            }
+        }
+        if has_tomb {
+            let tk: [u8] = kv_cursor_key(tomb_cur)
+            if tk.len() != 30u64 {
+                fail .IntegrityError
+            }
+            let tk29: [u8] = tk[1u64..30u64]
+            if !have_min || cmp_bytes_lex(tk29, min_k) < 0i32 {
+                for i in 0u64..29u64 {
+                    min_k[i] = tk29[i]
+                }
+                have_min = true
+            }
+        }
+        if rew_cur is .Some(rc) {
+            let rk: [u8] = rc.key_view()
+            if rk.len() != 29u64 {
+                fail .IntegrityError
+            }
+            if !have_min || cmp_bytes_lex(rk, min_k) < 0i32 {
+                for i in 0u64..29u64 {
+                    min_k[i] = rk[i]
+                }
+            }
+        }
+
+        let base_eq: bool = match base_cur {
+            .Some(bc) => cmp_bytes_lex(bc.key_view(), min_k) == 0i32,
+            .None => false,
+        }
+        let put_eq: bool = has_put && cmp_bytes_lex(kv_cursor_key(put_cur)[1u64..30u64], min_k) == 0i32
+        let tomb_eq: bool = has_tomb && cmp_bytes_lex(kv_cursor_key(tomb_cur)[1u64..30u64], min_k) == 0i32
+        let rew_eq: bool = match rew_cur {
+            .Some(rc) => cmp_bytes_lex(rc.key_view(), min_k) == 0i32,
+            .None => false,
+        }
+
+        let rew_amt: u64 = if rew_eq {
+            match rew_cur {
+                .Some(rc) => {
+                    let rv: [u8] = rc.val_view()
+                    if rv.len() != 8u64 {
+                        fail .IntegrityError
+                    }
+                    std.bytes.load_u64_be(rv, 0u64)
+                },
+                .None => 0u64,
+            }
+        } else {
+            0u64
+        }
+
+        if tomb_eq {
+            each(min_k, .None, false, rew_amt)
+            seen = seen + 1u64
+            kv_cursor_next(mut tomb_cur, db.kv)?
+            if put_eq {
+                kv_cursor_next(mut put_cur, db.kv)?
+            }
+            if base_eq {
+                advance_opt_base_cursor(mut base_cur, db.acct_base)?
+            }
+            if rew_eq {
+                advance_opt_base_cursor(mut rew_cur, db.rew_base)?
+            }
+        } else if put_eq {
+            each(min_k, .Some(kv_cursor_val(put_cur)), true, rew_amt)
+            seen = seen + 1u64
+            kv_cursor_next(mut put_cur, db.kv)?
+            if base_eq {
+                advance_opt_base_cursor(mut base_cur, db.acct_base)?
+            }
+            if rew_eq {
+                advance_opt_base_cursor(mut rew_cur, db.rew_base)?
+            }
+        } else if base_eq {
+            if base_cur is .Some(bc) {
+                each(min_k, .Some(bc.val_view()), false, rew_amt)
+                seen = seen + 1u64
+            }
+            advance_opt_base_cursor(mut base_cur, db.acct_base)?
+            if rew_eq {
+                advance_opt_base_cursor(mut rew_cur, db.rew_base)?
+            }
+        } else if rew_eq {
+            each(min_k, .None, false, rew_amt)
+            seen = seen + 1u64
+            advance_opt_base_cursor(mut rew_cur, db.rew_base)?
+        }
+    }
+    seen
 }
 
 pub fn LedgerDb.close(move db: LedgerDb) needs { std.sys.Fs } fails { StorageError } {

@@ -459,3 +459,249 @@ test "ChainDb streaming scan helpers merge base tables, kv overlay, tombstones, 
         assert live_drep_cnt == 2u64 && live_drep_sum == 0x55u64
     }
 }
+
+test "SortedBaseReader bounded sparse index (sparse_step > 1) serves exact binary-search lookups, cursor scans, and bounds RAM" {
+    provide { std.sys.MemFs } {
+        let dir = "/sb_sparse"
+        let sha = test_hash32(0x55u8)
+        let w = SortedBaseWriter.create(dir, "sparse_base", 900u64, 34u32)?
+        let werr: Option<StorageError> = .None
+        for i in 1u64..641u64 {
+            let k = sb_make_key34(i * 3u64)
+            let v: [u8; 4] = [
+                (i & 0xffu64).to_u8(),
+                ((i >> 8u64) & 0xffu64).to_u8(),
+                ((i >> 16u64) & 0xffu64).to_u8(),
+                0xa5u8,
+            ]
+            let st: Result<(), StorageError> = try {
+                w.push_entry(k, v, i)?
+                Result.Ok(())
+            } catch {
+                e => Result.Err(e),
+            }
+            if st is .Err(e) {
+                werr = .Some(e)
+                break
+            }
+        }
+        if werr is .Some(e) {
+            w.abort()
+            fail e
+        }
+        let meta = w.finish(sha)?
+        assert meta.block_count == 10u64
+        assert meta.entry_count == 640u64
+
+        let .Some(r) = SortedBaseReader.open_opt_with_max_index_bytes(dir, "sparse_base", 184u64)? else {
+            assert false
+            return
+        }
+        defer SortedBaseReader.close_quiet(move r)
+        assert r.sparse_step() >= 3u64
+        assert r.index_mem_bytes() <= 184u64
+
+        for i in [1u64, 64u64, 65u64, 191u64, 192u64, 193u64, 448u64, 639u64, 640u64] {
+            let .Some(v) = r.get(sb_make_key34(i * 3u64))? else {
+                assert false
+                return
+            }
+            let got: u64 = v[0u64].to_u64() | (v[1u64].to_u64() << 8u64) | (v[2u64].to_u64() << 16u64)
+            assert got == i
+        }
+        assert r.get(sb_make_key34(0u64))?.is_none()
+        assert r.get(sb_make_key34(65u64 * 3u64 + 1u64))?.is_none()
+        assert r.get(sb_make_key34(9999u64))?.is_none()
+
+        let cur = SortedBaseCursor.open(r)?
+        let cur_cnt: u64 = 0u64
+        while cur.valid() {
+            cur_cnt = cur_cnt + 1u64
+            let v: [u8] = cur.val_view()
+            let got: u64 = v[0u64].to_u64() | (v[1u64].to_u64() << 8u64) | (v[2u64].to_u64() << 16u64)
+            assert got == cur_cnt
+            cur.next(r)?
+        }
+        assert cur_cnt == 640u64
+    }
+}
+
+priv fn make_test_cbor_stake_account(reward: u64, deposit: u64) -> Vec<u8> {
+    let enc = cbor.Encoder.new()
+    enc.array(4u64)
+    enc.u64(reward)
+    enc.u64(deposit)
+    enc.null()
+    enc.null()
+    enc.finish()
+}
+
+priv fn decode_test_cbor_account_reward(raw: [u8]) -> u64 {
+    let dec = try { cbor.Decoder.new(raw, cbor.Options.standard())? } catch { _ => { assert false; return 0u64 } }
+    let _ = try { dec.array(raw)? } catch { _ => { assert false; return 0u64 } }
+    try { dec.u64(raw)? } catch { _ => { assert false; return 0u64 } }
+}
+
+test "ChainDb k-way overlay compaction folds finalized inserts/updates/tombstones/rew_base, preserves volatile rollback, and recovers from mid-compaction tmp crashes" {
+    provide { std.sys.MemFs } {
+        let root = "/chain_compact"
+        let k1_vec = sb_hex("00001a2493f77dcdc7a43e4edd491d30f02e78563f5a4c602185869421d0b5ae0001")
+        let v1_vec = sb_hex("02015691d68ad87582fc89b9ac43fd0227cfa4108efb791b9987b290a9ba85b06c5a4edd9c1b857a1b55106ee40191bb091025984a9d01000000f68597d600c99f00")
+        let k2_vec = sb_hex("00002435e40d68a58b5130644c845c05fa8e36e3935a905f718e6fa611f0304a0002")
+        let v2_vec = sb_hex("001d60986cdecfc4f555a8605d621505a4a82c25c574f59fd0b79e2acdaf0200eedd01")
+        let inp1 = try { aorta_codec.decode_mempack_txin(k1_vec.view_of())? } catch { _ => { assert false; return } }
+        let inp2 = try { aorta_codec.decode_mempack_txin(k2_vec.view_of())? } catch { _ => { assert false; return } }
+        let uk1 = UtxoKey { tx_id: inp1.tx_id, output_index: inp1.index }
+        let uk2 = UtxoKey { tx_id: inp2.tx_id, output_index: inp2.index }
+        let uk3 = test_utxo(0x71u8, 0u64)
+        let uk4 = test_utxo(0x72u8, 1u64)
+
+        let ac1: [u8; 29] = [0u8; 29]
+        ac1[28u64] = 1u8
+        let ac2: [u8; 29] = [0u8; 29]
+        ac2[28u64] = 2u8
+        let ac3: [u8; 29] = [0u8; 29]
+        ac3[28u64] = 3u8
+
+        let dr1: [u8; 29] = [0u8; 29]
+        dr1[28u64] = 10u8
+        let dr2: [u8; 29] = [0u8; 29]
+        dr2[28u64] = 20u8
+
+        let snap_tip = aorta_types.Tip {
+            point: .Block { slot: aorta_types.SlotNo { raw: 100u64 }, hash: test_hash32(0x01u8) },
+            block_no: aorta_types.BlockNo { raw: 1u64 },
+        }
+
+        let b1 = make_test_block(110u64, 2u64, 0x02u8, .Some(0x01u8))?
+        let b2 = make_test_block(120u64, 3u64, 0x03u8, .Some(0x02u8))?
+
+        {
+            let db = ChainDb.open(root, ChainDbConfig.default_config())?
+            defer ChainDb.close_quiet(move db)
+
+            {
+                let uw = SortedBaseWriter.create(db.ledger_dir(), UTXO_BASE_STEM, 100u64, 34u32)?
+                let ur: Result<(), StorageError> = try {
+                    uw.push_entry(k1_vec.view_of(), v1_vec.view_of(), 1_200_000u64)?
+                    uw.push_entry(k2_vec.view_of(), v2_vec.view_of(), 1_814_145u64)?
+                    Result.Ok(())
+                } catch { e => Result.Err(e) }
+                if ur is .Err(e) { uw.abort(); fail e }
+                let _ = uw.finish(test_hash32(0x11u8))?
+            }
+            {
+                let aw = SortedBaseWriter.create(db.ledger_dir(), ACCT_BASE_STEM, 100u64, 29u32)?
+                let ar: Result<(), StorageError> = try {
+                    aw.push_entry(ac1, make_test_cbor_stake_account(100u64, 2_000_000u64).view_of(), 0u64)?
+                    aw.push_entry(ac2, make_test_cbor_stake_account(200u64, 2_000_000u64).view_of(), 0u64)?
+                    Result.Ok(())
+                } catch { e => Result.Err(e) }
+                if ar is .Err(e) { aw.abort(); fail e }
+                let _ = aw.finish(test_hash32(0x22u8))?
+            }
+            {
+                let dw = SortedBaseWriter.create(db.ledger_dir(), DREP_BASE_STEM, 100u64, 29u32)?
+                let dr: Result<(), StorageError> = try {
+                    dw.push_entry(dr1, [0x10u8], 0u64)?
+                    Result.Ok(())
+                } catch { e => Result.Err(e) }
+                if dr is .Err(e) { dw.abort(); fail e }
+                let _ = dw.finish(test_hash32(0x33u8))?
+            }
+            {
+                let rw = SortedBaseWriter.create(db.ledger_dir(), REW_BASE_STEM, 100u64, 29u32)?
+                let rew_be = std.bytes.Bytes.with_capacity(8u64)
+                rew_be.push_u64_be(500u64)
+                let rr: Result<(), StorageError> = try {
+                    rw.push_entry(ac2, rew_be.view_of(), 500u64)?
+                    Result.Ok(())
+                } catch { e => Result.Err(e) }
+                if rr is .Err(e) { rw.abort(); fail e }
+                let _ = rw.finish(test_hash32(0x44u8))?
+            }
+            db.reload_snapshot_bases()?
+            db.seed_snapshot_tip(snap_tip)?
+
+            let .Some(out2) = db.get_utxo_decoded(uk2)? else { assert false; return }
+            let out3_cbor = out2.encode()
+
+            let d1 = LedgerBlockDelta {
+                point: b1.meta.point,
+                block_no: b1.meta.block_no,
+                spent: [uk1],
+                created: [(uk3, out3_cbor.clone())],
+                pool_updates: Vec.new(),
+                new_epoch_state: .None,
+                account_updates: [
+                    (clone_u8_vec(ac1), .None),
+                    (clone_u8_vec(ac3), .Some(make_test_cbor_stake_account(300u64, 2_000_000u64))),
+                ],
+                drep_updates: [
+                    (clone_u8_vec(dr1), .None),
+                    (clone_u8_vec(dr2), .Some([0x20u8])),
+                ],
+            }
+            db.add_and_apply_block(b1, d1)?
+
+            let d2 = LedgerBlockDelta {
+                point: b2.meta.point,
+                block_no: b2.meta.block_no,
+                spent: [uk2],
+                created: [(uk4, out3_cbor)],
+                pool_updates: Vec.new(),
+                new_epoch_state: .None,
+                account_updates: Vec.new(),
+                drep_updates: Vec.new(),
+            }
+            db.add_and_apply_block(b2, d2)?
+
+            let _ = db.prune_ledger_undo_older_than(aorta_types.SlotNo { raw: 115u64 })?
+            let folded = db.compact_overlay(true)?
+            assert folded > 0u64
+            assert db.has_compacted_base()
+
+            assert db.get_utxo_decoded(uk1)?.is_none()
+            assert db.get_utxo_decoded(uk2)?.is_none()
+            assert db.get_utxo_decoded(uk3)?.is_some()
+            assert db.get_utxo_decoded(uk4)?.is_some()
+            assert db.get_base_utxo_decoded(uk3)?.is_some()
+            assert db.get_base_utxo_decoded(uk1)?.is_none()
+            assert db.get_base_utxo_decoded(uk2)?.is_some()
+
+            assert db.get_account_raw(ac1)?.is_none()
+            let .Some(ac2_raw) = db.get_base_account_raw(ac2)? else { assert false; return }
+            assert decode_test_cbor_account_reward(ac2_raw.view_of()) == 700u64
+            assert db.get_base_account_raw(ac3)?.is_some()
+            assert db.rew_base_meta().is_none()
+            assert db.get_base_drep_raw(dr1)?.is_none()
+            assert db.get_base_drep_raw(dr2)?.is_some()
+
+            let rolled = db.rollback_to(b1.meta.point)?
+            assert rolled == 1u64
+            assert db.get_utxo_decoded(uk2)?.is_some()
+            assert db.get_utxo_decoded(uk4)?.is_none()
+            assert db.get_utxo_decoded(uk3)?.is_some()
+            assert db.ledger_utxo_count()? == 2u64
+
+            fs_write_durable(std.path.join(db.ledger_dir(), "utxo_base_g99.dat.tmp"), [1u8, 2u8, 3u8])?
+            fs_write_durable(std.path.join(db.ledger_dir(), "utxo_base_g99.idx.tmp"), [4u8, 5u8, 6u8])?
+            fs_write_durable(std.path.join(db.ledger_dir(), "utxo_base_g99.dat"), [7u8, 8u8])?
+            fs_write_durable(std.path.join(db.ledger_dir(), "base_manifest.tmp"), [9u8, 10u8])?
+        }
+
+        {
+            let db2 = ChainDb.open(root, ChainDbConfig.default_config())?
+            defer ChainDb.close_quiet(move db2)
+            db2.verify_components_integrity()?
+            assert db2.has_compacted_base()
+            assert !(try std.sys.Fs.exists(std.path.join(db2.ledger_dir(), "utxo_base_g99.dat.tmp")))?
+            assert !(try std.sys.Fs.exists(std.path.join(db2.ledger_dir(), "utxo_base_g99.dat")))?
+            assert !(try std.sys.Fs.exists(std.path.join(db2.ledger_dir(), "base_manifest.tmp")))?
+            assert !(try std.sys.Fs.exists(std.path.join(db2.ledger_dir(), "utxo_base.dat")))?
+            assert db2.get_utxo_decoded(uk2)?.is_some()
+            assert db2.get_utxo_decoded(uk3)?.is_some()
+            assert db2.get_utxo_decoded(uk4)?.is_none()
+        }
+    }
+}
