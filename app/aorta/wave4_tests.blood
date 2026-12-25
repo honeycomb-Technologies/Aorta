@@ -474,7 +474,7 @@ test "Wave 4 HTTP server exposes Web Dashboard, /api/status JSON, Prometheus 0.0
                 let m = metrics.share()
                 defer m.release()
                 if fd_ch.try_recv() is .Ok(lfd) {
-                    run_metrics_http_server(move lfd, m, stop)
+                    run_metrics_http_server(move lfd, m, .None, stop)
                 }
             }
 
@@ -3455,7 +3455,7 @@ test "Poll-multiplexed HTTP telemetry server serves /healthz promptly despite an
                 let m = metrics.share()
                 defer m.release()
                 if fd_ch.try_recv() is .Ok(lfd) {
-                    run_metrics_http_server(move lfd, m, stop)
+                    run_metrics_http_server(move lfd, m, .None, stop)
                 }
             }
 
@@ -4415,7 +4415,7 @@ test "P2.1 background schedule worker populates /api/schedule, /api/status summa
                 let m = metrics.share()
                 defer m.release()
                 if fd_ch.try_recv() is .Ok(lfd) {
-                    run_metrics_http_server(move lfd, m, stop)
+                    run_metrics_http_server(move lfd, m, .None, stop)
                 }
             }
 
@@ -4792,5 +4792,320 @@ test "P2.2 deploy/relay-topology.json parses cleanly through TopologyConfig" {
         assert topo.public_roots[0].access_points.len() == 3u64
         assert !topo.public_roots[0].advertise
         assert topo.use_ledger_after_slot == .Some(0i64)
+    }
+}
+
+test "P2.3 Spatter SQLite WAL mode supports concurrent writer inserts and read-only lookups" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("w")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let db_path = std.r#test.TempDir.join(td, "index.sqlite")?
+
+        let b0_hex: str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+        let b0_upper: str = "0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF"
+        let t0_hex: str = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210"
+        let t1_hex: str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+
+        provide { sql.sqlite.Open(db_path, .{ readers: 4u64, busy_ms: 5_000u64 }) } {
+            sqlite_index_init()?
+            assert sqlite_index_wal_mode()? == "wal"
+            sqlite_index_record_block(1u64, 10u64, 0u64, b0_hex, "", [t0_hex.clone(), t1_hex.clone()], true, 1_700_000_010_000u64)?
+        }
+
+        let r_blk_up = sqlite_index_lookup_block_readonly(db_path, b0_upper)?
+        assert r_blk_up is .Some(b) && b.height == 1i64 && b.forged && b.hash == b0_hex
+        let r_tx = sqlite_index_lookup_tx_readonly(db_path, t1_hex)?
+        assert r_tx is .Some(t) && t.block_height == 1i64 && t.tx_index == 1i64
+
+        let (writer_res, reader_res): (Result<(), sql.Error>, Result<u64, sql.Error>) = scope {
+            let db_for_reader = db_path.clone()
+            let r_task = fork {
+                provide { std.sys.Host } {
+                    let hits: u64 = 0u64
+                    for _ in 0u64..15u64 {
+                        let rb = sqlite_index_lookup_block_readonly(db_for_reader, b0_hex)?
+                        assert rb is .Some(_)
+                        let rt = sqlite_index_lookup_tx_readonly(db_for_reader, t0_hex)?
+                        assert rt is .Some(_)
+                        hits += 1u64
+                    }
+                    hits
+                }
+            }
+            let w_res: Result<(), sql.Error> = try {
+                provide { sql.sqlite.Open(db_path, .{ readers: 4u64, busy_ms: 5_000u64 }) } {
+                    for h in 2u64..20u64 {
+                        let bh: str = aorta_crypto.blake2b_256(std.bytes.of_str("blk-${h}").view_of()).hex()
+                        let th: str = aorta_crypto.blake2b_256(std.bytes.of_str("tx-${h}").view_of()).hex()
+                        sqlite_index_record_block(h, h * 10u64, 0u64, bh, b0_hex, [th], false, 1_700_000_000_000u64 + h * 1_000u64)?
+                    }
+                }
+                Result.Ok(())
+            } catch {
+                e => Result.Err(e),
+            }
+            let rr = std.tasks.Task.join(move r_task)
+            (w_res, rr)
+        }
+        let () = writer_res?
+        assert reader_res? == 15u64
+    }
+}
+
+test "P2.3 CLI parser, HTTP /api/block and /api/tx endpoints, dashboard panel, and NtC lookup round-trip" {
+    provide { std.sys.Host, std.tasks.PoolTasks, aorta_crypto.Sodium, aorta_crypto.PraosVrf } {
+        let blk_upper: str = "AABBCCDDEEFF00112233445566778899AABBCCDDEEFF00112233445566778899"
+        let blk_lower: str = "aabbccddeeff00112233445566778899aabbccddeeff00112233445566778899"
+        let tx_hex: str = "11223344556677889900aabbccddeeff11223344556677889900aabbccddeeff"
+        let missing_hex: str = "0000000000000000000000000000000000000000000000000000000000000000"
+
+        let cli_blk = parse_cli_args(["query", "--socket-path", "/tmp/n.s", "block", blk_upper.clone()])?
+        assert cli_blk is .Query { args: QueryArgs { kind: .Block { .. }, .. } }
+        if cli_blk is .Query { args } {
+            assert args.kind == .Block { hash: blk_lower.clone() }
+        }
+        let cli_tx = parse_cli_args(["query", "--socket-path", "/tmp/n.s", "tx", tx_hex.clone()])?
+        assert cli_tx is .Query { args: QueryArgs { kind: .Tx { .. }, .. } }
+
+        let bad_blk: Result<CliCommand, CliError> = try {
+            Result.Ok(parse_cli_args(["query", "--socket-path", "/tmp/n.s", "block", "nothex"])?)
+        } catch {
+            e => Result.Err(e),
+        }
+        assert bad_blk is .Err(.InvalidValue { .. })
+        let bad_tx: Result<CliCommand, CliError> = try {
+            Result.Ok(parse_cli_args(["query", "--socket-path", "/tmp/n.s", "tx", "../bad"])?)
+        } catch {
+            e => Result.Err(e),
+        }
+        assert bad_tx is .Err(.InvalidValue { .. })
+
+        let td = std.r#test.TempDir.with_prefix("x")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let db_path = std.r#test.TempDir.join(td, "index.sqlite")?
+
+        provide { sql.sqlite.Open(db_path, .{ readers: 2u64, busy_ms: 5_000u64 }) } {
+            sqlite_index_init()?
+            sqlite_index_record_block(42u64, 840u64, 1u64, blk_lower, missing_hex, [tx_hex.clone()], true, 1_700_000_840_000u64)?
+        }
+
+        let metrics = std.sync.Shared.new(NodeMetrics.new(true))
+        defer metrics.release()
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.parse_ip("127.0.0.1", 0u16)?, std.sys.ListenOptions { backlog: 16 })?
+        let port_res: Result<u16, std.sys.IoError> = try {
+            Result.Ok(std.sys.Net.local_port(listener)?)
+        } catch {
+            err => Result.Err(err),
+        }
+        let port: u16 = match port_res {
+            .Ok(p) => p,
+            .Err(err) => {
+                std.sys.Net.close_quiet(move listener)
+                fail err
+            }
+        }
+        let fd_ch = std.sync.Channel.new<std.os.Fd>(1u64)
+        push_fd_quiet(fd_ch, move listener)
+        fd_ch.close()
+        let stop = std.sync.Atomic.new(0u64)
+
+        let http_out: Result<(str, str, str, str, str, str, str), NodeError> = scope {
+            let db_srv = db_path.clone()
+            let srv_task = fork {
+                let m = metrics.share()
+                defer m.release()
+                if fd_ch.try_recv() is .Ok(lfd) {
+                    run_metrics_http_server(move lfd, m, .Some(db_srv.clone()), stop)
+                }
+            }
+            let probes: Result<(str, str, str, str, str, str, str), NodeError> = try {
+                let r_blk_ok = http_get_once(port, "/api/block/${blk_upper}")?
+                let r_tx_ok = http_get_once(port, "/api/tx/${tx_hex}")?
+                let r_blk_404 = http_get_once(port, "/api/block/${missing_hex}")?
+                let r_tx_404 = http_get_once(port, "/api/tx/${missing_hex}")?
+                let r_bad_len = http_get_once(port, "/api/block/deadbeef")?
+                let r_bad_trav = http_get_once(port, "/api/tx/../../etc/passwd")?
+                let r_dash = http_get_once(port, "/")?
+                Result.Ok((r_blk_ok, r_tx_ok, r_blk_404, r_tx_404, r_bad_len, r_bad_trav, r_dash))
+            } catch {
+                err => Result.Err(err),
+            }
+            stop.store(1u64, .Relaxed)
+            std.tasks.Task.join_ok(move srv_task)
+            probes
+        }
+        std.sync.Channel.close_drain(move fd_ch, |move fd| std.sys.Net.close_quiet(move fd))
+
+        let (r_blk_ok, r_tx_ok, r_blk_404, r_tx_404, r_bad_len, r_bad_trav, r_dash) = http_out?
+        assert str_contains(r_blk_ok, "HTTP/1.1 200 OK")
+        assert str_contains(r_blk_ok, "\"height\":42")
+        assert str_contains(r_blk_ok, "\"hash\":\"${blk_lower}\"")
+        assert str_contains(r_blk_ok, "\"forged\":true")
+
+        assert str_contains(r_tx_ok, "HTTP/1.1 200 OK")
+        assert str_contains(r_tx_ok, "\"tx_hash\":\"${tx_hex}\"")
+        assert str_contains(r_tx_ok, "\"block_height\":42")
+        assert str_contains(r_tx_ok, "\"tx_index\":0")
+
+        assert str_contains(r_blk_404, "HTTP/1.1 404 Not Found")
+        assert str_contains(r_tx_404, "HTTP/1.1 404 Not Found")
+        assert str_contains(r_bad_len, "HTTP/1.1 400 Bad Request")
+        assert str_contains(r_bad_trav, "HTTP/1.1 400 Bad Request")
+
+        assert str_contains(r_dash, "Block and tx lookup")
+        assert str_contains(r_dash, "/api/block/")
+        assert str_contains(r_dash, "/api/tx/")
+
+        let dev_dir = std.r#test.TempDir.join(td, "dev")?
+        let ntc_sock = std.r#test.TempDir.join(td, "node.s")?
+        std.sys.Fs.make_dir_all(dev_dir)?
+        let manifest = run_devnet_init(DevnetInitArgs {
+            out_dir: dev_dir,
+            pools: 1u64,
+            magic: aorta_types.NetworkMagic { raw: 42u32 },
+            slot_length_ms: 80u64,
+            epoch_length: 20u64,
+            slots_per_kes_period: 5u64,
+            base_port: 39650u16,
+        })?
+        let p0 = manifest.pools[0]
+
+        let node_core_db = std.r#test.TempDir.join(td, "nc_db")?
+        std.sys.Fs.make_dir_all(node_core_db)?
+        let nc_metrics = std.sync.Shared.new(NodeMetrics.new(true))
+        let nc_open_res: Result<NodeCore, NodeError> = try {
+            Result.Ok(NodeCore.open(RunArgs {
+                config_path: p0.config_path.clone(),
+                topology_path: p0.topology_path.clone(),
+                database_path: node_core_db,
+                socket_path: .None,
+                host_addr: "127.0.0.1",
+                port: 0u16,
+                credentials: .LocalFiles {
+                    paths: aorta_keys.KeyPaths {
+                        vrf_skey_path: p0.vrf_skey_path.clone(),
+                        kes_skey_path: p0.kes_skey_path.clone(),
+                        opcert_path: p0.opcert_path.clone(),
+                    },
+                },
+                metrics_addr: .None,
+                log_level: .Error,
+                log_format: .Json,
+                validate_db: false,
+                max_slots: .None,
+                slot_length_ms: .Some(80u64),
+                system_start_now: false,
+                disable_peer_sync: true,
+            }, nc_metrics.share(), NodeLogger.new(.Error, .Json))?)
+        } catch {
+            e => Result.Err(e),
+        }
+        nc_metrics.release()
+        let nc = nc_open_res?
+        defer nc.close()
+        provide { sql.sqlite.Open(db_path, .{ readers: 1u64, busy_ms: 500u64 }) } {
+            let blk_cbor = nc.on_local_query_with_index(encode_local_query_text("${LOCAL_QUERY_BLOCK_PREFIX}${blk_upper}").view_of())
+            let tx_cbor = nc.on_local_query_with_index(encode_local_query_text("${LOCAL_QUERY_TX_PREFIX}${tx_hex}").view_of())
+            let blk_json = format_indexed_block_json(blk_cbor.view_of())
+            let tx_json = format_indexed_tx_json(tx_cbor.view_of())
+            assert str_contains(blk_json, "\"height\":42")
+            assert str_contains(blk_json, "\"hash\":\"${blk_lower}\"")
+            assert str_contains(tx_json, "\"tx_hash\":\"${tx_hex}\"")
+            assert str_contains(tx_json, "\"block_height\":42")
+        }
+
+        let live_metrics_port: u16 = 39659u16
+        let ext_stop = std.sync.Atomic.new(0u64)
+        let ntc_res: Result<(str, str, str, str, str), NodeError> = scope {
+            let run_args = RunArgs {
+                config_path: p0.config_path.clone(),
+                topology_path: p0.topology_path.clone(),
+                database_path: p0.db_path.clone(),
+                socket_path: .Some(ntc_sock.clone()),
+                host_addr: "127.0.0.1",
+                port: 0u16,
+                credentials: .LocalFiles {
+                    paths: aorta_keys.KeyPaths {
+                        vrf_skey_path: p0.vrf_skey_path.clone(),
+                        kes_skey_path: p0.kes_skey_path.clone(),
+                        opcert_path: p0.opcert_path.clone(),
+                    },
+                },
+                metrics_addr: .Some("127.0.0.1:${live_metrics_port}"),
+                log_level: .Error,
+                log_format: .Json,
+                validate_db: false,
+                max_slots: .None,
+                slot_length_ms: .Some(80u64),
+                system_start_now: true,
+                disable_peer_sync: true,
+            }
+            let node_task = fork {
+                let nr: Result<NodeRunSummary, NodeError> = try {
+                    Result.Ok(run_node_with_shutdown(run_args, ext_stop)?)
+                } catch {
+                    e => Result.Err(e),
+                }
+                nr
+            }
+            let q_res: Result<(str, str, str, str, str), NodeError> = try {
+                let tip_out = match wait_for_query_contains(QueryArgs {
+                    socket_path: ntc_sock.clone(),
+                    magic: aorta_types.NetworkMagic { raw: 42u32 },
+                    kind: .Tip,
+                    timeout_ms: 3_000u64,
+                }, "\"hash\":\"", 5_000u64) {
+                    .Some(s) => s,
+                    .None => fail NodeError.InvalidState { message: "devnet node did not forge block for SQLite NtC lookup" },
+                }
+                let tip_parts: Vec<str> = tip_out.split("\"hash\":\"")
+                let tip_hash: str = if tip_parts.len() >= 2u64 {
+                    let tail_bs: Vec<u8> = std.bytes.of_str(tip_parts[1])
+                    let h_vec: Vec<u8> = Vec.with_capacity(64u64)
+                    for hi in 0u64..64u64 {
+                        if hi < tail_bs.len() {
+                            h_vec.push(tail_bs[hi])
+                        }
+                    }
+                    let h_res: Result<str, std.Malformed> = try {
+                        Result.Ok(std.text.from_utf8(h_vec)?)
+                    } catch {
+                        e => Result.Err(e),
+                    }
+                    match h_res {
+                        .Ok(s) => s,
+                        .Err(_) => missing_hex,
+                    }
+                } else {
+                    missing_hex
+                }
+                let q_blk = run_query(QueryArgs {
+                    socket_path: ntc_sock.clone(),
+                    magic: aorta_types.NetworkMagic { raw: 42u32 },
+                    kind: .Block { hash: tip_hash.clone() },
+                    timeout_ms: 3_000u64,
+                })?
+                let http_blk = http_get_once(live_metrics_port, "/api/block/${tip_hash}")?
+                let q_miss = run_query(QueryArgs {
+                    socket_path: ntc_sock.clone(),
+                    magic: aorta_types.NetworkMagic { raw: 42u32 },
+                    kind: .Tx { hash: missing_hex.clone() },
+                    timeout_ms: 3_000u64,
+                })?
+                Result.Ok((tip_hash, q_blk, http_blk, q_miss, tip_out))
+            } catch {
+                e => Result.Err(e),
+            }
+            ext_stop.store(1u64, .Relaxed)
+            let _n = std.tasks.Task.join_ok(move node_task)?
+            q_res
+        }
+        let (tip_hash, q_blk, http_blk, q_miss, _tip_out) = ntc_res?
+        assert tip_hash != missing_hex
+        assert str_contains(q_blk, "\"hash\":\"${tip_hash}\"")
+        assert str_contains(q_blk, "\"forged\":true")
+        assert str_contains(http_blk, "HTTP/1.1 200 OK")
+        assert str_contains(http_blk, "\"hash\":\"${tip_hash}\"")
+        assert str_contains(q_miss, "\"error\":\"tx-not-found\"")
     }
 }
