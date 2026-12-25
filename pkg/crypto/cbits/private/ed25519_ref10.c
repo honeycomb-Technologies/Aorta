@@ -35,15 +35,6 @@ load_4(const unsigned char *in)
     return result;
 }
 
-/*
- * Field arithmetic:
- * Use 5*51 bit limbs on 64-bit systems with support for 128 bit arithmetic,
- * and 10*25.5 bit limbs elsewhere.
- *
- * Functions used elsewhere that are candidates for inlining are defined
- * via "private/curve25519_ref10.h".
- */
-
 #ifdef HAVE_TI_MODE
 # include "fe_51/constants.h"
 # include "fe_51/fe.h"
@@ -230,7 +221,6 @@ fe25519_notsquare(const fe25519 x)
     fe25519       t, u, v;
     unsigned char s[32];
 
-    /* Jacobi symbol - x^((p-1)/2) */
     cardano_fe25519_mul(_10, x, x);
     cardano_fe25519_mul(_11, x, _10);
     cardano_fe25519_sq(_1100, _11);
@@ -260,10 +250,6 @@ fe25519_notsquare(const fe25519 x)
 
     return s[1] & 1;
 }
-
-/*
- r = p + q
- */
 
 void
 cardano_ge25519_add(ge25519_p1p1 *r, const ge25519_p3 *p, const ge25519_cached *q)
@@ -342,26 +328,26 @@ cardano_ge25519_frombytes(ge25519_p3 *h, const unsigned char *s)
     cardano_fe25519_1(h->Z);
     cardano_fe25519_sq(u, h->Y);
     cardano_fe25519_mul(v, u, cardano_d);
-    cardano_fe25519_sub(u, u, h->Z); /* u = y^2-1 */
-    cardano_fe25519_add(v, v, h->Z); /* v = dy^2+1 */
+    cardano_fe25519_sub(u, u, h->Z);
+    cardano_fe25519_add(v, v, h->Z);
 
     cardano_fe25519_sq(v3, v);
-    cardano_fe25519_mul(v3, v3, v); /* v3 = v^3 */
+    cardano_fe25519_mul(v3, v3, v);
     cardano_fe25519_sq(h->X, v3);
     cardano_fe25519_mul(h->X, h->X, v);
-    cardano_fe25519_mul(h->X, h->X, u); /* x = uv^7 */
+    cardano_fe25519_mul(h->X, h->X, u);
 
-    fe25519_pow22523(h->X, h->X); /* x = (uv^7)^((q-5)/8) */
+    fe25519_pow22523(h->X, h->X);
     cardano_fe25519_mul(h->X, h->X, v3);
-    cardano_fe25519_mul(h->X, h->X, u); /* x = uv^3(uv^7)^((q-5)/8) */
+    cardano_fe25519_mul(h->X, h->X, u);
 
     cardano_fe25519_sq(vxx, h->X);
     cardano_fe25519_mul(vxx, vxx, v);
-    cardano_fe25519_sub(m_root_check, vxx, u); /* vx^2-u */
-    cardano_fe25519_add(p_root_check, vxx, u); /* vx^2+u */
+    cardano_fe25519_sub(m_root_check, vxx, u);
+    cardano_fe25519_add(p_root_check, vxx, u);
     has_m_root = cardano_fe25519_iszero(m_root_check);
     has_p_root = cardano_fe25519_iszero(p_root_check);
-    cardano_fe25519_mul(x_sqrtm1, h->X, cardano_sqrtm1); /* x*sqrt(-1) */
+    cardano_fe25519_mul(x_sqrtm1, h->X, cardano_sqrtm1);
     cardano_fe25519_cmov(h->X, x_sqrtm1, 1 - has_m_root);
 
     cardano_fe25519_neg(negx, h->X);
@@ -384,24 +370,24 @@ cardano_ge25519_frombytes_negate_vartime(ge25519_p3 *h, const unsigned char *s)
     cardano_fe25519_1(h->Z);
     cardano_fe25519_sq(u, h->Y);
     cardano_fe25519_mul(v, u, cardano_d);
-    cardano_fe25519_sub(u, u, h->Z); /* u = y^2-1 */
-    cardano_fe25519_add(v, v, h->Z); /* v = dy^2+1 */
+    cardano_fe25519_sub(u, u, h->Z);
+    cardano_fe25519_add(v, v, h->Z);
 
     cardano_fe25519_sq(v3, v);
-    cardano_fe25519_mul(v3, v3, v); /* v3 = v^3 */
+    cardano_fe25519_mul(v3, v3, v);
     cardano_fe25519_sq(h->X, v3);
     cardano_fe25519_mul(h->X, h->X, v);
-    cardano_fe25519_mul(h->X, h->X, u); /* x = uv^7 */
+    cardano_fe25519_mul(h->X, h->X, u);
 
-    fe25519_pow22523(h->X, h->X); /* x = (uv^7)^((q-5)/8) */
+    fe25519_pow22523(h->X, h->X);
     cardano_fe25519_mul(h->X, h->X, v3);
-    cardano_fe25519_mul(h->X, h->X, u); /* x = uv^3(uv^7)^((q-5)/8) */
+    cardano_fe25519_mul(h->X, h->X, u);
 
     cardano_fe25519_sq(vxx, h->X);
     cardano_fe25519_mul(vxx, vxx, v);
-    cardano_fe25519_sub(m_root_check, vxx, u); /* vx^2-u */
+    cardano_fe25519_sub(m_root_check, vxx, u);
     if (cardano_fe25519_iszero(m_root_check) == 0) {
-        cardano_fe25519_add(p_root_check, vxx, u); /* vx^2+u */
+        cardano_fe25519_add(p_root_check, vxx, u);
         if (cardano_fe25519_iszero(p_root_check) == 0) {
             return -1;
         }
@@ -415,10 +401,6 @@ cardano_ge25519_frombytes_negate_vartime(ge25519_p3 *h, const unsigned char *s)
 
     return 0;
 }
-
-/*
- r = p + q
- */
 
 static void
 ge25519_madd(ge25519_p1p1 *r, const ge25519_p3 *p, const ge25519_precomp *q)
@@ -437,10 +419,6 @@ ge25519_madd(ge25519_p1p1 *r, const ge25519_p3 *p, const ge25519_precomp *q)
     cardano_fe25519_sub(r->T, t0, r->T);
 }
 
-/*
- r = p - q
- */
-
 static void
 ge25519_msub(ge25519_p1p1 *r, const ge25519_p3 *p, const ge25519_precomp *q)
 {
@@ -458,10 +436,6 @@ ge25519_msub(ge25519_p1p1 *r, const ge25519_p3 *p, const ge25519_precomp *q)
     cardano_fe25519_add(r->T, t0, r->T);
 }
 
-/*
- r = p
- */
-
 void
 cardano_ge25519_p1p1_to_p2(ge25519_p2 *r, const ge25519_p1p1 *p)
 {
@@ -469,10 +443,6 @@ cardano_ge25519_p1p1_to_p2(ge25519_p2 *r, const ge25519_p1p1 *p)
     cardano_fe25519_mul(r->Y, p->Y, p->Z);
     cardano_fe25519_mul(r->Z, p->Z, p->T);
 }
-
-/*
- r = p
- */
 
 void
 cardano_ge25519_p1p1_to_p3(ge25519_p3 *r, const ge25519_p1p1 *p)
@@ -490,10 +460,6 @@ ge25519_p2_0(ge25519_p2 *h)
     cardano_fe25519_1(h->Y);
     cardano_fe25519_1(h->Z);
 }
-
-/*
- r = 2 * p
- */
 
 void
 cardano_ge25519_p2_dbl(ge25519_p1p1 *r, const ge25519_p2 *p)
@@ -529,10 +495,6 @@ ge25519_cached_0(ge25519_cached *h)
     cardano_fe25519_0(h->T2d);
 }
 
-/*
- r = p
- */
-
 void
 cardano_ge25519_p3_to_cached(ge25519_cached *r, const ge25519_p3 *p)
 {
@@ -559,10 +521,6 @@ ge25519_p3_to_precomp(ge25519_precomp *pi, const ge25519_p3 *p)
     cardano_fe25519_mul(pi->xy2d, xy, cardano_d2);
 }
 
-/*
- r = p
- */
-
 static void
 ge25519_p3_to_p2(ge25519_p2 *r, const ge25519_p3 *p)
 {
@@ -585,10 +543,6 @@ cardano_ge25519_p3_tobytes(unsigned char *s, const ge25519_p3 *h)
     s[31] ^= cardano_fe25519_isnegative(x) << 7;
 }
 
-/*
- r = 2 * p
- */
-
 void
 cardano_ge25519_p3_dbl(ge25519_p1p1 *r, const ge25519_p3 *p)
 {
@@ -610,11 +564,11 @@ equal(signed char b, signed char c)
 {
     unsigned char ub = b;
     unsigned char uc = c;
-    unsigned char x  = ub ^ uc; /* 0: yes; 1..255: no */
-    uint32_t      y  = (uint32_t) x; /* 0: yes; 1..255: no */
+    unsigned char x  = ub ^ uc;
+    uint32_t      y  = (uint32_t) x;
 
-    y -= 1;   /* 4294967295: yes; 0..254: no */
-    y >>= 31; /* 1: yes; 0: no */
+    y -= 1;
+    y >>= 31;
 
     return y;
 }
@@ -622,10 +576,9 @@ equal(signed char b, signed char c)
 static unsigned char
 negative(signed char b)
 {
-    /* 18446744073709551361..18446744073709551615: yes; 0..255: no */
     uint64_t x = b;
 
-    x >>= 63; /* 1: yes; 0: no */
+    x >>= 63;
 
     return x;
 }
@@ -672,7 +625,7 @@ ge25519_cmov8(ge25519_precomp *t, const ge25519_precomp precomp[8], const signed
 static void
 ge25519_cmov8_base(ge25519_precomp *t, const int pos, const signed char b)
 {
-    static const ge25519_precomp base[32][8] = { /* base[i][j] = (j+1)*256^i*B */
+    static const ge25519_precomp base[32][8] = {
 #ifdef HAVE_TI_MODE
 # include "fe_51/base.h"
 #else
@@ -704,10 +657,6 @@ ge25519_cmov8_cached(ge25519_cached *t, const ge25519_cached cached[8], const si
     cardano_fe25519_neg(minust.T2d, t->T2d);
     ge25519_cmov_cached(t, &minust, bnegative);
 }
-
-/*
- r = p - q
- */
 
 void
 cardano_ge25519_sub(ge25519_p1p1 *r, const ge25519_p3 *p, const ge25519_cached *q)
@@ -741,15 +690,11 @@ cardano_ge25519_tobytes(unsigned char *s, const ge25519_p2 *h)
     s[31] ^= cardano_fe25519_isnegative(x) << 7;
 }
 
-/*
- * Precomputation of a base point, to use in multiscalar multiplication algorithm A,3A,5A,7A,9A,11A,13A,15A
- */
 void point_precomputation(ge25519_cached cached[8], const ge25519_p3 *base) {
     ge25519_p1p1   t;
     ge25519_p3     u;
     ge25519_p3     A;
 
-    // Precomputation of values of A
     cardano_ge25519_p3_to_cached(&cached[0], base);
 
     cardano_ge25519_p3_dbl(&t, base);
@@ -784,9 +729,6 @@ void point_precomputation(ge25519_cached cached[8], const ge25519_p3 *base) {
     cardano_ge25519_p3_to_cached(&cached[7], &u);
 }
 
-/*
- * This will eventually stability in upstream:stable
- */
 #define HASH_GE_L 48
 static int
 _string_to_points(unsigned char * const px, const size_t n,
@@ -798,7 +740,7 @@ _string_to_points(unsigned char * const px, const size_t n,
     size_t        i, j;
 
     if (n > 2U) {
-        abort(); /* LCOV_EXCL_LINE */
+        abort();
     }
     if (cardano_core_h2c_string_to_hash(h_be, n * HASH_GE_L, ctx, msg, msg_len,
                                 hash_alg) != 0) {
@@ -823,15 +765,6 @@ cardano_crypto_core_ed25519_from_string(unsigned char p[crypto_core_ed25519_BYTE
     return _string_to_points(p, 1, ctx, msg, msg_len, hash_alg);
 }
 
-/*
- r = a * A + b * B
- where a = a[0]+256*a[1]+...+256^31 a[31].
- and b = b[0]+256*b[1]+...+256^31 b[31].
- B is the Ed25519 base point (x,4/5) with x positive.
-
- Only used for signatures verification.
- */
-
 void
 cardano_ge25519_double_scalarmult_vartime(ge25519_p2 *r, const unsigned char *a,
                                   const ge25519_p3 *A, const unsigned char *b)
@@ -845,7 +778,7 @@ cardano_ge25519_double_scalarmult_vartime(ge25519_p2 *r, const unsigned char *a,
     };
     signed char    aslide[256];
     signed char    bslide[256];
-    ge25519_cached Ai[8]; /* A,3A,5A,7A,9A,11A,13A,15A */
+    ge25519_cached Ai[8];
     ge25519_p1p1   t;
     ge25519_p3     u;
     ge25519_p3     A2;
@@ -918,22 +851,14 @@ cardano_ge25519_double_scalarmult_vartime(ge25519_p2 *r, const unsigned char *a,
     }
 }
 
-/*
- Variable time double scalar multiplication with variable bases
- r = a * A + b * B
- where a = a[0]+256*a[1]+...+256^31 a[31].
- and b = b[0]+256*b[1]+...+256^31 b[31].
- Only used for VRF verification.
- */
-
 void
 cardano_ge25519_double_scalarmult_vartime_variable(ge25519_p2 *r, const unsigned char *a,
                                            const ge25519_p3 *A, const unsigned char *b, const ge25519_p3 *B)
 {
     signed char    aslide[256];
     signed char    bslide[256];
-    ge25519_cached Ai[8]; /* A,3A,5A,7A,9A,11A,13A,15A */
-    ge25519_cached Bi[8]; /* B,3B,5B,7B,9B,11B,13B,15B */
+    ge25519_cached Ai[8];
+    ge25519_cached Bi[8];
     ge25519_p1p1   t;
     ge25519_p3     u;
     int            i;
@@ -975,7 +900,6 @@ cardano_ge25519_double_scalarmult_vartime_variable(ge25519_p2 *r, const unsigned
     }
 }
 
-/* multiply by the cofactor */
 void
 cardano_ge25519_clear_cofactor(ge25519_p3 *p3)
 {
@@ -990,16 +914,6 @@ cardano_ge25519_clear_cofactor(ge25519_p3 *p3)
     cardano_ge25519_p1p1_to_p3(p3, &p1);
 }
 
-/*
- h = a * p
- where a = a[0]+256*a[1]+...+256^31 a[31]
-
- Preconditions:
- a[31] <= 127
-
- p is public
- */
-
 void
 cardano_ge25519_scalarmult(ge25519_p3 *h, const unsigned char *a, const ge25519_p3 *p)
 {
@@ -1013,42 +927,40 @@ cardano_ge25519_scalarmult(ge25519_p3 *h, const unsigned char *a, const ge25519_
     ge25519_cached  t;
     int             i;
 
-    cardano_ge25519_p3_to_cached(&pi[1 - 1], p);   /* p */
+    cardano_ge25519_p3_to_cached(&pi[1 - 1], p);
 
     cardano_ge25519_p3_dbl(&t2, p);
     cardano_ge25519_p1p1_to_p3(&p2, &t2);
-    cardano_ge25519_p3_to_cached(&pi[2 - 1], &p2); /* 2p = 2*p */
+    cardano_ge25519_p3_to_cached(&pi[2 - 1], &p2);
 
     cardano_ge25519_add(&t3, p, &pi[2 - 1]);
     cardano_ge25519_p1p1_to_p3(&p3, &t3);
-    cardano_ge25519_p3_to_cached(&pi[3 - 1], &p3); /* 3p = 2p+p */
+    cardano_ge25519_p3_to_cached(&pi[3 - 1], &p3);
 
     cardano_ge25519_p3_dbl(&t4, &p2);
     cardano_ge25519_p1p1_to_p3(&p4, &t4);
-    cardano_ge25519_p3_to_cached(&pi[4 - 1], &p4); /* 4p = 2*2p */
+    cardano_ge25519_p3_to_cached(&pi[4 - 1], &p4);
 
     cardano_ge25519_add(&t5, p, &pi[4 - 1]);
     cardano_ge25519_p1p1_to_p3(&p5, &t5);
-    cardano_ge25519_p3_to_cached(&pi[5 - 1], &p5); /* 5p = 4p+p */
+    cardano_ge25519_p3_to_cached(&pi[5 - 1], &p5);
 
     cardano_ge25519_p3_dbl(&t6, &p3);
     cardano_ge25519_p1p1_to_p3(&p6, &t6);
-    cardano_ge25519_p3_to_cached(&pi[6 - 1], &p6); /* 6p = 2*3p */
+    cardano_ge25519_p3_to_cached(&pi[6 - 1], &p6);
 
     cardano_ge25519_add(&t7, p, &pi[6 - 1]);
     cardano_ge25519_p1p1_to_p3(&p7, &t7);
-    cardano_ge25519_p3_to_cached(&pi[7 - 1], &p7); /* 7p = 6p+p */
+    cardano_ge25519_p3_to_cached(&pi[7 - 1], &p7);
 
     cardano_ge25519_p3_dbl(&t8, &p4);
     cardano_ge25519_p1p1_to_p3(&p8, &t8);
-    cardano_ge25519_p3_to_cached(&pi[8 - 1], &p8); /* 8p = 2*4p */
+    cardano_ge25519_p3_to_cached(&pi[8 - 1], &p8);
 
     for (i = 0; i < 32; ++i) {
         e[2 * i + 0] = (a[i] >> 0) & 15;
         e[2 * i + 1] = (a[i] >> 4) & 15;
     }
-    /* each e[i] is between 0 and 15 */
-    /* e[63] is between 0 and 7 */
 
     carry = 0;
     for (i = 0; i < 63; ++i) {
@@ -1058,7 +970,6 @@ cardano_ge25519_scalarmult(ge25519_p3 *h, const unsigned char *a, const ge25519_
         e[i] -= carry * ((signed char) 1 << 4);
     }
     e[63] += carry;
-    /* each e[i] is between -8 and 8 */
 
     ge25519_p3_0(h);
 
@@ -1075,23 +986,13 @@ cardano_ge25519_scalarmult(ge25519_p3 *h, const unsigned char *a, const ge25519_
         cardano_ge25519_p1p1_to_p2(&s, &r);
         cardano_ge25519_p2_dbl(&r, &s);
 
-        cardano_ge25519_p1p1_to_p3(h, &r);  /* *16 */
+        cardano_ge25519_p1p1_to_p3(h, &r);
     }
     ge25519_cmov8_cached(&t, pi, e[i]);
     cardano_ge25519_add(&r, h, &t);
 
     cardano_ge25519_p1p1_to_p3(h, &r);
 }
-
-/*
- h = a * B (with precomputation)
- where a = a[0]+256*a[1]+...+256^31 a[31]
- B is the Ed25519 base point (x,4/5) with x positive
- (as bytes: 0x5866666666666666666666666666666666666666666666666666666666666666)
-
- Preconditions:
- a[31] <= 127
- */
 
 void
 cardano_ge25519_scalarmult_base(ge25519_p3 *h, const unsigned char *a)
@@ -1107,8 +1008,6 @@ cardano_ge25519_scalarmult_base(ge25519_p3 *h, const unsigned char *a)
         e[2 * i + 0] = (a[i] >> 0) & 15;
         e[2 * i + 1] = (a[i] >> 4) & 15;
     }
-    /* each e[i] is between 0 and 15 */
-    /* e[63] is between 0 and 7 */
 
     carry = 0;
     for (i = 0; i < 63; ++i) {
@@ -1118,7 +1017,6 @@ cardano_ge25519_scalarmult_base(ge25519_p3 *h, const unsigned char *a)
         e[i] -= carry * ((signed char) 1 << 4);
     }
     e[63] += carry;
-    /* each e[i] is between -8 and 8 */
 
     ge25519_p3_0(h);
 
@@ -1144,7 +1042,6 @@ cardano_ge25519_scalarmult_base(ge25519_p3 *h, const unsigned char *a)
     }
 }
 
-/* multiply by the order of the main subgroup l = 2^252+27742317777372353535851937790883648493 */
 static void
 ge25519_mul_l(ge25519_p3 *r, const ge25519_p3 *A)
 {
@@ -1256,33 +1153,24 @@ cardano_ge25519_has_small_order(const unsigned char s[32])
 {
     CRYPTO_ALIGN(16)
     static const unsigned char blacklist[][32] = {
-        /* 0 (order 4) */
         { 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
           0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
           0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 },
-        /* 1 (order 1) */
         { 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
           0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
           0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 },
-        /* 2707385501144840649318225287225658788936804267575313519463743609750303402022
-           (order 8) */
         { 0x26, 0xe8, 0x95, 0x8f, 0xc2, 0xb2, 0x27, 0xb0, 0x45, 0xc3, 0xf4,
           0x89, 0xf2, 0xef, 0x98, 0xf0, 0xd5, 0xdf, 0xac, 0x05, 0xd3, 0xc6,
           0x33, 0x39, 0xb1, 0x38, 0x02, 0x88, 0x6d, 0x53, 0xfc, 0x05 },
-        /* 55188659117513257062467267217118295137698188065244968500265048394206261417927
-           (order 8) */
         { 0xc7, 0x17, 0x6a, 0x70, 0x3d, 0x4d, 0xd8, 0x4f, 0xba, 0x3c, 0x0b,
           0x76, 0x0d, 0x10, 0x67, 0x0f, 0x2a, 0x20, 0x53, 0xfa, 0x2c, 0x39,
           0xcc, 0xc6, 0x4e, 0xc7, 0xfd, 0x77, 0x92, 0xac, 0x03, 0x7a },
-        /* p-1 (order 2) */
         { 0xec, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
           0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
           0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x7f },
-        /* p (=0, order 4) */
         { 0xed, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
           0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
           0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x7f },
-        /* p+1 (=1, order 1) */
         { 0xee, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
           0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
           0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x7f }
@@ -1306,16 +1194,6 @@ cardano_ge25519_has_small_order(const unsigned char s[32])
     }
     return (int) ((k >> 8) & 1);
 }
-
-/*
- Input:
- a[0]+256*a[1]+...+256^31*a[31] = a
- b[0]+256*b[1]+...+256^31*b[31] = b
- *
- Output:
- s[0]+256*s[1]+...+256^31*s[31] = (ab) mod l
- where l = 2^252 + 27742317777372353535851937790883648493.
- */
 
 void
 cardano_sc25519_mul(unsigned char s[32], const unsigned char a[32], const unsigned char b[32])
@@ -1778,17 +1656,6 @@ cardano_sc25519_mul(unsigned char s[32], const unsigned char a[32], const unsign
     s[30] = s11 >> 9;
     s[31] = s11 >> 17;
 }
-
-/*
- Input:
- a[0]+256*a[1]+...+256^31*a[31] = a
- b[0]+256*b[1]+...+256^31*b[31] = b
- c[0]+256*c[1]+...+256^31*c[31] = c
- *
- Output:
- s[0]+256*s[1]+...+256^31*s[31] = (ab+c) mod l
- where l = 2^252 + 27742317777372353535851937790883648493.
- */
 
 void
 cardano_sc25519_muladd(unsigned char s[32], const unsigned char a[32],
@@ -2267,31 +2134,11 @@ cardano_sc25519_muladd(unsigned char s[32], const unsigned char a[32],
     s[31] = s11 >> 17;
 }
 
-/*
- Input:
- a[0]+256*a[1]+...+256^31*a[31] = a
- *
- Output:
- s[0]+256*s[1]+...+256^31*s[31] = a^2 mod l
- where l = 2^252 + 27742317777372353535851937790883648493.
- */
-
 static inline void
 sc25519_sq(unsigned char *s, const unsigned char *a)
 {
     cardano_sc25519_mul(s, a, a);
 }
-
-/*
- Input:
- s[0]+256*a[1]+...+256^31*a[31] = a
- n
- *
- Output:
- s[0]+256*s[1]+...+256^31*s[31] = x * s^(s^n) mod l
- where l = 2^252 + 27742317777372353535851937790883648493.
- Overwrites s in place.
- */
 
 static inline void
 sc25519_sqmul(unsigned char s[32], const int n, const unsigned char a[32])
@@ -2348,16 +2195,6 @@ cardano_sc25519_invert(unsigned char recip[32], const unsigned char s[32])
     sc25519_sqmul(recip, 3, _101);
     sc25519_sqmul(recip, 1 + 2, _11);
 }
-
-/*
- Input:
- s[0]+256*s[1]+...+256^63*s[63] = s
- *
- Output:
- s[0]+256*s[1]+...+256^31*s[31] = s mod l
- where l = 2^252 + 27742317777372353535851937790883648493.
- Overwrites s in place.
- */
 
 void
 cardano_sc25519_reduce(unsigned char s[64])
@@ -2686,7 +2523,6 @@ cardano_sc25519_reduce(unsigned char s[64])
 int
 cardano_sc25519_is_canonical(const unsigned char s[32])
 {
-    /* 2^252+27742317777372353535851937790883648493 */
     static const unsigned char L[32] = {
         0xed, 0xd3, 0xf5, 0x5c, 0x1a, 0x63, 0x12, 0x58, 0xd6, 0x9c, 0xf7,
         0xa2, 0xde, 0xf9, 0xde, 0x14, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
@@ -2705,7 +2541,6 @@ cardano_sc25519_is_canonical(const unsigned char s[32])
     return (c != 0);
 }
 
-/* montgomery to edwards */
 static void
 ge25519_mont_to_ed(fe25519 xed, fe25519 yed, const fe25519 x, const fe25519 y)
 {
@@ -2718,20 +2553,17 @@ ge25519_mont_to_ed(fe25519 xed, fe25519 yed, const fe25519 x, const fe25519 y)
     cardano_fe25519_add(x_plus_one, x, one);
     cardano_fe25519_sub(x_minus_one, x, one);
 
-    /* xed = sqrt(-A-2)*x/y */
     cardano_fe25519_mul(x_plus_one_y_inv, x_plus_one, y);
-    cardano_fe25519_invert(x_plus_one_y_inv, x_plus_one_y_inv); /* 1/((x+1)*y) */
+    cardano_fe25519_invert(x_plus_one_y_inv, x_plus_one_y_inv);
     cardano_fe25519_mul(xed, x, cardano_ed25519_sqrtam2);
-    cardano_fe25519_mul(xed, xed, x_plus_one_y_inv);            /* sqrt(-A-2)*x/((x+1)*y) */
+    cardano_fe25519_mul(xed, xed, x_plus_one_y_inv);
     cardano_fe25519_mul(xed, xed, x_plus_one);
 
-    /* yed = (x-1)/(x+1) */
-    cardano_fe25519_mul(yed, x_plus_one_y_inv, y);              /* 1/(x+1) */
+    cardano_fe25519_mul(yed, x_plus_one_y_inv, y);
     cardano_fe25519_mul(yed, yed, x_minus_one);
     cardano_fe25519_cmov(yed, one, cardano_fe25519_iszero(x_plus_one_y_inv));
 }
 
-/* montgomery -- recover y = sqrt(x^3 + A*x^2 + x) */
 static int
 ge25519_xmont_to_ymont(fe25519 y, const fe25519 x)
 {
@@ -2760,25 +2592,22 @@ ge25519_elligator2(fe25519 x, fe25519 y, const fe25519 r, int *notsquare_p)
     rr2[0]++;
     cardano_fe25519_invert(rr2, rr2);
     cardano_fe25519_mul(x, cardano_curve25519_A, rr2);
-    cardano_fe25519_neg(x, x); /* x=x1 */
+    cardano_fe25519_neg(x, x);
 
     cardano_fe25519_sq(x2, x);
     cardano_fe25519_mul(x3, x, x2);
-    cardano_fe25519_mul(x2, x2, cardano_curve25519_A); /* x2 = A*x1^2 */
+    cardano_fe25519_mul(x2, x2, cardano_curve25519_A);
     cardano_fe25519_add(gx1, x3, x);
-    cardano_fe25519_add(gx1, gx1, x2); /* gx1 = x1^3 + A*x1^2 + x1 */
+    cardano_fe25519_add(gx1, gx1, x2);
 
     notsquare = fe25519_notsquare(gx1);
 
-    /* gx1 not a square  => x = -x1-A */
     cardano_fe25519_neg(negx, x);
     cardano_fe25519_cmov(x, negx, notsquare);
     cardano_fe25519_0(x2);
     cardano_fe25519_cmov(x2, cardano_curve25519_A, notsquare);
     cardano_fe25519_sub(x, x, x2);
 
-    /* y = sqrt(gx1) or sqrt(gx2) with gx2 = gx1 * (A+x1) / -x1 */
-    /* but it is about as fast to just recompute from the curve equation. */
     if (ge25519_xmont_to_ymont(y, x) != 0) {
         abort();
     }
@@ -2810,7 +2639,6 @@ cardano_ge25519_from_uniform(unsigned char s[32], const unsigned char r[32])
     cardano_ge25519_clear_cofactor(&p3);
     cardano_ge25519_p3_tobytes(s, &p3);
 }
-
 
 static void
 cardano_fe25519_reduce64(fe25519 fe_f, const unsigned char h[64])
@@ -2857,8 +2685,6 @@ cardano_ge25519_from_hash(unsigned char s[32], const unsigned char h[64])
     cardano_ge25519_p3_tobytes(s, &p3);
 }
 
-/* Ristretto group */
-
 static int
 ristretto255_sqrt_ratio_m1(fe25519 x, const fe25519 u, const fe25519 v)
 {
@@ -2869,25 +2695,25 @@ ristretto255_sqrt_ratio_m1(fe25519 x, const fe25519 u, const fe25519 v)
     int     has_m_root, has_p_root, has_f_root;
 
     cardano_fe25519_sq(v3, v);
-    cardano_fe25519_mul(v3, v3, v); /* v3 = v^3 */
+    cardano_fe25519_mul(v3, v3, v);
     cardano_fe25519_sq(x, v3);
     cardano_fe25519_mul(x, x, v);
-    cardano_fe25519_mul(x, x, u); /* x = uv^7 */
+    cardano_fe25519_mul(x, x, u);
 
-    fe25519_pow22523(x, x); /* x = (uv^7)^((q-5)/8) */
+    fe25519_pow22523(x, x);
     cardano_fe25519_mul(x, x, v3);
-    cardano_fe25519_mul(x, x, u); /* x = uv^3(uv^7)^((q-5)/8) */
+    cardano_fe25519_mul(x, x, u);
 
     cardano_fe25519_sq(vxx, x);
-    cardano_fe25519_mul(vxx, vxx, v); /* vx^2 */
-    cardano_fe25519_sub(m_root_check, vxx, u); /* vx^2-u */
-    cardano_fe25519_add(p_root_check, vxx, u); /* vx^2+u */
-    cardano_fe25519_mul(f_root_check, u, cardano_sqrtm1); /* u*sqrt(-1) */
-    cardano_fe25519_add(f_root_check, vxx, f_root_check); /* vx^2+u*sqrt(-1) */
+    cardano_fe25519_mul(vxx, vxx, v);
+    cardano_fe25519_sub(m_root_check, vxx, u);
+    cardano_fe25519_add(p_root_check, vxx, u);
+    cardano_fe25519_mul(f_root_check, u, cardano_sqrtm1);
+    cardano_fe25519_add(f_root_check, vxx, f_root_check);
     has_m_root = cardano_fe25519_iszero(m_root_check);
     has_p_root = cardano_fe25519_iszero(p_root_check);
     has_f_root = cardano_fe25519_iszero(f_root_check);
-    cardano_fe25519_mul(x_sqrtm1, x, cardano_sqrtm1); /* x*sqrt(-1) */
+    cardano_fe25519_mul(x_sqrtm1, x, cardano_sqrtm1);
 
     cardano_fe25519_cmov(x, x_sqrtm1, has_p_root | has_f_root);
     fe25519_abs(x, x);
@@ -2929,21 +2755,21 @@ cardano_ristretto255_frombytes(ge25519_p3 *h, const unsigned char *s)
         return -1;
     }
     cardano_fe25519_frombytes(s_, s);
-    cardano_fe25519_sq(ss, s_);                /* ss = s^2 */
+    cardano_fe25519_sq(ss, s_);
 
     cardano_fe25519_1(u1);
-    cardano_fe25519_sub(u1, u1, ss);           /* u1 = 1-ss */
-    cardano_fe25519_sq(u1u1, u1);              /* u1u1 = u1^2 */
+    cardano_fe25519_sub(u1, u1, ss);
+    cardano_fe25519_sq(u1u1, u1);
 
     cardano_fe25519_1(u2);
-    cardano_fe25519_add(u2, u2, ss);           /* u2 = 1+ss */
-    cardano_fe25519_sq(u2u2, u2);              /* u2u2 = u2^2 */
+    cardano_fe25519_add(u2, u2, ss);
+    cardano_fe25519_sq(u2u2, u2);
 
-    cardano_fe25519_mul(v, cardano_d, u1u1);           /* v = d*u1^2 */
-    cardano_fe25519_neg(v, v);                 /* v = -d*u1^2 */
-    cardano_fe25519_sub(v, v, u2u2);           /* v = -(d*u1^2)-u2^2 */
+    cardano_fe25519_mul(v, cardano_d, u1u1);
+    cardano_fe25519_neg(v, v);
+    cardano_fe25519_sub(v, v, u2u2);
 
-    cardano_fe25519_mul(v_u2u2, v, u2u2);      /* v_u2u2 = v*u2^2 */
+    cardano_fe25519_mul(v_u2u2, v, u2u2);
 
     cardano_fe25519_1(one);
     was_square = ristretto255_sqrt_ratio_m1(inv_sqrt, one, v_u2u2);
@@ -2981,26 +2807,26 @@ cardano_ristretto255_p3_tobytes(unsigned char *s, const ge25519_p3 *h)
     fe25519 zmy;
     int     rotate;
 
-    cardano_fe25519_add(u1, h->Z, h->Y);       /* u1 = Z+Y */
-    cardano_fe25519_sub(zmy, h->Z, h->Y);      /* zmy = Z-Y */
-    cardano_fe25519_mul(u1, u1, zmy);          /* u1 = (Z+Y)*(Z-Y) */
-    cardano_fe25519_mul(u2, h->X, h->Y);       /* u2 = X*Y */
+    cardano_fe25519_add(u1, h->Z, h->Y);
+    cardano_fe25519_sub(zmy, h->Z, h->Y);
+    cardano_fe25519_mul(u1, u1, zmy);
+    cardano_fe25519_mul(u2, h->X, h->Y);
 
-    cardano_fe25519_sq(u1_u2u2, u2);           /* u1_u2u2 = u2^2 */
-    cardano_fe25519_mul(u1_u2u2, u1, u1_u2u2); /* u1_u2u2 = u1*u2^2 */
+    cardano_fe25519_sq(u1_u2u2, u2);
+    cardano_fe25519_mul(u1_u2u2, u1, u1_u2u2);
 
     cardano_fe25519_1(one);
     (void) ristretto255_sqrt_ratio_m1(inv_sqrt, one, u1_u2u2);
-    cardano_fe25519_mul(den1, inv_sqrt, u1);   /* den1 = inv_sqrt*u1 */
-    cardano_fe25519_mul(den2, inv_sqrt, u2);   /* den2 = inv_sqrt*u2 */
-    cardano_fe25519_mul(z_inv, den1, den2);    /* z_inv = den1*den2 */
-    cardano_fe25519_mul(z_inv, z_inv, h->T);   /* z_inv = den1*den2*T */
+    cardano_fe25519_mul(den1, inv_sqrt, u1);
+    cardano_fe25519_mul(den2, inv_sqrt, u2);
+    cardano_fe25519_mul(z_inv, den1, den2);
+    cardano_fe25519_mul(z_inv, z_inv, h->T);
 
-    cardano_fe25519_mul(ix, h->X, cardano_sqrtm1);     /* ix = X*sqrt(-1) */
-    cardano_fe25519_mul(iy, h->Y, cardano_sqrtm1);     /* iy = Y*sqrt(-1) */
-    cardano_fe25519_mul(eden, den1, cardano_invsqrtamd); /* eden = den1*sqrt(a-d) */
+    cardano_fe25519_mul(ix, h->X, cardano_sqrtm1);
+    cardano_fe25519_mul(iy, h->Y, cardano_sqrtm1);
+    cardano_fe25519_mul(eden, den1, cardano_invsqrtamd);
 
-    cardano_fe25519_mul(t_z_inv, h->T, z_inv); /* t_z_inv = T*z_inv */
+    cardano_fe25519_mul(t_z_inv, h->T, z_inv);
     rotate = cardano_fe25519_isnegative(t_z_inv);
 
     cardano_fe25519_copy(x_, h->X);
@@ -3035,35 +2861,35 @@ ristretto255_elligator(ge25519_p3 *p, const fe25519 t)
     int     wasnt_square;
 
     cardano_fe25519_1(one);
-    cardano_fe25519_sq(r, t);                  /* r = t^2 */
-    cardano_fe25519_mul(r, cardano_sqrtm1, r);         /* r = sqrt(-1)*t^2 */
-    cardano_fe25519_add(u, r, one);            /* u = r+1 */
-    cardano_fe25519_mul(u, u, cardano_onemsqd);        /* u = (r+1)*(1-d^2) */
+    cardano_fe25519_sq(r, t);
+    cardano_fe25519_mul(r, cardano_sqrtm1, r);
+    cardano_fe25519_add(u, r, one);
+    cardano_fe25519_mul(u, u, cardano_onemsqd);
     cardano_fe25519_1(c);
-    cardano_fe25519_neg(c, c);                 /* c = -1 */
-    cardano_fe25519_add(rpd, r, cardano_d);            /* rpd = r*d */
-    cardano_fe25519_mul(v, r, cardano_d);              /* v = r*d */
-    cardano_fe25519_sub(v, c, v);              /* v = c-r*d */
-    cardano_fe25519_mul(v, v, rpd);            /* v = (c-r*d)*(r+d) */
+    cardano_fe25519_neg(c, c);
+    cardano_fe25519_add(rpd, r, cardano_d);
+    cardano_fe25519_mul(v, r, cardano_d);
+    cardano_fe25519_sub(v, c, v);
+    cardano_fe25519_mul(v, v, rpd);
 
     wasnt_square = 1 - ristretto255_sqrt_ratio_m1(s, u, v);
     cardano_fe25519_mul(s_prime, s, t);
     fe25519_abs(s_prime, s_prime);
-    cardano_fe25519_neg(s_prime, s_prime);     /* s_prime = -|s*t| */
+    cardano_fe25519_neg(s_prime, s_prime);
     cardano_fe25519_cmov(s, s_prime, wasnt_square);
     cardano_fe25519_cmov(c, r, wasnt_square);
 
-    cardano_fe25519_sub(n, r, one);            /* n = r-1 */
-    cardano_fe25519_mul(n, n, c);              /* n = c*(r-1) */
-    cardano_fe25519_mul(n, n, cardano_sqdmone);        /* n = c*(r-1)*(d-1)^2 */
-    cardano_fe25519_sub(n, n, v);              /* n =  c*(r-1)*(d-1)^2-v */
+    cardano_fe25519_sub(n, r, one);
+    cardano_fe25519_mul(n, n, c);
+    cardano_fe25519_mul(n, n, cardano_sqdmone);
+    cardano_fe25519_sub(n, n, v);
 
-    cardano_fe25519_add(w0, s, s);             /* w0 = 2s */
-    cardano_fe25519_mul(w0, w0, v);            /* w0 = 2s*v */
-    cardano_fe25519_mul(w1, n, cardano_sqrtadm1);      /* w1 = n*sqrt(ad-1) */
-    cardano_fe25519_sq(ss, s);                 /* ss = s^2 */
-    cardano_fe25519_sub(w2, one, ss);          /* w2 = 1-s^2 */
-    cardano_fe25519_add(w3, one, ss);          /* w3 = 1+s^2 */
+    cardano_fe25519_add(w0, s, s);
+    cardano_fe25519_mul(w0, w0, v);
+    cardano_fe25519_mul(w1, n, cardano_sqrtadm1);
+    cardano_fe25519_sq(ss, s);
+    cardano_fe25519_sub(w2, one, ss);
+    cardano_fe25519_add(w3, one, ss);
 
     cardano_fe25519_mul(p->X, w0, w3);
     cardano_fe25519_mul(p->Y, w2, w1);

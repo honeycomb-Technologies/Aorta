@@ -1,7 +1,3 @@
-/*
- Ignores top bit of h.
- */
-
 void
 cardano_fe25519_frombytes(fe25519 h, const unsigned char *s)
 {
@@ -71,31 +67,6 @@ cardano_fe25519_frombytes(fe25519 h, const unsigned char *s)
     h[9] = (int32_t) h9;
 }
 
-/*
- Preconditions:
- |h| bounded by 1.1*2^26,1.1*2^25,1.1*2^26,1.1*2^25,etc.
-
- Write p=2^255-19; q=floor(h/p).
- Basic claim: q = floor(2^(-255)(h + 19 2^(-25)h9 + 2^(-1))).
-
- Proof:
- Have |h|<=p so |q|<=1 so |19^2 2^(-255) q|<1/4.
- Also have |h-2^230 h9|<2^231 so |19 2^(-255)(h-2^230 h9)|<1/4.
-
- Write y=2^(-1)-19^2 2^(-255)q-19 2^(-255)(h-2^230 h9).
- Then 0<y<1.
-
- Write r=h-pq.
- Have 0<=r<=p-1=2^255-20.
- Thus 0<=r+19(2^-255)r<r+19(2^-255)2^255<=2^255-1.
-
- Write x=r+19(2^-255)r+y.
- Then 0<x<2^255 so floor(2^(-255)x) = 0 so floor(q+2^(-255)x) = q.
-
- Have q+2^(-255)x = 2^(-255)(h + 19 2^(-25) h9 + 2^(-1))
- so floor(2^(-255)(h + 19 2^(-25) h9 + 2^(-1))) = q.
-*/
-
 static void
 cardano_fe25519_reduce(fe25519 h, const fe25519 f)
 {
@@ -125,9 +96,7 @@ cardano_fe25519_reduce(fe25519 h, const fe25519 f)
     q = (h8 + q) >> 26;
     q = (h9 + q) >> 25;
 
-    /* Goal: Output h-(2^255-19)q, which is between 0 and 2^255-20. */
     h0 += 19 * q;
-    /* Goal: Output h-2^255 q, which is between 0 and 2^255-20. */
 
     carry0 = h0 >> 26;
     h1 += carry0;
@@ -170,14 +139,6 @@ cardano_fe25519_reduce(fe25519 h, const fe25519 f)
     h[8] = h8;
     h[9] = h9;
 }
-
-/*
- Goal: Output h0+...+2^255 h10-2^255 q, which is between 0 and 2^255-20.
- Have h0+...+2^230 h9 between 0 and 2^255-1;
- evidently 2^255 h10-2^255 q = 0.
-
- Goal: Output h0+...+2^230 h9.
- */
 
 void
 cardano_fe25519_tobytes(unsigned char *s, const fe25519 h)

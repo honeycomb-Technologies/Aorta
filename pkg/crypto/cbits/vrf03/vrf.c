@@ -31,11 +31,6 @@ crypto_vrf_ietfdraft03_secretkeybytes(void)
     return crypto_vrf_ietfdraft03_SECRETKEYBYTES;
 }
 
-/*
- * We keep the functions below to be backwards compatible with older
- * versions of the cardano node, but these are identical as those
- * without the versioning in crypto_vrf.h
- */
 int crypto_vrf_ietfdraft03_keypair_from_seed(unsigned char *pk, unsigned char *skpk,
                                              const unsigned char *seed)
 {

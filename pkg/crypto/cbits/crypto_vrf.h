@@ -1,14 +1,6 @@
 #ifndef crypto_vrf_H
 #define crypto_vrf_H
 
-/*
- * THREAD SAFETY: cardano_crypto_vrf_keypair() is thread-safe provided that
- * sodium_init() was called before.
- *
- * Other functions, including cardano_crypto_vrf_keypair_from_seed(), are always
- * thread-safe.
- */
-
 #include <stddef.h>
 
 #include "vrf03/crypto_vrf_ietfdraft03.h"
@@ -21,7 +13,7 @@
 extern "C" {
 #endif
 
-static const unsigned char SUITE = 0x04; /* ECVRF-ED25519-SHA512-ELL2 */
+static const unsigned char SUITE = 0x04;
 
 static const unsigned char ZERO = 0x00;
 static const unsigned char ONE = 0x01;

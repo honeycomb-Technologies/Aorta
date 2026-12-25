@@ -3,19 +3,11 @@
 #include "common.h"
 #include "sodium/utils.h"
 
-/*
- h = 0
- */
-
 static inline void
 cardano_fe25519_0(fe25519 h)
 {
     memset(&h[0], 0, 5 * sizeof h[0]);
 }
-
-/*
- h = 1
- */
 
 static inline void
 cardano_fe25519_1(fe25519 h)
@@ -23,11 +15,6 @@ cardano_fe25519_1(fe25519 h)
     h[0] = 1;
     memset(&h[1], 0, 4 * sizeof h[0]);
 }
-
-/*
- h = f + g
- Can overlap h with f or g.
- */
 
 static inline void
 cardano_fe25519_add(fe25519 h, const fe25519 f, const fe25519 g)
@@ -44,10 +31,6 @@ cardano_fe25519_add(fe25519 h, const fe25519 f, const fe25519 g)
     h[3] = h3;
     h[4] = h4;
 }
-
-/*
- h = f - g
- */
 
 static void
 cardano_fe25519_sub(fe25519 h, const fe25519 f, const fe25519 g)
@@ -85,10 +68,6 @@ cardano_fe25519_sub(fe25519 h, const fe25519 f, const fe25519 g)
     h[4] = h4;
 }
 
-/*
- h = -f
- */
-
 static inline void
 cardano_fe25519_neg(fe25519 h, const fe25519 f)
 {
@@ -97,13 +76,6 @@ cardano_fe25519_neg(fe25519 h, const fe25519 f)
     cardano_fe25519_0(zero);
     cardano_fe25519_sub(h, zero, f);
 }
-
-/*
- Replace (f,g) with (g,g) if b == 1;
- replace (f,g) with (f,g) if b == 0.
- *
- Preconditions: b in {0,1}.
- */
 
 static void
 cardano_fe25519_cmov(fe25519 f, const fe25519 g, unsigned int b)
@@ -134,13 +106,6 @@ cardano_fe25519_cmov(fe25519 f, const fe25519 g, unsigned int b)
     f[3] = f3 ^ x3;
     f[4] = f4 ^ x4;
 }
-
-/*
-Replace (f,g) with (g,f) if b == 1;
-replace (f,g) with (f,g) if b == 0.
-
-Preconditions: b in {0,1}.
-*/
 
 static void
 cardano_fe25519_cswap(fe25519 f, fe25519 g, unsigned int b)
@@ -184,10 +149,6 @@ cardano_fe25519_cswap(fe25519 f, fe25519 g, unsigned int b)
     g[4] = g4 ^ x4;
 }
 
-/*
- h = f
- */
-
 static inline void
 cardano_fe25519_copy(fe25519 h, const fe25519 f)
 {
@@ -204,11 +165,6 @@ cardano_fe25519_copy(fe25519 h, const fe25519 f)
     h[4] = f4;
 }
 
-/*
- return 1 if f is in {1,3,5,...,q-2}
- return 0 if f is in {0,2,4,...,q-1}
- */
-
 static inline int
 cardano_fe25519_isnegative(const fe25519 f)
 {
@@ -219,11 +175,6 @@ cardano_fe25519_isnegative(const fe25519 f)
     return s[0] & 1;
 }
 
-/*
- return 1 if f == 0
- return 0 if f != 0
- */
-
 static inline int
 cardano_fe25519_iszero(const fe25519 f)
 {
@@ -233,11 +184,6 @@ cardano_fe25519_iszero(const fe25519 f)
 
     return sodium_is_zero(s, 32);
 }
-
-/*
- h = f * g
- Can overlap h with f or g.
- */
 
 static void
 cardano_fe25519_mul(fe25519 h, const fe25519 f, const fe25519 g)
@@ -325,11 +271,6 @@ cardano_fe25519_mul(fe25519 h, const fe25519 f, const fe25519 g)
     h[4] = r04;
 }
 
-/*
- h = f * f
- Can overlap h with f.
- */
-
 static void
 cardano_fe25519_sq(fe25519 h, const fe25519 f)
 {
@@ -403,11 +344,6 @@ cardano_fe25519_sq(fe25519 h, const fe25519 f)
     h[3] = r03;
     h[4] = r04;
 }
-
-/*
- h = 2 * f * f
- Can overlap h with f.
-*/
 
 static void
 cardano_fe25519_sq2(fe25519 h, const fe25519 f)

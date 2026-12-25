@@ -29,7 +29,6 @@ crypto_vrf_ietfdraft03_proof_to_hash(unsigned char *beta,
     cardano_ge25519_clear_cofactor(&Gamma);
     cardano_ge25519_p3_tobytes(gamma_string, &Gamma);
 
-    /* beta_string = Hash(suite_string || three_string || point_to_string(cofactor * Gamma) || zero_string ) */
     crypto_hash_sha512_state hs;
     crypto_hash_sha512_init(&hs);
     crypto_hash_sha512_update(&hs, &SUITE, 1);
@@ -62,8 +61,8 @@ vrf_verify(const unsigned char *pi,
         return -1;
     }
 
-    memmove(c, pi+32, 16); /* c = pi[32:48] */
-    memmove(s, pi+48, 32); /* s = pi[48:80] */
+    memmove(c, pi+32, 16);
+    memmove(s, pi+48, 32);
 
     if (s[31] & 240 &&
         cardano_sc25519_is_canonical(s) == 0) {
@@ -79,11 +78,11 @@ vrf_verify(const unsigned char *pi,
     crypto_hash_sha512_update(&hs, alpha, alphalen);
     crypto_hash_sha512_final(&hs, r_string);
 
-    r_string[31] &= 0x7f; /* clear sign bit */
-    cardano_ge25519_from_uniform(H_string, r_string); /* elligator2 */
+    r_string[31] &= 0x7f;
+    cardano_ge25519_from_uniform(H_string, r_string);
 
     cardano_ge25519_frombytes(&H, H_string);
-    crypto_core_ed25519_scalar_negate(cn, c); /* negate scalar c */
+    crypto_core_ed25519_scalar_negate(cn, c);
 
     cardano_ge25519_double_scalarmult_vartime(&U, cn, Y_point, s);
 

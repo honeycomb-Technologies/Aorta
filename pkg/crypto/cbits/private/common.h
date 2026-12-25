@@ -6,7 +6,7 @@
 # warning It might not compile. It might not work as expected.
 # warning It might be totally insecure.
 # warning Do not use this except if you are planning to contribute code.
-# warning Use releases available at https://download.libsodium.org/libsodium/releases/ instead.
+# warning Use releases available at https:
 # warning Alternatively, use the "stable" branch in the git repository.
 #endif
 
@@ -121,8 +121,6 @@ store32_le(uint8_t dst[4], uint32_t w)
     dst[3] = (uint8_t) w;
 #endif
 }
-
-/* ----- */
 
 #define LOAD64_BE(SRC) load64_be(SRC)
 static inline uint64_t

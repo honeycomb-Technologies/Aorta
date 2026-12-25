@@ -4,11 +4,6 @@
 #include <stddef.h>
 #include <stdint.h>
 
-/*
- fe means field element.
- Here the field is \Z/(2^255-19).
- */
-
 #ifdef HAVE_TI_MODE
 typedef uint64_t fe25519[5];
 #else
@@ -24,21 +19,6 @@ void cardano_fe25519_tobytes(unsigned char *s, const fe25519 h);
 #else
 # include "ed25519_ref10_fe_25_5.h"
 #endif
-
-
-/*
- ge means group element.
-
- Here the group is the set of pairs (x,y) of field elements
- satisfying -x^2 + y^2 = 1 + d x^2y^2
- where d = -121665/121666.
-
- Representations:
- ge25519_p2 (projective): (X:Y:Z) satisfying x=X/Z, y=Y/Z
- ge25519_p3 (extended): (X:Y:Z:T) satisfying x=X/Z, y=Y/Z, XY=ZT
- ge25519_p1p1 (completed): ((X:Z),(Y:T)) satisfying x=X/Z, y=Y/T
- ge25519_precomp (Duif): (y+x,y-x,2dxy)
- */
 
 typedef struct {
     fe25519 X;
@@ -125,20 +105,11 @@ void cardano_ge25519_from_uniform(unsigned char s[32], const unsigned char r[32]
 
 void cardano_ge25519_from_hash(unsigned char s[32], const unsigned char h[64]);
 
-/*
- Ristretto group
- */
-
 int cardano_ristretto255_frombytes(ge25519_p3 *h, const unsigned char *s);
 
 void cardano_ristretto255_p3_tobytes(unsigned char *s, const ge25519_p3 *h);
 
 void cardano_ristretto255_from_hash(unsigned char s[32], const unsigned char h[64]);
-
-/*
- The set of scalars is \Z/l
- where l = 2^252 + 27742317777372353535851937790883648493.
- */
 
 void cardano_sc25519_invert(unsigned char recip[32], const unsigned char s[32]);
 

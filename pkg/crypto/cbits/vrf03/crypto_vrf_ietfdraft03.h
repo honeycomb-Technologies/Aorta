@@ -1,4 +1,3 @@
-
 #ifndef crypto_vrf_ietfdraft03_H
 #define crypto_vrf_ietfdraft03_H
 

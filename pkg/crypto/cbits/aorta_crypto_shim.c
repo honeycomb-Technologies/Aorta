@@ -1,13 +1,3 @@
-/*
- * Minimal C FFI shim for Aorta Plutus cryptographic primitives:
- *   - CIP-0049: libsecp256k1 ECDSA (compressed 33B pk, 32B msg hash, 64B low-S sig)
- *               and BIP-340 Schnorr (32B x-only pk, arbitrary msg, 64B sig)
- *   - CIP-0381: libblst BLS12-381 G1/G2 group ops, hash-to-group, and pairings
- *
- * All public entry points take/write flat byte buffers so Blood code requires
- * zero `std.Unsafe` and avoids pointer-alignment UB via `memcpy`.
- */
-
 #include <pthread.h>
 #include <stdbool.h>
 #include <stddef.h>
@@ -24,10 +14,6 @@ _Static_assert(sizeof(blst_p2) == 288, "blst_p2 must be 288 bytes");
 _Static_assert(sizeof(blst_fp12) == 576, "blst_fp12 must be 576 bytes");
 _Static_assert(sizeof(blst_scalar) == 32, "blst_scalar must be 32 bytes");
 
-/* -------------------------------------------------------------------------- */
-/* secp256k1 (CIP-0049)                                                       */
-/* -------------------------------------------------------------------------- */
-
 static pthread_once_t g_secp256k1_once = PTHREAD_ONCE_INIT;
 
 static void aorta_secp256k1_init_once(void) {
@@ -39,13 +25,6 @@ static const secp256k1_context *aorta_secp256k1_verify_ctx(void) {
     return secp256k1_context_static;
 }
 
-/*
- * Returns:
- *    1  valid signature (strictly low-S)
- *    0  signature failed verification (including high-S)
- *   -1  invalid compressed 33-byte public key
- *   -2  invalid compact 64-byte signature encoding
- */
 int32_t aorta_secp256k1_verify_ecdsa(
     const uint8_t *pk33,
     const uint8_t *msg32,
@@ -72,12 +51,6 @@ int32_t aorta_secp256k1_verify_ecdsa(
     return secp256k1_ecdsa_verify(ctx, &sig, msg32, &pk) == 1 ? 1 : 0;
 }
 
-/*
- * Returns:
- *    1  valid BIP-340 Schnorr signature
- *    0  signature failed verification
- *   -1  invalid 32-byte x-only public key
- */
 int32_t aorta_secp256k1_verify_schnorr(
     const uint8_t *xonly_pk32,
     const uint8_t *msg,
@@ -98,10 +71,6 @@ int32_t aorta_secp256k1_verify_schnorr(
     return secp256k1_schnorrsig_verify(ctx, sig64, m, msg_len, &pk) == 1 ? 1 : 0;
 }
 
-/* -------------------------------------------------------------------------- */
-/* BLS12-381 G1 (CIP-0381)                                                    */
-/* -------------------------------------------------------------------------- */
-
 void aorta_bls12_381_g1_zero(uint8_t *out144) {
     memset(out144, 0, sizeof(blst_p1));
 }
@@ -116,10 +85,6 @@ void aorta_bls12_381_g1_compress(uint8_t *out48, const uint8_t *in144) {
     blst_p1_compress(out48, &p);
 }
 
-/*
- * Returns 0 (BLST_SUCCESS) on valid canonical compressed point in G1 subgroup,
- * or non-zero BLST_ERROR code otherwise.
- */
 int32_t aorta_bls12_381_g1_uncompress(uint8_t *out144, const uint8_t *in48) {
     blst_p1_affine aff;
     BLST_ERROR err = blst_p1_uncompress(&aff, in48);
@@ -193,10 +158,6 @@ int32_t aorta_bls12_381_g1_hash_to_group(
     memcpy(out144, &out, sizeof(blst_p1));
     return 0;
 }
-
-/* -------------------------------------------------------------------------- */
-/* BLS12-381 G2 (CIP-0381)                                                    */
-/* -------------------------------------------------------------------------- */
 
 void aorta_bls12_381_g2_zero(uint8_t *out288) {
     memset(out288, 0, sizeof(blst_p2));
@@ -286,10 +247,6 @@ int32_t aorta_bls12_381_g2_hash_to_group(
     return 0;
 }
 
-/* -------------------------------------------------------------------------- */
-/* BLS12-381 Pairings (CIP-0381)                                              */
-/* -------------------------------------------------------------------------- */
-
 void aorta_bls12_381_miller_loop(
     uint8_t *out576,
     const uint8_t *g1_144,
@@ -304,7 +261,6 @@ void aorta_bls12_381_miller_loop(
     memcpy(&p2, g2_288, sizeof(blst_p2));
     blst_p1_to_affine(&a1, &p1);
     blst_p2_to_affine(&a2, &p2);
-    /* Note: blst_miller_loop takes (out, Q in G2, P in G1). */
     blst_miller_loop(&out, &a2, &a1);
     memcpy(out576, &out, sizeof(blst_fp12));
 }

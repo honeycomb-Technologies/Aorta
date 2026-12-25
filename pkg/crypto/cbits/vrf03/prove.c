@@ -8,7 +8,6 @@
 #include "sodium/utils.h"
 #include "../crypto_vrf.h"
 
-
 int
 crypto_vrf_ietfdraft03_prove(unsigned char *proof, const unsigned char *skpk,
                              const unsigned char *m, unsigned long long mlen)
@@ -33,8 +32,8 @@ crypto_vrf_ietfdraft03_prove(unsigned char *proof, const unsigned char *skpk,
     crypto_hash_sha512_update(&hs, m, mlen);
     crypto_hash_sha512_final(&hs, r_string);
 
-    r_string[31] &= 0x7f; /* clear sign bit */
-    cardano_ge25519_from_uniform(H_string, r_string); /* elligator2 */
+    r_string[31] &= 0x7f;
+    cardano_ge25519_from_uniform(H_string, r_string);
 
     cardano_ge25519_frombytes(&H, H_string);
     cardano_ge25519_scalarmult(&Gamma, az, &H);
@@ -62,7 +61,7 @@ crypto_vrf_ietfdraft03_prove(unsigned char *proof, const unsigned char *skpk,
     crypto_hash_sha512_final(&hs, hram);
 
     memmove(proof + 32, hram, 16);
-    memset(hram + 16, 0, 48); /* we zero out the last 48 bytes of the challenge */
+    memset(hram + 16, 0, 48);
     cardano_sc25519_muladd(proof + 48, hram, az, nonce);
 
     sodium_memzero(az, sizeof az);
