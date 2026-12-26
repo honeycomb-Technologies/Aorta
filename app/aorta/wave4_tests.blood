@@ -6573,3 +6573,521 @@ test "p32_node_core_ntc_hfc_telescope_end_to_end" {
     }
 }
 
+test "P3.3 opt-in sqlite_expanded_index flag, config field, and expanded_from_height metadata" {
+    provide { std.sys.Host } {
+        let default_cmd = parse_cli_args([
+            "run",
+            "--config", "/tmp/c.json",
+            "--topology", "/tmp/t.json",
+            "--database-path", "/tmp/db",
+        ])?
+        if default_cmd is .Run { args } {
+            assert !args.sqlite_expanded_index
+        } else {
+            assert false
+        }
+
+        let opted_cmd = parse_cli_args([
+            "run",
+            "--config", "/tmp/c.json",
+            "--topology", "/tmp/t.json",
+            "--database-path", "/tmp/db",
+            "--sqlite-index-expanded",
+        ])?
+        if opted_cmd is .Run { args } {
+            assert args.sqlite_expanded_index
+        } else {
+            assert false
+        }
+
+        let td = std.r#test.TempDir.with_prefix("c")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let cfg_off = NodeConfig.from_json_bytes(
+            std.bytes.of_str("{\"ShelleyGenesisFile\":\"s.json\",\"AlonzoGenesisFile\":\"a.json\",\"ConwayGenesisFile\":\"c.json\"}").view_of(),
+            td.path(),
+        )?
+        assert !cfg_off.sqlite_expanded_index
+
+        let cfg_on = NodeConfig.from_json_bytes(
+            std.bytes.of_str("{\"ShelleyGenesisFile\":\"s.json\",\"AlonzoGenesisFile\":\"a.json\",\"ConwayGenesisFile\":\"c.json\",\"SqliteExpandedIndex\":true}").view_of(),
+            td.path(),
+        )?
+        assert cfg_on.sqlite_expanded_index
+
+        let bad_cfg: Result<NodeConfig, ConfigError> = try {
+            Result.Ok(NodeConfig.from_json_bytes(
+                std.bytes.of_str("{\"ShelleyGenesisFile\":\"s.json\",\"AlonzoGenesisFile\":\"a.json\",\"ConwayGenesisFile\":\"c.json\",\"SqliteExpandedIndex\":2}").view_of(),
+                td.path(),
+            )?)
+        } catch {
+            e => Result.Err(e),
+        }
+        assert bad_cfg is .Err(.InvalidValue { .. })
+
+        let db_fresh = std.r#test.TempDir.join(td, "fresh.sqlite")?
+        provide { sql.sqlite.Open(db_fresh, .{ readers: 1u64, busy_ms: 5_000u64 }) } {
+            sqlite_index_init()?
+            assert sqlite_index_expanded_from_height()? is .None
+            assert sqlite_index_ensure_expanded_from_height(0u64, false)? == 0u64
+            assert sqlite_index_expanded_from_height()? == .Some(0u64)
+            assert sqlite_index_ensure_expanded_from_height(25u64, true)? == 0u64
+        }
+
+        let db_existing = std.r#test.TempDir.join(td, "existing.sqlite")?
+        provide { sql.sqlite.Open(db_existing, .{ readers: 1u64, busy_ms: 5_000u64 }) } {
+            sqlite_index_init()?
+            let h50: str = aorta_crypto.blake2b_256(b"blk50").hex()
+            sqlite_index_record_block(50u64, 500u64, 0u64, h50, "", [], false, 1_700_000_500_000u64)?
+            let st = sqlite_index_stats()?
+            assert st.blocks == 1u64 && st.tip_height == 50u64
+            assert sqlite_index_ensure_expanded_from_height(st.tip_height, st.blocks > 0u64)? == 51u64
+            assert sqlite_index_expanded_from_height()? == .Some(51u64)
+            assert sqlite_index_ensure_expanded_from_height(100u64, true)? == 51u64
+        }
+    }
+}
+
+test "P3.3 expanded Spatter SQLite indexing, reorg-safe rewind, and HTTP JSON endpoints" {
+    provide { std.sys.Host, std.tasks.PoolTasks, aorta_crypto.Sodium, aorta_crypto.PraosVrf } {
+        let td = std.r#test.TempDir.with_prefix("e")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let db_path = std.r#test.TempDir.join(td, "index.sqlite")?
+
+        let seed_a = aorta_crypto.SecretSeed.from_mut_bytes(mut [0x61u8; 32])
+        defer seed_a.wipe()
+        let pk_a = aorta_crypto.ed25519_public_key(seed_a)?
+        let kh_a = aorta_types.KeyHash { hash: aorta_crypto.blake2b_224(pk_a.bytes) }
+        let addr_a_bytes = aorta_ledger.encode_enterprise_address(0u8, .Key(kh_a))
+        let addr_a_hex = encode_hex_bytes(addr_a_bytes.view_of())
+
+        let seed_b = aorta_crypto.SecretSeed.from_mut_bytes(mut [0x62u8; 32])
+        defer seed_b.wipe()
+        let pk_b = aorta_crypto.ed25519_public_key(seed_b)?
+        let kh_b = aorta_types.KeyHash { hash: aorta_crypto.blake2b_224(pk_b.bytes) }
+        let addr_b_bytes = aorta_ledger.encode_enterprise_address(0u8, .Key(kh_b))
+        let addr_b_hex = encode_hex_bytes(addr_b_bytes.view_of())
+
+        let pol_id = aorta_types.ScriptHash { hash: aorta_types.Hash28 { bytes: [0x99u8; 28] } }
+        let pol_hex = pol_id.hash.hex()
+        let asset_name_bytes: Vec<u8> = [0x41u8, 0x4fu8, 0x52u8]
+        let asset_name_hex = encode_hex_bytes(asset_name_bytes.view_of())
+
+        let datum1_enc = cbor.Encoder.new()
+        datum1_enc.u64(42u64)
+        let datum1_raw = datum1_enc.finish()
+        let datum1_hash = aorta_crypto.blake2b_256(datum1_raw.view_of()).hex()
+
+        let datum3_enc = cbor.Encoder.new()
+        datum3_enc.u64(777u64)
+        let datum3_raw = datum3_enc.finish()
+        let datum3_hash = aorta_crypto.blake2b_256(datum3_raw.view_of()).hex()
+
+        let v3_script1: Vec<u8> = [0x44u8, 0x01u8, 0x00u8, 0x00u8]
+        let v3_ref_enc = cbor.Encoder.new()
+        v3_ref_enc.array(2u64)
+        v3_ref_enc.u64(3u64)
+        v3_ref_enc.bytes(v3_script1.view_of())
+        let v3_ref_cbor = v3_ref_enc.finish()
+        let script1_hash = aorta_ledger.plutus_script_hash(.V3, v3_script1.view_of()).hash.hex()
+
+        let v2_script2: Vec<u8> = [0x44u8, 0x01u8, 0x01u8, 0x00u8]
+        let script2_hash = aorta_ledger.plutus_script_hash(.V2, v2_script2.view_of()).hash.hex()
+
+        let v3_script3: Vec<u8> = [0x45u8, 0x01u8, 0x02u8, 0x03u8, 0x00u8]
+        let script3_hash = aorta_ledger.plutus_script_hash(.V3, v3_script3.view_of()).hash.hex()
+
+        let genesis_in = aorta_types.TxId { hash: aorta_types.Hash32 { bytes: [0x01u8; 32] } }
+        let out_a = aorta_codec.TxOut {
+            address: addr_a_bytes.clone(),
+            value: aorta_codec.Value {
+                coin: aorta_types.Coin { lovelace: 5_000_000u64 },
+                multi_asset: [aorta_codec.PolicyAssets {
+                    policy_id: pol_id,
+                    assets: [aorta_codec.AssetQuantity { name: asset_name_bytes.clone(), quantity: 250u64 }],
+                }],
+            },
+            datum: .Some(.Inline(datum1_raw.clone())),
+            script_ref: .Some(v3_ref_cbor.clone()),
+        }
+        let body1 = aorta_codec.TxBody {
+            inputs: [aorta_codec.TxInput { tx_id: genesis_in, index: 0u64 }],
+            outputs: [out_a],
+            fee: aorta_types.Coin { lovelace: 200_000u64 },
+        }
+        let tx1_id = aorta_ledger.compute_tx_id(body1)
+        let tx1_hex = tx1_id.hash.hex()
+        let wits1 = aorta_codec.TxWitnessSet {
+            plutus_v2_scripts: [v2_script2.clone()],
+        }
+
+        let body2 = aorta_codec.TxBody {
+            inputs: [aorta_codec.TxInput { tx_id: tx1_id, index: 0u64 }],
+            outputs: [aorta_codec.TxOut {
+                address: addr_b_bytes.clone(),
+                value: aorta_codec.Value.lovelace(4_800_000u64),
+            }],
+            fee: aorta_types.Coin { lovelace: 200_000u64 },
+        }
+        let wits2 = aorta_codec.TxWitnessSet {
+            plutus_v3_scripts: [v3_script3.clone()],
+            plutus_data: [datum3_raw.clone()],
+        }
+
+        let vrf_raw: [u8; 32] = [0x31u8; 32]
+        let vrf_seed = aorta_crypto.SecretSeed.from_mut_bytes(mut vrf_raw)
+        let (vrf_pk, vrf_sk) = aorta_crypto.vrf_keypair_from_seed(move vrf_seed)?
+        defer vrf_sk.wipe()
+        let kes_raw: [u8; 32] = [0x32u8; 32]
+        let kes_seed = aorta_crypto.SecretSeed.from_mut_bytes(mut kes_raw)
+        let kes_sk0 = aorta_crypto.Sum6KesSecretKey.from_seed(move kes_seed)?
+        defer kes_sk0.wipe()
+        let kes_pk0 = kes_sk0.public_key()
+        let cold_raw: [u8; 32] = [0x33u8; 32]
+        let cold_seed = aorta_crypto.SecretSeed.from_mut_bytes(mut cold_raw)
+        defer cold_seed.wipe()
+        let cold_pk = aorta_crypto.ed25519_public_key(cold_seed)?
+        let oc = aorta_codec.OperationalCert {
+            hot_vkey: kes_pk0.bytes,
+            sequence_number: 0u64,
+            kes_period: aorta_types.KesPeriod { raw: 0u64 },
+            cold_signature: aorta_crypto.ed25519_sign(cold_seed, b"opcert")?.bytes,
+        }
+        let vrf_proof = aorta_crypto.vrf03_prove(vrf_sk, b"p33-vrf")?
+        let .Some(vrf_out) = aorta_crypto.vrf03_proof_to_hash(vrf_proof) else {
+            assert false
+            return
+        }
+
+        let env10_wire = {
+            let secs1 = aorta_codec.ConwayBlock.encode_body_sections([body1.clone()], [wits1.clone()], [], [])
+            let body_h1 = aorta_crypto.blake2b_256(secs1.raw_tx_bodies.view_of())
+            let hb1 = aorta_codec.HeaderBody {
+                block_number: aorta_types.BlockNo { raw: 10u64 },
+                slot: aorta_types.SlotNo { raw: 100u64 },
+                prev_hash: .None,
+                issuer_vkey: cold_pk.bytes,
+                vrf_vkey: vrf_pk.bytes,
+                vrf_result: aorta_codec.VrfCert { output: vrf_out.bytes, proof: vrf_proof.bytes },
+                block_body_size: secs1.total_size(),
+                block_body_hash: body_h1,
+                operational_cert: oc.clone(),
+                protocol_version: aorta_types.ProtocolVersion { major: 10u64, minor: 0u64 },
+            }
+            let ksig1 = kes_sk0.sign(hb1.encode().view_of())?
+            let hdr1 = aorta_codec.Header.from_signed(move hb1, ksig1.bytes)
+            let blk1 = aorta_codec.ConwayBlock {
+                header: hdr1,
+                tx_bodies: [body1],
+                tx_witnesses: [wits1],
+                aux_data: [],
+                invalid_txs: [],
+                raw_tx_bodies: secs1.raw_tx_bodies,
+                raw_tx_witnesses: secs1.raw_tx_witnesses,
+                raw_aux_data: secs1.raw_aux_data,
+                raw_invalid_txs: secs1.raw_invalid_txs,
+            }
+            aorta_codec.EraBlockEnvelope {
+                era: .Conway,
+                is_ebb: false,
+                block_bytes: blk1.encode_wire(),
+            }.encode()?
+        }
+        let env11_wire = {
+            let secs2 = aorta_codec.ConwayBlock.encode_body_sections([body2.clone()], [wits2.clone()], [], [])
+            let body_h2 = aorta_crypto.blake2b_256(secs2.raw_tx_bodies.view_of())
+            let h10_hash = aorta_crypto.blake2b_256(b"blk10")
+            let hb2 = aorta_codec.HeaderBody {
+                block_number: aorta_types.BlockNo { raw: 11u64 },
+                slot: aorta_types.SlotNo { raw: 110u64 },
+                prev_hash: .Some(h10_hash),
+                issuer_vkey: cold_pk.bytes,
+                vrf_vkey: vrf_pk.bytes,
+                vrf_result: aorta_codec.VrfCert { output: vrf_out.bytes, proof: vrf_proof.bytes },
+                block_body_size: secs2.total_size(),
+                block_body_hash: body_h2,
+                operational_cert: oc.clone(),
+                protocol_version: aorta_types.ProtocolVersion { major: 10u64, minor: 0u64 },
+            }
+            let ksig2 = kes_sk0.sign(hb2.encode().view_of())?
+            let hdr2 = aorta_codec.Header.from_signed(move hb2, ksig2.bytes)
+            let blk2 = aorta_codec.ConwayBlock {
+                header: hdr2,
+                tx_bodies: [body2],
+                tx_witnesses: [wits2],
+                aux_data: [],
+                invalid_txs: [],
+                raw_tx_bodies: secs2.raw_tx_bodies,
+                raw_tx_witnesses: secs2.raw_tx_witnesses,
+                raw_aux_data: secs2.raw_aux_data,
+                raw_invalid_txs: secs2.raw_invalid_txs,
+            }
+            aorta_codec.EraBlockEnvelope {
+                era: .Conway,
+                is_ebb: false,
+                block_bytes: blk2.encode_wire(),
+            }.encode()?
+        }
+
+        let .Some((p10, txs10, exp10)) = extract_block_full_index_fields(env10_wire.view_of(), true) else {
+            assert false
+            return
+        }
+        let .Some((p11, txs11, exp11)) = extract_block_full_index_fields(env11_wire.view_of(), true) else {
+            assert false
+            return
+        }
+
+        let b10_hex = aorta_crypto.blake2b_256(b"blk10").hex()
+        let b11_hex = aorta_crypto.blake2b_256(b"blk11").hex()
+
+        provide { sql.sqlite.Open(db_path, .{ readers: 4u64, busy_ms: 5_000u64 }) } {
+            sqlite_index_init()?
+            assert sqlite_index_ensure_expanded_from_height(0u64, false)? == 0u64
+            sqlite_index_record_block_with_expanded(
+                10u64, 100u64, 0u64, b10_hex, p10, txs10.view_of(), false, 1_700_000_100_000u64, .Some(exp10),
+            )?
+            sqlite_index_record_block_with_expanded(
+                11u64, 110u64, 0u64, b11_hex, p11, txs11.view_of(), false, 1_700_000_110_000u64, .Some(exp11),
+            )?
+        }
+
+        let metrics = std.sync.Shared.new(NodeMetrics.new(true))
+        defer metrics.release()
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.parse_ip("127.0.0.1", 0u16)?, std.sys.ListenOptions { backlog: 16 })?
+        let port_res: Result<u16, std.sys.IoError> = try {
+            Result.Ok(std.sys.Net.local_port(listener)?)
+        } catch {
+            err => Result.Err(err),
+        }
+        let port: u16 = match port_res {
+            .Ok(p) => p,
+            .Err(err) => {
+                std.sys.Net.close_quiet(move listener)
+                fail err
+            }
+        }
+        let fd_ch = std.sync.Channel.new<std.os.Fd>(1u64)
+        push_fd_quiet(fd_ch, move listener)
+        fd_ch.close()
+        let stop = std.sync.Atomic.new(0u64)
+
+        let (
+            r_addr_a_spent,
+            r_addr_b_live,
+            r_sc1,
+            r_sc2,
+            r_sc3,
+            r_dt1,
+            r_dt3,
+            r_bad_addr,
+            r_bad_asset,
+            r_bad_sc,
+            r_bad_dt,
+            r_miss_sc,
+            r_miss_dt,
+        ): (str, str, str, str, str, str, str, str, str, str, str, str, str) = {
+            let http_res: Result<(str, str, str, str, str, str, str, str, str, str, str, str, str), NodeError> = scope {
+                let db_srv = db_path.clone()
+                let srv_task = fork {
+                    let m = metrics.share()
+                    defer m.release()
+                    if fd_ch.try_recv() is .Ok(lfd) {
+                        run_metrics_http_server(move lfd, m, .Some(db_srv.clone()), stop)
+                    }
+                }
+                let probes: Result<(str, str, str, str, str, str, str, str, str, str, str, str, str), NodeError> = try {
+                    let ra = http_get_once(port, "/api/address/${addr_a_hex}/utxos")?
+                    let rb = http_get_once(port, "/api/address/${addr_b_hex}/utxos")?
+                    let rs1 = http_get_once(port, "/api/script/${script1_hash}")?
+                    let rs2 = http_get_once(port, "/api/script/${script2_hash}")?
+                    let rs3 = http_get_once(port, "/api/script/${script3_hash}")?
+                    let rd1 = http_get_once(port, "/api/datum/${datum1_hash}")?
+                    let rd3 = http_get_once(port, "/api/datum/${datum3_hash}")?
+                    let rba = http_get_once(port, "/api/address/../etc/utxos")?
+                    let rbp = http_get_once(port, "/api/asset/nothex")?
+                    let rbs = http_get_once(port, "/api/script/deadbeef")?
+                    let rbd = http_get_once(port, "/api/datum/deadbeef")?
+                    let zero56: str = "00000000000000000000000000000000000000000000000000000000"
+                    let zero64: str = "0000000000000000000000000000000000000000000000000000000000000000"
+                    let rms = http_get_once(port, "/api/script/${zero56}")?
+                    let rmd = http_get_once(port, "/api/datum/${zero64}")?
+                    Result.Ok((ra, rb, rs1, rs2, rs3, rd1, rd3, rba, rbp, rbs, rbd, rms, rmd))
+                } catch {
+                    err => Result.Err(err),
+                }
+                stop.store(1u64, .Relaxed)
+                std.tasks.Task.join_ok(move srv_task)
+                probes
+            }
+            std.sync.Channel.close_drain(move fd_ch, |move fd| std.sys.Net.close_quiet(move fd))
+            http_res?
+        }
+
+        assert str_contains(r_addr_a_spent, "HTTP/1.1 200 OK")
+        assert str_contains(r_addr_a_spent, "\"utxos\":[]")
+        assert str_contains(r_addr_b_live, "HTTP/1.1 200 OK")
+        assert str_contains(r_addr_b_live, "\"coin\":4800000")
+        assert str_contains(r_addr_b_live, "\"expanded_from_height\":0")
+
+        assert str_contains(r_sc1, "HTTP/1.1 200 OK")
+        assert str_contains(r_sc1, "\"script_type\":\"plutus_v3\"")
+        assert str_contains(r_sc2, "\"script_type\":\"plutus_v2\"")
+        assert str_contains(r_sc3, "\"script_type\":\"plutus_v3\"")
+        assert str_contains(r_dt1, "HTTP/1.1 200 OK")
+        assert str_contains(r_dt3, "HTTP/1.1 200 OK")
+        assert str_contains(r_bad_addr, "HTTP/1.1 400 Bad Request")
+        assert str_contains(r_bad_asset, "HTTP/1.1 400 Bad Request")
+        assert str_contains(r_bad_sc, "HTTP/1.1 400 Bad Request")
+        assert str_contains(r_bad_dt, "HTTP/1.1 400 Bad Request")
+        assert str_contains(r_miss_sc, "HTTP/1.1 404 Not Found")
+        assert str_contains(r_miss_dt, "HTTP/1.1 404 Not Found")
+
+        provide { sql.sqlite.Open(db_path, .{ readers: 4u64, busy_ms: 5_000u64 }) } {
+            let deleted = sqlite_index_rewind_to_height(10u64)?
+            assert deleted == 1u64
+
+            let utxos_a = sqlite_index_find_utxos_by_address(addr_a_hex)?
+            assert utxos_a.len() == 1u64
+            assert utxos_a[0].tx_id == tx1_hex
+            assert utxos_a[0].spent_height is .None
+            assert utxos_a[0].spent_tx is .None
+            let utxos_b = sqlite_index_find_utxos_by_address(addr_b_hex)?
+            assert utxos_b.is_empty()
+
+            let assets_restored = sqlite_index_find_asset(pol_hex, .Some(asset_name_hex.clone()))?
+            assert assets_restored.len() == 1u64 && assets_restored[0].quantity == 250i64
+
+            assert sqlite_index_find_script(script1_hash)? is .Some(_)
+            assert sqlite_index_find_script(script2_hash)? is .Some(_)
+            assert sqlite_index_find_script(script3_hash)? is .None
+            assert sqlite_index_find_datum(datum1_hash)? is .Some(_)
+            assert sqlite_index_find_datum(datum3_hash)? is .None
+        }
+
+        let listener2 = std.sys.Net.listen(std.sys.SocketAddr.parse_ip("127.0.0.1", 0u16)?, std.sys.ListenOptions { backlog: 16 })?
+        let port2_res: Result<u16, std.sys.IoError> = try {
+            Result.Ok(std.sys.Net.local_port(listener2)?)
+        } catch {
+            err => Result.Err(err),
+        }
+        let port2: u16 = match port2_res {
+            .Ok(p) => p,
+            .Err(err) => {
+                std.sys.Net.close_quiet(move listener2)
+                fail err
+            }
+        }
+        let fd_ch2 = std.sync.Channel.new<std.os.Fd>(1u64)
+        push_fd_quiet(fd_ch2, move listener2)
+        fd_ch2.close()
+        let stop2 = std.sync.Atomic.new(0u64)
+        let after_rb_http: Result<(str, str, str, str), NodeError> = scope {
+            let db_srv2 = db_path.clone()
+            let srv2 = fork {
+                let m = metrics.share()
+                defer m.release()
+                if fd_ch2.try_recv() is .Ok(lfd) {
+                    run_metrics_http_server(move lfd, m, .Some(db_srv2.clone()), stop2)
+                }
+            }
+            let pr2: Result<(str, str, str, str), NodeError> = try {
+                let ra_restored = http_get_once(port2, "/api/address/${addr_a_hex}/utxos")?
+                let r_asset = http_get_once(port2, "/api/asset/${pol_hex}.${asset_name_hex}")?
+                let rs3_gone = http_get_once(port2, "/api/script/${script3_hash}")?
+                let rd3_gone = http_get_once(port2, "/api/datum/${datum3_hash}")?
+                Result.Ok((ra_restored, r_asset, rs3_gone, rd3_gone))
+            } catch {
+                e => Result.Err(e),
+            }
+            stop2.store(1u64, .Relaxed)
+            std.tasks.Task.join_ok(move srv2)
+            pr2
+        }
+        std.sync.Channel.close_drain(move fd_ch2, |move fd| std.sys.Net.close_quiet(move fd))
+        let (ra_restored, r_asset, rs3_gone, rd3_gone) = after_rb_http?
+        assert str_contains(ra_restored, "HTTP/1.1 200 OK")
+        assert str_contains(ra_restored, "\"tx_id\":\"${tx1_hex}\"")
+        assert str_contains(ra_restored, "\"quantity\":250")
+        assert str_contains(r_asset, "HTTP/1.1 200 OK")
+        assert str_contains(r_asset, "\"policy_id\":\"${pol_hex}\"")
+        assert str_contains(rs3_gone, "HTTP/1.1 404 Not Found")
+        assert str_contains(rd3_gone, "HTTP/1.1 404 Not Found")
+    }
+}
+
+test "P3.3 live runtime --sqlite-index-expanded records expanded_from_height and serves /api/address" {
+    provide { std.sys.Host, std.tasks.PoolTasks, aorta_crypto.Sodium, aorta_crypto.PraosVrf } {
+        let td = std.r#test.TempDir.with_prefix("l")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let manifest = run_devnet_init(DevnetInitArgs {
+            out_dir: td.path(),
+            pools: 1u64,
+            magic: aorta_types.NetworkMagic { raw: 42u32 },
+            slot_length_ms: 80u64,
+            epoch_length: 20u64,
+            slots_per_kes_period: 5u64,
+            base_port: 39670u16,
+        })?
+        let p0 = manifest.pools[0]
+        let ntc_sock = std.r#test.TempDir.join(td, "n.s")?
+        let metrics_port: u16 = 39679u16
+        let dummy_addr_hex: str = encode_hex_bytes(
+            aorta_ledger.encode_enterprise_address(0u8, .Key(aorta_types.KeyHash { hash: aorta_types.Hash28 { bytes: [0x12u8; 28] } })).view_of(),
+        )
+        let ext_stop = std.sync.Atomic.new(0u64)
+        let live_res: Result<str, NodeError> = scope {
+            let run_args = RunArgs {
+                config_path: p0.config_path.clone(),
+                topology_path: p0.topology_path.clone(),
+                database_path: p0.db_path.clone(),
+                socket_path: .Some(ntc_sock.clone()),
+                host_addr: "127.0.0.1",
+                port: 0u16,
+                credentials: .LocalFiles {
+                    paths: aorta_keys.KeyPaths {
+                        vrf_skey_path: p0.vrf_skey_path.clone(),
+                        kes_skey_path: p0.kes_skey_path.clone(),
+                        opcert_path: p0.opcert_path.clone(),
+                    },
+                },
+                metrics_addr: .Some("127.0.0.1:${metrics_port}"),
+                log_level: .Error,
+                log_format: .Json,
+                validate_db: false,
+                max_slots: .None,
+                slot_length_ms: .Some(80u64),
+                system_start_now: true,
+                disable_peer_sync: true,
+                sqlite_expanded_index: true,
+            }
+            let node_task = fork {
+                let nr: Result<NodeRunSummary, NodeError> = try {
+                    Result.Ok(run_node_with_shutdown(run_args, ext_stop)?)
+                } catch {
+                    e => Result.Err(e),
+                }
+                nr
+            }
+            let probe_res: Result<str, NodeError> = try {
+                let _ = wait_for_query_contains(QueryArgs {
+                    socket_path: ntc_sock.clone(),
+                    magic: aorta_types.NetworkMagic { raw: 42u32 },
+                    kind: .Tip,
+                    timeout_ms: 3_000u64,
+                }, "\"hash\":\"", 5_000u64)
+                let resp = http_get_once(metrics_port, "/api/address/${dummy_addr_hex}/utxos")?
+                Result.Ok(resp)
+            } catch {
+                e => Result.Err(e),
+            }
+            ext_stop.store(1u64, .Relaxed)
+            let _n = std.tasks.Task.join_ok(move node_task)?
+            probe_res
+        }
+        let resp = live_res?
+        assert str_contains(resp, "HTTP/1.1 200 OK")
+        assert str_contains(resp, "\"expanded_index_enabled\":true")
+        assert str_contains(resp, "\"expanded_from_height\":0")
+    }
+}
+
