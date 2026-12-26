@@ -10,7 +10,16 @@ priv const OUTBOUND_TX_PULL_INTERVAL_NS: u64 = 5_000_000_000u64
 priv const OUTBOUND_PEER_SHARE_COOLDOWN_NS: u64 = 30_000_000_000u64
 priv const OUTBOUND_PEER_SHARE_AMOUNT: u8 = 32u8
 priv const OUTBOUND_GOV_STEP_MS: u64 = 500u64
-priv const OUTBOUND_WORKER_COUNT: u64 = 6u64
+priv const OUTBOUND_WORKER_COUNT: u64 = 32u64
+priv const OUTBOUND_ACTIVE_TARGET: u64 = 8u64
+priv const OUTBOUND_KNOWN_TARGET: u64 = 192u64
+priv const OUTBOUND_DEAD_END_MIN_AGE_NS: u64 = 45_000_000_000u64
+priv const OUTBOUND_DEAD_END_ROTATE_INTERVAL_NS: u64 = 15_000_000_000u64
+priv const OUTBOUND_DEAD_END_COOLDOWN_NS: u64 = 900_000_000_000u64
+priv const OUTBOUND_MATURE_ROTATE_MIN_AGE_NS: u64 = 1_500_000_000_000u64
+priv const OUTBOUND_MATURE_ROTATE_INTERVAL_NS: u64 = 60_000_000_000u64
+priv const OUTBOUND_MATURE_COOLDOWN_NS: u64 = 600_000_000_000u64
+priv const OUTBOUND_TARGET_PULLERS: u64 = 6u64
 priv const NTN_ACCEPT_TOKEN: std.sys.Token = std.sys.Token { raw: 101u64 }
 priv const NTC_ACCEPT_TOKEN: std.sys.Token = std.sys.Token { raw: 102u64 }
 
@@ -464,6 +473,9 @@ priv fn handle_ntn_connection(
     }
     let .Ok(negotiated) = hs_res else { return () }
     let is_duplex: bool = !negotiated.data.initiator_only_diffusion_mode
+    if is_duplex {
+        bearer.enable_duplex()
+    }
     let ps_negotiated: bool = negotiated.data.peer_sharing == .Enabled
     let ps_active: bool = ps_negotiated
 
@@ -472,6 +484,9 @@ priv fn handle_ntn_connection(
         let _ = m.peer_inbound.fetch_add(1u64, .Relaxed)
         if is_duplex {
             let _ = m.peer_duplex.fetch_add(1u64, .Relaxed)
+            if ps_negotiated {
+                let _ = m.peer_ps_duplex.fetch_add(1u64, .Relaxed)
+            }
         }
     })
     defer metrics.with(|m| {
@@ -479,6 +494,9 @@ priv fn handle_ntn_connection(
         let _ = m.peer_inbound.fetch_sub(1u64, .Relaxed)
         if is_duplex {
             let _ = m.peer_duplex.fetch_sub(1u64, .Relaxed)
+            if ps_negotiated {
+                let _ = m.peer_ps_duplex.fetch_sub(1u64, .Relaxed)
+            }
         }
     })
 
@@ -591,12 +609,12 @@ priv fn handle_ntn_connection(
                     err => Result.Err(err),
                 }
                 let .Ok(req) = req_res else { break }
-                if !is_block_puller {
-                    is_block_puller = true
-                    metrics.with(|m| { let _ = m.peer_pullers.fetch_add(1u64, .Relaxed) })
-                }
                 match move req {
                     .FindIntersect { points } => {
+                        if !is_block_puller {
+                            is_block_puller = true
+                            metrics.with(|m| { let _ = m.peer_pullers.fetch_add(1u64, .Relaxed) })
+                        }
                         let .Some(reply) = rpc_find_intersect(cmd_sink, move points) else { break }
                         let s_res: Result<(), aorta_net.NetError> = try {
                             match reply.found {
@@ -615,6 +633,10 @@ priv fn handle_ntn_connection(
                         if s_res is .Err(_) { break }
                     }
                     .RequestNext => {
+                        if !is_block_puller {
+                            is_block_puller = true
+                            metrics.with(|m| { let _ = m.peer_pullers.fetch_add(1u64, .Relaxed) })
+                        }
                         let .Some(reply) = rpc_next_header(cmd_sink, cs_cursor) else { break }
                         let s_res: Result<(), aorta_net.NetError> = try {
                             match move reply.step {
@@ -640,6 +662,10 @@ priv fn handle_ntn_connection(
                         if s_res is .Err(_) { break }
                     }
                     .Done => {
+                        if is_block_puller {
+                            is_block_puller = false
+                            metrics.with(|m| { let _ = m.peer_pullers.fetch_sub(1u64, .Relaxed) })
+                        }
                         cs_srv = aorta_net.ChainSyncServerSession.new_ntn().with_timeout(.Some(RUNTIME_RPC_TIMEOUT_NS))
                         cs_cursor = .Origin
                         cs_awaiting = false
@@ -1350,12 +1376,87 @@ priv enum PeerWorkerCmd {
     },
 }
 
+priv enum SlotCmdPoll {
+    Cmd(PeerWorkerCmd),
+    Empty,
+    Closed,
+}
+
+priv struct PeerWorkerMailboxes {
+    pub queues: Vec<Vec<PeerWorkerCmd>>,
+    pub closed: bool,
+}
+
+priv fn PeerWorkerMailboxes.new(count: u64) -> PeerWorkerMailboxes {
+    let queues: Vec<Vec<PeerWorkerCmd>> = Vec.with_capacity(count)
+    for _ in 0u64..count {
+        queues.push(Vec.new())
+    }
+    PeerWorkerMailboxes {
+        queues,
+        closed: false,
+    }
+}
+
+priv fn try_recv_slot_cmd(
+    mailboxes: std.sync.Shared<std.sync.Mutex<PeerWorkerMailboxes>>,
+    slot: u64,
+) -> SlotCmdPoll {
+    mailboxes.with_mutex(|mut mb| {
+        if slot < mb.queues.len() && !mb.queues[slot].is_empty() {
+            let front = mb.queues[slot][0].clone()
+            let n: u64 = mb.queues[slot].len()
+            for i in 1u64..n {
+                mb.queues[slot][i - 1u64] = mb.queues[slot][i].clone()
+            }
+            mb.queues[slot].truncate(n - 1u64)
+            return .Cmd(front)
+        }
+        if mb.closed {
+            return .Closed
+        }
+        .Empty
+    })
+}
+
+@derive(Eq)
+pub struct OutboundSlotState {
+    pub peer: Option<aorta_net.PeerEndpoint>,
+    pub phase: aorta_net.PeerSessionPhase,
+    pub promoting_hot: bool,
+    pub closing: bool,
+    pub established_ns: u64,
+    pub is_duplex: bool,
+    pub ps_enabled: bool,
+    pub is_puller: bool,
+}
+
+pub fn OutboundSlotState.empty() -> OutboundSlotState {
+    OutboundSlotState {
+        peer: .None,
+        phase: .Cold,
+        promoting_hot: false,
+        closing: false,
+        established_ns: 0u64,
+        is_duplex: false,
+        ps_enabled: false,
+        is_puller: false,
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum OutboundRotationKind {
+    DeadEnd,
+    MatureSearch,
+}
+
 @derive(Eq)
 priv enum PeerSessionEvent {
     WarmEstablished {
         slot: u64,
         peer: aorta_net.PeerEndpoint,
         negotiated_peer_sharing: aorta_ouroboros.PeerSharingMode,
+        is_duplex: bool,
     },
     WarmFailed {
         slot: u64,
@@ -1368,6 +1469,11 @@ priv enum PeerSessionEvent {
     DemotedToWarm {
         slot: u64,
         peer: aorta_net.PeerEndpoint,
+    },
+    PullerChanged {
+        slot: u64,
+        peer: aorta_net.PeerEndpoint,
+        is_puller: bool,
     },
     PeerShareResult {
         slot: u64,
@@ -1470,12 +1576,12 @@ priv fn serve_duplex_responder_turn(
                 err => Result.Err(err),
             }
             let .Ok(req) = req_res else { return false }
-            if !is_block_puller {
-                is_block_puller = true
-                metrics.with(|m| { let _ = m.peer_pullers.fetch_add(1u64, .Relaxed) })
-            }
             match move req {
                 .FindIntersect { points } => {
+                    if !is_block_puller {
+                        is_block_puller = true
+                        metrics.with(|m| { let _ = m.peer_pullers.fetch_add(1u64, .Relaxed) })
+                    }
                     let .Some(reply) = rpc_find_intersect(cmd_sink, move points) else { return false }
                     let s_res: Result<(), aorta_net.NetError> = try {
                         match reply.found {
@@ -1492,6 +1598,10 @@ priv fn serve_duplex_responder_turn(
                     s_res is .Ok(_)
                 }
                 .RequestNext => {
+                    if !is_block_puller {
+                        is_block_puller = true
+                        metrics.with(|m| { let _ = m.peer_pullers.fetch_add(1u64, .Relaxed) })
+                    }
                     let .Some(reply) = rpc_next_header(cmd_sink, cs_cursor) else { return false }
                     let s_res: Result<(), aorta_net.NetError> = try {
                         match move reply.step {
@@ -1517,6 +1627,10 @@ priv fn serve_duplex_responder_turn(
                     s_res is .Ok(_)
                 }
                 .Done => {
+                    if is_block_puller {
+                        is_block_puller = false
+                        metrics.with(|m| { let _ = m.peer_pullers.fetch_sub(1u64, .Relaxed) })
+                    }
                     cs_srv = aorta_net.ChainSyncServerSession.new_ntn().with_timeout(.Some(RUNTIME_RPC_TIMEOUT_NS))
                     cs_cursor = .Origin
                     cs_awaiting = false
@@ -1912,6 +2026,24 @@ priv fn release_block_fetch_claim(
     })
 }
 
+priv fn session_wait_protocols(
+    sess: aorta_net.PeerSession,
+    is_duplex: bool,
+) -> Vec<aorta_ouroboros.MiniProtocolId> {
+    if !is_duplex {
+        return sess.active_protocols()
+    }
+    let protos: Vec<aorta_ouroboros.MiniProtocolId> = Vec.with_capacity(5u64)
+    protos.push(.KeepAlive)
+    protos.push(.ChainSync)
+    protos.push(.BlockFetch)
+    protos.push(.TxSubmission)
+    if sess.peer_sharing_mode == .Enabled {
+        protos.push(.PeerSharing)
+    }
+    protos
+}
+
 priv fn run_peer_session(
     slot: u64,
     peer: aorta_net.PeerEndpoint,
@@ -1920,7 +2052,7 @@ priv fn run_peer_session(
     local_ps_mode: aorta_ouroboros.PeerSharingMode,
     peras_enabled: bool,
     allow_loopback: bool,
-    worker_cmd_ch: std.sync.Channel<PeerWorkerCmd>,
+    mailboxes: std.sync.Shared<std.sync.Mutex<PeerWorkerMailboxes>>,
     event_sink: std.sync.Sink<PeerSessionEvent>,
     cmd_sink: std.sync.Sink<NodeCommand>,
     rpc_sink: std.sync.Sink<NodeCommand>,
@@ -1957,11 +2089,15 @@ priv fn run_peer_session(
         return ()
     }
     let is_duplex: bool = !negotiated.data.initiator_only_diffusion_mode
+    if is_duplex {
+        bearer.enable_duplex()
+    }
     let ps_negotiated: bool = negotiated.data.peer_sharing == .Enabled
     let _ = event_sink.try_send(.WarmEstablished {
         slot,
         peer: peer.clone(),
         negotiated_peer_sharing: negotiated.data.peer_sharing,
+        is_duplex,
     })
 
     metrics.with(|m| {
@@ -1969,6 +2105,9 @@ priv fn run_peer_session(
         let _ = m.peer_outbound.fetch_add(1u64, .Relaxed)
         if is_duplex {
             let _ = m.peer_duplex.fetch_add(1u64, .Relaxed)
+            if ps_negotiated {
+                let _ = m.peer_ps_duplex.fetch_add(1u64, .Relaxed)
+            }
         }
     })
     defer metrics.with(|m| {
@@ -1976,6 +2115,9 @@ priv fn run_peer_session(
         let _ = m.peer_outbound.fetch_sub(1u64, .Relaxed)
         if is_duplex {
             let _ = m.peer_duplex.fetch_sub(1u64, .Relaxed)
+            if ps_negotiated {
+                let _ = m.peer_ps_duplex.fetch_sub(1u64, .Relaxed)
+            }
         }
     })
 
@@ -2011,9 +2153,9 @@ priv fn run_peer_session(
     while shutdown_flag.load(.Relaxed) == 0u64 {
         let cmd_break: bool = false
         loop {
-            match worker_cmd_ch.try_recv() {
-                .Ok(.StartWarm { .. }) => {},
-                .Ok(.PromoteHot) => {
+            match try_recv_slot_cmd(mailboxes, slot) {
+                .Cmd(.StartWarm { .. }) => {},
+                .Cmd(.PromoteHot) => {
                     if sess.phase is .Warm {
                         let pts: Vec<aorta_types.Point> = match rpc_get_locator_points(rpc_sink) {
                             .Some(rep) => rep.points,
@@ -2037,7 +2179,7 @@ priv fn run_peer_session(
                         }
                     }
                 }
-                .Ok(.DemoteWarm) => {
+                .Cmd(.DemoteWarm) => {
                     if sess.phase is .Hot {
                         let dw_res: Result<(), aorta_net.NetError> = try {
                             sess.demote_hot_to_warm(mut bearer)?
@@ -2054,13 +2196,13 @@ priv fn run_peer_session(
                         let _ = event_sink.try_send(.DemotedToWarm { slot, peer: peer.clone() })
                     }
                 }
-                .Ok(.DemoteCold) => {
+                .Cmd(.DemoteCold) => {
                     demoted_cleanly = true
                     sess.demote_warm_to_cold(mut bearer)
                     cmd_break = true
                     break
                 }
-                .Ok(.RequestPeerShare { amount }) => {
+                .Cmd(.RequestPeerShare { amount }) => {
                     let ps_res: Result<Vec<aorta_ouroboros.PeerAddress>, aorta_net.NetError> = try {
                         Result.Ok(sess.request_peer_share(mut bearer, amount, allow_loopback)?)
                     } catch {
@@ -2093,11 +2235,11 @@ priv fn run_peer_session(
                         }
                     }
                 }
-                .Err(.Closed) => {
+                .Closed => {
                     cmd_break = true
                     break
                 }
-                .Err(_) => break,
+                .Empty => break,
             }
         }
         if cmd_break {
@@ -2120,6 +2262,95 @@ priv fn run_peer_session(
                 }
             }
             if resp_failed { break }
+        }
+
+        if is_duplex {
+            if srv_cs_awaiting {
+                let cur_seq: u64 = metrics.with(|m| m.recent_seq.load(.Acquire) + m.rollbacks_total.load(.Acquire))
+                let check_ns: u64 = std.sys.Clock.now()
+                if cur_seq != last_await_seq || (check_ns >= last_await_check_ns && (check_ns - last_await_check_ns) >= 500_000_000u64) {
+                    last_await_check_ns = check_ns
+                    if rpc_next_header(rpc_sink, srv_cs_cursor) is .Some(reply) {
+                        bearer.set_responder_modes()
+                        let push_ok: bool = match move reply.step {
+                            .RollForward { hfc_header_cbor, next_point, tip } => {
+                                let sr: Result<(), aorta_net.NetError> = try {
+                                    cs_srv.send_roll_forward(mut bearer, move hfc_header_cbor, tip)?
+                                    Result.Ok(())
+                                } catch {
+                                    err => Result.Err(err),
+                                }
+                                if sr is .Ok(_) {
+                                    srv_cs_cursor = next_point
+                                    srv_cs_awaiting = false
+                                    true
+                                } else {
+                                    false
+                                }
+                            }
+                            .RollBackward { point, tip } => {
+                                let sr: Result<(), aorta_net.NetError> = try {
+                                    cs_srv.send_roll_backward(mut bearer, point, tip)?
+                                    Result.Ok(())
+                                } catch {
+                                    err => Result.Err(err),
+                                }
+                                if sr is .Ok(_) {
+                                    srv_cs_cursor = point
+                                    srv_cs_awaiting = false
+                                    true
+                                } else {
+                                    false
+                                }
+                            }
+                            .AtTip { .. } => {
+                                last_await_seq = cur_seq
+                                true
+                            }
+                        }
+                        bearer.set_initiator_modes()
+                        if !push_ok { break }
+                    }
+                }
+            }
+
+            while bearer.has_complete_cbor_mode(.ChainSync, .Initiator) {
+                let was_awaiting: bool = srv_cs_awaiting
+                let was_puller: bool = is_block_puller
+                if !serve_duplex_responder_turn(mut bearer, .ChainSync, mut ka_srv, mut ps_srv, mut cs_srv, mut bf_srv, mut tx_srv, mut srv_cs_cursor, mut srv_cs_awaiting, mut is_block_puller, ps_negotiated, allow_loopback, shared_peers, rpc_sink, metrics) {
+                    resp_failed = true
+                    break
+                }
+                if is_block_puller != was_puller {
+                    let _ = event_sink.try_send(.PullerChanged { slot, peer: peer.clone(), is_puller: is_block_puller })
+                }
+                if !was_awaiting && srv_cs_awaiting {
+                    last_await_seq = metrics.with(|m| m.recent_seq.load(.Acquire) + m.rollbacks_total.load(.Acquire))
+                    last_await_check_ns = std.sys.Clock.now()
+                }
+            }
+            if resp_failed { break }
+            while bearer.has_complete_cbor_mode(.BlockFetch, .Initiator) {
+                if !serve_duplex_responder_turn(mut bearer, .BlockFetch, mut ka_srv, mut ps_srv, mut cs_srv, mut bf_srv, mut tx_srv, mut srv_cs_cursor, mut srv_cs_awaiting, mut is_block_puller, ps_negotiated, allow_loopback, shared_peers, rpc_sink, metrics) {
+                    resp_failed = true
+                    break
+                }
+            }
+            if resp_failed { break }
+            if bearer.has_complete_cbor_mode(.TxSubmission, .Initiator) {
+                if tx_srv.state == .Init || tx_srv.state == .Done {
+                    if !serve_duplex_responder_turn(mut bearer, .TxSubmission, mut ka_srv, mut ps_srv, mut cs_srv, mut bf_srv, mut tx_srv, mut srv_cs_cursor, mut srv_cs_awaiting, mut is_block_puller, ps_negotiated, allow_loopback, shared_peers, rpc_sink, metrics) {
+                        break
+                    }
+                } else {
+                    bearer.set_responder_modes()
+                    let rx_ok: bool = step_tx_submission_server(mut bearer, mut tx_srv, mut tx_srv_ack, rpc_sink, metrics)
+                    bearer.set_initiator_modes()
+                    if !rx_ok {
+                        break
+                    }
+                }
+            }
         }
 
         if sess.phase is .Warm {
@@ -2145,94 +2376,20 @@ priv fn run_peer_session(
                 last_ka_ns = now_ns
                 ka_cookie = if ka_cookie == 65_535u16 { 1u16 } else { ka_cookie + 1u16 }
             }
-            let protos = sess.active_protocols()
+            if is_duplex && (tx_srv.state is .Idle { .. }) && now_ns >= last_tx_pull_ns && (now_ns - last_tx_pull_ns) >= OUTBOUND_TX_PULL_INTERVAL_NS {
+                bearer.set_responder_modes()
+                let pull_ok: bool = step_tx_submission_server(mut bearer, mut tx_srv, mut tx_srv_ack, rpc_sink, metrics)
+                bearer.set_initiator_modes()
+                if !pull_ok {
+                    break
+                }
+                last_tx_pull_ns = now_ns
+            }
+            let protos = session_wait_protocols(sess, is_duplex)
             if !wait_ready_ignore_timeout(mut bearer, protos.view_of()) {
                 break
             }
             continue
-        }
-
-        if srv_cs_awaiting {
-            let cur_seq: u64 = metrics.with(|m| m.recent_seq.load(.Acquire) + m.rollbacks_total.load(.Acquire))
-            let check_ns: u64 = std.sys.Clock.now()
-            if cur_seq != last_await_seq || (check_ns >= last_await_check_ns && (check_ns - last_await_check_ns) >= 500_000_000u64) {
-                last_await_check_ns = check_ns
-                if rpc_next_header(rpc_sink, srv_cs_cursor) is .Some(reply) {
-                    bearer.set_responder_modes()
-                    let push_ok: bool = match move reply.step {
-                        .RollForward { hfc_header_cbor, next_point, tip } => {
-                            let sr: Result<(), aorta_net.NetError> = try {
-                                cs_srv.send_roll_forward(mut bearer, move hfc_header_cbor, tip)?
-                                Result.Ok(())
-                            } catch {
-                                err => Result.Err(err),
-                            }
-                            if sr is .Ok(_) {
-                                srv_cs_cursor = next_point
-                                srv_cs_awaiting = false
-                                true
-                            } else {
-                                false
-                            }
-                        }
-                        .RollBackward { point, tip } => {
-                            let sr: Result<(), aorta_net.NetError> = try {
-                                cs_srv.send_roll_backward(mut bearer, point, tip)?
-                                Result.Ok(())
-                            } catch {
-                                err => Result.Err(err),
-                            }
-                            if sr is .Ok(_) {
-                                srv_cs_cursor = point
-                                srv_cs_awaiting = false
-                                true
-                            } else {
-                                false
-                            }
-                        }
-                        .AtTip { .. } => {
-                            last_await_seq = cur_seq
-                            true
-                        }
-                    }
-                    bearer.set_initiator_modes()
-                    if !push_ok { break }
-                }
-            }
-        }
-
-        while bearer.has_complete_cbor_mode(.ChainSync, .Initiator) {
-            let was_awaiting: bool = srv_cs_awaiting
-            if !serve_duplex_responder_turn(mut bearer, .ChainSync, mut ka_srv, mut ps_srv, mut cs_srv, mut bf_srv, mut tx_srv, mut srv_cs_cursor, mut srv_cs_awaiting, mut is_block_puller, ps_negotiated, allow_loopback, shared_peers, rpc_sink, metrics) {
-                resp_failed = true
-                break
-            }
-            if !was_awaiting && srv_cs_awaiting {
-                last_await_seq = metrics.with(|m| m.recent_seq.load(.Acquire) + m.rollbacks_total.load(.Acquire))
-                last_await_check_ns = std.sys.Clock.now()
-            }
-        }
-        if resp_failed { break }
-        while bearer.has_complete_cbor_mode(.BlockFetch, .Initiator) {
-            if !serve_duplex_responder_turn(mut bearer, .BlockFetch, mut ka_srv, mut ps_srv, mut cs_srv, mut bf_srv, mut tx_srv, mut srv_cs_cursor, mut srv_cs_awaiting, mut is_block_puller, ps_negotiated, allow_loopback, shared_peers, rpc_sink, metrics) {
-                resp_failed = true
-                break
-            }
-        }
-        if resp_failed { break }
-        if bearer.has_complete_cbor_mode(.TxSubmission, .Initiator) {
-            if tx_srv.state == .Init || tx_srv.state == .Done {
-                if !serve_duplex_responder_turn(mut bearer, .TxSubmission, mut ka_srv, mut ps_srv, mut cs_srv, mut bf_srv, mut tx_srv, mut srv_cs_cursor, mut srv_cs_awaiting, mut is_block_puller, ps_negotiated, allow_loopback, shared_peers, rpc_sink, metrics) {
-                    break
-                }
-            } else {
-                bearer.set_responder_modes()
-                let rx_ok: bool = step_tx_submission_server(mut bearer, mut tx_srv, mut tx_srv_ack, rpc_sink, metrics)
-                bearer.set_initiator_modes()
-                if !rx_ok {
-                    break
-                }
-            }
         }
 
         while bearer.has_complete_cbor_mode(.TxSubmission, .Responder) {
@@ -2287,7 +2444,7 @@ priv fn run_peer_session(
                     }
                     last_tx_pull_ns = now_ns
                 }
-                let protos = sess.active_protocols()
+                let protos = session_wait_protocols(sess, is_duplex)
                 if !wait_ready_ignore_timeout(mut bearer, protos.view_of()) {
                     break
                 }
@@ -2392,7 +2549,7 @@ priv fn wait_ready_ignore_timeout(
 
 priv fn run_outbound_slot_worker(
     slot: u64,
-    worker_cmd_ch: std.sync.Channel<PeerWorkerCmd>,
+    mailboxes: std.sync.Shared<std.sync.Mutex<PeerWorkerMailboxes>>,
     done_sink: std.sync.Sink<PeerSessionEvent>,
     magic: aorta_types.NetworkMagic,
     peras_enabled: bool,
@@ -2404,8 +2561,8 @@ priv fn run_outbound_slot_worker(
     shutdown_flag: std.sync.Atomic<u64>,
 ) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock } {
     while shutdown_flag.load(.Relaxed) == 0u64 {
-        match worker_cmd_ch.recv_timeout(RUNTIME_POLL_STEP_NS) {
-            .Ok(.StartWarm { peer, peer_sharing_mode, allow_loopback }) => {
+        match try_recv_slot_cmd(mailboxes, slot) {
+            .Cmd(.StartWarm { peer, peer_sharing_mode, allow_loopback }) => {
                 match resolve_peer_socket_addr(peer.address, peer.port) {
                     .Some(addr) => run_peer_session(
                         slot,
@@ -2415,7 +2572,7 @@ priv fn run_outbound_slot_worker(
                         peer_sharing_mode,
                         peras_enabled,
                         allow_loopback,
-                        worker_cmd_ch,
+                        mailboxes,
                         done_sink,
                         cmd_sink,
                         rpc_sink,
@@ -2429,9 +2586,9 @@ priv fn run_outbound_slot_worker(
                     }
                 }
             }
-            .Ok(_) => {},
-            .Err(.Timeout) => continue,
-            .Err(.Closed) => break,
+            .Cmd(_) => {},
+            .Empty => sleep_interruptible(20u64, shutdown_flag),
+            .Closed => break,
         }
     }
 }
@@ -2516,9 +2673,9 @@ priv fn seed_initial_shared_peers(
     shared_peers: std.sync.Shared<std.sync.Mutex<Vec<aorta_ouroboros.PeerAddress>>>,
 ) {
     let targets = aorta_net.GovernorTargets {
-        target_known: 64u64,
+        target_known: OUTBOUND_KNOWN_TARGET,
         target_established: OUTBOUND_WORKER_COUNT,
-        target_active: OUTBOUND_WORKER_COUNT,
+        target_active: OUTBOUND_ACTIVE_TARGET,
         max_backoff_ns: 30_000_000_000u64,
         base_backoff_ns: 500_000_000u64,
     }
@@ -2548,47 +2705,130 @@ priv fn demote_peer_cold(
 }
 
 priv fn send_slot_cmd(
+    mailboxes: std.sync.Shared<std.sync.Mutex<PeerWorkerMailboxes>>,
     slot: u64,
-    s0: std.sync.Sink<PeerWorkerCmd>,
-    s1: std.sync.Sink<PeerWorkerCmd>,
-    s2: std.sync.Sink<PeerWorkerCmd>,
-    s3: std.sync.Sink<PeerWorkerCmd>,
-    s4: std.sync.Sink<PeerWorkerCmd>,
-    s5: std.sync.Sink<PeerWorkerCmd>,
     move cmd: PeerWorkerCmd,
 ) -> bool {
-    let res = if slot == 0u64 {
-        s0.try_send(move cmd)
-    } else if slot == 1u64 {
-        s1.try_send(move cmd)
-    } else if slot == 2u64 {
-        s2.try_send(move cmd)
-    } else if slot == 3u64 {
-        s3.try_send(move cmd)
-    } else if slot == 4u64 {
-        s4.try_send(move cmd)
-    } else if slot == 5u64 {
-        s5.try_send(move cmd)
-    } else {
-        return false
-    }
-    res is .Ok(())
+    mailboxes.with_mutex(|mut mb| {
+        if mb.closed || slot >= mb.queues.len() {
+            return false
+        }
+        if cmd is .StartWarm { .. } {
+            mb.queues[slot].clear()
+        }
+        mb.queues[slot].push(move cmd)
+        true
+    })
 }
 
-priv fn find_peer_slot(worker_peers: [Option<aorta_net.PeerEndpoint>], ep: aorta_net.PeerEndpoint) -> Option<u64> {
-    for i in 0u64..worker_peers.len {
-        if worker_peers[i] is .Some(wp) && wp == ep {
+priv fn find_peer_slot(slots: [OutboundSlotState], ep: aorta_net.PeerEndpoint) -> Option<u64> {
+    for i in 0u64..slots.len {
+        if slots[i].peer is .Some(wp) && wp == ep {
             return .Some(i)
         }
     }
     .None
 }
 
-priv fn find_free_worker_slot(worker_peers: [Option<aorta_net.PeerEndpoint>]) -> Option<u64> {
-    for i in 0u64..worker_peers.len {
-        if worker_peers[i] is .None {
+priv fn find_free_worker_slot(slots: [OutboundSlotState]) -> Option<u64> {
+    for i in 0u64..slots.len {
+        if slots[i].peer is .None {
             return .Some(i)
         }
+    }
+    .None
+}
+
+priv fn has_ready_cold_peer(gov: aorta_net.PeerGovernor, now_ns: u64) -> bool {
+    for rec in gov.peers_view() {
+        if (rec.status is .Cold) && now_ns >= rec.backoff_until_ns {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_better_rotation_candidate(
+    cand: OutboundSlotState,
+    best: OutboundSlotState,
+) -> bool {
+    let cand_warm: bool = cand.phase is .Warm
+    let best_warm: bool = best.phase is .Warm
+    if cand_warm != best_warm {
+        return cand_warm
+    }
+    cand.established_ns < best.established_ns
+}
+
+pub fn pick_outbound_rotation_slot(
+    slots: [OutboundSlotState],
+    gov: aorta_net.PeerGovernor,
+    now_ns: u64,
+    last_dead_end_rot_ns: u64,
+    last_mature_rot_ns: u64,
+) -> Option<(u64, OutboundRotationKind)> {
+    if !has_ready_cold_peer(gov, now_ns) {
+        return .None
+    }
+    let hot_slots: u64 = 0u64
+    let puller_slots: u64 = 0u64
+    for s in slots {
+        if !s.closing && (s.phase is .Hot) {
+            hot_slots += 1u64
+        }
+        if !s.closing && !(s.phase is .Cold) && s.is_puller {
+            puller_slots += 1u64
+        }
+    }
+    let dead_end_due: bool = last_dead_end_rot_ns == 0u64
+        || (now_ns >= last_dead_end_rot_ns && (now_ns - last_dead_end_rot_ns) >= OUTBOUND_DEAD_END_ROTATE_INTERVAL_NS)
+    let mature_due: bool = puller_slots < OUTBOUND_TARGET_PULLERS
+        && (last_mature_rot_ns == 0u64
+            || (now_ns >= last_mature_rot_ns && (now_ns - last_mature_rot_ns) >= OUTBOUND_MATURE_ROTATE_INTERVAL_NS))
+    let best_dead_end: Option<u64> = .None
+    let best_mature: Option<u64> = .None
+    for i in 0u64..slots.len {
+        let s = slots[i]
+        if s.closing || (s.phase is .Cold) || s.is_puller {
+            continue
+        }
+        let .Some(ep) = s.peer else { continue }
+        let .Some(rec) = gov.peer_record(ep) else { continue }
+        if rec.source.is_local_root() {
+            continue
+        }
+        if (s.phase is .Hot) && hot_slots < 4u64 {
+            continue
+        }
+        if dead_end_due && (!s.is_duplex || !s.ps_enabled) {
+            if now_ns >= s.established_ns && (now_ns - s.established_ns) >= OUTBOUND_DEAD_END_MIN_AGE_NS {
+                match best_dead_end {
+                    .None => best_dead_end = .Some(i),
+                    .Some(b) => {
+                        if is_better_rotation_candidate(s, slots[b]) {
+                            best_dead_end = .Some(i)
+                        }
+                    }
+                }
+            }
+        } else if mature_due && s.is_duplex && s.ps_enabled {
+            if now_ns >= s.established_ns && (now_ns - s.established_ns) >= OUTBOUND_MATURE_ROTATE_MIN_AGE_NS {
+                match best_mature {
+                    .None => best_mature = .Some(i),
+                    .Some(b) => {
+                        if is_better_rotation_candidate(s, slots[b]) {
+                            best_mature = .Some(i)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if best_dead_end is .Some(idx) {
+        return .Some((idx, .DeadEnd))
+    }
+    if best_mature is .Some(idx) {
+        return .Some((idx, .MatureSearch))
     }
     .None
 }
@@ -2632,14 +2872,11 @@ priv fn handle_peer_session_event(
     shared_peers: std.sync.Shared<std.sync.Mutex<Vec<aorta_ouroboros.PeerAddress>>>,
     mut gov: aorta_net.PeerGovernor,
     mut cm: aorta_net.ConnManager,
-    mut worker_peers: Vec<Option<aorta_net.PeerEndpoint>>,
-    mut worker_phases: Vec<aorta_net.PeerSessionPhase>,
-    mut worker_promoting_hot: Vec<bool>,
-    mut worker_closing: Vec<bool>,
+    mut slots: Vec<OutboundSlotState>,
     mut ps_negotiated: std.Map<aorta_net.PeerEndpoint, bool>,
 ) {
     match ev {
-        .WarmEstablished { slot, peer, negotiated_peer_sharing } => {
+        .WarmEstablished { slot, peer, negotiated_peer_sharing, is_duplex } => {
             if cm.state_of(peer) == .OutboundReserved {
                 let _e1: Result<(), aorta_net.NetError> = try {
                     cm.establish_outbound(peer)?
@@ -2650,19 +2887,20 @@ priv fn handle_peer_session_event(
                 gov.record_promoted_warm(peer)?
                 Result.Ok(())
             } catch { err => Result.Err(err) }
-            if slot < OUTBOUND_WORKER_COUNT {
-                worker_phases[slot] = .Warm
-                worker_promoting_hot[slot] = false
-                worker_closing[slot] = false
+            if slot < slots.len() {
+                slots[slot].phase = .Warm
+                slots[slot].promoting_hot = false
+                slots[slot].closing = false
+                slots[slot].established_ns = now_ns
+                slots[slot].is_duplex = is_duplex
+                slots[slot].ps_enabled = negotiated_peer_sharing == .Enabled
+                slots[slot].is_puller = false
             }
             ps_negotiated.insert(peer.clone(), negotiated_peer_sharing == .Enabled)
         }
         .WarmFailed { slot, peer } => {
-            if slot < OUTBOUND_WORKER_COUNT {
-                worker_peers[slot] = .None
-                worker_phases[slot] = .Cold
-                worker_promoting_hot[slot] = false
-                worker_closing[slot] = false
+            if slot < slots.len() {
+                slots[slot] = OutboundSlotState.empty()
             }
             if cm.state_of(peer) == .OutboundReserved {
                 let _ab: Result<(), aorta_net.NetError> = try {
@@ -2684,9 +2922,9 @@ priv fn handle_peer_session_event(
             } catch { err => Result.Err(err) }
         }
         .HotActivated { slot, peer } => {
-            if slot < OUTBOUND_WORKER_COUNT {
-                worker_phases[slot] = .Hot
-                worker_promoting_hot[slot] = false
+            if slot < slots.len() {
+                slots[slot].phase = .Hot
+                slots[slot].promoting_hot = false
             }
             let _ph: Result<(), aorta_net.NetError> = try {
                 gov.record_promoted_hot(peer)?
@@ -2694,9 +2932,14 @@ priv fn handle_peer_session_event(
             } catch { err => Result.Err(err) }
         }
         .DemotedToWarm { slot, peer: _ } => {
-            if slot < OUTBOUND_WORKER_COUNT {
-                worker_phases[slot] = .Warm
-                worker_promoting_hot[slot] = false
+            if slot < slots.len() {
+                slots[slot].phase = .Warm
+                slots[slot].promoting_hot = false
+            }
+        }
+        .PullerChanged { slot, peer: _, is_puller } => {
+            if slot < slots.len() {
+                slots[slot].is_puller = is_puller
             }
         }
         .PeerShareResult { slot: _, peer, peers, ok } => {
@@ -2710,11 +2953,8 @@ priv fn handle_peer_session_event(
             } catch { err => Result.Err(err) }
         }
         .Finished { slot, peer, was_healthy } => {
-            if slot < OUTBOUND_WORKER_COUNT {
-                worker_peers[slot] = .None
-                worker_phases[slot] = .Cold
-                worker_promoting_hot[slot] = false
-                worker_closing[slot] = false
+            if slot < slots.len() {
+                slots[slot] = OutboundSlotState.empty()
             }
             let _pc: Result<(), aorta_net.NetError> = try {
                 gov.record_peer_share_completed(peer)?
@@ -2739,6 +2979,373 @@ priv fn handle_peer_session_event(
     }
 }
 
+priv fn run_governor_driver(
+    worker_count: u64,
+    initial_topo: aorta_net.TopologyConfig,
+    local_ps_mode: aorta_ouroboros.PeerSharingMode,
+    allow_loopback: bool,
+    enable_rotation: bool,
+    targets: aorta_net.GovernorTargets,
+    mailboxes: std.sync.Shared<std.sync.Mutex<PeerWorkerMailboxes>>,
+    move done_ch: std.sync.Channel<PeerSessionEvent>,
+    shared_peers: std.sync.Shared<std.sync.Mutex<Vec<aorta_ouroboros.PeerAddress>>>,
+    rpc_sink: std.sync.Sink<NodeCommand>,
+    metrics: std.sync.Shared<NodeMetrics>,
+    shutdown_flag: std.sync.Atomic<u64>,
+) -> std.sync.Channel<PeerSessionEvent> needs { std.sys.Dns, std.sys.Clock } {
+    let current_topo = initial_topo.clone()
+    let gov = aorta_net.PeerGovernor.from_topology(current_topo, targets)
+    seed_discovered_peers(mut gov, current_topo, rpc_sink)
+    sync_shared_peers_cache(gov, current_topo, allow_loopback, shared_peers)
+    let cm = aorta_net.ConnManager.new(32u64, worker_count)
+    sync_peer_gov_metrics(gov, metrics)
+
+    let slots: Vec<OutboundSlotState> = Vec.with_capacity(worker_count)
+    for _ in 0u64..worker_count {
+        slots.push(OutboundSlotState.empty())
+    }
+    let ps_negotiated: std.Map<aorta_net.PeerEndpoint, bool> = Map.new()
+    let last_ps_ns: std.Map<aorta_net.PeerEndpoint, u64> = Map.new()
+
+    let last_topo_refresh_ns: u64 = std.sys.Clock.now()
+    let last_gov_step_ns: u64 = 0u64
+    let last_dead_end_rot_ns: u64 = 0u64
+    let last_mature_rot_ns: u64 = 0u64
+    let force_step: bool = true
+
+    while shutdown_flag.load(.Relaxed) == 0u64 {
+        let now_ns: u64 = std.sys.Clock.now()
+        let got_state_event: bool = force_step
+        force_step = false
+
+        loop {
+            match done_ch.try_recv() {
+                .Ok(ev) => {
+                    got_state_event = true
+                    handle_peer_session_event(
+                        ev,
+                        now_ns,
+                        current_topo,
+                        allow_loopback,
+                        shared_peers,
+                        mut gov,
+                        mut cm,
+                        mut slots,
+                        mut ps_negotiated,
+                    )
+                }
+                .Err(_) => break,
+            }
+        }
+
+        if now_ns >= last_topo_refresh_ns && (now_ns - last_topo_refresh_ns) >= 15_000_000_000u64 {
+            if rpc_get_topology(rpc_sink) is .Some(new_topo) {
+                current_topo = new_topo
+                let new_eps = extract_topology_peers(current_topo)
+                gov.record_peer_share(new_eps.view_of())
+                seed_discovered_peers(mut gov, current_topo, rpc_sink)
+                sync_shared_peers_cache(gov, current_topo, allow_loopback, shared_peers)
+            }
+            last_topo_refresh_ns = now_ns
+        }
+
+        let step_due: bool = got_state_event
+            || last_gov_step_ns == 0u64
+            || (now_ns >= last_gov_step_ns && (now_ns - last_gov_step_ns) >= OUTBOUND_GOV_STEP_MS * 1_000_000u64)
+        if step_due {
+            last_gov_step_ns = now_ns
+            if enable_rotation {
+                if gov.known_count() >= gov.targets.target_known {
+                    let forget_eps: Vec<aorta_net.PeerEndpoint> = Vec.with_capacity(2u64)
+                    for rec in gov.peers_view() {
+                        if forget_eps.len() >= 2u64 {
+                            break
+                        }
+                        if (rec.status is .Cold) && !rec.source.is_root() && rec.failures >= 2u32 {
+                            forget_eps.push(rec.endpoint.clone())
+                        }
+                    }
+                    for fep in forget_eps {
+                        let _f: Result<(), aorta_net.NetError> = try {
+                            gov.record_forget_cold(fep)?
+                            Result.Ok(())
+                        } catch { err => Result.Err(err) }
+                    }
+                }
+                if pick_outbound_rotation_slot(
+                    slots.view_of(),
+                    gov,
+                    now_ns,
+                    last_dead_end_rot_ns,
+                    last_mature_rot_ns,
+                ) is .Some((rot_slot, rot_kind)) {
+                    if slots[rot_slot].peer is .Some(rep) {
+                        let cooldown_ns: u64 = match rot_kind {
+                            .DeadEnd => {
+                                last_dead_end_rot_ns = now_ns
+                                OUTBOUND_DEAD_END_COOLDOWN_NS
+                            }
+                            .MatureSearch => {
+                                last_mature_rot_ns = now_ns
+                                OUTBOUND_MATURE_COOLDOWN_NS
+                            }
+                        }
+                        if gov.status_of(rep) == .Some(.Hot) {
+                            let _dw: Result<(), aorta_net.NetError> = try {
+                                gov.record_demoted_warm(rep)?
+                                Result.Ok(())
+                            } catch { err => Result.Err(err) }
+                        }
+                        let _dc: Result<(), aorta_net.NetError> = try {
+                            gov.record_demoted_cold(rep)?
+                            Result.Ok(())
+                        } catch { err => Result.Err(err) }
+                        let _cd: Result<(), aorta_net.NetError> = try {
+                            gov.record_cooldown(rep, now_ns + cooldown_ns)?
+                            Result.Ok(())
+                        } catch { err => Result.Err(err) }
+                        let _bt: Result<(), aorta_net.NetError> = try {
+                            cm.begin_terminating(rep)?
+                            Result.Ok(())
+                        } catch { err => Result.Err(err) }
+                        slots[rot_slot].closing = true
+                        slots[rot_slot].phase = .Cold
+                        slots[rot_slot].promoting_hot = false
+                        let _ = send_slot_cmd(mailboxes, rot_slot, .DemoteCold)
+                    }
+                }
+            }
+            let actions = gov.step(now_ns)
+            for act in actions {
+                match act {
+                    .PromoteColdToWarm(ep) => {
+                        if find_peer_slot(slots.view_of(), ep) is .None {
+                            if find_free_worker_slot(slots.view_of()) is .Some(slot) {
+                                let r_res: Result<(), aorta_net.NetError> = try {
+                                    cm.reserve_outbound(ep)?
+                                    Result.Ok(())
+                                } catch { err => Result.Err(err) }
+                                if r_res is .Ok(_) {
+                                    let sent = send_slot_cmd(
+                                        mailboxes,
+                                        slot,
+                                        .StartWarm {
+                                            peer: ep.clone(),
+                                            peer_sharing_mode: local_ps_mode,
+                                            allow_loopback,
+                                        },
+                                    )
+                                    if sent {
+                                        slots[slot] = OutboundSlotState {
+                                            peer: .Some(ep.clone()),
+                                            phase: .Cold,
+                                            promoting_hot: false,
+                                            closing: false,
+                                            established_ns: 0u64,
+                                            is_duplex: false,
+                                            ps_enabled: false,
+                                            is_puller: false,
+                                        }
+                                    } else {
+                                        let _c: Result<(), aorta_net.NetError> = try {
+                                            cm.abort_outbound(ep)?
+                                            cm.reap_terminated(ep)?
+                                            Result.Ok(())
+                                        } catch { err => Result.Err(err) }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    .PromoteWarmToHot(ep) => {
+                        if find_peer_slot(slots.view_of(), ep) is .Some(slot) {
+                            if !slots[slot].closing && (slots[slot].phase is .Warm) && !slots[slot].promoting_hot {
+                                if send_slot_cmd(mailboxes, slot, .PromoteHot) {
+                                    slots[slot].promoting_hot = true
+                                }
+                            }
+                        }
+                    }
+                    .ForgetColdPeer(ep) => {
+                        let _f: Result<(), aorta_net.NetError> = try {
+                            gov.record_forget_cold(ep)?
+                            Result.Ok(())
+                        } catch { err => Result.Err(err) }
+                    }
+                    .DemoteHotToWarm(ep) => {
+                        let _dw: Result<(), aorta_net.NetError> = try {
+                            gov.record_demoted_warm(ep)?
+                            Result.Ok(())
+                        } catch { err => Result.Err(err) }
+                        if find_peer_slot(slots.view_of(), ep) is .Some(slot) {
+                            slots[slot].phase = .Warm
+                            slots[slot].promoting_hot = false
+                            let _ = send_slot_cmd(mailboxes, slot, .DemoteWarm)
+                        }
+                    }
+                    .DemoteWarmToCold(ep) => {
+                        let _dc: Result<(), aorta_net.NetError> = try {
+                            gov.record_demoted_cold(ep)?
+                            Result.Ok(())
+                        } catch { err => Result.Err(err) }
+                        let _bt: Result<(), aorta_net.NetError> = try {
+                            cm.begin_terminating(ep)?
+                            Result.Ok(())
+                        } catch { err => Result.Err(err) }
+                        if find_peer_slot(slots.view_of(), ep) is .Some(slot) {
+                            slots[slot].closing = true
+                            slots[slot].phase = .Cold
+                            slots[slot].promoting_hot = false
+                            let _ = send_slot_cmd(mailboxes, slot, .DemoteCold)
+                        }
+                    }
+                    .RequestPeerShare(ep) => {
+                        let chosen: Option<(u64, aorta_net.PeerEndpoint)> = {
+                            if is_peer_share_eligible(ep, now_ns, ps_negotiated, last_ps_ns) {
+                                match find_peer_slot(slots.view_of(), ep) {
+                                    .Some(slot) if !slots[slot].closing && !(slots[slot].phase is .Cold) => .Some((slot, ep.clone())),
+                                    _ => .None,
+                                }
+                            } else {
+                                let alt: Option<(u64, aorta_net.PeerEndpoint)> = .None
+                                for rec in gov.peers_view() {
+                                    if rec.status is .Cold || rec.peer_share_requested {
+                                        continue
+                                    }
+                                    if !is_peer_share_eligible(rec.endpoint, now_ns, ps_negotiated, last_ps_ns) {
+                                        continue
+                                    }
+                                    if find_peer_slot(slots.view_of(), rec.endpoint) is .Some(slot) {
+                                        if !slots[slot].closing && !(slots[slot].phase is .Cold) {
+                                            alt = .Some((slot, rec.endpoint.clone()))
+                                            break
+                                        }
+                                    }
+                                }
+                                alt
+                            }
+                        }
+                        if chosen is .Some((slot, target_ep)) {
+                            let req_res: Result<(), aorta_net.NetError> = try {
+                                gov.record_peer_share_requested(target_ep)?
+                                Result.Ok(())
+                            } catch { err => Result.Err(err) }
+                            if req_res is .Ok(_) {
+                                last_ps_ns.insert(target_ep.clone(), now_ns)
+                                if !send_slot_cmd(mailboxes, slot, .RequestPeerShare { amount: OUTBOUND_PEER_SHARE_AMOUNT }) {
+                                    let _pc: Result<(), aorta_net.NetError> = try {
+                                        gov.record_peer_share_completed(target_ep)?
+                                        Result.Ok(())
+                                    } catch { err => Result.Err(err) }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        sync_peer_gov_metrics(gov, metrics)
+        match done_ch.recv_timeout(50_000_000u64) {
+            .Ok(ev) => {
+                handle_peer_session_event(
+                    ev,
+                    std.sys.Clock.now(),
+                    current_topo,
+                    allow_loopback,
+                    shared_peers,
+                    mut gov,
+                    mut cm,
+                    mut slots,
+                    mut ps_negotiated,
+                )
+                force_step = true
+            }
+            .Err(.Timeout) => {},
+            .Err(.Closed) => break,
+        }
+    }
+
+    mailboxes.with_mutex(|mut mb| {
+        mb.closed = true
+    })
+    done_ch
+}
+
+priv fn run_outbound_workers_and_governor(
+    next_slot: u64,
+    worker_count: u64,
+    initial_topo: aorta_net.TopologyConfig,
+    magic: aorta_types.NetworkMagic,
+    local_ps_mode: aorta_ouroboros.PeerSharingMode,
+    peras_enabled: bool,
+    allow_loopback: bool,
+    enable_rotation: bool,
+    targets: aorta_net.GovernorTargets,
+    mailboxes: std.sync.Shared<std.sync.Mutex<PeerWorkerMailboxes>>,
+    move done_ch: std.sync.Channel<PeerSessionEvent>,
+    done_sink: std.sync.Sink<PeerSessionEvent>,
+    shared_peers: std.sync.Shared<std.sync.Mutex<Vec<aorta_ouroboros.PeerAddress>>>,
+    recent_blocks: std.sync.Shared<std.sync.Mutex<BlockFetchTracker>>,
+    cmd_sink: std.sync.Sink<NodeCommand>,
+    rpc_sink: std.sync.Sink<NodeCommand>,
+    metrics: std.sync.Shared<NodeMetrics>,
+    shutdown_flag: std.sync.Atomic<u64>,
+) -> std.sync.Channel<PeerSessionEvent>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.tasks.Tasks }
+{
+    if next_slot >= worker_count {
+        return run_governor_driver(
+            worker_count,
+            initial_topo,
+            local_ps_mode,
+            allow_loopback,
+            enable_rotation,
+            targets,
+            mailboxes,
+            move done_ch,
+            shared_peers,
+            rpc_sink,
+            metrics,
+            shutdown_flag,
+        )
+    }
+    scope {
+        let w = fork {
+            let mb = mailboxes.share(); defer std.sync.Shared.release_mutex(move mb)
+            let ds = std.sync.Sink.share(done_sink); defer std.sync.Sink.release(move ds)
+            let s = std.sync.Sink.share(cmd_sink); defer std.sync.Sink.release(move s)
+            let rs = std.sync.Sink.share(rpc_sink); defer std.sync.Sink.release(move rs)
+            let m = metrics.share(); defer m.release()
+            let sp = shared_peers.share(); defer std.sync.Shared.release_mutex(move sp)
+            let rb = recent_blocks.share(); defer std.sync.Shared.release_mutex(move rb)
+            run_outbound_slot_worker(next_slot, mb, ds, magic, peras_enabled, s, rs, m, sp, rb, shutdown_flag)
+        }
+        let rem_ch = run_outbound_workers_and_governor(
+            next_slot + 1u64,
+            worker_count,
+            initial_topo,
+            magic,
+            local_ps_mode,
+            peras_enabled,
+            allow_loopback,
+            enable_rotation,
+            targets,
+            mailboxes,
+            move done_ch,
+            done_sink,
+            shared_peers,
+            recent_blocks,
+            cmd_sink,
+            rpc_sink,
+            metrics,
+            shutdown_flag,
+        )
+        std.tasks.Task.join_ok(move w)
+        rem_ch
+    }
+}
+
 priv fn run_peer_governor_loop(
     initial_topo: aorta_net.TopologyConfig,
     magic: aorta_types.NetworkMagic,
@@ -2753,319 +3360,50 @@ priv fn run_peer_governor_loop(
     metrics: std.sync.Shared<NodeMetrics>,
     shutdown_flag: std.sync.Atomic<u64>,
 ) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+    let enable_rotation: bool = targets_override is .None
     let targets = match targets_override {
         .Some(t) => t,
         .None => aorta_net.GovernorTargets {
-            target_known: 64u64,
+            target_known: OUTBOUND_KNOWN_TARGET,
             target_established: OUTBOUND_WORKER_COUNT,
-            target_active: OUTBOUND_WORKER_COUNT,
+            target_active: OUTBOUND_ACTIVE_TARGET,
             max_backoff_ns: 30_000_000_000u64,
             base_backoff_ns: 500_000_000u64,
         },
     }
-    let current_topo = initial_topo.clone()
-    let gov = aorta_net.PeerGovernor.from_topology(current_topo, targets)
-    seed_discovered_peers(mut gov, current_topo, rpc_sink)
-    sync_shared_peers_cache(gov, current_topo, allow_loopback, shared_peers)
-    let cm = aorta_net.ConnManager.new(16u64, OUTBOUND_WORKER_COUNT)
-    sync_peer_gov_metrics(gov, metrics)
-
-    let c0 = std.sync.Channel.new<PeerWorkerCmd>(16u64)
-    let c1 = std.sync.Channel.new<PeerWorkerCmd>(16u64)
-    let c2 = std.sync.Channel.new<PeerWorkerCmd>(16u64)
-    let c3 = std.sync.Channel.new<PeerWorkerCmd>(16u64)
-    let c4 = std.sync.Channel.new<PeerWorkerCmd>(16u64)
-    let c5 = std.sync.Channel.new<PeerWorkerCmd>(16u64)
-    let s0 = c0.sink()
-    let s1 = c1.sink()
-    let s2 = c2.sink()
-    let s3 = c3.sink()
-    let s4 = c4.sink()
-    let s5 = c5.sink()
-
-    let done_ch = std.sync.Channel.new<PeerSessionEvent>(64u64)
-    let done_sink = done_ch.sink()
-
-    let worker_peers: Vec<Option<aorta_net.PeerEndpoint>> = [.None, .None, .None, .None, .None, .None]
-    let worker_phases: Vec<aorta_net.PeerSessionPhase> = [.Cold, .Cold, .Cold, .Cold, .Cold, .Cold]
-    let worker_promoting_hot: Vec<bool> = [false, false, false, false, false, false]
-    let worker_closing: Vec<bool> = [false, false, false, false, false, false]
-    let ps_negotiated: std.Map<aorta_net.PeerEndpoint, bool> = Map.new()
-    let last_ps_ns: std.Map<aorta_net.PeerEndpoint, u64> = Map.new()
-
-    let last_topo_refresh_ns: u64 = std.sys.Clock.now()
-    let last_gov_step_ns: u64 = 0u64
-    let force_step: bool = true
-
-    scope {
-        let w0 = fork {
-            let ds = std.sync.Sink.share(done_sink); defer std.sync.Sink.release(move ds)
-            let s = std.sync.Sink.share(cmd_sink); defer std.sync.Sink.release(move s)
-            let rs = std.sync.Sink.share(rpc_sink); defer std.sync.Sink.release(move rs)
-            let m = metrics.share(); defer m.release()
-            let sp = shared_peers.share(); defer std.sync.Shared.release_mutex(move sp)
-            let rb = recent_blocks.share(); defer std.sync.Shared.release_mutex(move rb)
-            run_outbound_slot_worker(0u64, c0, ds, magic, peras_enabled, s, rs, m, sp, rb, shutdown_flag)
-        }
-        let w1 = fork {
-            let ds = std.sync.Sink.share(done_sink); defer std.sync.Sink.release(move ds)
-            let s = std.sync.Sink.share(cmd_sink); defer std.sync.Sink.release(move s)
-            let rs = std.sync.Sink.share(rpc_sink); defer std.sync.Sink.release(move rs)
-            let m = metrics.share(); defer m.release()
-            let sp = shared_peers.share(); defer std.sync.Shared.release_mutex(move sp)
-            let rb = recent_blocks.share(); defer std.sync.Shared.release_mutex(move rb)
-            run_outbound_slot_worker(1u64, c1, ds, magic, peras_enabled, s, rs, m, sp, rb, shutdown_flag)
-        }
-        let w2 = fork {
-            let ds = std.sync.Sink.share(done_sink); defer std.sync.Sink.release(move ds)
-            let s = std.sync.Sink.share(cmd_sink); defer std.sync.Sink.release(move s)
-            let rs = std.sync.Sink.share(rpc_sink); defer std.sync.Sink.release(move rs)
-            let m = metrics.share(); defer m.release()
-            let sp = shared_peers.share(); defer std.sync.Shared.release_mutex(move sp)
-            let rb = recent_blocks.share(); defer std.sync.Shared.release_mutex(move rb)
-            run_outbound_slot_worker(2u64, c2, ds, magic, peras_enabled, s, rs, m, sp, rb, shutdown_flag)
-        }
-        let w3 = fork {
-            let ds = std.sync.Sink.share(done_sink); defer std.sync.Sink.release(move ds)
-            let s = std.sync.Sink.share(cmd_sink); defer std.sync.Sink.release(move s)
-            let rs = std.sync.Sink.share(rpc_sink); defer std.sync.Sink.release(move rs)
-            let m = metrics.share(); defer m.release()
-            let sp = shared_peers.share(); defer std.sync.Shared.release_mutex(move sp)
-            let rb = recent_blocks.share(); defer std.sync.Shared.release_mutex(move rb)
-            run_outbound_slot_worker(3u64, c3, ds, magic, peras_enabled, s, rs, m, sp, rb, shutdown_flag)
-        }
-        let w4 = fork {
-            let ds = std.sync.Sink.share(done_sink); defer std.sync.Sink.release(move ds)
-            let s = std.sync.Sink.share(cmd_sink); defer std.sync.Sink.release(move s)
-            let rs = std.sync.Sink.share(rpc_sink); defer std.sync.Sink.release(move rs)
-            let m = metrics.share(); defer m.release()
-            let sp = shared_peers.share(); defer std.sync.Shared.release_mutex(move sp)
-            let rb = recent_blocks.share(); defer std.sync.Shared.release_mutex(move rb)
-            run_outbound_slot_worker(4u64, c4, ds, magic, peras_enabled, s, rs, m, sp, rb, shutdown_flag)
-        }
-        let w5 = fork {
-            let ds = std.sync.Sink.share(done_sink); defer std.sync.Sink.release(move ds)
-            let s = std.sync.Sink.share(cmd_sink); defer std.sync.Sink.release(move s)
-            let rs = std.sync.Sink.share(rpc_sink); defer std.sync.Sink.release(move rs)
-            let m = metrics.share(); defer m.release()
-            let sp = shared_peers.share(); defer std.sync.Shared.release_mutex(move sp)
-            let rb = recent_blocks.share(); defer std.sync.Shared.release_mutex(move rb)
-            run_outbound_slot_worker(5u64, c5, ds, magic, peras_enabled, s, rs, m, sp, rb, shutdown_flag)
-        }
-
-        while shutdown_flag.load(.Relaxed) == 0u64 {
-            let now_ns: u64 = std.sys.Clock.now()
-            let got_state_event: bool = force_step
-            force_step = false
-
-            loop {
-                match done_ch.try_recv() {
-                    .Ok(ev) => {
-                        got_state_event = true
-                        handle_peer_session_event(
-                            ev,
-                            now_ns,
-                            current_topo,
-                            allow_loopback,
-                            shared_peers,
-                            mut gov,
-                            mut cm,
-                            mut worker_peers,
-                            mut worker_phases,
-                            mut worker_promoting_hot,
-                            mut worker_closing,
-                            mut ps_negotiated,
-                        )
-                    }
-                    .Err(_) => break,
-                }
-            }
-
-            if now_ns >= last_topo_refresh_ns && (now_ns - last_topo_refresh_ns) >= 15_000_000_000u64 {
-                if rpc_get_topology(rpc_sink) is .Some(new_topo) {
-                    current_topo = new_topo
-                    let new_eps = extract_topology_peers(current_topo)
-                    gov.record_peer_share(new_eps.view_of())
-                    seed_discovered_peers(mut gov, current_topo, rpc_sink)
-                    sync_shared_peers_cache(gov, current_topo, allow_loopback, shared_peers)
-                }
-                last_topo_refresh_ns = now_ns
-            }
-
-            let step_due: bool = got_state_event
-                || last_gov_step_ns == 0u64
-                || (now_ns >= last_gov_step_ns && (now_ns - last_gov_step_ns) >= OUTBOUND_GOV_STEP_MS * 1_000_000u64)
-            if step_due {
-                last_gov_step_ns = now_ns
-                let actions = gov.step(now_ns)
-                for act in actions {
-                    match act {
-                        .PromoteColdToWarm(ep) => {
-                            if find_peer_slot(worker_peers.view_of(), ep) is .None {
-                                if find_free_worker_slot(worker_peers.view_of()) is .Some(slot) {
-                                    let r_res: Result<(), aorta_net.NetError> = try {
-                                        cm.reserve_outbound(ep)?
-                                        Result.Ok(())
-                                    } catch { err => Result.Err(err) }
-                                    if r_res is .Ok(_) {
-                                        let sent = send_slot_cmd(
-                                            slot,
-                                            s0, s1, s2, s3, s4, s5,
-                                            .StartWarm {
-                                                peer: ep.clone(),
-                                                peer_sharing_mode: local_ps_mode,
-                                                allow_loopback,
-                                            },
-                                        )
-                                        if sent {
-                                            worker_peers[slot] = .Some(ep.clone())
-                                            worker_phases[slot] = .Cold
-                                            worker_promoting_hot[slot] = false
-                                            worker_closing[slot] = false
-                                        } else {
-                                            let _c: Result<(), aorta_net.NetError> = try {
-                                                cm.abort_outbound(ep)?
-                                                cm.reap_terminated(ep)?
-                                                Result.Ok(())
-                                            } catch { err => Result.Err(err) }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        .PromoteWarmToHot(ep) => {
-                            if find_peer_slot(worker_peers.view_of(), ep) is .Some(slot) {
-                                if !worker_closing[slot] && (worker_phases[slot] is .Warm) && !worker_promoting_hot[slot] {
-                                    if send_slot_cmd(slot, s0, s1, s2, s3, s4, s5, .PromoteHot) {
-                                        worker_promoting_hot[slot] = true
-                                    }
-                                }
-                            }
-                        }
-                        .ForgetColdPeer(ep) => {
-                            let _f: Result<(), aorta_net.NetError> = try {
-                                gov.record_forget_cold(ep)?
-                                Result.Ok(())
-                            } catch { err => Result.Err(err) }
-                        }
-                        .DemoteHotToWarm(ep) => {
-                            let _dw: Result<(), aorta_net.NetError> = try {
-                                gov.record_demoted_warm(ep)?
-                                Result.Ok(())
-                            } catch { err => Result.Err(err) }
-                            if find_peer_slot(worker_peers.view_of(), ep) is .Some(slot) {
-                                worker_phases[slot] = .Warm
-                                worker_promoting_hot[slot] = false
-                                let _ = send_slot_cmd(slot, s0, s1, s2, s3, s4, s5, .DemoteWarm)
-                            }
-                        }
-                        .DemoteWarmToCold(ep) => {
-                            let _dc: Result<(), aorta_net.NetError> = try {
-                                gov.record_demoted_cold(ep)?
-                                Result.Ok(())
-                            } catch { err => Result.Err(err) }
-                            let _bt: Result<(), aorta_net.NetError> = try {
-                                cm.begin_terminating(ep)?
-                                Result.Ok(())
-                            } catch { err => Result.Err(err) }
-                            if find_peer_slot(worker_peers.view_of(), ep) is .Some(slot) {
-                                worker_closing[slot] = true
-                                worker_phases[slot] = .Cold
-                                worker_promoting_hot[slot] = false
-                                let _ = send_slot_cmd(slot, s0, s1, s2, s3, s4, s5, .DemoteCold)
-                            }
-                        }
-                        .RequestPeerShare(ep) => {
-                            let chosen: Option<(u64, aorta_net.PeerEndpoint)> = {
-                                if is_peer_share_eligible(ep, now_ns, ps_negotiated, last_ps_ns) {
-                                    match find_peer_slot(worker_peers.view_of(), ep) {
-                                        .Some(slot) if !worker_closing[slot] && !(worker_phases[slot] is .Cold) => .Some((slot, ep.clone())),
-                                        _ => .None,
-                                    }
-                                } else {
-                                    let alt: Option<(u64, aorta_net.PeerEndpoint)> = .None
-                                    for rec in gov.peers_view() {
-                                        if rec.status is .Cold || rec.peer_share_requested {
-                                            continue
-                                        }
-                                        if !is_peer_share_eligible(rec.endpoint, now_ns, ps_negotiated, last_ps_ns) {
-                                            continue
-                                        }
-                                        if find_peer_slot(worker_peers.view_of(), rec.endpoint) is .Some(slot) {
-                                            if !worker_closing[slot] && !(worker_phases[slot] is .Cold) {
-                                                alt = .Some((slot, rec.endpoint.clone()))
-                                                break
-                                            }
-                                        }
-                                    }
-                                    alt
-                                }
-                            }
-                            if chosen is .Some((slot, target_ep)) {
-                                let req_res: Result<(), aorta_net.NetError> = try {
-                                    gov.record_peer_share_requested(target_ep)?
-                                    Result.Ok(())
-                                } catch { err => Result.Err(err) }
-                                if req_res is .Ok(_) {
-                                    last_ps_ns.insert(target_ep.clone(), now_ns)
-                                    if !send_slot_cmd(slot, s0, s1, s2, s3, s4, s5, .RequestPeerShare { amount: OUTBOUND_PEER_SHARE_AMOUNT }) {
-                                        let _pc: Result<(), aorta_net.NetError> = try {
-                                            gov.record_peer_share_completed(target_ep)?
-                                            Result.Ok(())
-                                        } catch { err => Result.Err(err) }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-
-            sync_peer_gov_metrics(gov, metrics)
-            match done_ch.recv_timeout(50_000_000u64) {
-                .Ok(ev) => {
-                    handle_peer_session_event(
-                        ev,
-                        std.sys.Clock.now(),
-                        current_topo,
-                        allow_loopback,
-                        shared_peers,
-                        mut gov,
-                        mut cm,
-                        mut worker_peers,
-                        mut worker_phases,
-                        mut worker_promoting_hot,
-                        mut worker_closing,
-                        mut ps_negotiated,
-                    )
-                    force_step = true
-                }
-                .Err(.Timeout) => {},
-                .Err(.Closed) => break,
-            }
-        }
-
-        std.sync.Sink.close(s0); std.sync.Sink.release(move s0)
-        std.sync.Sink.close(s1); std.sync.Sink.release(move s1)
-        std.sync.Sink.close(s2); std.sync.Sink.release(move s2)
-        std.sync.Sink.close(s3); std.sync.Sink.release(move s3)
-        std.sync.Sink.close(s4); std.sync.Sink.release(move s4)
-        std.sync.Sink.close(s5); std.sync.Sink.release(move s5)
-        std.tasks.Task.join_ok(move w0)
-        std.tasks.Task.join_ok(move w1)
-        std.tasks.Task.join_ok(move w2)
-        std.tasks.Task.join_ok(move w3)
-        std.tasks.Task.join_ok(move w4)
-        std.tasks.Task.join_ok(move w5)
+    let worker_count: u64 = if !enable_rotation {
+        if targets.target_established < 4u64 { 4u64 } else { targets.target_established }
+    } else if targets.target_established > OUTBOUND_WORKER_COUNT {
+        targets.target_established
+    } else {
+        OUTBOUND_WORKER_COUNT
     }
+    let mailboxes = std.sync.Shared.new_mutex(PeerWorkerMailboxes.new(worker_count))
+    let done_ch = std.sync.Channel.new<PeerSessionEvent>(512u64)
+    let done_sink = done_ch.sink()
+    let returned_ch = run_outbound_workers_and_governor(
+        0u64,
+        worker_count,
+        initial_topo,
+        magic,
+        local_ps_mode,
+        peras_enabled,
+        allow_loopback,
+        enable_rotation,
+        targets,
+        mailboxes,
+        move done_ch,
+        done_sink,
+        shared_peers,
+        recent_blocks,
+        cmd_sink,
+        rpc_sink,
+        metrics,
+        shutdown_flag,
+    )
     std.sync.Sink.release(move done_sink)
-    std.sync.Channel.close_drain(move c0, |move _| {})
-    std.sync.Channel.close_drain(move c1, |move _| {})
-    std.sync.Channel.close_drain(move c2, |move _| {})
-    std.sync.Channel.close_drain(move c3, |move _| {})
-    std.sync.Channel.close_drain(move c4, |move _| {})
-    std.sync.Channel.close_drain(move c5, |move _| {})
-    std.sync.Channel.close_drain(move done_ch, |move _| {})
+    std.sync.Shared.release_mutex(move mailboxes)
+    std.sync.Channel.close_drain(move returned_ch, |move _| {})
 }
 
 priv fn poll_pending_signals(
