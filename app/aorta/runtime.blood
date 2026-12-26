@@ -34,6 +34,7 @@ pub struct MempoolSnapReply {
     pub txs: Vec<(aorta_types.TxId, Vec<u8>)>,
     pub revision: u64 = 0u64,
     pub measures: Vec<aorta_ouroboros.MempoolMeasure> = Vec.new(),
+    pub era_id: u16 = 6u16,
 }
 
 @derive(Eq)
@@ -1010,7 +1011,7 @@ priv fn handle_ntc_connection(
                                     let reject_cbor: Vec<u8> = if era_id != cur_era_u16 {
                                         aorta_ouroboros.encode_apply_tx_err_wrong_era(era_id, cur_era_u16)
                                     } else {
-                                        aorta_ouroboros.encode_apply_tx_err_conway_mempool(reason)
+                                        aorta_ouroboros.encode_apply_tx_err_for_era_mempool(cur_era_u16, reason)
                                     }
                                     lts_srv.reject(mut bearer, move reject_cbor)?
                                 }
@@ -1141,7 +1142,7 @@ priv fn handle_ntc_connection(
                             .Some(snap) if ltm_idx < snap.txs.len() => {
                                 let (_, raw) = snap.txs[ltm_idx]
                                 ltm_idx += 1u64
-                                .Some(aorta_ouroboros.MonitoredTx { era_id: 6u8, tx_cbor: raw.clone() })
+                                .Some(aorta_ouroboros.MonitoredTx { era_id: snap.era_id.to_u8(), tx_cbor: raw.clone() })
                             }
                             _ => .None,
                         }
@@ -1155,11 +1156,9 @@ priv fn handle_ntc_connection(
                     }
                     .HasTx { era_id, tx_id } => {
                         let found: bool = false
-                        if era_id == 6u8 {
-                            if ltm_snap is .Some(snap) {
-                                for pair in snap.txs {
-                                    if pair.0 == tx_id { found = true; break }
-                                }
+                        if ltm_snap is .Some(snap) && era_id == snap.era_id.to_u8() {
+                            for pair in snap.txs {
+                                if pair.0 == tx_id { found = true; break }
                             }
                         }
                         let s_res: Result<(), aorta_net.NetError> = try {
@@ -1616,7 +1615,7 @@ priv fn collect_unadvertised_tx_ids(
             let (tid, raw) = pair
             if !vec_contains_tx_id(advertised_txs.view_of(), tid) {
                 advertised_txs.push(tid)
-                let era_id = aorta_ouroboros.EraTxId { era_id: 6u16, tx_id: tid }
+                let era_id = aorta_ouroboros.EraTxId { era_id: snap.era_id, tx_id: tid }
                 ids_out.push(aorta_ouroboros.TxIdAndSize { era_tx_id: era_id, size: raw.len().to_u32() })
             }
         }
@@ -1640,7 +1639,7 @@ priv fn serve_tx_submission_client_turn(
         if mp_count == 0u64 {
             return true
         }
-        let ids_out = collect_unadvertised_tx_ids(cmd_sink, mut advertised_txs, want_u16.to_u64())
+        let ids_out = collect_unadvertised_tx_ids(cmd_sink, mut advertised_txs, tx_cli.reply_batch_cap(want_u16).to_u64())
         if !ids_out.is_empty() {
             pending_blocking_tx_req = .None
             let s_res: Result<(), aorta_net.NetError> = try {
@@ -1662,7 +1661,7 @@ priv fn serve_tx_submission_client_turn(
     match move req {
         .RequestTxIds { blocking, ack, req: want_cnt } => {
             pop_acked_tx_ids(mut advertised_txs, ack)
-            let ids_out = collect_unadvertised_tx_ids(cmd_sink, mut advertised_txs, want_cnt.to_u64())
+            let ids_out = collect_unadvertised_tx_ids(cmd_sink, mut advertised_txs, tx_cli.reply_batch_cap(want_cnt).to_u64())
             if blocking && ids_out.is_empty() {
                 pending_blocking_tx_req = .Some(want_cnt)
                 return true
@@ -1683,7 +1682,7 @@ priv fn serve_tx_submission_client_turn(
                         let (tid, raw) = pair
                         if tx_id_bytes_equal(tid.hash.bytes, req_id.tx_id.hash.bytes) {
                             bodies.push(aorta_ouroboros.EraTxBody {
-                                era_id: 6u16,
+                                era_id: snap.era_id,
                                 body: raw.clone(),
                             })
                             break
@@ -1723,7 +1722,8 @@ priv fn step_tx_submission_server(
             let remaining: u16 = unacked - ack
             let blocking: bool = remaining == 0u16
             let room: u16 = if tx_srv.max_window > remaining { tx_srv.max_window - remaining } else { 0u16 }
-            let req: u16 = if room > 4u16 { 4u16 } else { room }
+            let cap: u16 = tx_srv.request_batch_cap()
+            let req: u16 = if room > cap { cap } else { room }
             if blocking && req == 0u16 {
                 return true
             }
@@ -1768,13 +1768,43 @@ priv fn step_tx_submission_server(
                 err => Result.Err(err),
             }
             let .Ok(bodies) = body_res else { return false }
+            let fetched_n: u64 = bodies.len()
             tx_srv_ack = tx_srv_ack + ack_cnt
             for b in bodies {
                 if rpc_submit_tx(cmd_sink, b.era_id, b.body.clone()) is .Some(.Ok(_)) {
                     metrics.with(|m| { let _ = m.tx_gossip_received.fetch_add(1u64, .Relaxed) })
                 }
             }
-            true
+            if tx_srv.should_pipeline_followup(fetched_n) {
+                if tx_srv.state is .Idle { unacked } {
+                    let ack: u16 = if tx_srv_ack <= unacked { tx_srv_ack } else { unacked }
+                    let remaining: u16 = unacked - ack
+                    let blocking: bool = remaining == 0u16
+                    let room: u16 = if tx_srv.max_window > remaining { tx_srv.max_window - remaining } else { 0u16 }
+                    let cap: u16 = tx_srv.request_batch_cap()
+                    let req: u16 = if room > cap { cap } else { room }
+                    if (blocking && req > 0u16) || (!blocking && (ack > 0u16 || req > 0u16)) {
+                        let pipe_res: Result<(), aorta_net.NetError> = try {
+                            tx_srv.send_request_tx_ids(mut bearer, blocking, ack, req)?
+                            Result.Ok(())
+                        } catch {
+                            err => Result.Err(err),
+                        }
+                        if pipe_res is .Ok(_) {
+                            tx_srv_ack = 0u16
+                            true
+                        } else {
+                            false
+                        }
+                    } else {
+                        true
+                    }
+                } else {
+                    true
+                }
+            } else {
+                true
+            }
         }
         _ => true,
     }
@@ -3209,6 +3239,7 @@ pub fn dispatch_node_command(
                 txs,
                 revision: snap.revision,
                 measures,
+                era_id: era_hfc_id(core.ledger.current_era).to_u16(),
             }
             send_reply_quiet(move reply, move out)
             (move core, true)

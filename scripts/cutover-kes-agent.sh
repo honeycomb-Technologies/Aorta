@@ -389,7 +389,7 @@ def check_file(path, label, secret):
 
 def read_cbor_head(buf, pos):
     if pos >= len(buf):
-        raise ValueError("unexpected end of CBOR")
+        raise SystemExit("invalid CBOR key encoding: unexpected end of CBOR")
     ib = buf[pos]
     major = ib >> 5
     ai = ib & 0x1F
@@ -397,25 +397,33 @@ def read_cbor_head(buf, pos):
     if ai < 24:
         return major, ai, pos
     if ai == 24:
+        if pos + 1 > len(buf):
+            raise SystemExit("invalid CBOR key encoding: truncated 1-byte header")
         return major, buf[pos], pos + 1
     if ai == 25:
+        if pos + 2 > len(buf):
+            raise SystemExit("invalid CBOR key encoding: truncated 2-byte header")
         return major, int.from_bytes(buf[pos:pos + 2], "big"), pos + 2
     if ai == 26:
+        if pos + 4 > len(buf):
+            raise SystemExit("invalid CBOR key encoding: truncated 4-byte header")
         return major, int.from_bytes(buf[pos:pos + 4], "big"), pos + 4
     if ai == 27:
+        if pos + 8 > len(buf):
+            raise SystemExit("invalid CBOR key encoding: truncated 8-byte header")
         return major, int.from_bytes(buf[pos:pos + 8], "big"), pos + 8
-    raise ValueError(f"unsupported CBOR additional info {ai}")
+    raise SystemExit(f"invalid CBOR key encoding: unsupported CBOR additional info {ai}")
 
 def read_bstr(buf, pos):
     major, n, pos = read_cbor_head(buf, pos)
     if major != 2 or pos + n > len(buf):
-        raise ValueError("expected CBOR byte string")
+        raise SystemExit("invalid CBOR key encoding: expected CBOR byte string")
     return buf[pos:pos + n], pos + n
 
 def read_uint(buf, pos):
     major, val, pos = read_cbor_head(buf, pos)
     if major != 0:
-        raise ValueError("expected CBOR unsigned int")
+        raise SystemExit("invalid CBOR key encoding: expected CBOR unsigned int")
     return val, pos
 
 cold_doc, cold_cbor, _ = check_file(cold_path, "cold-vkey", False)
