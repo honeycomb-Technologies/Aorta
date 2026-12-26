@@ -32,6 +32,8 @@ pub struct MempoolSnapReply {
     pub size_bytes: u32,
     pub tx_count: u32,
     pub txs: Vec<(aorta_types.TxId, Vec<u8>)>,
+    pub revision: u64 = 0u64,
+    pub measures: Vec<aorta_ouroboros.MempoolMeasure> = Vec.new(),
 }
 
 @derive(Eq)
@@ -49,6 +51,7 @@ pub linear enum NodeCommand {
     },
     LocalQuery {
         query_cbor: Vec<u8>,
+        query_version: u8,
         reply: std.sync.Sink<Vec<u8>>,
     },
     FindIntersect {
@@ -140,10 +143,18 @@ priv fn rpc_submit_tx(
 }
 
 priv fn rpc_local_query(sink: std.sync.Sink<NodeCommand>, move query_cbor: Vec<u8>) -> Option<Vec<u8>> {
+    rpc_local_query_with_version(sink, move query_cbor, 2u8)
+}
+
+priv fn rpc_local_query_with_version(
+    sink: std.sync.Sink<NodeCommand>,
+    move query_cbor: Vec<u8>,
+    query_version: u8,
+) -> Option<Vec<u8>> {
     let ch = std.sync.Channel.new<Vec<u8>>(1u64)
     defer std.sync.Channel.release(move ch)
     let r_sink = ch.sink()
-    if !send_cmd_quiet(sink, .LocalQuery { query_cbor, reply: move r_sink }) {
+    if !send_cmd_quiet(sink, .LocalQuery { query_cbor, query_version, reply: move r_sink }) {
         return .None
     }
     match ch.recv_timeout(RUNTIME_RPC_TIMEOUT_NS) {
@@ -822,8 +833,8 @@ priv fn push_ntc_chainsync_step(
         match move reply.step {
             .RollForward { hfc_header_cbor, next_point, tip } => {
                 let blk_payload: Vec<u8> = match rpc_block_range(cmd_sink, next_point, next_point) {
-                    .Some(blks) if !blks.is_empty() => wrap_tag24_cbor(blks[0u64].view_of()),
-                    _ => wrap_tag24_cbor(hfc_header_cbor.view_of()),
+                    .Some(blks) if !blks.is_empty() => aorta_ouroboros.wrap_hfc_serialised_block(blks[0u64].view_of()),
+                    _ => aorta_ouroboros.wrap_hfc_serialised_block(hfc_header_cbor.view_of()),
                 }
                 lcs_cursor = next_point
                 lcs_awaiting = false
@@ -841,6 +852,38 @@ priv fn push_ntc_chainsync_step(
                 }
             }
         }
+        Result.Ok(())
+    } catch {
+        err => Result.Err(err),
+    }
+    s_res is .Ok(())
+}
+
+priv fn push_ntc_ltm_await_step(
+    mut bearer: aorta_net.MuxBearer,
+    mut ltm_srv: aorta_net.LocalTxMonitorServerSession,
+    cmd_sink: std.sync.Sink<NodeCommand>,
+    mut ltm_snap: Option<MempoolSnapReply>,
+    mut ltm_idx: u64,
+    mut ltm_awaiting: bool,
+) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if !ltm_awaiting {
+        return true
+    }
+    let .Some(snap) = rpc_mempool_snap(cmd_sink) else { return false }
+    let changed: bool = match ltm_snap {
+        .None => true,
+        .Some(prev) => snap.revision != prev.revision || snap.slot != prev.slot || snap.tx_count != prev.tx_count,
+    }
+    if !changed {
+        return true
+    }
+    let snap_slot = snap.slot
+    ltm_snap = .Some(snap)
+    ltm_idx = 0u64
+    ltm_awaiting = false
+    let s_res: Result<(), aorta_net.NetError> = try {
+        ltm_srv.send_acquired(mut bearer, snap_slot)?
         Result.Ok(())
     } catch {
         err => Result.Err(err),
@@ -866,13 +909,14 @@ priv fn handle_ntc_connection(
         network_magic: magic,
         query: false,
     }
-    let offers = aorta_ouroboros.default_ntc_offers(ntc_data)
+    let offers = aorta_ouroboros.server_ntc_offers(ntc_data)
     let hs_res: Result<aorta_net.NegotiatedNtc, aorta_net.NetError> = try {
         Result.Ok(aorta_net.ntc_handshake_server(mut bearer, offers.view_of(), .Some(RUNTIME_HANDSHAKE_TIMEOUT_NS))?)
     } catch {
         err => Result.Err(err),
     }
-    if hs_res is .Err(_) { return () }
+    let .Ok(neg_ntc) = hs_res else { return () }
+    let query_version: u8 = if neg_ntc.version >= aorta_ouroboros.NTC_V23 { 3u8 } else { 2u8 }
 
     let protos: [aorta_ouroboros.MiniProtocolId; 4] = [
         .LocalChainSync,
@@ -888,6 +932,7 @@ priv fn handle_ntc_connection(
     let lcs_awaiting: bool = false
     let ltm_snap: Option<MempoolSnapReply> = .None
     let ltm_idx: u64 = 0u64
+    let ltm_awaiting: bool = false
 
     while shutdown_flag.load(.Relaxed) == 0u64 {
         if lcs_awaiting {
@@ -895,7 +940,12 @@ priv fn handle_ntc_connection(
                 break
             }
         }
-        let poll_ns: u64 = if lcs_awaiting { 100_000_000u64 } else { RUNTIME_NET_STEP_NS }
+        if ltm_awaiting {
+            if !push_ntc_ltm_await_step(mut bearer, mut ltm_srv, cmd_sink, mut ltm_snap, mut ltm_idx, mut ltm_awaiting) {
+                break
+            }
+        }
+        let poll_ns: u64 = if lcs_awaiting || ltm_awaiting { 100_000_000u64 } else { RUNTIME_NET_STEP_NS }
         let ready_res: Result<aorta_ouroboros.MiniProtocolId, aorta_net.NetError> = try {
             Result.Ok(bearer.wait_ready_proto(protos, .Some(poll_ns))?)
         } catch {
@@ -922,9 +972,12 @@ priv fn handle_ntc_connection(
                             match res {
                                 .Ok(_) => lts_srv.accept(mut bearer)?,
                                 .Err(reason) => {
-                                    let enc = cbor.Encoder.new()
-                                    enc.text(reason)
-                                    lts_srv.reject(mut bearer, enc.finish())?
+                                    let reject_cbor: Vec<u8> = if era_id != 6u16 {
+                                        aorta_ouroboros.encode_apply_tx_err_wrong_era(era_id, 6u16)
+                                    } else {
+                                        aorta_ouroboros.encode_apply_tx_err_conway_mempool(reason)
+                                    }
+                                    lts_srv.reject(mut bearer, move reject_cbor)?
                                 }
                             }
                             Result.Ok(())
@@ -933,7 +986,9 @@ priv fn handle_ntc_connection(
                         }
                         if s_res is .Err(_) { break }
                     }
-                    .Done => break,
+                    .Done => {
+                        lts_srv = aorta_net.LocalTxSubmissionServerSession.new().with_timeout(.Some(RUNTIME_RPC_TIMEOUT_NS))
+                    }
                 }
             }
             .LocalStateQuery => {
@@ -975,7 +1030,7 @@ priv fn handle_ntc_connection(
                         if s_res is .Err(_) { break }
                     }
                     .Query { query_cbor } => {
-                        let .Some(resp) = rpc_local_query(cmd_sink, move query_cbor) else { break }
+                        let .Some(resp) = rpc_local_query_with_version(cmd_sink, move query_cbor, query_version) else { break }
                         let s_res: Result<(), aorta_net.NetError> = try {
                             lsq_srv.send_result(mut bearer, move resp)?
                             Result.Ok(())
@@ -985,7 +1040,9 @@ priv fn handle_ntc_connection(
                         if s_res is .Err(_) { break }
                     }
                     .Release => {},
-                    .Done => break,
+                    .Done => {
+                        lsq_srv = aorta_net.LocalStateQueryServerSession.new().with_timeout(.Some(RUNTIME_RPC_TIMEOUT_NS))
+                    }
                 }
             }
             .LocalTxMonitor => {
@@ -998,20 +1055,30 @@ priv fn handle_ntc_connection(
                 match req {
                     .Acquire => {
                         let .Some(snap) = rpc_mempool_snap(cmd_sink) else { break }
-                        let snap_slot = snap.slot
-                        ltm_snap = .Some(snap)
-                        ltm_idx = 0u64
-                        let s_res: Result<(), aorta_net.NetError> = try {
-                            ltm_srv.send_acquired(mut bearer, snap_slot)?
-                            Result.Ok(())
-                        } catch {
-                            err => Result.Err(err),
+                        let should_send_now: bool = match ltm_snap {
+                            .None => true,
+                            .Some(prev) => snap.revision != prev.revision || snap.slot != prev.slot || snap.tx_count != prev.tx_count,
                         }
-                        if s_res is .Err(_) { break }
+                        if should_send_now {
+                            let snap_slot = snap.slot
+                            ltm_snap = .Some(snap)
+                            ltm_idx = 0u64
+                            ltm_awaiting = false
+                            let s_res: Result<(), aorta_net.NetError> = try {
+                                ltm_srv.send_acquired(mut bearer, snap_slot)?
+                                Result.Ok(())
+                            } catch {
+                                err => Result.Err(err),
+                            }
+                            if s_res is .Err(_) { break }
+                        } else {
+                            ltm_awaiting = true
+                        }
                     }
                     .Release => {
                         ltm_snap = .None
                         ltm_idx = 0u64
+                        ltm_awaiting = false
                     }
                     .GetSizes => {
                         let sizes = match ltm_snap {
@@ -1051,11 +1118,13 @@ priv fn handle_ntc_connection(
                         }
                         if s_res is .Err(_) { break }
                     }
-                    .HasTx { tx_id, .. } => {
+                    .HasTx { era_id, tx_id } => {
                         let found: bool = false
-                        if ltm_snap is .Some(snap) {
-                            for pair in snap.txs {
-                                if pair.0 == tx_id { found = true; break }
+                        if era_id == 6u8 {
+                            if ltm_snap is .Some(snap) {
+                                for pair in snap.txs {
+                                    if pair.0 == tx_id { found = true; break }
+                                }
                             }
                         }
                         let s_res: Result<(), aorta_net.NetError> = try {
@@ -1067,19 +1136,24 @@ priv fn handle_ntc_connection(
                         if s_res is .Err(_) { break }
                     }
                     .GetMeasures => {
-                        let cnt: u32 = match ltm_snap {
-                            .Some(snap) => snap.tx_count,
-                            .None => 0u32,
+                        let (cnt, measures): (u32, Vec<aorta_ouroboros.MempoolMeasure>) = match ltm_snap {
+                            .Some(snap) => (snap.tx_count, snap.measures.clone()),
+                            .None => (0u32, Vec.new()),
                         }
                         let s_res: Result<(), aorta_net.NetError> = try {
-                            ltm_srv.send_measures(mut bearer, cnt, Vec.new())?
+                            ltm_srv.send_measures(mut bearer, cnt, move measures)?
                             Result.Ok(())
                         } catch {
                             err => Result.Err(err),
                         }
                         if s_res is .Err(_) { break }
                     }
-                    .Done => break,
+                    .Done => {
+                        ltm_srv = aorta_net.LocalTxMonitorServerSession.new().with_timeout(.Some(RUNTIME_RPC_TIMEOUT_NS))
+                        ltm_snap = .None
+                        ltm_idx = 0u64
+                        ltm_awaiting = false
+                    }
                 }
             }
             .LocalChainSync => {
@@ -1112,7 +1186,11 @@ priv fn handle_ntc_connection(
                             break
                         }
                     }
-                    .Done => break,
+                    .Done => {
+                        lcs_srv = aorta_net.ChainSyncServerSession.new_ntc().with_timeout(.Some(RUNTIME_RPC_TIMEOUT_NS))
+                        lcs_cursor = .Origin
+                        lcs_awaiting = false
+                    }
                 }
             }
             _ => break,
@@ -2892,8 +2970,8 @@ pub fn dispatch_node_command(
             send_reply_quiet(move reply, res)
             (move core, true)
         }
-        .LocalQuery { query_cbor, reply } => {
-            let resp = core.on_local_query(query_cbor.view_of())
+        .LocalQuery { query_cbor, query_version, reply } => {
+            let resp = core.on_local_query_for_version(query_cbor.view_of(), query_version)
             send_reply_quiet(move reply, move resp)
             (move core, true)
         }
@@ -2918,12 +2996,23 @@ pub fn dispatch_node_command(
             for e in snap.entries {
                 txs.push((e.tx_id, e.raw_bytes.clone()))
             }
+            let raw_measures = snap.measures()
+            let measures: Vec<aorta_ouroboros.MempoolMeasure> = Vec.with_capacity(raw_measures.len())
+            for rm in raw_measures {
+                measures.push(aorta_ouroboros.MempoolMeasure {
+                    name: rm.0.clone(),
+                    size: rm.1,
+                    capacity: rm.2,
+                })
+            }
             let out = MempoolSnapReply {
                 slot: snap.slot,
                 capacity_bytes: snap.capacity_bytes.to_u32(),
                 size_bytes: snap.total_bytes.to_u32(),
                 tx_count: snap.len().to_u32(),
                 txs,
+                revision: snap.revision,
+                measures,
             }
             send_reply_quiet(move reply, move out)
             (move core, true)
@@ -3416,8 +3505,8 @@ pub fn run_node_with_shutdown(
                                         }
                                         (move nc, true)
                                     }
-                                    .LocalQuery { query_cbor, reply } => {
-                                        let resp = active_core.on_local_query_with_index(query_cbor.view_of())
+                                    .LocalQuery { query_cbor, query_version, reply } => {
+                                        let resp = active_core.on_local_query_with_index_for_version(query_cbor.view_of(), query_version)
                                         send_reply_quiet(move reply, move resp)
                                         (move active_core, true)
                                     }
