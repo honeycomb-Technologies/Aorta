@@ -3305,10 +3305,33 @@ priv fn push_fd_quiet(ch: std.sync.Channel<std.os.Fd>, move fd: std.os.Fd) needs
     }
 }
 
-pub fn run_node_with_shutdown(
-    args: RunArgs,
+priv fn run_node_active_scope(
+    move init_core: NodeCore,
+    sig_watcher_opt: Option<std.sys.SignalWatcher>,
+    magic: aorta_types.NetworkMagic,
+    slot_clock: SlotClock,
+    initial_topo: aorta_net.TopologyConfig,
+    local_ps_mode: aorta_ouroboros.PeerSharingMode,
+    peras_enabled: bool,
+    allow_loopback_ps: bool,
+    governor_targets_opt: Option<aorta_net.GovernorTargets>,
+    enable_peer_sync: bool,
+    shared_peers: std.sync.Shared<std.sync.Mutex<Vec<aorta_ouroboros.PeerAddress>>>,
+    shared_recent_blocks: std.sync.Shared<std.sync.Mutex<BlockFetchTracker>>,
+    ntn_fd_ch: std.sync.Channel<std.os.Fd>,
+    ntc_fd_ch: std.sync.Channel<std.os.Fd>,
+    http_fd_ch: std.sync.Channel<std.os.Fd>,
+    cmd_ch: std.sync.Channel<NodeCommand>,
+    root_cmd_sink: std.sync.Sink<NodeCommand>,
+    rpc_ch: std.sync.Channel<NodeCommand>,
+    root_rpc_sink: std.sync.Sink<NodeCommand>,
+    root_metrics: std.sync.Shared<NodeMetrics>,
+    max_slots: Option<u64>,
+    expanded_enabled: bool,
+    idx_path: str,
+    has_index: bool,
     external_shutdown: std.sync.Atomic<u64>,
-) -> NodeRunSummary needs {
+) -> NodeCore needs {
     std.sys.Fs,
     std.sys.Net,
     std.sys.Unix,
@@ -3320,200 +3343,9 @@ pub fn run_node_with_shutdown(
     std.tasks.Tasks,
     aorta_crypto.Sodium,
     aorta_crypto.PraosVrf,
-} fails { NodeError } {
-    let logger = NodeLogger.new(args.log_level, args.log_format)
-
-    let sig_watcher_opt: Option<std.sys.SignalWatcher> = {
-        let w_res: Result<std.sys.SignalWatcher, std.sys.IoError> = try {
-            Result.Ok(std.sys.Signals.open([.Int, .Term, .Hup])?)
-        } catch {
-            err => Result.Err(err),
-        }
-        match move w_res {
-            .Ok(w) => .Some(move w),
-            .Err(_) => .None,
-        }
-    }
-    defer {
-        if move sig_watcher_opt is .Some(w) {
-            let _c: Result<(), std.sys.IoError> = try {
-                std.sys.Signals.close(move w)?
-                Result.Ok(())
-            } catch {
-                err => Result.Err(err),
-            }
-            let _ = _c is .Ok(_)
-        }
-    }
-
-    let is_bp: bool = !(args.credentials is .Relay)
-    let root_metrics = std.sync.Shared.new(NodeMetrics.new(is_bp))
-    defer root_metrics.release()
-
-    let core_res: Result<NodeCore, NodeError> = try {
-        Result.Ok(NodeCore.open(args, root_metrics.share(), logger)?)
-    } catch {
-        err => Result.Err(err),
-    }
-    let core: NodeCore = match move core_res {
-        .Ok(c) => c,
-        .Err(err) => fail err,
-    }
-
-    let magic = core.network_magic
-    let slot_clock = core.slot_clock
-    let initial_topo: aorta_net.TopologyConfig = core.topology.clone()
-    let local_ps_mode = effective_peer_sharing_mode(core.config, initial_topo)
-    let peras_enabled = core.config.peras_enabled
-    let allow_loopback_ps: bool = args.allow_loopback_peer_sharing
-    let governor_targets_opt: Option<aorta_net.GovernorTargets> = args.governor_targets
-    let enable_peer_sync: bool = !args.disable_peer_sync
-    let shared_peers = std.sync.Shared.new_mutex(Vec.new<aorta_ouroboros.PeerAddress>())
-    defer std.sync.Shared.release_mutex(move shared_peers)
-    seed_initial_shared_peers(initial_topo, allow_loopback_ps, shared_peers)
-    let shared_recent_blocks = std.sync.Shared.new_mutex(BlockFetchTracker.new())
-    defer std.sync.Shared.release_mutex(move shared_recent_blocks)
-
-    let ntn_listener: Option<std.os.Fd> = if args.port > 0u16 {
-        let addr_res: Result<std.sys.SocketAddr, std.Malformed> = try {
-            Result.Ok(std.sys.SocketAddr.parse_ip(args.host_addr, args.port)?)
-        } catch {
-            err => Result.Err(err),
-        }
-        let .Ok(bind_addr) = addr_res else {
-            core.close()
-            fail NodeError.InvalidState { message: "invalid --host-addr '${args.host_addr}'" }
-        }
-        let l_res: Result<std.os.Fd, std.sys.IoError> = try {
-            Result.Ok(std.sys.Net.listen(bind_addr, std.sys.ListenOptions { backlog: 16 })?)
-        } catch {
-            err => Result.Err(err),
-        }
-        match move l_res {
-            .Ok(fd) => {
-                logger.info("net", "listening for NtN TCP peers", [kv_str("addr", "${args.host_addr}:${args.port}")])
-                .Some(move fd)
-            }
-            .Err(err) => {
-                core.close()
-                fail NodeError.Io { message: "failed to listen on ${args.host_addr}:${args.port}: ${err}" }
-            }
-        }
-    } else {
-        .None
-    }
-
-    let ntc_listener: Option<std.os.Fd> = match args.socket_path {
-        .None => .None,
-        .Some(sock_p) => {
-            remove_stale_socket_if_present(sock_p)
-            let l_res: Result<std.os.Fd, std.sys.IoError> = try {
-                Result.Ok(std.sys.Unix.listen(sock_p, 8i32)?)
-            } catch {
-                err => Result.Err(err),
-            }
-            match move l_res {
-                .Ok(fd) => {
-                    logger.info("ntc", "listening on NtC Unix socket", [kv_str("socket", sock_p)])
-                    .Some(move fd)
-                }
-                .Err(err) => {
-                    if move ntn_listener is .Some(f) { std.sys.Net.close_quiet(move f) }
-                    core.close()
-                    fail NodeError.Io { message: "failed to bind NtC socket '${sock_p}': ${err}" }
-                }
-            }
-        }
-    }
-
-    let eff_metrics_addr: Option<str> = match args.metrics_addr {
-        .Some(a) => .Some(a.clone()),
-        .None => core.config.prometheus_addr.clone(),
-    }
-    let http_listener: Option<std.os.Fd> = match eff_metrics_addr {
-        .None => .None,
-        .Some(addr_str) => {
-            let .Some(bind_addr) = parse_bind_addr(addr_str) else {
-                if move ntc_listener is .Some(f) { std.sys.Net.close_quiet(move f) }
-                if move ntn_listener is .Some(f) { std.sys.Net.close_quiet(move f) }
-                core.close()
-                fail NodeError.InvalidState { message: "invalid --metrics-addr '${addr_str}'" }
-            }
-            let l_res: Result<std.os.Fd, std.sys.IoError> = try {
-                Result.Ok(std.sys.Net.listen(bind_addr, std.sys.ListenOptions { backlog: 8 })?)
-            } catch {
-                err => Result.Err(err),
-            }
-            match move l_res {
-                .Ok(fd) => {
-                    logger.info("metrics", "serving Web Dashboard /, /api/status, Prometheus /metrics, and /healthz", [kv_str("addr", addr_str)])
-                    .Some(move fd)
-                }
-                .Err(err) => {
-                    if move ntc_listener is .Some(f) { std.sys.Net.close_quiet(move f) }
-                    if move ntn_listener is .Some(f) { std.sys.Net.close_quiet(move f) }
-                    core.close()
-                    fail NodeError.Io { message: "failed to listen on metrics addr '${addr_str}': ${err}" }
-                }
-            }
-        }
-    }
-
-    let ntn_fd_ch = std.sync.Channel.new<std.os.Fd>(1u64)
-    let ntc_fd_ch = std.sync.Channel.new<std.os.Fd>(1u64)
-    let http_fd_ch = std.sync.Channel.new<std.os.Fd>(1u64)
-    if move ntn_listener is .Some(fd) {
-        push_fd_quiet(ntn_fd_ch, move fd)
-    }
-    if move ntc_listener is .Some(fd) {
-        push_fd_quiet(ntc_fd_ch, move fd)
-    }
-    if move http_listener is .Some(fd) {
-        push_fd_quiet(http_fd_ch, move fd)
-    }
-    ntn_fd_ch.close()
-    ntc_fd_ch.close()
-    http_fd_ch.close()
-
-    let cmd_ch = std.sync.Channel.new<NodeCommand>(16u64)
-    let root_cmd_sink = cmd_ch.sink()
-    let rpc_ch = std.sync.Channel.new<NodeCommand>(64u64)
-    let root_rpc_sink = rpc_ch.sink()
-    let max_slots = args.max_slots
-    let expanded_enabled: bool = args.sqlite_expanded_index || core.config.sqlite_expanded_index
-    let idx_path: str = sqlite_index_file_path(args.database_path)
-    let idx_ready: bool = {
-        let probe: Result<(), sql.Error> = try {
-            provide {
-                sql.sqlite.Open(idx_path, .{ readers: 1u64, busy_ms: 5_000u64 })
-            } {
-                sqlite_index_init()?
-                sqlite_index_configure_session()?
-                if expanded_enabled {
-                    let st0 = sqlite_index_stats()?
-                    let eff_from: u64 = sqlite_index_ensure_expanded_from_height(
-                        st0.tip_height,
-                        st0.blocks > 0u64,
-                    )?
-                    core.logger.info(
-                        "index",
-                        "expanded Spatter SQLite tables enabled",
-                        [kv_u64("expanded_from_height", eff_from)],
-                    )
-                }
-            }
-            Result.Ok(())
-        } catch {
-            err => {
-                logger.warn("index", "SQLite index unavailable; continuing without index", [kv_str("error", "${err}")])
-                Result.Err(err)
-            }
-        }
-        probe is .Ok(_)
-    }
-    let http_idx_path: Option<str> = if idx_ready { .Some(idx_path.clone()) } else { .None }
-
-    let final_core: NodeCore = scope {
+    sql.Db,
+} {
+    scope {
         let tick_task = fork {
             let s = std.sync.Sink.share(root_cmd_sink)
             defer std.sync.Sink.release(move s)
@@ -3548,7 +3380,7 @@ pub fn run_node_with_shutdown(
             let m = root_metrics.share()
             defer m.release()
             match http_fd_ch.try_recv() {
-                .Ok(fd) => run_metrics_http_server(move fd, m, http_idx_path, external_shutdown),
+                .Ok(fd) => run_metrics_http_poll_loop(move fd, m, has_index, external_shutdown),
                 .Err(_) => {},
             }
         }
@@ -3569,14 +3401,11 @@ pub fn run_node_with_shutdown(
             }
         }
 
-        let active_core: NodeCore = move core
-        let idx_running: bool = idx_ready
+        let active_core: NodeCore = move init_core
+        let idx_running: bool = has_index
         if idx_running {
             let idx_run_res: Result<(), sql.Error> = try {
-                provide {
-                    sql.sqlite.Open(idx_path, .{ readers: 1u64, busy_ms: 5_000u64 })
-                } {
-                    sqlite_index_configure_session()?
+                sqlite_index_configure_session()?
                     let st0 = sqlite_index_stats()?
                     let chain_n: u64 = active_core.canonical_chain.len()
                     let backfill_batch: Vec<SqliteBackfillRow> = Vec.with_capacity(256u64)
@@ -3900,9 +3729,8 @@ pub fn run_node_with_shutdown(
                             .Err(.Closed) => break,
                         }
                     }
-                    if (try { sqlite_index_checkpoint()? }) is .Err(cerr) {
-                        active_core.logger.warn("index", "SQLite WAL checkpoint failed", [kv_str("error", "${cerr}")])
-                    }
+                if (try { sqlite_index_checkpoint()? }) is .Err(cerr) {
+                    active_core.logger.warn("index", "SQLite WAL checkpoint failed", [kv_str("error", "${cerr}")])
                 }
                 Result.Ok(())
             } catch {
@@ -4008,6 +3836,390 @@ pub fn run_node_with_shutdown(
         move active_core
     }
 
+}
+
+pub fn run_node_with_shutdown(
+    args: RunArgs,
+    external_shutdown: std.sync.Atomic<u64>,
+) -> NodeRunSummary needs {
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Unix,
+    std.sys.Dns,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Signals,
+    std.sys.Stdio,
+    std.tasks.Tasks,
+    aorta_crypto.Sodium,
+    aorta_crypto.PraosVrf,
+} fails { NodeError } {
+    run_node_with_shutdown_and_port(args, external_shutdown, std.sync.Atomic.new(0u64))?
+}
+
+pub fn run_node_with_shutdown_and_port(
+    args: RunArgs,
+    external_shutdown: std.sync.Atomic<u64>,
+    metrics_port_out: std.sync.Atomic<u64>,
+) -> NodeRunSummary needs {
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Unix,
+    std.sys.Dns,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Signals,
+    std.sys.Stdio,
+    std.tasks.Tasks,
+    aorta_crypto.Sodium,
+    aorta_crypto.PraosVrf,
+} fails { NodeError } {
+    let logger = NodeLogger.new(args.log_level, args.log_format)
+
+    let sig_watcher_opt: Option<std.sys.SignalWatcher> = {
+        let w_res: Result<std.sys.SignalWatcher, std.sys.IoError> = try {
+            Result.Ok(std.sys.Signals.open([.Int, .Term, .Hup])?)
+        } catch {
+            err => Result.Err(err),
+        }
+        match move w_res {
+            .Ok(w) => .Some(move w),
+            .Err(_) => .None,
+        }
+    }
+    defer {
+        if move sig_watcher_opt is .Some(w) {
+            let _c: Result<(), std.sys.IoError> = try {
+                std.sys.Signals.close(move w)?
+                Result.Ok(())
+            } catch {
+                err => Result.Err(err),
+            }
+            let _ = _c is .Ok(_)
+        }
+    }
+
+    let is_bp: bool = !(args.credentials is .Relay)
+    let root_metrics = std.sync.Shared.new(NodeMetrics.new(is_bp))
+    defer root_metrics.release()
+
+    let core_res: Result<NodeCore, NodeError> = try {
+        Result.Ok(NodeCore.open(args, root_metrics.share(), logger)?)
+    } catch {
+        err => Result.Err(err),
+    }
+    let core: NodeCore = match move core_res {
+        .Ok(c) => c,
+        .Err(err) => fail err,
+    }
+
+    let magic = core.network_magic
+    let slot_clock = core.slot_clock
+    let initial_topo: aorta_net.TopologyConfig = core.topology.clone()
+    let local_ps_mode = effective_peer_sharing_mode(core.config, initial_topo)
+    let peras_enabled = core.config.peras_enabled
+    let allow_loopback_ps: bool = args.allow_loopback_peer_sharing
+    let governor_targets_opt: Option<aorta_net.GovernorTargets> = args.governor_targets
+    let enable_peer_sync: bool = !args.disable_peer_sync
+    let shared_peers = std.sync.Shared.new_mutex(Vec.new<aorta_ouroboros.PeerAddress>())
+    defer std.sync.Shared.release_mutex(move shared_peers)
+    seed_initial_shared_peers(initial_topo, allow_loopback_ps, shared_peers)
+    let shared_recent_blocks = std.sync.Shared.new_mutex(BlockFetchTracker.new())
+    defer std.sync.Shared.release_mutex(move shared_recent_blocks)
+
+    let ntn_listener: Option<std.os.Fd> = if args.port > 0u16 {
+        let addr_res: Result<std.sys.SocketAddr, std.Malformed> = try {
+            Result.Ok(std.sys.SocketAddr.parse_ip(args.host_addr, args.port)?)
+        } catch {
+            err => Result.Err(err),
+        }
+        let .Ok(bind_addr) = addr_res else {
+            core.close()
+            fail NodeError.InvalidState { message: "invalid --host-addr '${args.host_addr}'" }
+        }
+        let l_res: Result<std.os.Fd, std.sys.IoError> = try {
+            Result.Ok(std.sys.Net.listen(bind_addr, std.sys.ListenOptions { backlog: 16 })?)
+        } catch {
+            err => Result.Err(err),
+        }
+        match move l_res {
+            .Ok(fd) => {
+                logger.info("net", "listening for NtN TCP peers", [kv_str("addr", "${args.host_addr}:${args.port}")])
+                .Some(move fd)
+            }
+            .Err(err) => {
+                core.close()
+                fail NodeError.Io { message: "failed to listen on ${args.host_addr}:${args.port}: ${err}" }
+            }
+        }
+    } else {
+        .None
+    }
+
+    let ntc_listener: Option<std.os.Fd> = match args.socket_path {
+        .None => .None,
+        .Some(sock_p) => {
+            remove_stale_socket_if_present(sock_p)
+            let l_res: Result<std.os.Fd, std.sys.IoError> = try {
+                Result.Ok(std.sys.Unix.listen(sock_p, 8i32)?)
+            } catch {
+                err => Result.Err(err),
+            }
+            match move l_res {
+                .Ok(fd) => {
+                    logger.info("ntc", "listening on NtC Unix socket", [kv_str("socket", sock_p)])
+                    .Some(move fd)
+                }
+                .Err(err) => {
+                    if move ntn_listener is .Some(f) { std.sys.Net.close_quiet(move f) }
+                    core.close()
+                    fail NodeError.Io { message: "failed to bind NtC socket '${sock_p}': ${err}" }
+                }
+            }
+        }
+    }
+
+    let eff_metrics_addr: Option<str> = match args.metrics_addr {
+        .Some(a) => .Some(a.clone()),
+        .None => core.config.prometheus_addr.clone(),
+    }
+    let http_listener: Option<std.os.Fd> = match eff_metrics_addr {
+        .None => .None,
+        .Some(addr_str) => {
+            let .Some(bind_addr) = parse_bind_addr(addr_str) else {
+                if move ntc_listener is .Some(f) { std.sys.Net.close_quiet(move f) }
+                if move ntn_listener is .Some(f) { std.sys.Net.close_quiet(move f) }
+                core.close()
+                fail NodeError.InvalidState { message: "invalid --metrics-addr '${addr_str}'" }
+            }
+            let l_res: Result<std.os.Fd, std.sys.IoError> = try {
+                Result.Ok(std.sys.Net.listen(bind_addr, std.sys.ListenOptions { backlog: 8 })?)
+            } catch {
+                err => Result.Err(err),
+            }
+            match move l_res {
+                .Ok(fd) => {
+                    let lp_res: Result<u16, std.sys.IoError> = try {
+                        Result.Ok(std.sys.Net.local_port(fd)?)
+                    } catch {
+                        err => Result.Err(err),
+                    }
+                    if lp_res is .Ok(p) {
+                        metrics_port_out.store(p.to_u64(), .Release)
+                    }
+                    logger.info("metrics", "serving Web Dashboard /, /api/status, Prometheus /metrics, and /healthz", [kv_str("addr", addr_str)])
+                    .Some(move fd)
+                }
+                .Err(err) => {
+                    if move ntc_listener is .Some(f) { std.sys.Net.close_quiet(move f) }
+                    if move ntn_listener is .Some(f) { std.sys.Net.close_quiet(move f) }
+                    core.close()
+                    fail NodeError.Io { message: "failed to listen on metrics addr '${addr_str}': ${err}" }
+                }
+            }
+        }
+    }
+
+    let ntn_fd_ch = std.sync.Channel.new<std.os.Fd>(1u64)
+    let ntc_fd_ch = std.sync.Channel.new<std.os.Fd>(1u64)
+    let http_fd_ch = std.sync.Channel.new<std.os.Fd>(1u64)
+    if move ntn_listener is .Some(fd) {
+        push_fd_quiet(ntn_fd_ch, move fd)
+    }
+    if move ntc_listener is .Some(fd) {
+        push_fd_quiet(ntc_fd_ch, move fd)
+    }
+    if move http_listener is .Some(fd) {
+        push_fd_quiet(http_fd_ch, move fd)
+    }
+    ntn_fd_ch.close()
+    ntc_fd_ch.close()
+    http_fd_ch.close()
+
+    let cmd_ch = std.sync.Channel.new<NodeCommand>(16u64)
+    let root_cmd_sink = cmd_ch.sink()
+    let rpc_ch = std.sync.Channel.new<NodeCommand>(64u64)
+    let root_rpc_sink = rpc_ch.sink()
+    let max_slots = args.max_slots
+    let expanded_enabled: bool = args.sqlite_expanded_index || core.config.sqlite_expanded_index
+    let idx_path: str = sqlite_index_file_path(args.database_path)
+    let idx_ready: bool = {
+        let ready: bool = false
+        let attempt: u64 = 0u64
+        while attempt < 40u64 {
+            let probe: Result<(), sql.Error> = try {
+                provide {
+                    sql.sqlite.Open(idx_path, .{ readers: 1u64, busy_ms: 5_000u64 })
+                } {
+                    sqlite_index_init()?
+                    sqlite_index_configure_session()?
+                    if expanded_enabled {
+                        let st0 = sqlite_index_stats()?
+                        let eff_from: u64 = sqlite_index_ensure_expanded_from_height(
+                            st0.tip_height,
+                            st0.blocks > 0u64,
+                        )?
+                        core.logger.info(
+                            "index",
+                            "expanded Spatter SQLite tables enabled",
+                            [kv_u64("expanded_from_height", eff_from)],
+                        )
+                    }
+                }
+                Result.Ok(())
+            } catch {
+                err => Result.Err(err),
+            }
+            match probe {
+                .Ok(()) => {
+                    ready = true
+                    break
+                }
+                .Err(.Busy) => {
+                    attempt += 1u64
+                    if attempt >= 40u64 {
+                        logger.warn("index", "SQLite index unavailable; continuing without index", [kv_str("error", "Busy")])
+                        break
+                    }
+                    let _ = worker_sleep_ms(25i64)
+                }
+                .Err(err) => {
+                    logger.warn("index", "SQLite index unavailable; continuing without index", [kv_str("error", "${err}")])
+                    break
+                }
+            }
+        }
+        ready
+    }
+
+    let done_core_slot: std.sync.Channel<NodeCore> = std.sync.Channel.new<NodeCore>(1u64)
+    let active_core_slot: std.sync.Channel<NodeCore> = std.sync.Channel.new<NodeCore>(1u64)
+    match active_core_slot.send(move core) {
+        .Ok(()) => {},
+        .Err(.Full { item }) => item.close(),
+        .Err(.Closed { item }) => item.close(),
+    }
+
+    if idx_ready {
+        let attempt: u64 = 0u64
+        while attempt < 40u64 {
+            let run_res: Result<(), sql.Error> = try {
+                provide {
+                    sql.sqlite.Open(idx_path, .{ readers: 4u64, busy_ms: 5_000u64 })
+                } {
+                    if active_core_slot.try_recv() is .Ok(c_in) {
+                        let c_out = run_node_active_scope(
+                            move c_in,
+                            sig_watcher_opt,
+                            magic,
+                            slot_clock,
+                            initial_topo,
+                            local_ps_mode,
+                            peras_enabled,
+                            allow_loopback_ps,
+                            governor_targets_opt,
+                            enable_peer_sync,
+                            shared_peers,
+                            shared_recent_blocks,
+                            ntn_fd_ch,
+                            ntc_fd_ch,
+                            http_fd_ch,
+                            cmd_ch,
+                            root_cmd_sink,
+                            rpc_ch,
+                            root_rpc_sink,
+                            root_metrics,
+                            max_slots,
+                            expanded_enabled,
+                            idx_path,
+                            true,
+                            external_shutdown,
+                        )
+                        match done_core_slot.send(move c_out) {
+                            .Ok(()) => {},
+                            .Err(.Full { item }) => item.close(),
+                            .Err(.Closed { item }) => item.close(),
+                        }
+                    }
+                }
+                Result.Ok(())
+            } catch {
+                err => Result.Err(err),
+            }
+            match run_res {
+                .Ok(()) => break,
+                .Err(.Busy) => {
+                    attempt += 1u64
+                    if attempt >= 40u64 {
+                        logger.warn("index", "SQLite pool busy; falling back without index", [kv_str("error", "Busy")])
+                        break
+                    }
+                    let _ = worker_sleep_ms(25i64)
+                }
+                .Err(err) => {
+                    logger.warn("index", "SQLite pool open failed; falling back without index", [kv_str("error", "${err}")])
+                    break
+                }
+            }
+        }
+    }
+
+    let final_core_opt: Option<NodeCore> = match done_core_slot.try_recv() {
+        .Ok(c_done) => .Some(move c_done),
+        .Err(_) => {
+            let mem_res: Result<(), sql.Error> = try {
+                provide { sql.sqlite.Memory } {
+                    if active_core_slot.try_recv() is .Ok(c_fallback) {
+                        let c_out = run_node_active_scope(
+                            move c_fallback,
+                            sig_watcher_opt,
+                            magic,
+                            slot_clock,
+                            initial_topo,
+                            local_ps_mode,
+                            peras_enabled,
+                            allow_loopback_ps,
+                            governor_targets_opt,
+                            enable_peer_sync,
+                            shared_peers,
+                            shared_recent_blocks,
+                            ntn_fd_ch,
+                            ntc_fd_ch,
+                            http_fd_ch,
+                            cmd_ch,
+                            root_cmd_sink,
+                            rpc_ch,
+                            root_rpc_sink,
+                            root_metrics,
+                            max_slots,
+                            expanded_enabled,
+                            idx_path,
+                            false,
+                            external_shutdown,
+                        )
+                        match done_core_slot.send(move c_out) {
+                            .Ok(()) => {},
+                            .Err(.Full { item }) => item.close(),
+                            .Err(.Closed { item }) => item.close(),
+                        }
+                    }
+                }
+                Result.Ok(())
+            } catch {
+                err => Result.Err(err),
+            }
+            if mem_res is .Err(merr) {
+                logger.warn("index", "in-memory SQLite fallback failed", [kv_str("error", "${merr}")])
+            }
+            match done_core_slot.try_recv() {
+                .Ok(c_done) => .Some(move c_done),
+                .Err(_) => .None,
+            }
+        }
+    }
+
+    std.sync.Channel.close_drain(move done_core_slot, |move c_rem| c_rem.close())
+    std.sync.Channel.close_drain(move active_core_slot, |move c_rem| c_rem.close())
     std.sync.Sink.release(move root_cmd_sink)
     std.sync.Sink.release(move root_rpc_sink)
     std.sync.Channel.close_drain(move cmd_ch, |move c| c.drop_quiet())
@@ -4015,6 +4227,10 @@ pub fn run_node_with_shutdown(
     std.sync.Channel.close_drain(move ntn_fd_ch, |move f| std.sys.Net.close_quiet(move f))
     std.sync.Channel.close_drain(move ntc_fd_ch, |move f| std.sys.Net.close_quiet(move f))
     std.sync.Channel.close_drain(move http_fd_ch, |move f| std.sys.Net.close_quiet(move f))
+
+    let .Some(final_core) = final_core_opt else {
+        fail NodeError.InvalidState { message: "failed to run node active scope" }
+    }
 
     let final_tip = final_core.ledger.tip
     let canonical_blocks = final_core.canonical_chain.len()
