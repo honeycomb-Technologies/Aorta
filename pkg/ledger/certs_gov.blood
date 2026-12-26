@@ -5,6 +5,7 @@ pub struct CertGovSummary {
     pub total_deposits: u64,
     pub total_refunds: u64,
     pub total_withdrawals: u64,
+    pub total_direct_deposits: u64 = 0u64,
 }
 
 priv fn overlay_get_account(
@@ -151,6 +152,72 @@ priv fn has_proposal(proposals: [GovActionState], action_id: aorta_codec.GovActi
     false
 }
 
+priv fn account_balance_interval_contains(
+    bal: u64,
+    iv: aorta_codec.AccountBalanceInterval,
+) -> bool {
+    match iv {
+        .Coin(c) => bal == c.lovelace,
+        .Bounds { lower, upper } => {
+            let lo_ok = match lower {
+                .Some(c) => bal >= c.lovelace,
+                .None => true,
+            }
+            let hi_ok = match upper {
+                .Some(c) => bal < c.lovelace,
+                .None => true,
+            }
+            lo_ok && hi_ok
+        },
+    }
+}
+
+pub fn validate_balance_intervals(
+    entries: [aorta_codec.AccountBalanceIntervalEntry],
+    accounts: std.Map<aorta_codec.Credential, StakeAccount>,
+    expected_net: u8,
+) fails { LedgerError } {
+    for entry in entries {
+        let cred = validate_reward_account_net(entry.reward_account.view_of(), expected_net)?
+        let .Some(acc) = accounts.get_view(cred) else {
+            fail .StakeAccountNotRegistered
+        }
+        if !acc.registered {
+            fail .StakeAccountNotRegistered
+        }
+        if !account_balance_interval_contains(acc.reward_balance.lovelace, entry.interval) {
+            fail .WithdrawalMismatch
+        }
+    }
+}
+
+priv fn validate_balance_intervals_overlay(
+    entries: [aorta_codec.AccountBalanceIntervalEntry],
+    state: LedgerState,
+    acct_ov: std.Map<aorta_codec.Credential, Option<StakeAccount>>,
+    expected_net: u8,
+) fails { LedgerError } {
+    for entry in entries {
+        let cred = validate_reward_account_net(entry.reward_account.view_of(), expected_net)?
+        let .Some(acc) = overlay_get_account(state, acct_ov, cred) else {
+            fail .StakeAccountNotRegistered
+        }
+        if !acc.registered {
+            fail .StakeAccountNotRegistered
+        }
+        if !account_balance_interval_contains(acc.reward_balance.lovelace, entry.interval) {
+            fail .WithdrawalMismatch
+        }
+    }
+}
+
+priv fn bls_hash_opt(bls_key: Option<aorta_codec.BlsKey>) -> Option<aorta_types.Hash32> {
+    match bls_key {
+        .Some(bk) => .Some(aorta_crypto.blake2b_256(bk.bls_pubkey.view_of())),
+        .None => .None,
+    }
+}
+
 pub fn validate_certs_withdrawals_gov(
     state: LedgerState,
     body: aorta_codec.TxBody,
@@ -158,12 +225,24 @@ pub fn validate_certs_withdrawals_gov(
     let expected_net = network_id_byte(state.network_id)
     let acct_ov: std.Map<aorta_codec.Credential, Option<StakeAccount>> = std.Map.new()
     let pool_ov: std.Map<aorta_types.PoolId, Option<PoolRecord>> = std.Map.new()
+    let future_pool_ov: std.Map<aorta_types.PoolId, aorta_codec.PoolParams> = std.Map.new()
+    let bls_hash_ov: std.Set<aorta_types.Hash32> = state.bls_key_hashes.clone()
     let drep_ov: std.Map<aorta_codec.Credential, Option<DRepRecord>> = std.Map.new()
     let comm_ov = state.committee.clone()
 
     let total_deposits: u64 = 0u64
     let total_refunds: u64 = 0u64
     let total_withdrawals: u64 = 0u64
+    let total_direct_deposits: u64 = 0u64
+
+    if state.current_era == .Dijkstra && !body.account_balance_intervals.is_empty() {
+        validate_balance_intervals_overlay(
+            body.account_balance_intervals.view_of(),
+            state,
+            acct_ov,
+            expected_net,
+        )?
+    }
 
     let seen_withdrawals: std.Set<aorta_codec.Credential> = std.Set.new()
     for w in body.withdrawals {
@@ -177,14 +256,19 @@ pub fn validate_certs_withdrawals_gov(
         if !acc.registered {
             fail .StakeAccountNotRegistered
         }
-        if w.coin.lovelace != acc.reward_balance.lovelace {
+        let w_ok = if state.current_era == .Dijkstra {
+            w.coin.lovelace <= acc.reward_balance.lovelace
+        } else {
+            w.coin.lovelace == acc.reward_balance.lovelace
+        }
+        if !w_ok {
             fail .WithdrawalMismatch
         }
         total_withdrawals = add_u64_checked(total_withdrawals, w.coin.lovelace)?
         let updated = StakeAccount {
             registered: acc.registered,
             deposit: acc.deposit,
-            reward_balance: aorta_types.Coin { lovelace: 0u64 },
+            reward_balance: aorta_types.Coin { lovelace: acc.reward_balance.lovelace - w.coin.lovelace },
             delegated_pool: acc.delegated_pool,
             delegated_drep: acc.delegated_drep,
         }
@@ -252,10 +336,42 @@ pub fn validate_certs_withdrawals_gov(
                 if params.margin.denominator == 0u64 || params.margin.numerator > params.margin.denominator {
                     fail .ValueNotPreserved
                 }
+                if state.current_era == .Dijkstra {
+                    let margin_rat = unit_interval_to_rat_or(params.margin, rational.Rational.zero())
+                    if state.pparams.min_pool_margin.gt(margin_rat) {
+                        fail .ValueNotPreserved
+                    }
+                }
+                let new_bls_h: Option<aorta_types.Hash32> = match params.bls_key {
+                    .Some(bk) => {
+                        if !aorta_crypto.bls12_381_leios_verify_pop(
+                            bk.bls_pubkey.view_of(),
+                            bk.bls_possession_proof.view_of(),
+                        ) {
+                            fail .CryptoFailure
+                        }
+                        .Some(aorta_crypto.blake2b_256(bk.bls_pubkey.view_of()))
+                    },
+                    .None => .None,
+                }
                 match overlay_get_pool(state, pool_ov, params.operator) {
                     .None => {
+                        if new_bls_h is .Some(nh) {
+                            if bls_hash_ov.contains(nh) {
+                                fail .DuplicatePoolOrAccount
+                            }
+                            let _ = bls_hash_ov.insert(nh)
+                        }
                         let dep = state.pparams.pool_deposit
                         total_deposits = add_u64_checked(total_deposits, dep.lovelace)?
+                        let new_bks: Option<BlsKeyState> = match params.bls_key {
+                            .Some(bk) => .Some(BlsKeyState {
+                                key_192: bk.bls_pubkey.clone(),
+                                key_hash: aorta_crypto.blake2b_256(bk.bls_pubkey.view_of()),
+                                registered_in: state.current_epoch,
+                            }),
+                            .None => .None,
+                        }
                         pool_ov.insert(
                             params.operator,
                             .Some(PoolRecord {
@@ -264,18 +380,43 @@ pub fn validate_certs_withdrawals_gov(
                                 last_ocert_counter: .None,
                                 blocks_minted_in_epoch: 0u64,
                                 deposit: dep,
+                                bls_key_state: move new_bks,
                             }),
                         )
                     },
                     .Some(existing) => {
+                        let active_bls_h: Option<aorta_types.Hash32> = match existing.bls_key_state {
+                            .Some(bks) => .Some(bks.key_hash),
+                            .None => bls_hash_opt(existing.params.bls_key),
+                        }
+                        let cur_future_opt: Option<aorta_codec.PoolParams> =
+                            match future_pool_ov.get_cloned(params.operator) {
+                                .Some(fp) => .Some(fp),
+                                .None => state.future_pool_params.get_cloned(params.operator),
+                            }
+                        let old_future_bls_h: Option<aorta_types.Hash32> = match cur_future_opt {
+                            .Some(fp) => bls_hash_opt(fp.bls_key),
+                            .None => .None,
+                        }
+                        if old_future_bls_h is .Some(ofh) && Option.Some(ofh) != active_bls_h {
+                            let _ = bls_hash_ov.remove(ofh)
+                        }
+                        if new_bls_h is .Some(nh) {
+                            if bls_hash_ov.contains(nh) && Option.Some(nh) != active_bls_h {
+                                fail .DuplicatePoolOrAccount
+                            }
+                            let _ = bls_hash_ov.insert(nh)
+                        }
+                        future_pool_ov.insert(params.operator, params.clone())
                         pool_ov.insert(
                             params.operator,
                             .Some(PoolRecord {
-                                params: params.clone(),
+                                params: existing.params,
                                 retiring_epoch: .None,
                                 last_ocert_counter: existing.last_ocert_counter,
                                 blocks_minted_in_epoch: existing.blocks_minted_in_epoch,
                                 deposit: existing.deposit,
+                                bls_key_state: existing.bls_key_state,
                             }),
                         )
                     },
@@ -297,6 +438,7 @@ pub fn validate_certs_withdrawals_gov(
                         last_ocert_counter: existing.last_ocert_counter,
                         blocks_minted_in_epoch: existing.blocks_minted_in_epoch,
                         deposit: existing.deposit,
+                        bls_key_state: existing.bls_key_state,
                     }),
                 )
             },
@@ -628,10 +770,36 @@ pub fn validate_certs_withdrawals_gov(
         fail .ValueNotPreserved
     }
 
+    if state.current_era == .Dijkstra {
+        for dd in body.direct_deposits {
+            let cred = validate_reward_account_net(dd.reward_account.view_of(), expected_net)?
+            let .Some(acc) = overlay_get_account(state, acct_ov, cred) else {
+                fail .StakeAccountNotRegistered
+            }
+            if !acc.registered {
+                fail .StakeAccountNotRegistered
+            }
+            total_direct_deposits = add_u64_checked(total_direct_deposits, dd.coin.lovelace)?
+            acct_ov.insert(
+                cred,
+                .Some(StakeAccount {
+                    registered: acc.registered,
+                    deposit: acc.deposit,
+                    reward_balance: aorta_types.Coin {
+                        lovelace: add_u64_checked(acc.reward_balance.lovelace, dd.coin.lovelace)?,
+                    },
+                    delegated_pool: acc.delegated_pool,
+                    delegated_drep: acc.delegated_drep,
+                }),
+            )
+        }
+    }
+
     CertGovSummary {
         total_deposits,
         total_refunds,
         total_withdrawals,
+        total_direct_deposits,
     }
 }
 
@@ -785,7 +953,13 @@ priv fn apply_certs_withdrawals_gov_inner(
             StakeAccount {
                 registered: acc.registered,
                 deposit: acc.deposit,
-                reward_balance: aorta_types.Coin { lovelace: 0u64 },
+                reward_balance: aorta_types.Coin {
+                    lovelace: if state.current_era == .Dijkstra && acc.reward_balance.lovelace >= w.coin.lovelace {
+                        acc.reward_balance.lovelace - w.coin.lovelace
+                    } else {
+                        0u64
+                    },
+                },
                 delegated_pool: acc.delegated_pool,
                 delegated_drep: acc.delegated_drep,
             },
@@ -839,18 +1013,51 @@ priv fn apply_certs_withdrawals_gov_inner(
                 let prev_pool = state.pools.get_cloned(params.operator)
                 if record_undo {
                     record_undo_pool(mut undo, state.pools, params.operator)
+                    if undo.prev_bls_key_hashes is .None {
+                        undo.prev_bls_key_hashes = .Some(state.bls_key_hashes.clone())
+                    }
                 }
+                let new_bls_h = bls_hash_opt(params.bls_key)
                 let rec = match prev_pool {
-                    .None => PoolRecord {
-                        params: params.clone(),
-                        retiring_epoch: .None,
-                        last_ocert_counter: .None,
-                        blocks_minted_in_epoch: 0u64,
-                        deposit: state.pparams.pool_deposit,
+                    .None => {
+                        let new_bks: Option<BlsKeyState> = match params.bls_key {
+                            .Some(bk) => .Some(BlsKeyState {
+                                key_192: bk.bls_pubkey.clone(),
+                                key_hash: aorta_crypto.blake2b_256(bk.bls_pubkey.view_of()),
+                                registered_in: state.current_epoch,
+                            }),
+                            .None => .None,
+                        }
+                        if new_bls_h is .Some(nh) {
+                            let _ = state.bls_key_hashes.insert(nh)
+                        }
+                        PoolRecord {
+                            params: params.clone(),
+                            retiring_epoch: .None,
+                            last_ocert_counter: .None,
+                            blocks_minted_in_epoch: 0u64,
+                            deposit: state.pparams.pool_deposit,
+                            bls_key_state: move new_bks,
+                        }
                     },
                     .Some(existing) => {
                         if record_undo && undo.prev_future_pool_params is .None {
                             undo.prev_future_pool_params = .Some(state.future_pool_params.clone())
+                        }
+                        let active_bls_h: Option<aorta_types.Hash32> = match existing.bls_key_state {
+                            .Some(bks) => .Some(bks.key_hash),
+                            .None => bls_hash_opt(existing.params.bls_key),
+                        }
+                        let old_future_bls_h: Option<aorta_types.Hash32> =
+                            match state.future_pool_params.get_view(params.operator) {
+                                .Some(fp) => bls_hash_opt(fp.bls_key),
+                                .None => .None,
+                            }
+                        if old_future_bls_h is .Some(ofh) && Option.Some(ofh) != active_bls_h {
+                            let _ = state.bls_key_hashes.remove(ofh)
+                        }
+                        if new_bls_h is .Some(nh) {
+                            let _ = state.bls_key_hashes.insert(nh)
                         }
                         state.future_pool_params.insert(params.operator, params.clone())
                         PoolRecord {
@@ -859,6 +1066,7 @@ priv fn apply_certs_withdrawals_gov_inner(
                             last_ocert_counter: existing.last_ocert_counter,
                             blocks_minted_in_epoch: existing.blocks_minted_in_epoch,
                             deposit: existing.deposit,
+                            bls_key_state: existing.bls_key_state,
                         }
                     },
                 }
@@ -880,6 +1088,7 @@ priv fn apply_certs_withdrawals_gov_inner(
                         last_ocert_counter: existing.last_ocert_counter,
                         blocks_minted_in_epoch: existing.blocks_minted_in_epoch,
                         deposit: existing.deposit,
+                        bls_key_state: existing.bls_key_state,
                     },
                 )
                 push_unique_pool(mut touched_pools, pool_id)
@@ -1232,6 +1441,31 @@ priv fn apply_certs_withdrawals_gov_inner(
                     }
                 }
             }
+        }
+    }
+
+    if state.current_era == .Dijkstra {
+        for dd in body.direct_deposits {
+            let cred = validate_reward_account_net(dd.reward_account.view_of(), expected_net)?
+            let .Some(acc) = state.accounts.get_cloned(cred) else {
+                fail .StakeAccountNotRegistered
+            }
+            if record_undo {
+                record_undo_account(mut undo, state.accounts, cred)
+            }
+            state_put_account(
+                mut state,
+                cred,
+                StakeAccount {
+                    registered: acc.registered,
+                    deposit: acc.deposit,
+                    reward_balance: aorta_types.Coin {
+                        lovelace: acc.reward_balance.lovelace + dd.coin.lovelace,
+                    },
+                    delegated_pool: acc.delegated_pool,
+                    delegated_drep: acc.delegated_drep,
+                },
+            )
         }
     }
 

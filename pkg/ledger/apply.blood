@@ -51,6 +51,8 @@ priv fn empty_ledger_undo(state: LedgerState) -> LedgerUndo {
         prev_gen_delegs: .None,
         prev_pending_pp_updates: .None,
         prev_last_is_ebb: state.last_is_ebb,
+        prev_bls_key_hashes: .None,
+        prev_last_eb_announcement: .None,
     }
 }
 
@@ -89,6 +91,8 @@ priv fn capture_pre_epoch_snapshot(state: LedgerState) -> PreEpochSnapshot {
         avvm_utxos_snapshot,
         gen_delegs: state.gen_delegs.clone(),
         pending_pp_updates: state.pending_pp_updates.clone(),
+        bls_key_hashes: state.bls_key_hashes.clone(),
+        last_eb_announcement: state.last_eb_announcement.clone(),
     }
 }
 
@@ -155,6 +159,8 @@ priv fn restore_from_undo(mut state: LedgerState, move undo: LedgerUndo) {
             }
             state.gen_delegs = move snap.gen_delegs
             state.pending_pp_updates = move snap.pending_pp_updates
+            state.bls_key_hashes = move snap.bls_key_hashes
+            state.last_eb_announcement = snap.last_eb_announcement
             if is_disk_backed {
                 for pair in move undo.prev_accounts {
                     match move pair.1 {
@@ -257,6 +263,12 @@ priv fn restore_from_undo(mut state: LedgerState, move undo: LedgerUndo) {
             if move undo.prev_avvm_utxos is .Some(av) {
                 state.avvm_utxos = move av
             }
+            if move undo.prev_bls_key_hashes is .Some(bkh) {
+                state.bls_key_hashes = move bkh
+            }
+            if undo.prev_last_eb_announcement is .Some(lea) {
+                state.last_eb_announcement = lea
+            }
             state.num_dormant_epochs = undo.prev_num_dormant_epochs
             state.treasury = undo.prev_treasury
             state.nonce_state = move undo.prev_nonce_state
@@ -297,6 +309,10 @@ pub fn compute_block_body_hash_and_size_for_era(
     era: aorta_types.Era,
     block: aorta_codec.ConwayBlock,
 ) -> (aorta_types.Hash32, u64) {
+    if era == .Dijkstra {
+        let body_wire = block.encode_dijkstra_body()
+        return (aorta_crypto.blake2b_256(body_wire.view_of()), body_wire.len())
+    }
     let is_three_section: bool = match era {
         .Shelley | .Allegra | .Mary => true,
         _ => false,
@@ -381,6 +397,46 @@ pub fn apply_block(
     aorta_crypto.PraosVrf,
 } fails { LedgerError } {
     apply_post_byron_block_for_era(mut state, .None, block, validate_header_sig)?
+}
+
+pub fn verify_leios_certificate(
+    committee: [LeiosSeatState],
+    threshold: rational.Rational,
+    msg: [u8],
+    cert: aorta_codec.LeiosCertificate,
+) fails { LedgerError } {
+    let n = committee.len()
+    if n > 65_536u64 {
+        fail .ConsensusFailure
+    }
+    let expected_len = (n + 7u64) / 8u64
+    if cert.signers.len() != expected_len {
+        fail .ConsensusFailure
+    }
+    let total_weight = rational.Rational.zero()
+    let signer_pks: Vec<Vec<u8>> = Vec.new()
+    for idx in 0u64..n {
+        let byte_ix = idx / 8u64
+        let bit_ix = 7u64 - (idx % 8u64)
+        let bit_set = ((cert.signers[byte_ix].to_u64() >> bit_ix) & 1u64) != 0u64
+        if bit_set {
+            let .Some(pk_bytes) = committee[idx].bls_key_192 else {
+                fail .CryptoFailure
+            }
+            total_weight = total_weight.add(committee[idx].weight)
+            signer_pks.push(pk_bytes.clone())
+        }
+    }
+    if threshold.gt(total_weight) {
+        fail .ConsensusFailure
+    }
+    if !aorta_crypto.bls12_381_leios_verify_agg_sig(
+        signer_pks.view_of(),
+        msg,
+        cert.signature,
+    ) {
+        fail .CryptoFailure
+    }
 }
 
 pub fn apply_post_byron_block_for_era(
@@ -494,6 +550,22 @@ pub fn apply_post_byron_block_for_era(
         if computed_body_size != block.header.body.block_body_size {
             fail .BlockBodySizeMismatch
         }
+        if state.current_era == .Dijkstra {
+            if block.header.body.protocol_version.major < state.pparams.protocol_version.major {
+                fail .ConsensusFailure
+            }
+            if block.peras_certificate.is_some() {
+                fail .ConsensusFailure
+            }
+            if block.header.body.block_body_contains_leios_cert != block.leios_certificate.is_some() {
+                fail .ConsensusFailure
+            }
+            if block.header.body.eb_references_announcement is .Some(eb_ref) {
+                if eb_ref.eb_size > state.pparams.max_endorser_block_references_size {
+                    fail .BlockBodySizeMismatch
+                }
+            }
+        }
 
         let issuer_pool_id = aorta_types.PoolId {
             hash: aorta_crypto.blake2b_224(block.header.body.issuer_vkey),
@@ -534,7 +606,60 @@ pub fn apply_post_byron_block_for_era(
                     }
                 },
             }
-            aorta_crypto.blake2b_256(block.header.encode_wire().view_of())
+            let hdr_wire = if !block.header.raw_header.is_empty() {
+                block.header.raw_header.clone()
+            } else {
+                block.header.encode_for_era(state.current_era)
+            }
+            aorta_crypto.blake2b_256(hdr_wire.view_of())
+        }
+
+        if state.current_era == .Dijkstra {
+            if block.leios_certificate is .Some(leios_cert) {
+                if tx_count > 0u64 {
+                    fail .ConsensusFailure
+                }
+                let .Some(ann) = state.last_eb_announcement else {
+                    fail .ConsensusFailure
+                }
+                if !ann.is_applied {
+                    fail .ConsensusFailure
+                }
+                let ann_epoch = state.slot_to_epoch(ann.slot)
+                if target_epoch.raw != ann_epoch.raw {
+                    fail .ConsensusFailure
+                }
+                let slot_ms = if state.slot_length_ms == 0u64 { 1_000u64 } else { state.slot_length_ms }
+                let delay_ms = 3u64 * state.pparams.leios_announcement_period_length
+                    + state.pparams.leios_vote_period_length
+                    + state.pparams.leios_diffusion_period_length
+                let delay_slots = (delay_ms + slot_ms - 1u64) / slot_ms
+                if block_slot.raw < ann.slot.raw + delay_slots {
+                    fail .ConsensusFailure
+                }
+                verify_leios_certificate(
+                    state.snapshots.set.leios_committee.view_of(),
+                    state.pparams.leios_quorum_stake_threshold,
+                    ann.header_hash.bytes,
+                    leios_cert,
+                )?
+                if undo.prev_last_eb_announcement is .None {
+                    undo.prev_last_eb_announcement = .Some(state.last_eb_announcement.clone())
+                }
+                state.last_eb_announcement = .None
+            }
+            if block.header.body.eb_references_announcement is .Some(eb_ref) {
+                if undo.prev_last_eb_announcement is .None {
+                    undo.prev_last_eb_announcement = .Some(state.last_eb_announcement.clone())
+                }
+                state.last_eb_announcement = .Some(EbAnnouncement {
+                    eb_hash: eb_ref.eb_hash,
+                    eb_size: eb_ref.eb_size,
+                    slot: block_slot,
+                    header_hash,
+                    is_applied: true,
+                })
+            }
         }
 
         let total_mem: u64 = 0u64
@@ -625,6 +750,7 @@ pub fn apply_post_byron_block_for_era(
                     last_ocert_counter: .Some(block.header.body.operational_cert.sequence_number),
                     blocks_minted_in_epoch: rec.blocks_minted_in_epoch + 1u64,
                     deposit: rec.deposit,
+                    bls_key_state: rec.bls_key_state,
                 },
             )
             push_unique_pool(mut touched_pools, issuer_pool_id)
