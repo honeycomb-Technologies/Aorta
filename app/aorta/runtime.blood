@@ -20,6 +20,11 @@ priv const OUTBOUND_MATURE_ROTATE_MIN_AGE_NS: u64 = 1_500_000_000_000u64
 priv const OUTBOUND_MATURE_ROTATE_INTERVAL_NS: u64 = 60_000_000_000u64
 priv const OUTBOUND_MATURE_COOLDOWN_NS: u64 = 600_000_000_000u64
 priv const OUTBOUND_TARGET_PULLERS: u64 = 6u64
+priv const INBOUND_WORKER_COUNT: u64 = 32u64
+priv const INBOUND_ACCEPT_QUEUE_CAP: u64 = 64u64
+priv const INBOUND_WARM_PRESSURE_THRESHOLD: u64 = 24u64
+priv const INBOUND_NON_PULLER_MAX_AGE_NS: u64 = 180_000_000_000u64
+priv const INBOUND_IDLE_NO_ACTIVITY_NS: u64 = 120_000_000_000u64
 priv const NTN_ACCEPT_TOKEN: std.sys.Token = std.sys.Token { raw: 101u64 }
 priv const NTC_ACCEPT_TOKEN: std.sys.Token = std.sys.Token { raw: 102u64 }
 
@@ -837,6 +842,8 @@ priv fn handle_ntn_connection(
     let is_block_puller: bool = false
     let last_await_seq: u64 = 0u64
     let last_await_check_ns: u64 = 0u64
+    let connected_at_ns: u64 = std.sys.Clock.now()
+    let last_activity_ns: u64 = connected_at_ns
     defer {
         if is_block_puller {
             metrics.with(|m| { let _ = m.peer_pullers.fetch_sub(1u64, .Relaxed) })
@@ -844,6 +851,20 @@ priv fn handle_ntn_connection(
     }
 
     while shutdown_flag.load(.Relaxed) == 0u64 {
+        let loop_now_ns: u64 = std.sys.Clock.now()
+        if !cs_awaiting && !(leios_active && ln_awaiting)
+            && loop_now_ns >= last_activity_ns
+            && (loop_now_ns - last_activity_ns) >= INBOUND_IDLE_NO_ACTIVITY_NS
+        {
+            break
+        }
+        if !is_block_puller
+            && loop_now_ns >= connected_at_ns
+            && (loop_now_ns - connected_at_ns) >= INBOUND_NON_PULLER_MAX_AGE_NS
+            && metrics.with(|m| m.peer_inbound.load(.Relaxed)) >= INBOUND_WARM_PRESSURE_THRESHOLD
+        {
+            break
+        }
         if cs_awaiting {
             let cur_seq: u64 = metrics.with(|m| m.recent_seq.load(.Acquire) + m.rollbacks_total.load(.Acquire))
             let now_ns: u64 = std.sys.Clock.now()
@@ -906,6 +927,7 @@ priv fn handle_ntn_connection(
             .Err(.Timeout) => continue,
             .Err(_) => break,
         }
+        last_activity_ns = std.sys.Clock.now()
 
         match ready {
             .KeepAlive => {
@@ -1165,6 +1187,104 @@ priv fn run_ntn_worker(
     }
 }
 
+@derive(Copy)
+priv struct InboundNtnConfig {
+    magic: aorta_types.NetworkMagic,
+    local_ps_mode: aorta_ouroboros.PeerSharingMode,
+    peras_enabled: bool,
+    experimental_protocols_enabled: bool,
+    allow_loopback: bool,
+}
+
+priv fn run_inbound_ntn_accept_driver(
+    listener: std.os.Fd,
+    mut poller: std.sys.Poller,
+    move conn_sink: std.sync.Sink<std.os.Fd>,
+    shutdown_flag: std.sync.Atomic<u64>,
+) needs { std.sys.Net, std.sys.Poll } {
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(16u64)
+    while shutdown_flag.load(.Relaxed) == 0u64 {
+        events.clear()
+        let pr: Result<u64, std.sys.IoError> = try {
+            Result.Ok(std.sys.Poll.wait(mut poller, mut events, .Some(RUNTIME_POLL_STEP_NS))?)
+        } catch {
+            err => Result.Err(err),
+        }
+        if pr is .Err(_) { continue }
+        loop {
+            if shutdown_flag.load(.Relaxed) != 0u64 { break }
+            let acc: Result<std.os.Fd, std.sys.IoError> = try {
+                Result.Ok(std.sys.Net.accept_nonblocking(listener)?)
+            } catch {
+                err => Result.Err(err),
+            }
+            match move acc {
+                .Ok(fd) => {
+                    match conn_sink.try_send(move fd) {
+                        .Ok(()) => {},
+                        .Err(.Full { item }) => std.sys.Net.close_quiet(move item),
+                        .Err(.Closed { item }) => std.sys.Net.close_quiet(move item),
+                    }
+                }
+                .Err(err) => {
+                    if err.is_interrupted() { continue }
+                    break
+                }
+            }
+        }
+    }
+    std.sync.Sink.close(conn_sink)
+    std.sync.Sink.release(move conn_sink)
+}
+
+priv fn run_inbound_ntn_workers_and_accept(
+    next_slot: u64,
+    worker_count: u64,
+    listener: std.os.Fd,
+    mut poller: std.sys.Poller,
+    conn_ch: std.sync.Channel<std.os.Fd>,
+    move conn_sink: std.sync.Sink<std.os.Fd>,
+    cfg: InboundNtnConfig,
+    shared_peers: std.sync.Shared<std.sync.Mutex<Vec<aorta_ouroboros.PeerAddress>>>,
+    leios_feed: std.sync.Shared<std.sync.Mutex<LeiosRelayFeed>>,
+    cmd_sink: std.sync.Sink<NodeCommand>,
+    metrics: std.sync.Shared<NodeMetrics>,
+    shutdown_flag: std.sync.Atomic<u64>,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+    if next_slot >= worker_count {
+        run_inbound_ntn_accept_driver(listener, mut poller, move conn_sink, shutdown_flag)
+        return ()
+    }
+    scope {
+        let w = fork {
+            let s = std.sync.Sink.share(cmd_sink)
+            defer std.sync.Sink.release(move s)
+            let m = metrics.share()
+            defer m.release()
+            let sp = shared_peers.share()
+            defer std.sync.Shared.release_mutex(move sp)
+            let lf = leios_feed.share()
+            defer std.sync.Shared.release_mutex(move lf)
+            run_ntn_worker(conn_ch, cfg.magic, cfg.local_ps_mode, cfg.peras_enabled, cfg.experimental_protocols_enabled, cfg.allow_loopback, sp, lf, s, m, shutdown_flag)
+        }
+        run_inbound_ntn_workers_and_accept(
+            next_slot + 1u64,
+            worker_count,
+            listener,
+            mut poller,
+            conn_ch,
+            move conn_sink,
+            cfg,
+            shared_peers,
+            leios_feed,
+            cmd_sink,
+            metrics,
+            shutdown_flag,
+        )
+        std.tasks.Task.join_ok(move w)
+    }
+}
+
 priv fn run_ntn_tcp_server(
     move listener: std.os.Fd,
     magic: aorta_types.NetworkMagic,
@@ -1210,94 +1330,29 @@ priv fn run_ntn_tcp_server(
     }
     if reg_res is .Err(_) { return () }
 
-    let conn_ch = std.sync.Channel.new<std.os.Fd>(16u64)
+    let conn_ch = std.sync.Channel.new<std.os.Fd>(INBOUND_ACCEPT_QUEUE_CAP)
     let conn_sink = conn_ch.sink()
-    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(8u64)
-
-    scope {
-        let w0 = fork {
-            let s = std.sync.Sink.share(cmd_sink)
-            defer std.sync.Sink.release(move s)
-            let m = metrics.share()
-            defer m.release()
-            let sp = shared_peers.share()
-            defer std.sync.Shared.release_mutex(move sp)
-            let lf = leios_feed.share()
-            defer std.sync.Shared.release_mutex(move lf)
-            run_ntn_worker(conn_ch, magic, local_ps_mode, peras_enabled, experimental_protocols_enabled, allow_loopback, sp, lf, s, m, shutdown_flag)
-        }
-        let w1 = fork {
-            let s = std.sync.Sink.share(cmd_sink)
-            defer std.sync.Sink.release(move s)
-            let m = metrics.share()
-            defer m.release()
-            let sp = shared_peers.share()
-            defer std.sync.Shared.release_mutex(move sp)
-            let lf = leios_feed.share()
-            defer std.sync.Shared.release_mutex(move lf)
-            run_ntn_worker(conn_ch, magic, local_ps_mode, peras_enabled, experimental_protocols_enabled, allow_loopback, sp, lf, s, m, shutdown_flag)
-        }
-        let w2 = fork {
-            let s = std.sync.Sink.share(cmd_sink)
-            defer std.sync.Sink.release(move s)
-            let m = metrics.share()
-            defer m.release()
-            let sp = shared_peers.share()
-            defer std.sync.Shared.release_mutex(move sp)
-            let lf = leios_feed.share()
-            defer std.sync.Shared.release_mutex(move lf)
-            run_ntn_worker(conn_ch, magic, local_ps_mode, peras_enabled, experimental_protocols_enabled, allow_loopback, sp, lf, s, m, shutdown_flag)
-        }
-        let w3 = fork {
-            let s = std.sync.Sink.share(cmd_sink)
-            defer std.sync.Sink.release(move s)
-            let m = metrics.share()
-            defer m.release()
-            let sp = shared_peers.share()
-            defer std.sync.Shared.release_mutex(move sp)
-            let lf = leios_feed.share()
-            defer std.sync.Shared.release_mutex(move lf)
-            run_ntn_worker(conn_ch, magic, local_ps_mode, peras_enabled, experimental_protocols_enabled, allow_loopback, sp, lf, s, m, shutdown_flag)
-        }
-
-        while shutdown_flag.load(.Relaxed) == 0u64 {
-            events.clear()
-            let pr: Result<u64, std.sys.IoError> = try {
-                Result.Ok(std.sys.Poll.wait(mut poller, mut events, .Some(RUNTIME_POLL_STEP_NS))?)
-            } catch {
-                err => Result.Err(err),
-            }
-            if pr is .Err(_) { continue }
-            loop {
-                if shutdown_flag.load(.Relaxed) != 0u64 { break }
-                let acc: Result<std.os.Fd, std.sys.IoError> = try {
-                    Result.Ok(std.sys.Net.accept_nonblocking(listener)?)
-                } catch {
-                    err => Result.Err(err),
-                }
-                match move acc {
-                    .Ok(fd) => {
-                        match conn_sink.try_send(move fd) {
-                            .Ok(()) => {},
-                            .Err(.Full { item }) => std.sys.Net.close_quiet(move item),
-                            .Err(.Closed { item }) => std.sys.Net.close_quiet(move item),
-                        }
-                    }
-                    .Err(err) => {
-                        if err.is_interrupted() { continue }
-                        break
-                    }
-                }
-            }
-        }
-
-        std.sync.Sink.close(conn_sink)
-        std.sync.Sink.release(move conn_sink)
-        std.tasks.Task.join_ok(move w0)
-        std.tasks.Task.join_ok(move w1)
-        std.tasks.Task.join_ok(move w2)
-        std.tasks.Task.join_ok(move w3)
+    let cfg = InboundNtnConfig {
+        magic,
+        local_ps_mode,
+        peras_enabled,
+        experimental_protocols_enabled,
+        allow_loopback,
     }
+    run_inbound_ntn_workers_and_accept(
+        0u64,
+        INBOUND_WORKER_COUNT,
+        listener,
+        mut poller,
+        conn_ch,
+        move conn_sink,
+        cfg,
+        shared_peers,
+        leios_feed,
+        cmd_sink,
+        metrics,
+        shutdown_flag,
+    )
     std.sync.Channel.close_drain(move conn_ch, |move fd| std.sys.Net.close_quiet(move fd))
 }
 
@@ -5160,7 +5215,7 @@ pub fn run_node_with_shutdown_and_port(
             fail NodeError.InvalidState { message: "invalid --host-addr '${args.host_addr}'" }
         }
         let l_res: Result<std.os.Fd, std.sys.IoError> = try {
-            Result.Ok(std.sys.Net.listen(bind_addr, std.sys.ListenOptions { backlog: 16 })?)
+            Result.Ok(std.sys.Net.listen(bind_addr, std.sys.ListenOptions { backlog: 64 })?)
         } catch {
             err => Result.Err(err),
         }
