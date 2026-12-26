@@ -7091,3 +7091,359 @@ test "P3.3 live runtime --sqlite-index-expanded records expanded_from_height and
     }
 }
 
+priv fn forge_devnet_chain_from_origin(
+    config_path: str,
+    topology_path: str,
+    db_path: str,
+    p: DevnetPoolManifest,
+    start_slot: u64,
+    min_slot_gap: u64,
+    target_blocks: u64,
+    max_scan_slot: u64,
+) -> Vec<(u64, Vec<u8>)>
+    needs {
+        std.sys.Host,
+        aorta_crypto.Sodium,
+        aorta_crypto.PraosVrf,
+    }
+    fails { NodeError }
+{
+    let m = std.sync.Shared.new(NodeMetrics.new(true))
+    defer m.release()
+    let args = RunArgs {
+        config_path: config_path.clone(),
+        topology_path: topology_path.clone(),
+        database_path: db_path.clone(),
+        socket_path: .None,
+        host_addr: "127.0.0.1",
+        port: 0u16,
+        credentials: .LocalFiles {
+            paths: aorta_keys.KeyPaths {
+                vrf_skey_path: p.vrf_skey_path.clone(),
+                kes_skey_path: p.kes_skey_path.clone(),
+                opcert_path: p.opcert_path.clone(),
+            },
+        },
+        metrics_addr: .None,
+        log_level: .Error,
+        log_format: .Json,
+        validate_db: false,
+        max_slots: .None,
+        slot_length_ms: .Some(100u64),
+        system_start_now: true,
+        disable_peer_sync: true,
+    }
+    let bp = NodeCore.open(args, m.share(), NodeLogger.new(.Error, .Json))?
+    defer bp.close()
+    let out_blocks: Vec<(u64, Vec<u8>)> = Vec.new()
+    let last_forged_slot: u64 = 0u64
+    let s: u64 = if start_slot == 0u64 { 1u64 } else { start_slot }
+    while s <= max_scan_slot && out_blocks.len() < target_blocks {
+        if last_forged_slot == 0u64 || s >= last_forged_slot + min_slot_gap {
+            let (next_bp, tick_out) = bp.on_slot_tick(aorta_types.SlotNo { raw: s })
+            bp = move next_bp
+            if tick_out is .ForgedAndAdopted { slot, envelope_wire, .. } {
+                last_forged_slot = slot.raw
+                out_blocks.push((slot.raw, envelope_wire))
+            }
+        }
+        s += 1u64
+    }
+    out_blocks
+}
+
+test "P3.4 NodeCore GenesisMode enforces LoE hold, rejects stalled dense short fork, switches to denser honest chain, and transitions to Praos" {
+    provide {
+        std.sys.Host,
+        aorta_crypto.Sodium,
+        aorta_crypto.PraosVrf,
+    } {
+        let td = std.r#test.TempDir.with_prefix("aorta_p34_genesis")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.join(td, "devnet")?
+
+        let manifest = run_devnet_init(DevnetInitArgs {
+            out_dir: root,
+            pools: 2u64,
+            magic: aorta_types.NetworkMagic { raw: 42u32 },
+            slot_length_ms: 100u64,
+            epoch_length: 120u64,
+            slots_per_kes_period: 120u64,
+            base_port: 39720u16,
+        })?
+        let p0 = manifest.pools[0]
+        let p1 = manifest.pools[1]
+
+        let sparse_blocks = forge_devnet_chain_from_origin(
+            p0.config_path,
+            p0.topology_path,
+            p0.db_path,
+            p0,
+            1u64,
+            6u64,
+            6u64,
+            80u64,
+        )?
+        assert sparse_blocks.len() == 6u64
+
+        let adv_db = std.r#test.TempDir.join(td, "adv-bp-db")?
+        let adv_blocks = forge_devnet_chain_from_origin(
+            p1.config_path,
+            p1.topology_path,
+            adv_db,
+            p1,
+            1u64,
+            1u64,
+            4u64,
+            20u64,
+        )?
+        assert adv_blocks.len() == 4u64
+
+        let dense_db = std.r#test.TempDir.join(td, "dense-bp-db")?
+        let dense_blocks = forge_devnet_chain_from_origin(
+            p1.config_path,
+            p1.topology_path,
+            dense_db,
+            p1,
+            adv_blocks[0].0 + 1u64,
+            1u64,
+            10u64,
+            80u64,
+        )?
+        assert dense_blocks.len() >= 8u64
+
+        let relay_cfg_raw = std.sys.Fs.read_text(manifest.relay_config_path)?
+        let genesis_cfg_raw = relay_cfg_raw.replace("PraosMode", "GenesisMode")
+        std.sys.write_text(manifest.relay_config_path, genesis_cfg_raw)?
+
+        let m_rel = std.sync.Shared.new(NodeMetrics.new(true))
+        defer m_rel.release()
+        let relay_args = RunArgs {
+            config_path: manifest.relay_config_path.clone(),
+            topology_path: manifest.relay_topology_path.clone(),
+            database_path: manifest.relay_db_path.clone(),
+            socket_path: .None,
+            host_addr: "127.0.0.1",
+            port: 0u16,
+            credentials: .Relay,
+            metrics_addr: .None,
+            log_level: .Error,
+            log_format: .Json,
+            validate_db: true,
+            max_slots: .None,
+            slot_length_ms: .Some(100u64),
+            system_start_now: true,
+            disable_peer_sync: false,
+        }
+        let relay = NodeCore.open(relay_args, m_rel.share(), NodeLogger.new(.Error, .Json))?
+        defer relay.close()
+
+        assert relay.selector.is_syncing
+        assert m_rel.with(|m| m.syncing.load(.Relaxed)) == 1u64
+        let stab_w = relay.ledger.praos_params.stability_window()
+        assert stab_w == 12u64
+        assert sparse_blocks[sparse_blocks.len() - 1u64].0 > stab_w
+        assert adv_blocks[adv_blocks.len() - 1u64].0 < stab_w
+
+        for i in 0u64..sparse_blocks.len() {
+            let out = relay.on_inbound_block(sparse_blocks[i].1.clone())
+            assert out is .Adopted { rolled_back: 0u64, .. }
+        }
+        assert relay.chain_db.immutable_block_count() == 0u64
+        assert relay.selector.immutable_prefix_len() == 0u64
+
+        let sparse_tip_slot = sparse_blocks[sparse_blocks.len() - 1u64].0
+        for i in 0u64..adv_blocks.len() {
+            let adv_out = relay.on_inbound_block(adv_blocks[i].1.clone())
+            assert adv_out is .StoredFork { .. }
+        }
+        assert relay.ledger.tip.block_no.raw == 5u64
+        assert relay.ledger.tip.point is .Block { slot: ts, .. } && ts.raw == sparse_tip_slot
+
+        let switched_idx: Option<u64> = .None
+        for i in 0u64..dense_blocks.len() {
+            let d_slot = dense_blocks[i].0
+            let out = relay.on_inbound_block(dense_blocks[i].1.clone())
+            if d_slot < stab_w {
+                assert out is .StoredFork { .. }
+            }
+            if out is .Adopted { rolled_back, .. } {
+                assert rolled_back == 6u64
+                switched_idx = .Some(i)
+                break
+            }
+        }
+        let .Some(sw_i) = switched_idx else {
+            assert false
+            return
+        }
+        assert dense_blocks[sw_i].0 >= stab_w
+        assert relay.chain_db.immutable_block_count() == 0u64
+
+        for i in (sw_i + 1u64)..dense_blocks.len() {
+            let ext_out = relay.on_inbound_block(dense_blocks[i].1.clone())
+            assert ext_out is .Adopted { rolled_back: 0u64, .. }
+        }
+
+        let dense_tip_slot = dense_blocks[dense_blocks.len() - 1u64].0
+        relay.selector.set_loe_horizon(.Some(aorta_types.SlotNo { raw: dense_tip_slot + 10u64 }))
+        let (relay2, tick1) = relay.on_slot_tick(aorta_types.SlotNo { raw: dense_tip_slot + 1u64 })
+        relay = move relay2
+        assert tick1 is .RelayTick
+        assert relay.selector.is_syncing
+        assert relay.chain_db.immutable_block_count() == 0u64
+
+        relay.selector.set_loe_horizon(.Some(aorta_types.SlotNo { raw: dense_tip_slot }))
+        let (relay3, tick2) = relay.on_slot_tick(aorta_types.SlotNo { raw: dense_tip_slot + 1u64 })
+        relay = move relay3
+        assert tick2 is .RelayTick
+        assert !relay.selector.is_syncing
+        assert m_rel.with(|m| m.syncing.load(.Relaxed)) == 0u64
+        let k = relay.ledger.praos_params.security_param
+        assert relay.chain_db.immutable_block_count() == dense_blocks.len() - k
+        assert relay.selector.immutable_prefix_len() == dense_blocks.len() - k
+    }
+}
+
+test "P3.4 NodeCore GenesisMode rescues from stalled short fork arriving first and handles <= k Praos fork" {
+    provide {
+        std.sys.Host,
+        aorta_crypto.Sodium,
+        aorta_crypto.PraosVrf,
+    } {
+        let td = std.r#test.TempDir.with_prefix("aorta_p34_rescue")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.join(td, "devnet")?
+
+        let manifest = run_devnet_init(DevnetInitArgs {
+            out_dir: root,
+            pools: 2u64,
+            magic: aorta_types.NetworkMagic { raw: 43u32 },
+            slot_length_ms: 100u64,
+            epoch_length: 120u64,
+            slots_per_kes_period: 120u64,
+            base_port: 39740u16,
+        })?
+        let p0 = manifest.pools[0]
+        let p1 = manifest.pools[1]
+
+        let sparse_blocks = forge_devnet_chain_from_origin(
+            p0.config_path,
+            p0.topology_path,
+            p0.db_path,
+            p0,
+            1u64,
+            4u64,
+            6u64,
+            80u64,
+        )?
+        assert sparse_blocks.len() == 6u64
+
+        let short_db = std.r#test.TempDir.join(td, "short-bp-db")?
+        let short_blocks = forge_devnet_chain_from_origin(
+            p1.config_path,
+            p1.topology_path,
+            short_db,
+            p1,
+            1u64,
+            1u64,
+            4u64,
+            20u64,
+        )?
+        assert short_blocks.len() == 4u64
+
+        let fork_p1_db = std.r#test.TempDir.join(td, "p1-fork-db")?
+        let m_bp1 = std.sync.Shared.new(NodeMetrics.new(true))
+        defer m_bp1.release()
+        let bp1_args = RunArgs {
+            config_path: p1.config_path.clone(),
+            topology_path: p1.topology_path.clone(),
+            database_path: fork_p1_db,
+            socket_path: .None,
+            host_addr: "127.0.0.1",
+            port: 0u16,
+            credentials: .LocalFiles {
+                paths: aorta_keys.KeyPaths {
+                    vrf_skey_path: p1.vrf_skey_path.clone(),
+                    kes_skey_path: p1.kes_skey_path.clone(),
+                    opcert_path: p1.opcert_path.clone(),
+                },
+            },
+            metrics_addr: .None,
+            log_level: .Error,
+            log_format: .Json,
+            validate_db: false,
+            max_slots: .None,
+            slot_length_ms: .Some(100u64),
+            system_start_now: true,
+            disable_peer_sync: true,
+        }
+        let bp1 = NodeCore.open(bp1_args, m_bp1.share(), NodeLogger.new(.Error, .Json))?
+        for i in 0u64..4u64 {
+            assert bp1.on_inbound_block(sparse_blocks[i].1.clone()) is .Adopted { .. }
+        }
+        let tip4_slot = sparse_blocks[3].0
+        let shallow_fork: Vec<Vec<u8>> = Vec.new()
+        let scan_s = tip4_slot + 1u64
+        while scan_s < tip4_slot + 40u64 && shallow_fork.len() < 3u64 {
+            let (nbp, out) = bp1.on_slot_tick(aorta_types.SlotNo { raw: scan_s })
+            bp1 = move nbp
+            if out is .ForgedAndAdopted { envelope_wire, .. } {
+                shallow_fork.push(envelope_wire)
+            }
+            scan_s += 1u64
+        }
+        bp1.close()
+        assert shallow_fork.len() == 3u64
+
+        let relay_cfg_raw = std.sys.Fs.read_text(manifest.relay_config_path)?
+        std.sys.write_text(manifest.relay_config_path, relay_cfg_raw.replace("PraosMode", "GenesisMode"))?
+
+        let m_rel = std.sync.Shared.new(NodeMetrics.new(true))
+        defer m_rel.release()
+        let relay = NodeCore.open(RunArgs {
+            config_path: manifest.relay_config_path.clone(),
+            topology_path: manifest.relay_topology_path.clone(),
+            database_path: manifest.relay_db_path.clone(),
+            socket_path: .None,
+            host_addr: "127.0.0.1",
+            port: 0u16,
+            credentials: .Relay,
+            metrics_addr: .None,
+            log_level: .Error,
+            log_format: .Json,
+            validate_db: true,
+            max_slots: .None,
+            slot_length_ms: .Some(100u64),
+            system_start_now: true,
+            disable_peer_sync: false,
+        }, m_rel.share(), NodeLogger.new(.Error, .Json))?
+        defer relay.close()
+
+        for i in 0u64..short_blocks.len() {
+            assert relay.on_inbound_block(short_blocks[i].1.clone()) is .Adopted { .. }
+        }
+        assert relay.chain_db.immutable_block_count() == 0u64
+
+        let rescued: bool = false
+        for i in 0u64..sparse_blocks.len() {
+            let out = relay.on_inbound_block(sparse_blocks[i].1.clone())
+            if out is .Adopted { rolled_back, .. } {
+                if rolled_back == 4u64 {
+                    rescued = true
+                }
+            }
+        }
+        assert rescued
+        assert relay.ledger.tip.block_no.raw == 5u64
+
+        let f0 = relay.on_inbound_block(shallow_fork[0].clone())
+        assert f0 is .StoredFork { .. }
+        let f1 = relay.on_inbound_block(shallow_fork[1].clone())
+        assert f1 is .StoredFork { .. }
+        let f2 = relay.on_inbound_block(shallow_fork[2].clone())
+        assert f2 is .Adopted { rolled_back: 2u64, .. }
+        assert relay.ledger.tip.block_no.raw == 6u64
+    }
+}
+
