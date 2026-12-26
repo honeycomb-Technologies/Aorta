@@ -123,6 +123,56 @@ pub fn validate_header_opcert_and_kes(
     kes_rel_period
 }
 
+pub fn validate_header_opcert_and_kes_for_era(
+    era: aorta_types.Era,
+    header: aorta_codec.Header,
+    params: PraosParams,
+) -> u64 needs { aorta_crypto.Sodium } fails { ConsensusError } {
+    let body = header.body
+    if params.slots_per_kes_period == 0u64 {
+        fail .CryptoFailure
+    }
+    let cur_kes_period: u64 = body.slot.raw / params.slots_per_kes_period
+    let ocert = body.operational_cert
+    let start_kes: u64 = ocert.kes_period.raw
+    if cur_kes_period < start_kes {
+        fail .KesPeriodBeforeStart
+    }
+    let kes_rel_period: u64 = cur_kes_period - start_kes
+    if kes_rel_period >= params.max_kes_evolutions
+        || kes_rel_period >= aorta_crypto.SUM6_KES_TOTAL_PERIODS
+    {
+        fail .KesPeriodExpired
+    }
+
+    let cold_vk = aorta_crypto.Ed25519PublicKey { bytes: body.issuer_vkey }
+    let ocert_msg = encode_ocert_signable(ocert.hot_vkey, ocert.sequence_number, ocert.kes_period)
+    let cold_sig = aorta_crypto.Ed25519Signature { bytes: ocert.cold_signature }
+    if !(aorta_crypto.ed25519_verify(cold_vk, ocert_msg, cold_sig) is .Valid) {
+        fail .InvalidOpCertSignature
+    }
+
+    let signed_body = if !header.raw_body.is_empty() {
+        header.raw_body.clone()
+    } else {
+        match era {
+            .Shelley | .Allegra | .Mary | .Alonzo => {
+                let enc = cbor.Encoder.new()
+                body.encode_tpraos_into(mut enc)
+                enc.finish()
+            },
+            _ => body.encode(),
+        }
+    }
+    let hot_vk = aorta_crypto.Sum6KesPublicKey { bytes: ocert.hot_vkey }
+    let kes_sig = aorta_crypto.Sum6KesSignature { bytes: header.body_signature }
+    let rel_kes_period = aorta_types.KesPeriod { raw: kes_rel_period }
+    if !(aorta_crypto.sum6_kes_verify(hot_vk, rel_kes_period, signed_body.view_of(), kes_sig) is .Valid) {
+        fail .InvalidKesSignature
+    }
+    kes_rel_period
+}
+
 pub fn validate_header(
     header: aorta_codec.Header,
     ctx: HeaderValidationContext,
@@ -199,6 +249,145 @@ pub fn validate_header(
     }
 
     let nonce_val = vrf_nonce_value(verified_output)
+    let header_hash = aorta_crypto.blake2b_256(header_wire.view_of())
+
+    ValidatedHeader {
+        header_hash,
+        pool_id,
+        slot: body.slot,
+        block_no: body.block_number,
+        vrf_leader_value: leader_val,
+        vrf_nonce_value: nonce_val,
+        ocert_seq_no: body.operational_cert.sequence_number,
+        kes_rel_period,
+    }
+}
+
+priv fn mk_tpraos_seed(slot: aorta_types.SlotNo, epoch_nonce: Nonce, tag_u64: u64) -> aorta_types.Hash32 {
+    let nonce_hash = match epoch_nonce {
+        .Neutral => aorta_types.Hash32 { bytes: [0u8; 32] },
+        .Hash(h) => h,
+    }
+    let slot_hash_buf: [u8; 8] = [0u8; 8]
+    write_u64_be(mut slot_hash_buf, 0u64, slot.raw)
+    let tag_buf: [u8; 8] = [0u8; 8]
+    write_u64_be(mut tag_buf, 0u64, tag_u64)
+    let combined: [u8; 40] = [0u8; 40]
+    for i in 0u64..8u64 {
+        combined[i] = slot_hash_buf[i]
+    }
+    for i in 0u64..32u64 {
+        combined[i + 8u64] = nonce_hash.bytes[i]
+    }
+    let seed_pre = aorta_crypto.blake2b_256(combined)
+    let xor_buf: [u8; 32] = [0u8; 32]
+    let tag_hash = aorta_crypto.blake2b_256(tag_buf)
+    for i in 0u64..32u64 {
+        xor_buf[i] = seed_pre.bytes[i] ^ tag_hash.bytes[i]
+    }
+    aorta_types.Hash32 { bytes: xor_buf }
+}
+
+pub fn validate_header_for_era(
+    era: aorta_types.Era,
+    header: aorta_codec.Header,
+    ctx: HeaderValidationContext,
+) -> ValidatedHeader needs { aorta_crypto.Sodium, aorta_crypto.PraosVrf } fails { ConsensusError } {
+    match era {
+        .Babbage | .Conway | .Dijkstra => return validate_header(header, ctx)?,
+        .Byron => fail .CryptoFailure,
+        .Shelley | .Allegra | .Mary | .Alonzo => {},
+    }
+    let body = header.body
+
+    match ctx.parent_tip.point {
+        .Origin => {
+            if body.block_number.raw != 0u64 {
+                fail .InvalidBlockNumber
+            }
+            if !(body.prev_hash is .None) {
+                fail .InvalidPrevHash
+            }
+        }
+        .Block { slot: parent_slot, hash: parent_hash } => {
+            if ctx.parent_tip.block_no.raw == 18_446_744_073_709_551_615u64
+                || body.block_number.raw != ctx.parent_tip.block_no.raw + 1u64
+            {
+                fail .InvalidBlockNumber
+            }
+            if body.slot.raw <= parent_slot.raw {
+                fail .SlotNotStrictlyIncreasing
+            }
+            match body.prev_hash {
+                .Some(ph) if ph == parent_hash => {}
+                _ => fail .InvalidPrevHash,
+            }
+        }
+    }
+
+    let header_wire = header.encode_wire()
+    if header_wire.len() > ctx.params.max_header_size {
+        fail .HeaderTooLarge
+    }
+    if body.block_body_size > ctx.params.max_block_body_size {
+        fail .BodyTooLarge
+    }
+
+    let cold_vk = aorta_crypto.Ed25519PublicKey { bytes: body.issuer_vkey }
+    let pool_id = aorta_crypto.pool_id_from_vkey(cold_vk)
+    let .Some(pool_info) = ctx.pool_info else {
+        fail .UnknownPool
+    }
+    if pool_info.pool_id != pool_id {
+        fail .UnknownPool
+    }
+
+    let kes_rel_period: u64 = validate_header_opcert_and_kes_for_era(era, header, ctx.params)?
+
+    check_ocert_counter(pool_info.last_ocert_counter, body.operational_cert.sequence_number)?
+
+    let vrf_pk = aorta_crypto.VrfPublicKey { bytes: body.vrf_vkey }
+    let actual_vrf_kh = aorta_crypto.vrf_key_hash(vrf_pk)
+    if actual_vrf_kh != pool_info.vrf_key_hash {
+        fail .InvalidVrfKeyHash
+    }
+
+    let leader_cert = match body.leader_vrf {
+        .Some(v) => v,
+        .None => body.vrf_result,
+    }
+    let nonce_cert = match body.nonce_vrf {
+        .Some(v) => v,
+        .None => body.vrf_result,
+    }
+
+    let leader_seed = mk_tpraos_seed(body.slot, ctx.epoch_nonce, 1u64)
+    let leader_proof = aorta_crypto.Vrf03Proof { bytes: leader_cert.proof }
+    let .Some(verified_leader) = aorta_crypto.vrf03_verify(vrf_pk, leader_proof, leader_seed.bytes) else {
+        fail .InvalidVrfProof
+    }
+    if !std.crypto.ct_eq_fixed(verified_leader.bytes, leader_cert.output) {
+        fail .VrfOutputMismatch
+    }
+
+    let nonce_seed = mk_tpraos_seed(body.slot, ctx.epoch_nonce, 0u64)
+    let nonce_proof = aorta_crypto.Vrf03Proof { bytes: nonce_cert.proof }
+    let .Some(verified_nonce) = aorta_crypto.vrf03_verify(vrf_pk, nonce_proof, nonce_seed.bytes) else {
+        fail .InvalidVrfProof
+    }
+    if !std.crypto.ct_eq_fixed(verified_nonce.bytes, nonce_cert.output) {
+        fail .VrfOutputMismatch
+    }
+
+    if ctx.total_active_stake == 0u64 {
+        fail .ZeroActiveStake
+    }
+    let leader_val = aorta_crypto.blake2b_256(verified_leader.bytes)
+    if !check_leader_value(leader_val, pool_info.stake, ctx.total_active_stake, ctx.params.active_slots_coeff) {
+        fail .NotSlotLeader
+    }
+
+    let nonce_val = aorta_crypto.blake2b_256(verified_nonce.bytes)
     let header_hash = aorta_crypto.blake2b_256(header_wire.view_of())
 
     ValidatedHeader {
