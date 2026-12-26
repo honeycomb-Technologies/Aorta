@@ -14,17 +14,21 @@ priv const OUTBOUND_WORKER_COUNT: u64 = 32u64
 priv const OUTBOUND_ACTIVE_TARGET: u64 = 8u64
 priv const OUTBOUND_KNOWN_TARGET: u64 = 192u64
 priv const OUTBOUND_DEAD_END_MIN_AGE_NS: u64 = 45_000_000_000u64
-priv const OUTBOUND_DEAD_END_ROTATE_INTERVAL_NS: u64 = 15_000_000_000u64
+priv const OUTBOUND_DEAD_END_ROTATE_INTERVAL_NS: u64 = 60_000_000_000u64
 priv const OUTBOUND_DEAD_END_COOLDOWN_NS: u64 = 900_000_000_000u64
 priv const OUTBOUND_MATURE_ROTATE_MIN_AGE_NS: u64 = 1_500_000_000_000u64
-priv const OUTBOUND_MATURE_ROTATE_INTERVAL_NS: u64 = 60_000_000_000u64
+priv const OUTBOUND_MATURE_ROTATE_INTERVAL_NS: u64 = 180_000_000_000u64
 priv const OUTBOUND_MATURE_COOLDOWN_NS: u64 = 600_000_000_000u64
 priv const OUTBOUND_TARGET_PULLERS: u64 = 6u64
 priv const INBOUND_WORKER_COUNT: u64 = 32u64
 priv const INBOUND_ACCEPT_QUEUE_CAP: u64 = 64u64
+priv const INBOUND_MAX_PER_IP: u64 = 8u64
 priv const INBOUND_WARM_PRESSURE_THRESHOLD: u64 = 24u64
 priv const INBOUND_NON_PULLER_MAX_AGE_NS: u64 = 180_000_000_000u64
 priv const INBOUND_IDLE_NO_ACTIVITY_NS: u64 = 120_000_000_000u64
+priv const NTC_WORKER_COUNT: u64 = 16u64
+priv const NTC_ACCEPT_QUEUE_CAP: u64 = 32u64
+priv const BLOCK_FETCH_BATCH_SPAN: u64 = 16u64
 priv const NTN_ACCEPT_TOKEN: std.sys.Token = std.sys.Token { raw: 101u64 }
 priv const NTC_ACCEPT_TOKEN: std.sys.Token = std.sys.Token { raw: 102u64 }
 
@@ -129,6 +133,19 @@ pub linear enum NodeCommand {
         eb_hash: aorta_types.Hash32,
         indices: Vec<u64>,
         reply: std.sync.Sink<Option<Vec<Vec<u8>>>>,
+    },
+    LsqAcquirePin {
+        target: LsqAcquireTarget,
+        reply: std.sync.Sink<Result<(u64, aorta_types.Point), aorta_ouroboros.AcquireFailure>>,
+    },
+    LsqQueryPin {
+        pin_id: u64,
+        query_cbor: Vec<u8>,
+        query_version: u8,
+        reply: std.sync.Sink<Option<Vec<u8>>>,
+    },
+    LsqReleasePin {
+        pin_id: u64,
     },
     HotReload,
     Shutdown,
@@ -273,6 +290,9 @@ pub fn NodeCommand.drop_quiet(move cmd: NodeCommand) {
         .InboundLeiosVote { reply, .. } => std.sync.Sink.release(move reply),
         .GetLeiosEbRefs { reply, .. } => std.sync.Sink.release(move reply),
         .GetLeiosTxWires { reply, .. } => std.sync.Sink.release(move reply),
+        .LsqAcquirePin { reply, .. } => std.sync.Sink.release(move reply),
+        .LsqQueryPin { reply, .. } => std.sync.Sink.release(move reply),
+        .LsqReleasePin { .. } => {},
         .HotReload => {},
         .Shutdown => {},
     }
@@ -357,6 +377,44 @@ priv fn rpc_local_query_with_version(
         .Ok(v) => .Some(v),
         .Err(_) => .None,
     }
+}
+
+priv fn rpc_lsq_acquire_pin(
+    sink: std.sync.Sink<NodeCommand>,
+    target: LsqAcquireTarget,
+) -> Option<Result<(u64, aorta_types.Point), aorta_ouroboros.AcquireFailure>> {
+    let ch = std.sync.Channel.new<Result<(u64, aorta_types.Point), aorta_ouroboros.AcquireFailure>>(1u64)
+    defer std.sync.Channel.release(move ch)
+    let r_sink = ch.sink()
+    if !send_cmd_quiet(sink, .LsqAcquirePin { target, reply: move r_sink }) {
+        return .None
+    }
+    match ch.recv_timeout(RUNTIME_RPC_TIMEOUT_NS) {
+        .Ok(v) => .Some(v),
+        .Err(_) => .None,
+    }
+}
+
+priv fn rpc_lsq_query_pin(
+    sink: std.sync.Sink<NodeCommand>,
+    pin_id: u64,
+    move query_cbor: Vec<u8>,
+    query_version: u8,
+) -> Option<Option<Vec<u8>>> {
+    let ch = std.sync.Channel.new<Option<Vec<u8>>>(1u64)
+    defer std.sync.Channel.release(move ch)
+    let r_sink = ch.sink()
+    if !send_cmd_quiet(sink, .LsqQueryPin { pin_id, query_cbor, query_version, reply: move r_sink }) {
+        return .None
+    }
+    match ch.recv_timeout(RUNTIME_RPC_TIMEOUT_NS) {
+        .Ok(v) => .Some(v),
+        .Err(_) => .None,
+    }
+}
+
+priv fn rpc_lsq_release_pin(sink: std.sync.Sink<NodeCommand>, pin_id: u64) {
+    let _ = send_cmd_quiet(sink, .LsqReleasePin { pin_id })
 }
 
 priv fn rpc_find_intersect(
@@ -658,10 +716,83 @@ pub fn extract_topology_peers(topo: aorta_net.TopologyConfig) -> Vec<aorta_net.P
     out
 }
 
+priv fn endpoint_in_slice(list: [aorta_net.PeerEndpoint], ep: aorta_net.PeerEndpoint) -> bool {
+    for existing in list {
+        if existing == ep {
+            return true
+        }
+    }
+    false
+}
+
+priv fn push_unique_access_point(
+    mut out: Vec<aorta_net.AccessPoint>,
+    seen: [aorta_net.PeerEndpoint],
+    address: str,
+    port: u16,
+) -> bool {
+    let ep = aorta_net.PeerEndpoint.new(address, port)
+    if endpoint_in_slice(seen, ep) {
+        return false
+    }
+    for existing in out {
+        if existing.address == address && existing.port == port {
+            return false
+        }
+    }
+    out.push(aorta_net.AccessPoint { address: address.clone(), port })
+    true
+}
+
+priv fn resolve_dns_endpoints_for_host(
+    host: str,
+    port: u16,
+) -> Vec<aorta_net.PeerEndpoint> needs { std.sys.Dns } {
+    let out: Vec<aorta_net.PeerEndpoint> = Vec.new()
+    let ip_res: Result<std.sys.SocketAddr, std.Malformed> = try {
+        Result.Ok(std.sys.SocketAddr.parse_ip(host, port)?)
+    } catch {
+        err => Result.Err(err),
+    }
+    if ip_res is .Ok(_) {
+        return out
+    }
+    let dns_res: Result<Vec<str>, std.sys.DnsError> = try {
+        Result.Ok(std.sys.Dns.resolve(host)?)
+    } catch {
+        err => Result.Err(err),
+    }
+    let .Ok(hosts) = dns_res else { return out }
+    let addrs_res: Result<Vec<std.sys.SocketAddr>, std.Malformed> = try {
+        Result.Ok(std.sys.SocketAddr.from_dns(hosts, port)?)
+    } catch {
+        err => Result.Err(err),
+    }
+    let .Ok(addrs) = addrs_res else { return out }
+    let v4_out: Vec<aorta_net.PeerEndpoint> = Vec.new()
+    let v6_out: Vec<aorta_net.PeerEndpoint> = Vec.new()
+    for i in 0u64..addrs.len() {
+        let ep = aorta_net.PeerEndpoint.from_socket_addr(addrs[i])
+        if ep.address.contains(":") {
+            push_unique_peer(mut v6_out, ep.address, ep.port)
+        } else {
+            push_unique_peer(mut v4_out, ep.address, ep.port)
+        }
+    }
+    for ep in v4_out {
+        out.push(ep.clone())
+    }
+    for ep in v6_out {
+        out.push(ep.clone())
+    }
+    out
+}
+
 pub fn expand_topology_dns_peers(topo: aorta_net.TopologyConfig) -> Vec<aorta_net.PeerEndpoint> needs { std.sys.Dns } {
     let v4_out: Vec<aorta_net.PeerEndpoint> = Vec.new()
     let v6_out: Vec<aorta_net.PeerEndpoint> = Vec.new()
     let roots = extract_topology_peers(topo)
+    let explicit_ips: Vec<aorta_net.PeerEndpoint> = Vec.new()
     for ep in roots {
         let ip_res: Result<std.sys.SocketAddr, std.Malformed> = try {
             Result.Ok(std.sys.SocketAddr.parse_ip(ep.address, ep.port)?)
@@ -669,27 +800,16 @@ pub fn expand_topology_dns_peers(topo: aorta_net.TopologyConfig) -> Vec<aorta_ne
             err => Result.Err(err),
         }
         if ip_res is .Ok(_) {
-            continue
+            push_unique_peer(mut explicit_ips, ep.address, ep.port)
         }
-        let dns_res: Result<Vec<str>, std.sys.DnsError> = try {
-            Result.Ok(std.sys.Dns.resolve(ep.address)?)
-        } catch {
-            err => Result.Err(err),
-        }
-        let .Ok(hosts) = dns_res else { continue }
-        let addrs_res: Result<Vec<std.sys.SocketAddr>, std.Malformed> = try {
-            Result.Ok(std.sys.SocketAddr.from_dns(hosts, ep.port)?)
-        } catch {
-            err => Result.Err(err),
-        }
-        let .Ok(addrs) = addrs_res else { continue }
-        if addrs.len() <= 1u64 {
-            continue
-        }
-        for i in 1u64..addrs.len() {
-            let sib = aorta_net.PeerEndpoint.from_socket_addr(addrs[i])
-            let is_v6: bool = sib.address.contains(":")
-            if is_v6 {
+    }
+    for ep in roots {
+        let resolved = resolve_dns_endpoints_for_host(ep.address, ep.port)
+        for sib in resolved {
+            if endpoint_in_slice(explicit_ips.view_of(), sib) {
+                continue
+            }
+            if sib.address.contains(":") {
                 push_unique_peer(mut v6_out, sib.address, sib.port)
             } else {
                 push_unique_peer(mut v4_out, sib.address, sib.port)
@@ -704,6 +824,80 @@ pub fn expand_topology_dns_peers(topo: aorta_net.TopologyConfig) -> Vec<aorta_ne
         out.push(ep.clone())
     }
     out
+}
+
+pub fn resolve_topology_without_dns_dups(
+    topo: aorta_net.TopologyConfig,
+) -> aorta_net.TopologyConfig needs { std.sys.Dns } {
+    let seen: Vec<aorta_net.PeerEndpoint> = Vec.new()
+    let new_bootstrap: Vec<aorta_net.AccessPoint> = Vec.new()
+    for ap in topo.bootstrap_peers {
+        let resolved = resolve_dns_endpoints_for_host(ap.address, ap.port)
+        if resolved.is_empty() {
+            if push_unique_access_point(mut new_bootstrap, seen.view_of(), ap.address, ap.port) {
+                seen.push(aorta_net.PeerEndpoint.new(ap.address, ap.port))
+            }
+        } else {
+            for r in resolved {
+                if push_unique_access_point(mut new_bootstrap, seen.view_of(), r.address, r.port) {
+                    seen.push(r.clone())
+                }
+            }
+        }
+    }
+    let new_local: Vec<aorta_net.LocalRootGroup> = Vec.with_capacity(topo.local_roots.len())
+    for grp in topo.local_roots {
+        let aps: Vec<aorta_net.AccessPoint> = Vec.new()
+        for ap in grp.access_points {
+            let resolved = resolve_dns_endpoints_for_host(ap.address, ap.port)
+            if resolved.is_empty() {
+                if push_unique_access_point(mut aps, seen.view_of(), ap.address, ap.port) {
+                    seen.push(aorta_net.PeerEndpoint.new(ap.address, ap.port))
+                }
+            } else {
+                for r in resolved {
+                    if push_unique_access_point(mut aps, seen.view_of(), r.address, r.port) {
+                        seen.push(r.clone())
+                    }
+                }
+            }
+        }
+        new_local.push(aorta_net.LocalRootGroup {
+            access_points: aps,
+            advertise: grp.advertise,
+            valency: grp.valency,
+            trustable: grp.trustable,
+        })
+    }
+    let new_public: Vec<aorta_net.PublicRootGroup> = Vec.with_capacity(topo.public_roots.len())
+    for grp in topo.public_roots {
+        let aps: Vec<aorta_net.AccessPoint> = Vec.new()
+        for ap in grp.access_points {
+            let resolved = resolve_dns_endpoints_for_host(ap.address, ap.port)
+            if resolved.is_empty() {
+                if push_unique_access_point(mut aps, seen.view_of(), ap.address, ap.port) {
+                    seen.push(aorta_net.PeerEndpoint.new(ap.address, ap.port))
+                }
+            } else {
+                for r in resolved {
+                    if push_unique_access_point(mut aps, seen.view_of(), r.address, r.port) {
+                        seen.push(r.clone())
+                    }
+                }
+            }
+        }
+        new_public.push(aorta_net.PublicRootGroup {
+            access_points: aps,
+            advertise: grp.advertise,
+        })
+    }
+    aorta_net.TopologyConfig {
+        bootstrap_peers: new_bootstrap,
+        local_roots: new_local,
+        public_roots: new_public,
+        use_ledger_after_slot: topo.use_ledger_after_slot,
+        peer_sharing: topo.peer_sharing,
+    }
 }
 
 pub fn resolve_peer_socket_addr(
@@ -763,8 +957,59 @@ priv fn build_ntn_server_protos(ps_active: bool, leios_active: bool) -> Vec<aort
     protos
 }
 
+priv linear struct AcceptedInboundConn {
+    fd: std.os.Fd,
+    peer: aorta_net.PeerEndpoint,
+}
+
+priv fn inbound_peer_endpoint_for_seq(seq: u64) -> (aorta_net.PeerEndpoint, bool) {
+    let tag_port: u16 = ((seq % 65_535u64) + 1u64).to_u16()
+    (aorta_net.PeerEndpoint.new("127.0.0.1", tag_port), true)
+}
+
+pub fn try_admit_inbound_peer(
+    cm_shared: std.sync.Shared<std.sync.Mutex<aorta_net.ConnManager>>,
+    peer: aorta_net.PeerEndpoint,
+    is_loopback: bool,
+    max_per_ip: u64,
+) -> bool {
+    cm_shared.with_mutex(|mut cm| {
+        let cap: u64 = if is_loopback {
+            if cm.max_inbound_conns > 0u64 { cm.max_inbound_conns } else { 1u64 }
+        } else {
+            max_per_ip
+        }
+        if !cm.can_accept_inbound(peer.clone(), cap) {
+            return false
+        }
+        let acc_res: Result<(), aorta_net.NetError> = try {
+            cm.accept_inbound_with_ip_cap(peer, cap)?
+            Result.Ok(())
+        } catch {
+            err => Result.Err(err),
+        }
+        acc_res is .Ok(())
+    })
+}
+
+pub fn release_inbound_peer(
+    cm_shared: std.sync.Shared<std.sync.Mutex<aorta_net.ConnManager>>,
+    peer: aorta_net.PeerEndpoint,
+) {
+    cm_shared.with_mutex(|mut cm| {
+        let rel_res: Result<(), aorta_net.NetError> = try {
+            cm.release_inbound(peer)?
+            Result.Ok(())
+        } catch {
+            err => Result.Err(err),
+        }
+        let _ = rel_res is .Ok(())
+    })
+}
+
 priv fn handle_ntn_connection(
-    move fd: std.os.Fd,
+    move conn: AcceptedInboundConn,
+    inbound_cm: std.sync.Shared<std.sync.Mutex<aorta_net.ConnManager>>,
     magic: aorta_types.NetworkMagic,
     local_ps_mode: aorta_ouroboros.PeerSharingMode,
     peras_enabled: bool,
@@ -776,6 +1021,8 @@ priv fn handle_ntn_connection(
     metrics: std.sync.Shared<NodeMetrics>,
     shutdown_flag: std.sync.Atomic<u64>,
 ) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let AcceptedInboundConn { fd, peer: peer_ep } = move conn
+    defer release_inbound_peer(inbound_cm, peer_ep)
     let bearer_res: Result<aorta_net.MuxBearer, aorta_net.NetError> = try {
         Result.Ok(aorta_net.MuxBearer.from_tcp_accepted(move fd)?)
     } catch {
@@ -832,6 +1079,7 @@ priv fn handle_ntn_connection(
     let tx_srv = aorta_net.TxSubmissionServerSession.new()
         .with_timeout(.Some(RUNTIME_RPC_TIMEOUT_NS))
         .with_logic_for_version(negotiated.version)
+    let tx_srv_ack: u16 = 0u16
     let leios_active: bool = experimental_protocols_enabled && negotiated.version >= aorta_ouroboros.NTN_V16
     let ln_srv = aorta_net.LeiosNotifyServerSession.new().with_timeout(.Some(RUNTIME_RPC_TIMEOUT_NS))
     let lf_srv = aorta_net.LeiosFetchServerSession.new().with_timeout(.Some(RUNTIME_RPC_TIMEOUT_NS))
@@ -844,6 +1092,7 @@ priv fn handle_ntn_connection(
     let last_await_check_ns: u64 = 0u64
     let connected_at_ns: u64 = std.sys.Clock.now()
     let last_activity_ns: u64 = connected_at_ns
+    let last_tx_pull_ns: u64 = connected_at_ns
     defer {
         if is_block_puller {
             metrics.with(|m| { let _ = m.peer_pullers.fetch_sub(1u64, .Relaxed) })
@@ -913,6 +1162,15 @@ priv fn handle_ntn_connection(
                 ln_awaiting = false
                 continue
             }
+        }
+        if (tx_srv.state is .Idle { .. })
+            && (tx_srv_ack > 0u16
+                || (loop_now_ns >= last_tx_pull_ns && (loop_now_ns - last_tx_pull_ns) >= OUTBOUND_TX_PULL_INTERVAL_NS))
+        {
+            if !step_tx_submission_server(mut bearer, mut tx_srv, mut tx_srv_ack, cmd_sink, metrics) {
+                break
+            }
+            last_tx_pull_ns = loop_now_ns
         }
 
         let protos = build_ntn_server_protos(ps_active, leios_active)
@@ -1069,6 +1327,7 @@ priv fn handle_ntn_connection(
                         timeout_ns: tx_srv.timeout_ns,
                         logic_version: tx_srv.logic_version,
                     }
+                    tx_srv_ack = 0u16
                 }
                 if tx_srv.state == .Init {
                     let init_res: Result<(), aorta_net.NetError> = try {
@@ -1078,8 +1337,20 @@ priv fn handle_ntn_connection(
                         err => Result.Err(err),
                     }
                     if init_res is .Err(_) { break }
+                    if !step_tx_submission_server(mut bearer, mut tx_srv, mut tx_srv_ack, cmd_sink, metrics) {
+                        break
+                    }
+                    last_tx_pull_ns = std.sys.Clock.now()
                 } else {
-                    break
+                    if !step_tx_submission_server(mut bearer, mut tx_srv, mut tx_srv_ack, cmd_sink, metrics) {
+                        break
+                    }
+                    if (tx_srv.state is .Idle { .. }) && tx_srv_ack > 0u16 {
+                        if !step_tx_submission_server(mut bearer, mut tx_srv, mut tx_srv_ack, cmd_sink, metrics) {
+                            break
+                        }
+                        last_tx_pull_ns = std.sys.Clock.now()
+                    }
                 }
             }
             .LeiosNotify => {
@@ -1166,7 +1437,8 @@ priv fn handle_ntn_connection(
 }
 
 priv fn run_ntn_worker(
-    conn_ch: std.sync.Channel<std.os.Fd>,
+    conn_ch: std.sync.Channel<AcceptedInboundConn>,
+    inbound_cm: std.sync.Shared<std.sync.Mutex<aorta_net.ConnManager>>,
     magic: aorta_types.NetworkMagic,
     local_ps_mode: aorta_ouroboros.PeerSharingMode,
     peras_enabled: bool,
@@ -1180,7 +1452,20 @@ priv fn run_ntn_worker(
 ) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     while shutdown_flag.load(.Relaxed) == 0u64 {
         match conn_ch.recv_timeout(RUNTIME_POLL_STEP_NS) {
-            .Ok(fd) => handle_ntn_connection(move fd, magic, local_ps_mode, peras_enabled, experimental_protocols_enabled, allow_loopback, shared_peers, leios_feed, cmd_sink, metrics, shutdown_flag),
+            .Ok(conn) => handle_ntn_connection(
+                move conn,
+                inbound_cm,
+                magic,
+                local_ps_mode,
+                peras_enabled,
+                experimental_protocols_enabled,
+                allow_loopback,
+                shared_peers,
+                leios_feed,
+                cmd_sink,
+                metrics,
+                shutdown_flag,
+            ),
             .Err(.Timeout) => continue,
             .Err(.Closed) => break,
         }
@@ -1199,10 +1484,12 @@ priv struct InboundNtnConfig {
 priv fn run_inbound_ntn_accept_driver(
     listener: std.os.Fd,
     mut poller: std.sys.Poller,
-    move conn_sink: std.sync.Sink<std.os.Fd>,
+    inbound_cm: std.sync.Shared<std.sync.Mutex<aorta_net.ConnManager>>,
+    move conn_sink: std.sync.Sink<AcceptedInboundConn>,
     shutdown_flag: std.sync.Atomic<u64>,
 ) needs { std.sys.Net, std.sys.Poll } {
     let events: Vec<std.sys.PollEvent> = Vec.with_capacity(16u64)
+    let accept_seq: u64 = 0u64
     while shutdown_flag.load(.Relaxed) == 0u64 {
         events.clear()
         let pr: Result<u64, std.sys.IoError> = try {
@@ -1220,10 +1507,24 @@ priv fn run_inbound_ntn_accept_driver(
             }
             match move acc {
                 .Ok(fd) => {
-                    match conn_sink.try_send(move fd) {
+                    accept_seq += 1u64
+                    let (peer, is_lb) = inbound_peer_endpoint_for_seq(accept_seq)
+                    if !try_admit_inbound_peer(inbound_cm, peer, is_lb, INBOUND_MAX_PER_IP) {
+                        std.sys.Net.close_quiet(move fd)
+                        continue
+                    }
+                    match conn_sink.try_send(AcceptedInboundConn { fd, peer: peer.clone() }) {
                         .Ok(()) => {},
-                        .Err(.Full { item }) => std.sys.Net.close_quiet(move item),
-                        .Err(.Closed { item }) => std.sys.Net.close_quiet(move item),
+                        .Err(.Full { item }) => {
+                            let AcceptedInboundConn { fd: rej_fd, peer: rej_peer } = move item
+                            release_inbound_peer(inbound_cm, rej_peer)
+                            std.sys.Net.close_quiet(move rej_fd)
+                        }
+                        .Err(.Closed { item }) => {
+                            let AcceptedInboundConn { fd: rej_fd, peer: rej_peer } = move item
+                            release_inbound_peer(inbound_cm, rej_peer)
+                            std.sys.Net.close_quiet(move rej_fd)
+                        }
                     }
                 }
                 .Err(err) => {
@@ -1242,8 +1543,9 @@ priv fn run_inbound_ntn_workers_and_accept(
     worker_count: u64,
     listener: std.os.Fd,
     mut poller: std.sys.Poller,
-    conn_ch: std.sync.Channel<std.os.Fd>,
-    move conn_sink: std.sync.Sink<std.os.Fd>,
+    inbound_cm: std.sync.Shared<std.sync.Mutex<aorta_net.ConnManager>>,
+    conn_ch: std.sync.Channel<AcceptedInboundConn>,
+    move conn_sink: std.sync.Sink<AcceptedInboundConn>,
     cfg: InboundNtnConfig,
     shared_peers: std.sync.Shared<std.sync.Mutex<Vec<aorta_ouroboros.PeerAddress>>>,
     leios_feed: std.sync.Shared<std.sync.Mutex<LeiosRelayFeed>>,
@@ -1252,11 +1554,13 @@ priv fn run_inbound_ntn_workers_and_accept(
     shutdown_flag: std.sync.Atomic<u64>,
 ) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
     if next_slot >= worker_count {
-        run_inbound_ntn_accept_driver(listener, mut poller, move conn_sink, shutdown_flag)
+        run_inbound_ntn_accept_driver(listener, mut poller, inbound_cm, move conn_sink, shutdown_flag)
         return ()
     }
     scope {
         let w = fork {
+            let icm = inbound_cm.share()
+            defer std.sync.Shared.release_mutex(move icm)
             let s = std.sync.Sink.share(cmd_sink)
             defer std.sync.Sink.release(move s)
             let m = metrics.share()
@@ -1265,13 +1569,14 @@ priv fn run_inbound_ntn_workers_and_accept(
             defer std.sync.Shared.release_mutex(move sp)
             let lf = leios_feed.share()
             defer std.sync.Shared.release_mutex(move lf)
-            run_ntn_worker(conn_ch, cfg.magic, cfg.local_ps_mode, cfg.peras_enabled, cfg.experimental_protocols_enabled, cfg.allow_loopback, sp, lf, s, m, shutdown_flag)
+            run_ntn_worker(conn_ch, icm, cfg.magic, cfg.local_ps_mode, cfg.peras_enabled, cfg.experimental_protocols_enabled, cfg.allow_loopback, sp, lf, s, m, shutdown_flag)
         }
         run_inbound_ntn_workers_and_accept(
             next_slot + 1u64,
             worker_count,
             listener,
             mut poller,
+            inbound_cm,
             conn_ch,
             move conn_sink,
             cfg,
@@ -1330,7 +1635,9 @@ priv fn run_ntn_tcp_server(
     }
     if reg_res is .Err(_) { return () }
 
-    let conn_ch = std.sync.Channel.new<std.os.Fd>(INBOUND_ACCEPT_QUEUE_CAP)
+    let inbound_cm = std.sync.Shared.new_mutex(aorta_net.ConnManager.new(INBOUND_WORKER_COUNT, OUTBOUND_WORKER_COUNT))
+    defer std.sync.Shared.release_mutex(move inbound_cm)
+    let conn_ch = std.sync.Channel.new<AcceptedInboundConn>(INBOUND_ACCEPT_QUEUE_CAP)
     let conn_sink = conn_ch.sink()
     let cfg = InboundNtnConfig {
         magic,
@@ -1344,6 +1651,7 @@ priv fn run_ntn_tcp_server(
         INBOUND_WORKER_COUNT,
         listener,
         mut poller,
+        inbound_cm,
         conn_ch,
         move conn_sink,
         cfg,
@@ -1353,7 +1661,11 @@ priv fn run_ntn_tcp_server(
         metrics,
         shutdown_flag,
     )
-    std.sync.Channel.close_drain(move conn_ch, |move fd| std.sys.Net.close_quiet(move fd))
+    std.sync.Channel.close_drain(move conn_ch, |move conn| {
+        let AcceptedInboundConn { fd: cfd, peer: cpeer } = move conn
+        release_inbound_peer(inbound_cm, cpeer)
+        std.sys.Net.close_quiet(move cfd)
+    })
 }
 
 priv fn wrap_tag24_cbor(raw: [u8]) -> Vec<u8> {
@@ -1468,10 +1780,16 @@ priv fn handle_ntc_connection(
     ]
     let lcs_srv = aorta_net.ChainSyncServerSession.new_ntc().with_timeout(.Some(RUNTIME_RPC_TIMEOUT_NS))
     let lts_srv = aorta_net.LocalTxSubmissionServerSession.new().with_timeout(.Some(RUNTIME_RPC_TIMEOUT_NS))
-    let lsq_srv = aorta_net.LocalStateQueryServerSession.new().with_timeout(.Some(RUNTIME_RPC_TIMEOUT_NS))
+    let lsq_srv = aorta_net.LocalStateQueryServerSession.new_unbounded_idle(.Some(RUNTIME_RPC_TIMEOUT_NS))
     let ltm_srv = aorta_net.LocalTxMonitorServerSession.new().with_timeout(.Some(RUNTIME_RPC_TIMEOUT_NS))
     let lcs_cursor: aorta_types.Point = .Origin
     let lcs_awaiting: bool = false
+    let lsq_pin_id: Option<u64> = .None
+    defer {
+        if lsq_pin_id is .Some(pid) {
+            rpc_lsq_release_pin(cmd_sink, pid)
+        }
+    }
     let ltm_snap: Option<MempoolSnapReply> = .None
     let ltm_idx: u64 = 0u64
     let ltm_awaiting: bool = false
@@ -1543,18 +1861,20 @@ priv fn handle_ntc_connection(
                 let .Ok(req) = req_res else { break }
                 match move req {
                     .Acquire { point } | .ReAcquire { point } => {
-                        let ok: bool = match point {
-                            .Origin => true,
-                            .Block { .. } => match rpc_find_intersect(cmd_sink, [point]) {
-                                .Some(rep) => rep.found == .Some(point),
-                                .None => false,
-                            },
+                        if lsq_pin_id is .Some(old_pid) {
+                            rpc_lsq_release_pin(cmd_sink, old_pid)
+                            lsq_pin_id = .None
                         }
+                        let .Some(acq_res) = rpc_lsq_acquire_pin(cmd_sink, .Point { point }) else { break }
                         let s_res: Result<(), aorta_net.NetError> = try {
-                            if ok {
-                                lsq_srv.send_acquired(mut bearer)?
-                            } else {
-                                lsq_srv.send_failure(mut bearer, .PointNotOnChain)?
+                            match acq_res {
+                                .Ok((new_pid, acquired_pt)) => {
+                                    lsq_pin_id = .Some(new_pid)
+                                    lsq_srv.send_acquired_at(mut bearer, acquired_pt)?
+                                }
+                                .Err(failure) => {
+                                    lsq_srv.send_failure(mut bearer, failure)?
+                                }
                             }
                             Result.Ok(())
                         } catch {
@@ -1562,10 +1882,44 @@ priv fn handle_ntc_connection(
                         }
                         if s_res is .Err(_) { break }
                     }
-                    .AcquireVolatileTip | .AcquireImmutableTip |
-                    .ReAcquireVolatileTip | .ReAcquireImmutableTip => {
+                    .AcquireVolatileTip | .ReAcquireVolatileTip => {
+                        if lsq_pin_id is .Some(old_pid) {
+                            rpc_lsq_release_pin(cmd_sink, old_pid)
+                            lsq_pin_id = .None
+                        }
+                        let .Some(acq_res) = rpc_lsq_acquire_pin(cmd_sink, .VolatileTip) else { break }
                         let s_res: Result<(), aorta_net.NetError> = try {
-                            lsq_srv.send_acquired(mut bearer)?
+                            match acq_res {
+                                .Ok((new_pid, acquired_pt)) => {
+                                    lsq_pin_id = .Some(new_pid)
+                                    lsq_srv.send_acquired_at(mut bearer, acquired_pt)?
+                                }
+                                .Err(failure) => {
+                                    lsq_srv.send_failure(mut bearer, failure)?
+                                }
+                            }
+                            Result.Ok(())
+                        } catch {
+                            err => Result.Err(err),
+                        }
+                        if s_res is .Err(_) { break }
+                    }
+                    .AcquireImmutableTip | .ReAcquireImmutableTip => {
+                        if lsq_pin_id is .Some(old_pid) {
+                            rpc_lsq_release_pin(cmd_sink, old_pid)
+                            lsq_pin_id = .None
+                        }
+                        let .Some(acq_res) = rpc_lsq_acquire_pin(cmd_sink, .ImmutableTip) else { break }
+                        let s_res: Result<(), aorta_net.NetError> = try {
+                            match acq_res {
+                                .Ok((new_pid, acquired_pt)) => {
+                                    lsq_pin_id = .Some(new_pid)
+                                    lsq_srv.send_acquired_at(mut bearer, acquired_pt)?
+                                }
+                                .Err(failure) => {
+                                    lsq_srv.send_failure(mut bearer, failure)?
+                                }
+                            }
                             Result.Ok(())
                         } catch {
                             err => Result.Err(err),
@@ -1573,7 +1927,14 @@ priv fn handle_ntc_connection(
                         if s_res is .Err(_) { break }
                     }
                     .Query { query_cbor } => {
-                        let .Some(resp) = rpc_local_query_with_version(cmd_sink, move query_cbor, query_version) else { break }
+                        let resp_opt: Option<Vec<u8>> = match lsq_pin_id {
+                            .Some(pid) => match rpc_lsq_query_pin(cmd_sink, pid, move query_cbor, query_version) {
+                                .Some(.Some(r)) => .Some(r),
+                                _ => .None,
+                            },
+                            .None => rpc_local_query_with_version(cmd_sink, move query_cbor, query_version),
+                        }
+                        let .Some(resp) = move resp_opt else { break }
                         let s_res: Result<(), aorta_net.NetError> = try {
                             lsq_srv.send_result(mut bearer, move resp)?
                             Result.Ok(())
@@ -1582,9 +1943,18 @@ priv fn handle_ntc_connection(
                         }
                         if s_res is .Err(_) { break }
                     }
-                    .Release => {},
+                    .Release => {
+                        if lsq_pin_id is .Some(old_pid) {
+                            rpc_lsq_release_pin(cmd_sink, old_pid)
+                            lsq_pin_id = .None
+                        }
+                    }
                     .Done => {
-                        lsq_srv = aorta_net.LocalStateQueryServerSession.new().with_timeout(.Some(RUNTIME_RPC_TIMEOUT_NS))
+                        if lsq_pin_id is .Some(old_pid) {
+                            rpc_lsq_release_pin(cmd_sink, old_pid)
+                            lsq_pin_id = .None
+                        }
+                        lsq_srv = aorta_net.LocalStateQueryServerSession.new_unbounded_idle(.Some(RUNTIME_RPC_TIMEOUT_NS))
                     }
                 }
             }
@@ -1754,6 +2124,84 @@ priv fn run_ntc_worker(
     }
 }
 
+priv fn run_ntc_accept_driver(
+    listener: std.os.Fd,
+    mut poller: std.sys.Poller,
+    move conn_sink: std.sync.Sink<std.os.Fd>,
+    shutdown_flag: std.sync.Atomic<u64>,
+) needs { std.sys.Net, std.sys.Unix, std.sys.Poll } {
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(16u64)
+    while shutdown_flag.load(.Relaxed) == 0u64 {
+        events.clear()
+        let pr: Result<u64, std.sys.IoError> = try {
+            Result.Ok(std.sys.Poll.wait(mut poller, mut events, .Some(RUNTIME_POLL_STEP_NS))?)
+        } catch {
+            err => Result.Err(err),
+        }
+        if pr is .Err(_) { continue }
+        if events.is_empty() { continue }
+        loop {
+            if shutdown_flag.load(.Relaxed) != 0u64 { break }
+            let acc: Result<std.os.Fd, std.sys.IoError> = try {
+                Result.Ok(std.sys.Unix.accept(listener)?)
+            } catch {
+                err => Result.Err(err),
+            }
+            match move acc {
+                .Ok(fd) => {
+                    match conn_sink.try_send(move fd) {
+                        .Ok(()) => {},
+                        .Err(.Full { item }) => std.sys.Net.close_quiet(move item),
+                        .Err(.Closed { item }) => std.sys.Net.close_quiet(move item),
+                    }
+                }
+                .Err(err) => {
+                    if err.is_interrupted() { continue }
+                    break
+                }
+            }
+        }
+    }
+    std.sync.Sink.close(conn_sink)
+    std.sync.Sink.release(move conn_sink)
+}
+
+priv fn run_ntc_workers_and_accept(
+    next_slot: u64,
+    worker_count: u64,
+    listener: std.os.Fd,
+    mut poller: std.sys.Poller,
+    conn_ch: std.sync.Channel<std.os.Fd>,
+    move conn_sink: std.sync.Sink<std.os.Fd>,
+    magic: aorta_types.NetworkMagic,
+    cmd_sink: std.sync.Sink<NodeCommand>,
+    shutdown_flag: std.sync.Atomic<u64>,
+) needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+    if next_slot >= worker_count {
+        run_ntc_accept_driver(listener, mut poller, move conn_sink, shutdown_flag)
+        return ()
+    }
+    scope {
+        let w = fork {
+            let s = std.sync.Sink.share(cmd_sink)
+            defer std.sync.Sink.release(move s)
+            run_ntc_worker(conn_ch, magic, s, shutdown_flag)
+        }
+        run_ntc_workers_and_accept(
+            next_slot + 1u64,
+            worker_count,
+            listener,
+            mut poller,
+            conn_ch,
+            move conn_sink,
+            magic,
+            cmd_sink,
+            shutdown_flag,
+        )
+        std.tasks.Task.join_ok(move w)
+    }
+}
+
 priv fn run_ntc_unix_server(
     move listener: std.os.Fd,
     magic: aorta_types.NetworkMagic,
@@ -1792,53 +2240,19 @@ priv fn run_ntc_unix_server(
     }
     if reg_res is .Err(_) { return () }
 
-    let conn_ch = std.sync.Channel.new<std.os.Fd>(8u64)
+    let conn_ch = std.sync.Channel.new<std.os.Fd>(NTC_ACCEPT_QUEUE_CAP)
     let conn_sink = conn_ch.sink()
-    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(8u64)
-
-    scope {
-        let w0 = fork {
-            let s = std.sync.Sink.share(cmd_sink)
-            defer std.sync.Sink.release(move s)
-            run_ntc_worker(conn_ch, magic, s, shutdown_flag)
-        }
-        let w1 = fork {
-            let s = std.sync.Sink.share(cmd_sink)
-            defer std.sync.Sink.release(move s)
-            run_ntc_worker(conn_ch, magic, s, shutdown_flag)
-        }
-
-        while shutdown_flag.load(.Relaxed) == 0u64 {
-            events.clear()
-            let pr: Result<u64, std.sys.IoError> = try {
-                Result.Ok(std.sys.Poll.wait(mut poller, mut events, .Some(RUNTIME_POLL_STEP_NS))?)
-            } catch {
-                err => Result.Err(err),
-            }
-            if pr is .Err(_) { continue }
-            if events.is_empty() { continue }
-            let acc: Result<std.os.Fd, std.sys.IoError> = try {
-                Result.Ok(std.sys.Unix.accept(listener)?)
-            } catch {
-                err => Result.Err(err),
-            }
-            match move acc {
-                .Ok(fd) => {
-                    match conn_sink.try_send(move fd) {
-                        .Ok(()) => {},
-                        .Err(.Full { item }) => std.sys.Net.close_quiet(move item),
-                        .Err(.Closed { item }) => std.sys.Net.close_quiet(move item),
-                    }
-                }
-                .Err(_) => {},
-            }
-        }
-
-        std.sync.Sink.close(conn_sink)
-        std.sync.Sink.release(move conn_sink)
-        std.tasks.Task.join_ok(move w0)
-        std.tasks.Task.join_ok(move w1)
-    }
+    run_ntc_workers_and_accept(
+        0u64,
+        NTC_WORKER_COUNT,
+        listener,
+        mut poller,
+        conn_ch,
+        move conn_sink,
+        magic,
+        cmd_sink,
+        shutdown_flag,
+    )
     std.sync.Channel.close_drain(move conn_ch, |move fd| std.sys.Net.close_quiet(move fd))
 }
 
@@ -2269,52 +2683,89 @@ priv fn serve_duplex_leios_responder_turn(
     }
 }
 
-priv fn pop_acked_tx_ids(mut advertised_txs: Vec<aorta_types.TxId>, ack_u16: u16) {
+priv fn pop_acked_tx_ids(mut unacked_fifo: Vec<aorta_types.TxId>, ack_u16: u16) {
     let ack: u64 = ack_u16.to_u64()
     if ack == 0u64 {
         return
     }
-    let n: u64 = advertised_txs.len()
+    let n: u64 = unacked_fifo.len()
     if ack >= n {
-        advertised_txs = Vec.new()
+        unacked_fifo = Vec.new()
         return
     }
     let kept: Vec<aorta_types.TxId> = Vec.with_capacity(n - ack)
     for i in ack..n {
-        kept.push(advertised_txs[i])
+        kept.push(unacked_fifo[i])
     }
-    advertised_txs = kept
+    unacked_fifo = kept
 }
 
-priv fn collect_unadvertised_tx_ids(
-    cmd_sink: std.sync.Sink<NodeCommand>,
-    mut advertised_txs: Vec<aorta_types.TxId>,
+pub fn collect_unadvertised_tx_ids_from_snap(
+    snap: MempoolSnapReply,
+    mut unacked_fifo: Vec<aorta_types.TxId>,
+    mut seen_advertised: Vec<aorta_types.TxId>,
     max_items: u64,
 ) -> Vec<aorta_ouroboros.TxIdAndSize> {
+    let kept_seen: Vec<aorta_types.TxId> = Vec.with_capacity(seen_advertised.len())
+    for seen_id in seen_advertised {
+        let still_present: bool = for pair in snap.txs {
+            if tx_id_bytes_equal(seen_id.hash.bytes, pair.0.hash.bytes) {
+                break true
+            }
+        } else {
+            false
+        }
+        if still_present {
+            kept_seen.push(seen_id)
+        }
+    }
+    seen_advertised = move kept_seen
     let ids_out: Vec<aorta_ouroboros.TxIdAndSize> = Vec.new()
     if max_items == 0u64 {
         return ids_out
     }
-    if rpc_mempool_snap(cmd_sink) is .Some(snap) {
-        for pair in snap.txs {
-            if ids_out.len() >= max_items {
-                break
-            }
-            let (tid, raw) = pair
-            if !vec_contains_tx_id(advertised_txs.view_of(), tid) {
-                advertised_txs.push(tid)
-                let era_id = aorta_ouroboros.EraTxId { era_id: snap.era_id, tx_id: tid }
-                ids_out.push(aorta_ouroboros.TxIdAndSize { era_tx_id: era_id, size: raw.len().to_u32() })
-            }
+    for pair in snap.txs {
+        if ids_out.len() >= max_items {
+            break
+        }
+        let (tid, raw) = pair
+        if !vec_contains_tx_id(seen_advertised.view_of(), tid)
+            && !vec_contains_tx_id(unacked_fifo.view_of(), tid)
+        {
+            unacked_fifo.push(tid)
+            seen_advertised.push(tid)
+            let era_id = aorta_ouroboros.EraTxId { era_id: snap.era_id, tx_id: tid }
+            ids_out.push(aorta_ouroboros.TxIdAndSize { era_tx_id: era_id, size: raw.len().to_u32() })
         }
     }
     ids_out
 }
 
+priv fn collect_unadvertised_tx_ids(
+    cmd_sink: std.sync.Sink<NodeCommand>,
+    mut unacked_fifo: Vec<aorta_types.TxId>,
+    mut seen_advertised: Vec<aorta_types.TxId>,
+    max_items: u64,
+) -> Vec<aorta_ouroboros.TxIdAndSize> {
+    if max_items == 0u64 {
+        return Vec.new()
+    }
+    if rpc_mempool_snap(cmd_sink) is .Some(snap) {
+        return collect_unadvertised_tx_ids_from_snap(
+            snap,
+            mut unacked_fifo,
+            mut seen_advertised,
+            max_items,
+        )
+    }
+    Vec.new()
+}
+
 priv fn serve_tx_submission_client_turn(
     mut bearer: aorta_net.MuxBearer,
     mut tx_cli: aorta_net.TxSubmissionClientSession,
-    mut advertised_txs: Vec<aorta_types.TxId>,
+    mut unacked_fifo: Vec<aorta_types.TxId>,
+    mut seen_advertised: Vec<aorta_types.TxId>,
     mut pending_blocking_tx_req: Option<u16>,
     cmd_sink: std.sync.Sink<NodeCommand>,
     metrics: std.sync.Shared<NodeMetrics>,
@@ -2327,7 +2778,12 @@ priv fn serve_tx_submission_client_turn(
         if mp_count == 0u64 {
             return true
         }
-        let ids_out = collect_unadvertised_tx_ids(cmd_sink, mut advertised_txs, tx_cli.reply_batch_cap(want_u16).to_u64())
+        let ids_out = collect_unadvertised_tx_ids(
+            cmd_sink,
+            mut unacked_fifo,
+            mut seen_advertised,
+            tx_cli.reply_batch_cap(want_u16).to_u64(),
+        )
         if !ids_out.is_empty() {
             pending_blocking_tx_req = .None
             let s_res: Result<(), aorta_net.NetError> = try {
@@ -2348,8 +2804,13 @@ priv fn serve_tx_submission_client_turn(
     let .Ok(req) = req_res else { return false }
     match move req {
         .RequestTxIds { blocking, ack, req: want_cnt } => {
-            pop_acked_tx_ids(mut advertised_txs, ack)
-            let ids_out = collect_unadvertised_tx_ids(cmd_sink, mut advertised_txs, tx_cli.reply_batch_cap(want_cnt).to_u64())
+            pop_acked_tx_ids(mut unacked_fifo, ack)
+            let ids_out = collect_unadvertised_tx_ids(
+                cmd_sink,
+                mut unacked_fifo,
+                mut seen_advertised,
+                tx_cli.reply_batch_cap(want_cnt).to_u64(),
+            )
             if blocking && ids_out.is_empty() {
                 pending_blocking_tx_req = .Some(want_cnt)
                 return true
@@ -2623,11 +3084,75 @@ priv fn session_wait_protocols(
     protos
 }
 
+priv fn is_header_slot_valid_now(
+    slot_clock: SlotClock,
+    slot: aorta_types.SlotNo,
+) -> bool needs { std.sys.Clock } {
+    if slot_clock.slot_length_ns == 0u64 {
+        return true
+    }
+    let slot_start_ns: i64 = slot_to_unix_ns(slot_clock, slot)
+    let now_ns: i64 = std.sys.Clock.wall().ns
+    let res: Result<(), aorta_consensus.ConsensusError> = try {
+        aorta_consensus.check_slot_not_from_future(
+            slot_start_ns,
+            now_ns,
+            aorta_consensus.DEFAULT_MAX_CLOCK_SKEW_NS,
+        )?
+        Result.Ok(())
+    } catch {
+        err => Result.Err(err),
+    }
+    res is .Ok(())
+}
+
+priv fn decode_roll_forward_point(
+    payload_cbor: [u8],
+    byron_slots_per_epoch: u64,
+) -> Option<(aorta_types.Point, aorta_types.SlotNo, aorta_types.Hash32)> {
+    let .Some((era_id, raw_hdr)) = unwrap_hfc_header(payload_cbor) else {
+        return .None
+    }
+    if raw_hdr.is_empty() {
+        return .None
+    }
+    let .Some(pt) = decode_hfc_header_point(era_id, raw_hdr.view_of(), byron_slots_per_epoch) else {
+        return .None
+    }
+    if pt is .Block { slot, hash } {
+        return .Some((pt, slot, hash))
+    }
+    .None
+}
+
+priv fn tip_slot_or_zero(tip: aorta_types.Tip) -> u64 {
+    match tip.point {
+        .Origin => 0u64,
+        .Block { slot, .. } => slot.raw,
+    }
+}
+
+priv fn release_batch_claims(
+    recent_blocks: std.sync.Shared<std.sync.Mutex<BlockFetchTracker>>,
+    batch_pts: [(aorta_types.Point, aorta_types.Hash32, bool)],
+    from_idx: u64,
+) {
+    let i: u64 = from_idx
+    while i < batch_pts.len() {
+        if batch_pts[i].2 {
+            release_block_fetch_claim(recent_blocks, batch_pts[i].1)
+        }
+        i += 1u64
+    }
+}
+
 priv fn run_peer_session(
     slot: u64,
     peer: aorta_net.PeerEndpoint,
     addr: std.sys.SocketAddr,
     magic: aorta_types.NetworkMagic,
+    slot_clock: SlotClock,
+    byron_slots_per_epoch: u64,
     local_ps_mode: aorta_ouroboros.PeerSharingMode,
     peras_enabled: bool,
     experimental_protocols_enabled: bool,
@@ -2724,15 +3249,16 @@ priv fn run_peer_session(
     let is_block_puller: bool = false
     let last_await_seq: u64 = 0u64
     let last_await_check_ns: u64 = 0u64
-    let cs_can_await_since_ns: u64 = 0u64
     defer {
         if is_block_puller {
             metrics.with(|m| { let _ = m.peer_pullers.fetch_sub(1u64, .Relaxed) })
         }
     }
     let tx_srv_ack: u16 = 0u16
-    let advertised_txs: Vec<aorta_types.TxId> = Vec.new()
+    let unacked_fifo: Vec<aorta_types.TxId> = Vec.new()
+    let seen_advertised: Vec<aorta_types.TxId> = Vec.new()
     let pending_blocking_tx_req: Option<u16> = .None
+    let deferred_cs: Option<aorta_net.ChainSyncNext> = .None
     let last_ka_ns: u64 = session_start_ns
     let ka_cookie: u16 = 1u16
     let last_tx_pull_ns: u64 = session_start_ns
@@ -2757,7 +3283,7 @@ priv fn run_peer_session(
                         match isect_res {
                             .Ok(.Found { .. }) => {
                                 last_tx_pull_ns = std.sys.Clock.now()
-                                cs_can_await_since_ns = 0u64
+                                deferred_cs = .None
                                 if leios_active && sess.leios_notify.in_flight == 0u64 {
                                     let ln_init_res: Result<(), aorta_net.NetError> = try {
                                         sess.leios_notify.send_request_next(mut bearer)?
@@ -2792,7 +3318,9 @@ priv fn run_peer_session(
                             break
                         }
                         pending_blocking_tx_req = .None
-                        advertised_txs.clear()
+                        unacked_fifo.clear()
+                        seen_advertised.clear()
+                        deferred_cs = .None
                         pending_leios_fetches.clear()
                         let _ = event_sink.try_send(.DemotedToWarm { slot, peer: peer.clone() })
                     }
@@ -3233,32 +3761,35 @@ priv fn run_peer_session(
         }
 
         while bearer.has_complete_cbor_mode(.TxSubmission, .Responder) {
-            if !serve_tx_submission_client_turn(mut bearer, mut sess.tx_submission, mut advertised_txs, mut pending_blocking_tx_req, rpc_sink, metrics) {
+            if !serve_tx_submission_client_turn(mut bearer, mut sess.tx_submission, mut unacked_fifo, mut seen_advertised, mut pending_blocking_tx_req, rpc_sink, metrics) {
                 resp_failed = true
                 break
             }
         }
         if resp_failed { break }
         if pending_blocking_tx_req is .Some(_) {
-            if !serve_tx_submission_client_turn(mut bearer, mut sess.tx_submission, mut advertised_txs, mut pending_blocking_tx_req, rpc_sink, metrics) {
+            if !serve_tx_submission_client_turn(mut bearer, mut sess.tx_submission, mut unacked_fifo, mut seen_advertised, mut pending_blocking_tx_req, rpc_sink, metrics) {
                 break
             }
         }
 
-        let next_res: Result<Option<aorta_net.ChainSyncNext>, aorta_net.NetError> = try {
-            Result.Ok(sess.chain_sync.poll_next_duplex(mut bearer)?)
+        let next_res: Result<Option<aorta_net.ChainSyncNext>, aorta_net.NetError> = match std.mem.replace(mut deferred_cs, .None) {
+            .Some(ev) => .Ok(.Some(ev)),
+            .None => try {
+                Result.Ok(sess.chain_sync.poll_next_duplex(mut bearer)?)
+            } catch {
+                err => Result.Err(err),
+            },
+        }
+        let now_ns: u64 = std.sys.Clock.now()
+        let deadline_res: Result<(), aorta_net.NetError> = try {
+            sess.chain_sync.check_reply_deadline(now_ns, RUNTIME_RPC_TIMEOUT_NS)?
+            Result.Ok(())
         } catch {
             err => Result.Err(err),
         }
-        let now_ns: u64 = std.sys.Clock.now()
-        if sess.chain_sync.state == .CanAwait {
-            if cs_can_await_since_ns == 0u64 {
-                cs_can_await_since_ns = now_ns
-            } else if now_ns >= cs_can_await_since_ns && (now_ns - cs_can_await_since_ns) >= RUNTIME_RPC_TIMEOUT_NS {
-                break
-            }
-        } else {
-            cs_can_await_since_ns = 0u64
+        if deadline_res is .Err(_) {
+            break
         }
         match move next_res {
             .Ok(.None) => {
@@ -3298,64 +3829,160 @@ priv fn run_peer_session(
                     .None => break,
                 }
             }
-            .Ok(.Some(.RollForward { payload_cbor, .. })) => {
-                if unwrap_hfc_header(payload_cbor.view_of()) is .Some((era_id, raw_hdr)) {
-                    if !raw_hdr.is_empty() {
-                        if decode_hfc_header_point(era_id, raw_hdr.view_of(), 21600u64) is .Some(pt) {
-                            if pt is .Block { hash: blk_hash, .. } {
-                                let claim_res = try_claim_block_fetch(recent_blocks, blk_hash, std.sys.Clock.now())
-                                if claim_res is .InFlight {
-                                    for _ in 0u64..4u64 {
-                                        sleep_interruptible(25u64, shutdown_flag)
-                                        if shutdown_flag.load(.Relaxed) != 0u64 {
-                                            break
-                                        }
-                                        claim_res = try_claim_block_fetch(recent_blocks, blk_hash, std.sys.Clock.now())
-                                        if !(claim_res is .InFlight) {
-                                            break
-                                        }
-                                    }
-                                }
-                                if claim_res is .AlreadyAdopted {
-                                    continue
-                                }
-                                let claimed_in_flight: bool = claim_res is .Claimed
-                                let bf_res: Result<aorta_net.BlockFetchBatch, aorta_net.NetError> = try {
-                                    Result.Ok(sess.block_fetch.request_range_collect(mut bearer, pt, pt)?)
+            .Ok(.Some(.RollForward { payload_cbor, tip })) => {
+                let .Some((first_pt, first_slot, first_hash)) = decode_roll_forward_point(payload_cbor.view_of(), byron_slots_per_epoch) else {
+                    continue
+                }
+                if !is_header_slot_valid_now(slot_clock, first_slot) {
+                    break
+                }
+                let claim_res = try_claim_block_fetch(recent_blocks, first_hash, std.sys.Clock.now())
+                if claim_res is .InFlight {
+                    for _ in 0u64..4u64 {
+                        sleep_interruptible(25u64, shutdown_flag)
+                        if shutdown_flag.load(.Relaxed) != 0u64 {
+                            break
+                        }
+                        claim_res = try_claim_block_fetch(recent_blocks, first_hash, std.sys.Clock.now())
+                        if !(claim_res is .InFlight) {
+                            break
+                        }
+                    }
+                }
+                if claim_res is .AlreadyAdopted {
+                    continue
+                }
+                let batch_pts: Vec<(aorta_types.Point, aorta_types.Hash32, bool)> = [
+                    (first_pt, first_hash, claim_res is .Claimed),
+                ]
+                let last_pt = first_pt
+                let last_slot: u64 = first_slot.raw
+                let last_tip_slot: u64 = tip_slot_or_zero(tip)
+                let future_rejected: bool = false
+                let cs_err: bool = false
+                while batch_pts.len() < BLOCK_FETCH_BATCH_SPAN && last_slot < last_tip_slot {
+                    if shutdown_flag.load(.Relaxed) != 0u64 {
+                        break
+                    }
+                    let sub_res: Result<Option<aorta_net.ChainSyncNext>, aorta_net.NetError> = try {
+                        Result.Ok(sess.chain_sync.poll_next_duplex(mut bearer)?)
+                    } catch {
+                        err => Result.Err(err),
+                    }
+                    let sub_ev: Option<aorta_net.ChainSyncNext> = match move sub_res {
+                        .Ok(.Some(ev)) => .Some(ev),
+                        .Ok(.None) => {
+                            if !(sess.chain_sync.state is .CanAwait) {
+                                .None
+                            } else {
+                                let wr: Result<aorta_ouroboros.MiniProtocolId, aorta_net.NetError> = try {
+                                    Result.Ok(bearer.wait_ready_proto([.ChainSync], .Some(20_000_000u64))?)
                                 } catch {
                                     err => Result.Err(err),
                                 }
-                                match bf_res {
-                                    .Ok(.Blocks { blocks }) => {
-                                        if blocks.is_empty() && claimed_in_flight {
-                                            release_block_fetch_claim(recent_blocks, blk_hash)
+                                match wr {
+                                    .Ok(_) => {
+                                        let sub2: Result<Option<aorta_net.ChainSyncNext>, aorta_net.NetError> = try {
+                                            Result.Ok(sess.chain_sync.poll_next_duplex(mut bearer)?)
+                                        } catch {
+                                            err => Result.Err(err),
                                         }
-                                        for blk_wire in blocks {
-                                            if !send_cmd_quiet(cmd_sink, .InboundBlock { envelope_wire: blk_wire.clone() }) {
-                                                sleep_interruptible(25u64, shutdown_flag)
-                                                if !send_cmd_quiet(cmd_sink, .InboundBlock { envelope_wire: blk_wire.clone() }) {
-                                                    if claimed_in_flight {
-                                                        release_block_fetch_claim(recent_blocks, blk_hash)
-                                                    }
-                                                    break
-                                                }
+                                        match move sub2 {
+                                            .Ok(v) => v,
+                                            .Err(_) => {
+                                                cs_err = true
+                                                .None
                                             }
                                         }
                                     }
-                                    .Ok(.NoBlocks) => {
-                                        if claimed_in_flight {
-                                            release_block_fetch_claim(recent_blocks, blk_hash)
-                                        }
-                                    }
+                                    .Err(.Timeout) => .None,
                                     .Err(_) => {
-                                        if claimed_in_flight {
-                                            release_block_fetch_claim(recent_blocks, blk_hash)
-                                        }
-                                        break
+                                        cs_err = true
+                                        .None
                                     }
                                 }
                             }
                         }
+                        .Err(_) => {
+                            cs_err = true
+                            .None
+                        }
+                    }
+                    if cs_err {
+                        break
+                    }
+                    let .Some(ev) = move sub_ev else { break }
+                    match move ev {
+                        .RollBackward { point: rb_pt, tip: rb_tip } => {
+                            deferred_cs = .Some(.RollBackward { point: rb_pt, tip: rb_tip })
+                            break
+                        }
+                        .RollForward { payload_cbor: np, tip: nt } => {
+                            let .Some((npt, nslot, nhash)) = decode_roll_forward_point(np.view_of(), byron_slots_per_epoch) else {
+                                break
+                            }
+                            if !is_header_slot_valid_now(slot_clock, nslot) {
+                                future_rejected = true
+                                break
+                            }
+                            let nclaim = try_claim_block_fetch(recent_blocks, nhash, std.sys.Clock.now())
+                            if nclaim is .InFlight {
+                                for _ in 0u64..4u64 {
+                                    sleep_interruptible(25u64, shutdown_flag)
+                                    if shutdown_flag.load(.Relaxed) != 0u64 {
+                                        break
+                                    }
+                                    nclaim = try_claim_block_fetch(recent_blocks, nhash, std.sys.Clock.now())
+                                    if !(nclaim is .InFlight) {
+                                        break
+                                    }
+                                }
+                            }
+                            if nclaim is .AlreadyAdopted {
+                                break
+                            }
+                            if nclaim is .InFlight {
+                                deferred_cs = .Some(.RollForward { payload_cbor: np, tip: nt })
+                                break
+                            }
+                            batch_pts.push((npt, nhash, nclaim is .Claimed))
+                            last_pt = npt
+                            last_slot = nslot.raw
+                            last_tip_slot = tip_slot_or_zero(nt)
+                        }
+                    }
+                }
+                if future_rejected || cs_err {
+                    release_batch_claims(recent_blocks, batch_pts.view_of(), 0u64)
+                    break
+                }
+                let bf_res: Result<aorta_net.BlockFetchBatch, aorta_net.NetError> = try {
+                    Result.Ok(sess.block_fetch.request_range_collect(mut bearer, first_pt, last_pt)?)
+                } catch {
+                    err => Result.Err(err),
+                }
+                match bf_res {
+                    .Ok(.Blocks { blocks }) => {
+                        if blocks.len() < batch_pts.len() {
+                            release_batch_claims(recent_blocks, batch_pts.view_of(), blocks.len())
+                        }
+                        for bi in 0u64..blocks.len() {
+                            let blk_wire = blocks[bi]
+                            if !send_cmd_quiet(cmd_sink, .InboundBlock { envelope_wire: blk_wire.clone() }) {
+                                sleep_interruptible(25u64, shutdown_flag)
+                                if !send_cmd_quiet(cmd_sink, .InboundBlock { envelope_wire: blk_wire.clone() }) {
+                                    release_batch_claims(recent_blocks, batch_pts.view_of(), bi)
+                                    break
+                                }
+                            }
+                        }
+                    }
+                    .Ok(.NoBlocks) => {
+                        release_batch_claims(recent_blocks, batch_pts.view_of(), 0u64)
+                    }
+                    .Err(_) => {
+                        release_batch_claims(recent_blocks, batch_pts.view_of(), 0u64)
+                        break
                     }
                 }
                 continue
@@ -3392,6 +4019,8 @@ priv fn run_outbound_slot_worker(
     mailboxes: std.sync.Shared<std.sync.Mutex<PeerWorkerMailboxes>>,
     done_sink: std.sync.Sink<PeerSessionEvent>,
     magic: aorta_types.NetworkMagic,
+    slot_clock: SlotClock,
+    byron_slots_per_epoch: u64,
     peras_enabled: bool,
     experimental_protocols_enabled: bool,
     cmd_sink: std.sync.Sink<NodeCommand>,
@@ -3411,6 +4040,8 @@ priv fn run_outbound_slot_worker(
                         peer,
                         addr,
                         magic,
+                        slot_clock,
+                        byron_slots_per_epoch,
                         peer_sharing_mode,
                         peras_enabled,
                         experimental_protocols_enabled,
@@ -3641,7 +4272,7 @@ pub fn pick_outbound_rotation_slot(
         if rec.source.is_local_root() {
             continue
         }
-        if (s.phase is .Hot) && hot_slots < 4u64 {
+        if (s.phase is .Hot) && hot_slots <= OUTBOUND_ACTIVE_TARGET {
             continue
         }
         if dead_end_due && (!s.is_duplex || !s.ps_enabled) {
@@ -3837,7 +4468,7 @@ priv fn run_governor_driver(
     metrics: std.sync.Shared<NodeMetrics>,
     shutdown_flag: std.sync.Atomic<u64>,
 ) -> std.sync.Channel<PeerSessionEvent> needs { std.sys.Dns, std.sys.Clock } {
-    let current_topo = initial_topo.clone()
+    let current_topo = resolve_topology_without_dns_dups(initial_topo)
     let gov = aorta_net.PeerGovernor.from_topology(current_topo, targets)
     seed_discovered_peers(mut gov, current_topo, rpc_sink)
     sync_shared_peers_cache(gov, current_topo, allow_loopback, shared_peers)
@@ -3851,10 +4482,11 @@ priv fn run_governor_driver(
     let ps_negotiated: std.Map<aorta_net.PeerEndpoint, bool> = Map.new()
     let last_ps_ns: std.Map<aorta_net.PeerEndpoint, u64> = Map.new()
 
-    let last_topo_refresh_ns: u64 = std.sys.Clock.now()
+    let startup_ns: u64 = std.sys.Clock.now()
+    let last_topo_refresh_ns: u64 = startup_ns
     let last_gov_step_ns: u64 = 0u64
-    let last_dead_end_rot_ns: u64 = 0u64
-    let last_mature_rot_ns: u64 = 0u64
+    let last_dead_end_rot_ns: u64 = startup_ns
+    let last_mature_rot_ns: u64 = startup_ns
     let force_step: bool = true
 
     while shutdown_flag.load(.Relaxed) == 0u64 {
@@ -3884,7 +4516,7 @@ priv fn run_governor_driver(
 
         if now_ns >= last_topo_refresh_ns && (now_ns - last_topo_refresh_ns) >= 15_000_000_000u64 {
             if rpc_get_topology(rpc_sink) is .Some(new_topo) {
-                current_topo = new_topo
+                current_topo = resolve_topology_without_dns_dups(new_topo)
                 let new_eps = extract_topology_peers(current_topo)
                 gov.record_peer_share(new_eps.view_of())
                 seed_discovered_peers(mut gov, current_topo, rpc_sink)
@@ -4121,6 +4753,8 @@ priv fn run_outbound_workers_and_governor(
     worker_count: u64,
     initial_topo: aorta_net.TopologyConfig,
     magic: aorta_types.NetworkMagic,
+    slot_clock: SlotClock,
+    byron_slots_per_epoch: u64,
     local_ps_mode: aorta_ouroboros.PeerSharingMode,
     peras_enabled: bool,
     experimental_protocols_enabled: bool,
@@ -4166,13 +4800,15 @@ priv fn run_outbound_workers_and_governor(
             let sp = shared_peers.share(); defer std.sync.Shared.release_mutex(move sp)
             let lf = leios_feed.share(); defer std.sync.Shared.release_mutex(move lf)
             let rb = recent_blocks.share(); defer std.sync.Shared.release_mutex(move rb)
-            run_outbound_slot_worker(next_slot, mb, ds, magic, peras_enabled, experimental_protocols_enabled, s, rs, m, sp, lf, rb, shutdown_flag)
+            run_outbound_slot_worker(next_slot, mb, ds, magic, slot_clock, byron_slots_per_epoch, peras_enabled, experimental_protocols_enabled, s, rs, m, sp, lf, rb, shutdown_flag)
         }
         let rem_ch = run_outbound_workers_and_governor(
             next_slot + 1u64,
             worker_count,
             initial_topo,
             magic,
+            slot_clock,
+            byron_slots_per_epoch,
             local_ps_mode,
             peras_enabled,
             experimental_protocols_enabled,
@@ -4198,6 +4834,8 @@ priv fn run_outbound_workers_and_governor(
 priv fn run_peer_governor_loop(
     initial_topo: aorta_net.TopologyConfig,
     magic: aorta_types.NetworkMagic,
+    slot_clock: SlotClock,
+    byron_slots_per_epoch: u64,
     local_ps_mode: aorta_ouroboros.PeerSharingMode,
     peras_enabled: bool,
     experimental_protocols_enabled: bool,
@@ -4237,6 +4875,8 @@ priv fn run_peer_governor_loop(
         worker_count,
         initial_topo,
         magic,
+        slot_clock,
+        byron_slots_per_epoch,
         local_ps_mode,
         peras_enabled,
         experimental_protocols_enabled,
@@ -4266,6 +4906,8 @@ priv fn poll_pending_signals(
 ) -> (NodeCore, bool)
     needs {
         std.sys.Fs,
+        std.sys.Unix,
+        std.sys.Net,
         std.sys.Clock,
         std.sys.Signals,
         std.sys.Stdio,
@@ -4524,12 +5166,150 @@ pub fn dispatch_node_command(
             send_reply_quiet(move reply, out_opt)
             (move core, true)
         }
+        .LsqAcquirePin { target, reply } => {
+            let res: Result<(u64, aorta_types.Point), aorta_ouroboros.AcquireFailure> = try {
+                Result.Ok(core.acquire_lsq_pin(target)?)
+            } catch {
+                err => Result.Err(err),
+            }
+            send_reply_quiet(move reply, res)
+            (move core, true)
+        }
+        .LsqQueryPin { pin_id, query_cbor, query_version, reply } => {
+            let resp = core.on_local_query_pin_for_version(pin_id, query_cbor.view_of(), query_version)
+            send_reply_quiet(move reply, move resp)
+            (move core, true)
+        }
+        .LsqReleasePin { pin_id } => {
+            core.release_lsq_pin(pin_id)
+            (move core, true)
+        }
         .HotReload => {
             let (next_core, _ok) = core.on_hot_reload()
             (move next_core, true)
         }
         .Shutdown => (move core, false),
     }
+}
+
+priv fn sqlite_index_reconcile_with_canonical(
+    active_core: NodeCore,
+    max_height_inclusive: Option<u64>,
+) -> u64 needs { sql.Db } fails { sql.Error } {
+    let st0 = sqlite_index_stats()?
+    if st0.blocks == 0u64 {
+        return 0u64
+    }
+    let chain_n: u64 = active_core.canonical_chain.len()
+    if chain_n == 0u64 {
+        let target_h: u64 = active_core.ledger.tip.block_no.raw
+        if st0.tip_height > target_h {
+            let _ = sqlite_index_rewind_to_height(target_h)?
+            let st_after = sqlite_index_stats()?
+            return st_after.tip_height
+        }
+        return st0.tip_height
+    }
+    let min_canon_h: u64 = active_core.canonical_chain[0].block_no.raw
+    let keep_h: u64 = if min_canon_h > 0u64 { min_canon_h - 1u64 } else { 0u64 }
+    let bi: u64 = chain_n
+    while bi > 0u64 {
+        bi -= 1u64
+        let rec = active_core.canonical_chain[bi]
+        if max_height_inclusive is .Some(mh) && rec.block_no.raw > mh {
+            continue
+        }
+        if rec.block_no.raw > st0.tip_height {
+            continue
+        }
+        if sqlite_index_find_block_at_height(rec.block_no.raw)? is .Some(row) {
+            if row.hash == rec.hash.hex() {
+                keep_h = rec.block_no.raw
+                break
+            }
+        }
+    }
+    if st0.tip_height > keep_h {
+        let _ = sqlite_index_rewind_to_height(keep_h)?
+        let st_after = sqlite_index_stats()?
+        return st_after.tip_height
+    }
+    st0.tip_height
+}
+
+priv fn sqlite_index_backfill_canonical_after(
+    active_core: NodeCore,
+    after_height: u64,
+    below_height: Option<u64>,
+    expanded_enabled: bool,
+) needs { std.sys.Fs, sql.Db } fails { sql.Error } {
+    let chain_n: u64 = active_core.canonical_chain.len()
+    let backfill_batch: Vec<SqliteBackfillRow> = Vec.with_capacity(256u64)
+    for bi in 0u64..chain_n {
+        let rec = active_core.canonical_chain[bi]
+        if rec.block_no.raw <= after_height {
+            continue
+        }
+        if below_height is .Some(bh) && rec.block_no.raw >= bh {
+            continue
+        }
+        let raw_env_opt: Option<Vec<u8>> = match active_core.volatile_envelopes.get_cloned(rec.hash) {
+            .Some(v) => .Some(v),
+            .None => match (try active_core.chain_db.get_block(rec.hash)) {
+                .Ok(.Some(sb)) => .Some(sb.raw_envelope),
+                _ => .None,
+            },
+        }
+        let (prev_hex, tx_hashes, exp_opt): (str, Vec<str>, Option<ExpandedBlockPayload>) = match raw_env_opt {
+            .Some(raw_env) => match extract_block_full_index_fields(raw_env.view_of(), expanded_enabled) {
+                .Some((ph, ths, exp)) => (ph, ths, if expanded_enabled { .Some(exp) } else { .None }),
+                .None => (
+                    match rec.prev_hash {
+                        .Some(h) => h.hex(),
+                        .None => "",
+                    },
+                    Vec.new<str>(),
+                    .None,
+                ),
+            },
+            .None => (
+                match rec.prev_hash {
+                    .Some(h) => h.hex(),
+                    .None => "",
+                },
+                Vec.new<str>(),
+                .None,
+            ),
+        }
+        let ep: u64 = epoch_no_for_slot(active_core.slot_clock, rec.summary.slot).raw
+        backfill_batch.push(SqliteBackfillRow {
+            height: rec.block_no.raw,
+            slot: rec.summary.slot.raw,
+            epoch: ep,
+            hash_hex: rec.hash.hex(),
+            prev_hash_hex: prev_hex,
+            tx_hashes,
+            expanded_opt: exp_opt,
+        })
+        if backfill_batch.len() >= 256u64 {
+            sqlite_index_record_backfill_batch(backfill_batch.view_of())?
+            backfill_batch.clear()
+        }
+    }
+    if !backfill_batch.is_empty() {
+        sqlite_index_record_backfill_batch(backfill_batch.view_of())?
+        backfill_batch.clear()
+    }
+}
+
+pub fn sync_sqlite_index_on_startup(
+    active_core: NodeCore,
+    expanded_enabled: bool,
+) -> SqliteIndexStats needs { std.sys.Fs, sql.Db } fails { sql.Error } {
+    let tip_after_rewind = sqlite_index_reconcile_with_canonical(active_core, .None)?
+    sqlite_index_backfill_canonical_after(active_core, tip_after_rewind, .None, expanded_enabled)?
+    sqlite_index_checkpoint()?
+    sqlite_index_stats()?
 }
 
 priv fn remove_stale_socket_if_present(path: str) needs { std.sys.Fs } {
@@ -4565,11 +5345,30 @@ priv fn push_fd_quiet(ch: std.sync.Channel<std.os.Fd>, move fd: std.os.Fd) needs
     }
 }
 
+priv fn dispatch_lsq_query_pin_with_index(
+    mut core: NodeCore,
+    pin_id: u64,
+    query_cbor: [u8],
+    query_version: u8,
+) -> Option<Vec<u8>> needs { std.sys.Fs, sql.Db } {
+    let is_idx_q: bool = match decode_local_query_text(query_cbor) {
+        .Some(q) => strip_str_prefix(q, LOCAL_QUERY_BLOCK_PREFIX).is_some()
+            || strip_str_prefix(q, LOCAL_QUERY_TX_PREFIX).is_some(),
+        .None => false,
+    }
+    if is_idx_q {
+        .Some(core.on_local_query_with_index_for_version(query_cbor, query_version))
+    } else {
+        core.on_local_query_pin_for_version(pin_id, query_cbor, query_version)
+    }
+}
+
 priv fn run_node_active_scope(
     move init_core: NodeCore,
     sig_watcher_opt: Option<std.sys.SignalWatcher>,
     magic: aorta_types.NetworkMagic,
     slot_clock: SlotClock,
+    byron_slots_per_epoch: u64,
     initial_topo: aorta_net.TopologyConfig,
     local_ps_mode: aorta_ouroboros.PeerSharingMode,
     peras_enabled: bool,
@@ -4663,7 +5462,7 @@ priv fn run_node_active_scope(
             let rb = shared_recent_blocks.share()
             defer std.sync.Shared.release_mutex(move rb)
             if enable_peer_sync {
-                run_peer_governor_loop(initial_topo, magic, local_ps_mode, peras_enabled, experimental_protocols_enabled, allow_loopback_ps, governor_targets_opt, sp, lf, rb, s, rs, m, external_shutdown)
+                run_peer_governor_loop(initial_topo, magic, slot_clock, byron_slots_per_epoch, local_ps_mode, peras_enabled, experimental_protocols_enabled, allow_loopback_ps, governor_targets_opt, sp, lf, rb, s, rs, m, external_shutdown)
             }
         }
 
@@ -4672,62 +5471,7 @@ priv fn run_node_active_scope(
         if idx_running {
             let idx_run_res: Result<(), sql.Error> = try {
                 sqlite_index_configure_session()?
-                    let st0 = sqlite_index_stats()?
-                    let chain_n: u64 = active_core.canonical_chain.len()
-                    let backfill_batch: Vec<SqliteBackfillRow> = Vec.with_capacity(256u64)
-                    for bi in 0u64..chain_n {
-                        let rec = active_core.canonical_chain[bi]
-                        if rec.block_no.raw > st0.tip_height {
-                            let raw_env_opt: Option<Vec<u8>> = match active_core.volatile_envelopes.get_cloned(rec.hash) {
-                                .Some(v) => .Some(v),
-                                .None => match (try active_core.chain_db.get_block(rec.hash)) {
-                                    .Ok(.Some(sb)) => .Some(sb.raw_envelope),
-                                    _ => .None,
-                                },
-                            }
-                            let (prev_hex, tx_hashes, exp_opt): (str, Vec<str>, Option<ExpandedBlockPayload>) = match raw_env_opt {
-                                .Some(raw_env) => match extract_block_full_index_fields(raw_env.view_of(), expanded_enabled) {
-                                    .Some((ph, ths, exp)) => (ph, ths, if expanded_enabled { .Some(exp) } else { .None }),
-                                    .None => (
-                                        match rec.prev_hash {
-                                            .Some(h) => h.hex(),
-                                            .None => "",
-                                        },
-                                        Vec.new<str>(),
-                                        .None,
-                                    ),
-                                },
-                                .None => (
-                                    match rec.prev_hash {
-                                        .Some(h) => h.hex(),
-                                        .None => "",
-                                    },
-                                    Vec.new<str>(),
-                                    .None,
-                                ),
-                            }
-                            let ep: u64 = epoch_no_for_slot(active_core.slot_clock, rec.summary.slot).raw
-                            backfill_batch.push(SqliteBackfillRow {
-                                height: rec.block_no.raw,
-                                slot: rec.summary.slot.raw,
-                                epoch: ep,
-                                hash_hex: rec.hash.hex(),
-                                prev_hash_hex: prev_hex,
-                                tx_hashes,
-                                expanded_opt: exp_opt,
-                            })
-                            if backfill_batch.len() >= 256u64 {
-                                sqlite_index_record_backfill_batch(backfill_batch.view_of())?
-                                backfill_batch.clear()
-                            }
-                        }
-                    }
-                    if !backfill_batch.is_empty() {
-                        sqlite_index_record_backfill_batch(backfill_batch.view_of())?
-                        backfill_batch.clear()
-                    }
-                    sqlite_index_checkpoint()?
-                    let st1 = sqlite_index_stats()?
+                    let st1 = sync_sqlite_index_on_startup(active_core, expanded_enabled)?
                     let cached_idx_stats: SqliteIndexStats = st1
                     sync_metrics_from_index_stats(active_core.metrics, cached_idx_stats)
                     hydrate_recent_blocks_from_sqlite(active_core.metrics)?
@@ -4753,6 +5497,16 @@ priv fn run_node_active_scope(
                                         .LocalQuery { query_cbor, query_version, reply } => {
                                             let resp = active_core.on_local_query_with_index_for_version(query_cbor.view_of(), query_version)
                                             send_reply_quiet(move reply, move resp)
+                                            (move active_core, true)
+                                        }
+                                        .LsqQueryPin { pin_id, query_cbor, query_version, reply } => {
+                                            let resp_opt = dispatch_lsq_query_pin_with_index(
+                                                mut active_core,
+                                                pin_id,
+                                                query_cbor.view_of(),
+                                                query_version,
+                                            )
+                                            send_reply_quiet(move reply, move resp_opt)
                                             (move active_core, true)
                                         }
                                         other => dispatch_node_command(move active_core, move other),
@@ -4916,12 +5670,33 @@ priv fn run_node_active_scope(
                                         (move active_core, true)
                                     }
                                     .SlotTick { slot } => {
+                                        let old_tip_point = active_core.ledger.tip.point
+                                        let old_tip_h: u64 = active_core.ledger.tip.block_no.raw
                                         let (nc, out) = active_core.on_slot_tick(slot)
                                         match move out {
                                             .ForgedAndAdopted { slot: fslot, block_no, header_hash, envelope_wire, .. } => {
                                                 let (prev_hex, tx_hashes, exp_opt): (str, Vec<str>, Option<ExpandedBlockPayload>) = match extract_block_full_index_fields(envelope_wire.view_of(), expanded_enabled) {
                                                     .Some((ph, ths, exp)) => (ph, ths, if expanded_enabled { .Some(exp) } else { .None }),
                                                     .None => ("", Vec.new<str>(), .None),
+                                                }
+                                                let switched: bool = block_no.raw <= old_tip_h
+                                                    || (old_tip_point is .Block { hash: old_h, .. } && prev_hex != old_h.hex())
+                                                if switched {
+                                                    let max_anc_opt: Option<u64> = if block_no.raw > 0u64 {
+                                                        .Some(block_no.raw - 1u64)
+                                                    } else {
+                                                        .Some(0u64)
+                                                    }
+                                                    let rec_res: Result<(), sql.Error> = try {
+                                                        let keep_h = sqlite_index_reconcile_with_canonical(nc, max_anc_opt)?
+                                                        sqlite_index_backfill_canonical_after(nc, keep_h, .Some(block_no.raw), expanded_enabled)?
+                                                        Result.Ok(())
+                                                    } catch {
+                                                        err => Result.Err(err),
+                                                    }
+                                                    if rec_res is .Err(rerr) {
+                                                        nc.logger.warn("index", "SQLite forged-fork rewind failed", [kv_str("error", "${rerr}")])
+                                                    }
                                                 }
                                                 let ep: u64 = epoch_no_for_slot(nc.slot_clock, fslot).raw
                                                 let w_res = try {
@@ -4939,6 +5714,10 @@ priv fn run_node_active_scope(
                                                 }
                                                 if w_res is .Err(werr) {
                                                     nc.logger.warn("index", "SQLite forged block write failed", [kv_str("error", "${werr}")])
+                                                } else if switched {
+                                                    if (try { sqlite_index_stats()? }) is .Ok(st) {
+                                                        cached_idx_stats = st
+                                                    }
                                                 } else if cached_idx_stats.blocks == 0u64 || block_no.raw > cached_idx_stats.tip_height {
                                                     cached_idx_stats.blocks += 1u64
                                                     cached_idx_stats.tip_height = block_no.raw
@@ -4967,6 +5746,16 @@ priv fn run_node_active_scope(
                                         send_reply_quiet(move reply, move resp)
                                         (move active_core, true)
                                     }
+                                    .LsqQueryPin { pin_id, query_cbor, query_version, reply } => {
+                                        let resp_opt = dispatch_lsq_query_pin_with_index(
+                                            mut active_core,
+                                            pin_id,
+                                            query_cbor.view_of(),
+                                            query_version,
+                                        )
+                                        send_reply_quiet(move reply, move resp_opt)
+                                        (move active_core, true)
+                                    }
                                     other => dispatch_node_command(move active_core, move other),
                                 }
                                 active_core = move next_core
@@ -4982,6 +5771,16 @@ priv fn run_node_active_scope(
                                                 .LocalQuery { query_cbor, query_version, reply } => {
                                                     let resp = active_core.on_local_query_with_index_for_version(query_cbor.view_of(), query_version)
                                                     send_reply_quiet(move reply, move resp)
+                                                    (move active_core, true)
+                                                }
+                                                .LsqQueryPin { pin_id, query_cbor, query_version, reply } => {
+                                                    let resp_opt = dispatch_lsq_query_pin_with_index(
+                                                        mut active_core,
+                                                        pin_id,
+                                                        query_cbor.view_of(),
+                                                        query_version,
+                                                    )
+                                                    send_reply_quiet(move reply, move resp_opt)
                                                     (move active_core, true)
                                                 }
                                                 other => dispatch_node_command(move active_core, move other),
@@ -5186,9 +5985,11 @@ pub fn run_node_with_shutdown_and_port(
         .Ok(c) => c,
         .Err(err) => fail err,
     }
+    core.metrics.with(|m| m.configure_from_slot_clock(core.slot_clock, core.network_magic.raw.to_u64()))
 
     let magic = core.network_magic
     let slot_clock = core.slot_clock
+    let byron_slots_per_epoch: u64 = core.ledger.byron_params.slots_per_epoch
     let initial_topo: aorta_net.TopologyConfig = core.topology.clone()
     let local_ps_mode = effective_peer_sharing_mode(core.config, initial_topo)
     let peras_enabled = core.config.peras_enabled
@@ -5238,7 +6039,7 @@ pub fn run_node_with_shutdown_and_port(
         .Some(sock_p) => {
             remove_stale_socket_if_present(sock_p)
             let l_res: Result<std.os.Fd, std.sys.IoError> = try {
-                Result.Ok(std.sys.Unix.listen(sock_p, 8i32)?)
+                Result.Ok(std.sys.Unix.listen(sock_p, 32i32)?)
             } catch {
                 err => Result.Err(err),
             }
@@ -5390,6 +6191,7 @@ pub fn run_node_with_shutdown_and_port(
                             sig_watcher_opt,
                             magic,
                             slot_clock,
+                            byron_slots_per_epoch,
                             initial_topo,
                             local_ps_mode,
                             peras_enabled,
@@ -5454,6 +6256,7 @@ pub fn run_node_with_shutdown_and_port(
                             sig_watcher_opt,
                             magic,
                             slot_clock,
+                            byron_slots_per_epoch,
                             initial_topo,
                             local_ps_mode,
                             peras_enabled,
