@@ -1393,3 +1393,182 @@ test "gate2_tx_submission_logic_v2_preserved_and_applied" {
     let ps_v14 = ps.with_ntn_version(aorta_ouroboros.NTN_V14)
     assert ps_v14.tx_submission.logic_version == .V1
 }
+
+test "PeerSession gates LeiosNotify and LeiosFetch strictly on experimental_protocols_enabled and Hot phase" {
+    let ps_default = PeerSession.new_warm(.Enabled, .None)
+    assert !ps_default.experimental_protocols_enabled
+    let warm_default = ps_default.active_protocols()
+    for i in 0u64..warm_default.len() {
+        assert warm_default[i] != .LeiosNotify && warm_default[i] != .LeiosFetch
+    }
+
+    let ps_default_hot = PeerSession { phase: .Hot, ..ps_default }
+    let hot_default = ps_default_hot.active_protocols()
+    assert hot_default.len() == 5u64
+    for i in 0u64..hot_default.len() {
+        assert hot_default[i] != .LeiosNotify && hot_default[i] != .LeiosFetch
+    }
+
+    let ps_exp_warm = PeerSession.new_warm(.Enabled, .None).with_experimental_protocols(true)
+    assert ps_exp_warm.experimental_protocols_enabled
+    let warm_exp = ps_exp_warm.active_protocols()
+    for i in 0u64..warm_exp.len() {
+        assert warm_exp[i] != .LeiosNotify && warm_exp[i] != .LeiosFetch
+    }
+
+    let ps_exp_hot = PeerSession { phase: .Hot, ..ps_exp_warm }
+    let hot_exp = ps_exp_hot.active_protocols()
+    assert hot_exp.len() == 7u64
+    let has_notify: bool = false
+    let has_fetch: bool = false
+    for i in 0u64..hot_exp.len() {
+        if hot_exp[i] == .LeiosNotify { has_notify = true }
+        if hot_exp[i] == .LeiosFetch { has_fetch = true }
+    }
+    assert has_notify && has_fetch
+}
+
+test "Live TCP loopback runs NTN_V17 experimental handshake, pipelined LeiosNotify with Quit/Done, and pipelined LeiosFetch" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let listener: std.os.Fd = std.sys.Net.listen(
+            std.sys.SocketAddr.localhost(0u16),
+            std.sys.ListenOptions { backlog: 8 },
+        )?
+        defer std.sys.Net.close_quiet(move listener)
+        let port: u16 = std.sys.Net.local_port(listener)?
+        let timeout: Option<u64> = .Some(5_000_000_000u64)
+
+        let ntn_data = aorta_ouroboros.NtnVersionData {
+            network_magic: aorta_types.NetworkMagic { raw: 164u32 },
+            initiator_only_diffusion_mode: false,
+            peer_sharing: .Disabled,
+            query: false,
+        }
+        let eb_pt = aorta_ouroboros.LeiosPoint {
+            slot: aorta_types.SlotNo { raw: 12_345u64 },
+            hash: sample_hash32(0xa1u8),
+        }
+        let raw_hdr: Vec<u8> = [0x82u8, 0x81u8, 0x01u8, 0x44u8, 0xdeu8, 0xadu8, 0xbeu8, 0xefu8]
+        let vote_item = aorta_ouroboros.LeiosVoteMsg {
+            announcing_rb_hash: sample_hash32(0xb2u8),
+            voter_id: 7u16,
+            vote_signature: [0x55u8; 48],
+        }
+        let eb_enc = cbor.Encoder.new()
+        eb_enc.map(3u64)
+        eb_enc.bytes([0x01u8; 32])
+        eb_enc.u64(110u64)
+        eb_enc.bytes([0x02u8; 32])
+        eb_enc.u64(220u64)
+        eb_enc.bytes([0x03u8; 32])
+        eb_enc.u64(330u64)
+        let eb_refs_cbor: Vec<u8> = eb_enc.finish()
+        let tx0: Vec<u8> = [0x84u8, 0xa0u8, 0x80u8, 0xf5u8, 0xf6u8]
+        let tx2: Vec<u8> = [0x84u8, 0xa1u8, 0x00u8, 0x80u8, 0x80u8, 0xf5u8, 0xf6u8]
+        let bm_req = aorta_ouroboros.TxsBitmap.from_indices([0u64, 2u64])?
+
+        let srv_done = Atomic.new<u64>(0u64)
+        scope {
+            let srv = fork {
+                let sb: MuxBearer = test_accept_tcp_bearer(listener)?
+                defer MuxBearer.close_quiet(move sb)
+                let offers = aorta_ouroboros.default_ntn_offers_with_experimental(ntn_data, false, true)
+                let neg: NegotiatedNtn = ntn_handshake_server(mut sb, offers.view_of(), timeout)?
+                assert neg.version == aorta_ouroboros.NTN_V17
+                assert neg.data.peras_support == .Some(false)
+
+                let ln_s = LeiosNotifyServerSession.new().with_timeout(timeout)
+                assert ln_s.recv_request(mut sb)? == .RequestNext
+                ln_s.send_block_announcement(mut sb, raw_hdr.clone())?
+                assert ln_s.recv_request(mut sb)? == .RequestNext
+                ln_s.send_block_offer(mut sb, eb_pt, 512u32)?
+                assert ln_s.recv_request(mut sb)? == .RequestNext
+                ln_s.send_votes(mut sb, [vote_item])?
+                assert ln_s.recv_request(mut sb)? == .RequestNext
+                ln_s.send_block_txs_offer(mut sb, eb_pt)?
+                assert ln_s.recv_request(mut sb)? == .RequestNext
+                ln_s.send_canceled(mut sb)?
+                assert ln_s.recv_request(mut sb)? == .Quit
+                assert ln_s.state == .Quit
+                ln_s.send_done(mut sb)?
+                assert ln_s.state == .Done
+
+                let lf_s = LeiosFetchServerSession.new().with_timeout(timeout)
+                match lf_s.recv_request(mut sb)? {
+                    .BlockRequest { point } => {
+                        assert point == eb_pt
+                        lf_s.send_block(mut sb, eb_refs_cbor.clone())?
+                    }
+                    _ => assert false,
+                }
+                match lf_s.recv_request(mut sb)? {
+                    .BlockTxsRequest { point, bitmap } => {
+                        assert point == eb_pt
+                        assert bitmap.to_indices() == [0u64, 2u64]
+                        lf_s.send_block_txs(mut sb, [tx0.clone(), tx2.clone()])?
+                    }
+                    _ => assert false,
+                }
+                assert lf_s.recv_request(mut sb)? is .Done
+                assert lf_s.state == .Done
+
+                let _ = srv_done.fetch_add(1u64, std.sync.Ordering.SeqCst)
+            }
+            let cli = fork {
+                let cb: MuxBearer = MuxBearer.connect_tcp(std.sys.SocketAddr.localhost(port), timeout)?
+                defer MuxBearer.close_quiet(move cb)
+                let offers = aorta_ouroboros.default_ntn_offers_with_experimental(ntn_data, false, true)
+                let neg: NegotiatedNtn = ntn_handshake_client(mut cb, offers.view_of(), timeout)?
+                assert neg.version == aorta_ouroboros.NTN_V17
+                assert neg.data.peras_support == .Some(false)
+
+                let ln_c = LeiosNotifyClientSession.new().with_timeout(timeout)
+                ln_c.send_request_next(mut cb)?
+                ln_c.send_request_next(mut cb)?
+                ln_c.send_request_next(mut cb)?
+                assert ln_c.in_flight == 3u64
+                assert ln_c.state == .Busy
+
+                let r1 = ln_c.recv_response(mut cb)?
+                assert r1 == .BlockAnnouncement { header_cbor: raw_hdr.clone() }
+                assert ln_c.in_flight == 2u64 && ln_c.state == .Busy
+
+                let r2 = ln_c.recv_response(mut cb)?
+                assert r2 == .BlockOffer { point: eb_pt, eb_size: 512u32 }
+                assert ln_c.in_flight == 1u64 && ln_c.state == .Busy
+
+                let r3 = ln_c.recv_response(mut cb)?
+                assert r3 == .Votes { votes: [vote_item] }
+                assert ln_c.in_flight == 0u64 && ln_c.state == .Idle
+
+                let r4 = ln_c.request_next(mut cb)?
+                assert r4 == .BlockTxsOffer { point: eb_pt }
+                let r5 = ln_c.request_next(mut cb)?
+                assert r5 is .Canceled
+                ln_c.quit(mut cb)?
+                assert ln_c.state == .Done
+
+                let lf_c = LeiosFetchClientSession.new().with_timeout(timeout)
+                lf_c.send_block_request(mut cb, eb_pt)?
+                lf_c.send_block_txs_request(mut cb, eb_pt, bm_req.duplicate())?
+                assert lf_c.in_flight == 2u64
+                assert lf_c.state == .BusyBlock
+
+                let fr1 = lf_c.recv_response(mut cb)?
+                assert fr1 == .Block { eb_references_cbor: eb_refs_cbor.clone() }
+                assert lf_c.in_flight == 1u64
+                assert lf_c.state == .BusyBlockTxs
+
+                let fr2 = lf_c.recv_response(mut cb)?
+                assert fr2 == .BlockTxs { txs_cbor: [tx0.clone(), tx2.clone()] }
+                assert lf_c.in_flight == 0u64
+                assert lf_c.state == .Idle
+
+                lf_c.done(mut cb)?
+                assert lf_c.state == .Done
+            }
+            join_two_net_tasks(move cli, move srv)?
+        }
+        assert srv_done.load(std.sync.Ordering.SeqCst) == 1u64
+    }
+}

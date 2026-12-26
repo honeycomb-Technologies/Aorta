@@ -109,7 +109,93 @@ priv fn record_undo_account_opt(
     undo.prev_accounts.push((cred, move prev_opt))
 }
 
+priv fn restore_from_eb_undo(mut state: LedgerState, move eb_undo: EbUndo) {
+    let is_disk_backed: bool = state.mode == .DiskBackedFull
+    let idx = eb_undo.tx_utxo_undos.len()
+    while idx > 0u64 {
+        idx = idx - 1u64
+        let tu = eb_undo.tx_utxo_undos[idx].clone()
+        for created_key in tu.created {
+            let _ = state.utxos.remove(created_key)
+            if is_disk_backed {
+                state.disk_spent_utxos.insert(created_key)
+            }
+        }
+        for spent_pair in tu.spent {
+            state.utxos.insert(spent_pair.0, spent_pair.1.clone())
+            let _ = state.disk_spent_utxos.remove(spent_pair.0)
+        }
+    }
+
+    for pair in move eb_undo.prev_accounts {
+        match move pair.1 {
+            .Some(acc) => {
+                state.accounts.insert(pair.0, move acc)
+                let _ = state.disk_deleted_accounts.remove(pair.0)
+            },
+            .None => {
+                let _ = state.accounts.remove(pair.0)
+                if is_disk_backed {
+                    state.disk_deleted_accounts.insert(pair.0)
+                } else {
+                    let _ = state.disk_deleted_accounts.remove(pair.0)
+                }
+            },
+        }
+    }
+    for pair in move eb_undo.prev_pools {
+        match move pair.1 {
+            .Some(rec) => state.pools.insert(pair.0, move rec),
+            .None => { let _ = state.pools.remove(pair.0) },
+        }
+    }
+    for pair in move eb_undo.prev_dreps {
+        match move pair.1 {
+            .Some(rec) => {
+                state.dreps.insert(pair.0, move rec)
+                let _ = state.disk_deleted_dreps.remove(pair.0)
+            },
+            .None => {
+                let _ = state.dreps.remove(pair.0)
+                if is_disk_backed {
+                    state.disk_deleted_dreps.insert(pair.0)
+                } else {
+                    let _ = state.disk_deleted_dreps.remove(pair.0)
+                }
+            },
+        }
+    }
+    if move eb_undo.prev_committee is .Some(comm) {
+        state.committee = move comm
+    }
+    if move eb_undo.prev_constitution is .Some(c) {
+        state.constitution = move c
+    }
+    if move eb_undo.prev_proposals is .Some(props) {
+        state.proposals = move props
+    }
+    if move eb_undo.prev_future_pool_params is .Some(fpp) {
+        state.future_pool_params = move fpp
+    }
+    if move eb_undo.prev_bls_key_hashes is .Some(bkh) {
+        state.bls_key_hashes = move bkh
+    }
+    state.num_dormant_epochs = eb_undo.prev_num_dormant_epochs
+    state.treasury = eb_undo.prev_treasury
+    state.last_eb_announcement = eb_undo.prev_last_eb_announcement
+    if is_disk_backed {
+        state.disk_utxo_count = eb_undo.prev_disk_utxo_count
+    }
+}
+
 priv fn restore_from_undo(mut state: LedgerState, move undo: LedgerUndo) {
+    let eb_idx = undo.eb_undo.len()
+    while eb_idx > 0u64 {
+        eb_idx = eb_idx - 1u64
+        if (try { undo.eb_undo.pop()? }) is .Ok(eb_u) {
+            restore_from_eb_undo(mut state, move eb_u)
+        }
+    }
     let is_disk_backed: bool = state.mode == .DiskBackedFull
     let idx = undo.tx_utxo_undos.len()
     while idx > 0u64 {
@@ -661,7 +747,7 @@ pub fn apply_post_byron_block_for_era(
                     eb_size: eb_ref.eb_size,
                     slot: block_slot,
                     header_hash,
-                    is_applied: true,
+                    is_applied: false,
                 })
             }
         }
@@ -871,6 +957,227 @@ pub fn apply_post_byron_block_for_era(
         },
         .Err(err) => {
             restore_from_undo(mut state, move undo)
+            fail err
+        },
+    }
+}
+
+pub fn apply_endorser_block(
+    mut state: LedgerState,
+    eb: aorta_codec.DijkstraEndorserBlock,
+    expected_slot: aorta_types.SlotNo,
+) -> AppliedBlock needs {
+    aorta_crypto.Sodium,
+} fails { LedgerError } {
+    if state.current_era != .Dijkstra {
+        fail .ConsensusFailure
+    }
+    let .Some(eb_ann) = state.last_eb_announcement else {
+        fail .ConsensusFailure
+    }
+    if eb_ann.is_applied {
+        fail .ConsensusFailure
+    }
+    if eb_ann.slot != expected_slot {
+        fail .ConsensusFailure
+    }
+    let eb_sz = eb.references.eb_size()
+    if eb_sz > state.pparams.max_endorser_block_references_size {
+        fail .BlockBodySizeMismatch
+    }
+    if eb.references.eb_hash() != eb_ann.eb_hash {
+        fail .BlockBodyHashMismatch
+    }
+    if eb_sz != eb_ann.eb_size {
+        fail .BlockBodySizeMismatch
+    }
+    let tx_count = eb.references.entries.len()
+    if eb.txs.len() != tx_count || eb.raw_tx_wires.len() != tx_count {
+        fail .BlockTxCountMismatch
+    }
+
+    let tmp_undo = empty_ledger_undo(state)
+    let touched_pools: Vec<aorta_types.PoolId> = Vec.new()
+    let prev_treasury = state.treasury
+    let prev_num_dormant_epochs = state.num_dormant_epochs
+    let prev_disk_utxo_count = state.disk_utxo_count
+    let prev_last_eb_announcement = state.last_eb_announcement.clone()
+
+    let res: Result<AppliedBlock, LedgerError> = try {
+        let txs_size: u64 = 0u64
+        let total_mem: u64 = 0u64
+        let total_steps: u64 = 0u64
+        let total_ref_script_bytes: u64 = 0u64
+        let invalid_tx_count: u64 = 0u64
+        let net_spent: Vec<LedgerUtxoKey> = Vec.new()
+        let net_created: std.Map<LedgerUtxoKey, aorta_codec.TxOut> = std.Map.new()
+
+        for i in 0u64..tx_count {
+            let ref_entry = eb.references.entries[i]
+            let tx = eb.txs[i]
+            let raw_len = eb.raw_tx_wires[i].len()
+            if tx.tx_id() != ref_entry.tx_id {
+                fail .BlockBodyHashMismatch
+            }
+            if raw_len != ref_entry.tx_size.to_u64() {
+                fail .BlockBodySizeMismatch
+            }
+            let .Some(next_txs_size) = checked_add_u64(txs_size, raw_len) else {
+                fail .BlockBodySizeMismatch
+            }
+            if next_txs_size > state.pparams.max_endorser_block_txs_size {
+                fail .BlockBodySizeMismatch
+            }
+            txs_size = next_txs_size
+
+            let decl_mem: u64 = 0u64
+            let decl_steps: u64 = 0u64
+            for rd in tx.witness_set.redeemers {
+                let .Some(dm) = checked_add_u64(decl_mem, rd.ex_units.mem) else {
+                    fail .ExUnitsExceeded
+                }
+                let .Some(ds) = checked_add_u64(decl_steps, rd.ex_units.steps) else {
+                    fail .ExUnitsExceeded
+                }
+                decl_mem = dm
+                decl_steps = ds
+            }
+            let .Some(nm) = checked_add_u64(total_mem, decl_mem) else {
+                fail .ExUnitsExceeded
+            }
+            let .Some(ns) = checked_add_u64(total_steps, decl_steps) else {
+                fail .ExUnitsExceeded
+            }
+            if nm > state.pparams.max_endorser_block_ex_units.mem
+                || ns > state.pparams.max_endorser_block_ex_units.steps
+            {
+                fail .ExUnitsExceeded
+            }
+            total_mem = nm
+            total_steps = ns
+
+            if state.mode == .Full || state.mode == .DiskBackedFull {
+                let tx_wire_size = tx.size_for_fee()
+                let tx_res = validate_and_apply_tx_inner(
+                    mut state,
+                    tx,
+                    tx_wire_size,
+                    eb_ann.slot,
+                    true,
+                    mut tmp_undo,
+                    mut touched_pools,
+                )?
+                if tx_res.is_collateral_only {
+                    invalid_tx_count += 1u64
+                }
+                let .Some(nref) = checked_add_u64(total_ref_script_bytes, tx_res.ref_script_bytes) else {
+                    fail .BlockBodySizeMismatch
+                }
+                if nref > state.pparams.max_ref_script_size_per_endorser_block {
+                    fail .BlockBodySizeMismatch
+                }
+                total_ref_script_bytes = nref
+
+                for sp in tx_res.spent_utxos {
+                    if net_created.contains(sp.0) {
+                        let _ = net_created.remove(sp.0)
+                    } else {
+                        net_spent.push(sp.0)
+                    }
+                }
+                for cr in tx_res.created_utxos {
+                    net_created.insert(cr.0, cr.1.clone())
+                }
+            }
+        }
+
+        state.last_eb_announcement = .Some(EbAnnouncement {
+            eb_hash: eb_ann.eb_hash,
+            eb_size: eb_ann.eb_size,
+            slot: eb_ann.slot,
+            header_hash: eb_ann.header_hash,
+            is_applied: true,
+        })
+
+        let created_encoded: Vec<(LedgerUtxoKey, Vec<u8>)> = Vec.with_capacity(net_created.len())
+        net_created.for_each(|k: LedgerUtxoKey, tx_out: aorta_codec.TxOut| {
+            created_encoded.push((k, tx_out.encode()))
+        })
+        let pool_updates: Vec<(aorta_types.PoolId, Option<Vec<u8>>)> = Vec.with_capacity(touched_pools.len())
+        for pid in touched_pools {
+            match state.pools.get_view(pid) {
+                .Some(rec) => pool_updates.push((pid, .Some(encode_pool_record(rec)))),
+                .None => pool_updates.push((pid, .None)),
+            }
+        }
+        let account_updates: Vec<(Vec<u8>, Option<Vec<u8>>)> = Vec.with_capacity(tmp_undo.prev_accounts.len())
+        for pair in tmp_undo.prev_accounts {
+            let k29 = key29_to_vec(encode_credential_key29(pair.0))
+            match state.accounts.get_view(pair.0) {
+                .Some(acc) => account_updates.push((move k29, .Some(encode_stake_account(acc)))),
+                .None => account_updates.push((move k29, .None)),
+            }
+        }
+        let drep_updates: Vec<(Vec<u8>, Option<Vec<u8>>)> = Vec.with_capacity(tmp_undo.prev_dreps.len())
+        for pair in tmp_undo.prev_dreps {
+            let k29 = key29_to_vec(encode_credential_key29(pair.0))
+            match state.dreps.get_view(pair.0) {
+                .Some(rec) => drep_updates.push((move k29, .Some(encode_drep_record(rec)))),
+                .None => drep_updates.push((move k29, .None)),
+            }
+        }
+
+        let delta = BlockStorageDelta {
+            point: state.tip.point,
+            block_no: state.tip.block_no,
+            spent: move net_spent,
+            created: move created_encoded,
+            pool_updates: move pool_updates,
+            epoch_changed: false,
+            account_updates: move account_updates,
+            drep_updates: move drep_updates,
+        }
+
+        .Ok(AppliedBlock {
+            header_hash: eb_ann.eb_hash,
+            slot: eb_ann.slot,
+            block_no: state.tip.block_no,
+            tx_count,
+            invalid_tx_count,
+            total_ex_units: aorta_codec.ExUnits { mem: total_mem, steps: total_steps },
+            storage_delta: move delta,
+        })
+    } catch {
+        err => .Err(err),
+    }
+
+    let eb_undo = EbUndo {
+        eb_hash: eb_ann.eb_hash,
+        prev_treasury,
+        tx_utxo_undos: move tmp_undo.tx_utxo_undos,
+        prev_accounts: move tmp_undo.prev_accounts,
+        prev_pools: move tmp_undo.prev_pools,
+        prev_dreps: move tmp_undo.prev_dreps,
+        prev_committee: move tmp_undo.prev_committee,
+        prev_constitution: move tmp_undo.prev_constitution,
+        prev_proposals: move tmp_undo.prev_proposals,
+        prev_future_pool_params: move tmp_undo.prev_future_pool_params,
+        prev_bls_key_hashes: move tmp_undo.prev_bls_key_hashes,
+        prev_num_dormant_epochs,
+        prev_disk_utxo_count,
+        prev_last_eb_announcement,
+    }
+
+    match move res {
+        .Ok(applied) => {
+            if !state.undo_stack.is_empty() {
+                let top_ix = state.undo_stack.len() - 1u64
+                state.undo_stack[top_ix].eb_undo.push(move eb_undo)
+            }
+            applied
+        },
+        .Err(err) => {
+            restore_from_eb_undo(mut state, move eb_undo)
             fail err
         },
     }
@@ -1097,6 +1404,26 @@ pub fn rollback_to(mut state: LedgerState, target: aorta_types.Point) -> u64 fai
     steps
 }
 
+pub fn LedgerState.rollback_last_eb(mut state: LedgerState) -> bool {
+    if state.undo_stack.is_empty() {
+        return false
+    }
+    let top_ix = state.undo_stack.len() - 1u64
+    if state.undo_stack[top_ix].eb_undo.is_empty() {
+        return false
+    }
+    let popped: bool = false
+    let eb_idx = state.undo_stack[top_ix].eb_undo.len()
+    while eb_idx > 0u64 {
+        eb_idx = eb_idx - 1u64
+        if (try { state.undo_stack[top_ix].eb_undo.pop()? }) is .Ok(eb_u) {
+            restore_from_eb_undo(mut state, move eb_u)
+            popped = true
+        }
+    }
+    popped
+}
+
 pub fn LedgerState.prune_undo_to(mut state: LedgerState, max_depth: u64) {
     let cur: u64 = state.undo_stack.len()
     if cur <= max_depth {
@@ -1143,6 +1470,7 @@ pub fn LedgerState.compact_disk_undo_tail(mut state: LedgerState, keep_full_tail
         state.undo_stack[i].prev_gen_delegs = .None
         state.undo_stack[i].prev_pending_pp_updates = .None
         state.undo_stack[i].prev_byron_params = Vec.new()
+        state.undo_stack[i].eb_undo = Vec.new()
         state.undo_stack[i].stripped_for_disk = true
     }
 }

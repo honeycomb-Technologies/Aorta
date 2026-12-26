@@ -744,6 +744,24 @@ pub struct DiskEpochRolloverInput {
 }
 
 @derive(Eq)
+pub struct EbUndo {
+    pub eb_hash: aorta_types.Hash32,
+    pub prev_treasury: TreasuryState,
+    pub tx_utxo_undos: Vec<TxUtxoUndo>,
+    pub prev_accounts: Vec<(aorta_codec.Credential, Option<StakeAccount>)>,
+    pub prev_pools: Vec<(aorta_types.PoolId, Option<PoolRecord>)>,
+    pub prev_dreps: Vec<(aorta_codec.Credential, Option<DRepRecord>)>,
+    pub prev_committee: Option<CommitteeState>,
+    pub prev_constitution: Option<aorta_codec.Constitution>,
+    pub prev_proposals: Option<Vec<GovActionState>>,
+    pub prev_future_pool_params: Option<std.Map<aorta_types.PoolId, aorta_codec.PoolParams>> = .None,
+    pub prev_bls_key_hashes: Option<std.Set<aorta_types.Hash32>> = .None,
+    pub prev_num_dormant_epochs: u64 = 0u64,
+    pub prev_disk_utxo_count: u64 = 0u64,
+    pub prev_last_eb_announcement: Option<EbAnnouncement> = .None,
+}
+
+@derive(Eq)
 pub struct LedgerUndo {
     pub point: aorta_types.Point,
     pub prev_tip: aorta_types.Tip,
@@ -771,6 +789,7 @@ pub struct LedgerUndo {
     pub prev_bls_key_hashes: Option<std.Set<aorta_types.Hash32>> = .None,
     pub prev_last_eb_announcement: Option<Option<EbAnnouncement>> = .None,
     pub stripped_for_disk: bool = false,
+    pub eb_undo: Vec<EbUndo> = Vec.new(),
 }
 
 @derive(Copy, Eq, Hash, Show)
@@ -958,6 +977,163 @@ priv fn decode_genesis_address(addr: str) -> Vec<u8> {
     std.bytes.of_str(addr)
 }
 
+pub fn LedgerState.apply_shelley_extra_config(
+    mut state: LedgerState,
+    extra: aorta_codec.ShelleyExtraConfig,
+) fails { LedgerError } {
+    let extra_sum: u64 = 0u64
+    for fund in extra.initial_funds {
+        if fund.address_hex.is_empty() || (fund.address_hex.len() % 2u64) != 0u64 {
+            fail .CodecFailure
+        }
+        let addr_bytes = try {
+            std.enc.hex_decode_vec(fund.address_hex)?
+        } catch {
+            std.Malformed { .. } => fail .CodecFailure,
+        }
+        let tx_id = aorta_types.TxId { hash: aorta_crypto.blake2b_256(addr_bytes.view_of()) }
+        let key = LedgerUtxoKey { tx_id, output_index: 0u64 }
+        if state.utxos.contains(key) {
+            fail .ValueNotPreserved
+        }
+        let .Some(next_sum) = checked_add_u64(extra_sum, fund.amount.lovelace) else {
+            fail .ValueNotPreserved
+        }
+        extra_sum = next_sum
+        state_put_utxo(
+            mut state,
+            key,
+            aorta_codec.TxOut {
+                address: move addr_bytes,
+                value: aorta_codec.Value.lovelace(fund.amount.lovelace),
+                datum: .None,
+                script_ref: .None,
+                format: .Babbage,
+            },
+        )
+    }
+    if extra_sum > state.treasury.reserves.lovelace {
+        fail .ValueNotPreserved
+    }
+    state.treasury.reserves = aorta_types.Coin {
+        lovelace: state.treasury.reserves.lovelace - extra_sum,
+    }
+
+    for sp in extra.stake_pools {
+        let params = sp.pool_params
+        let bls_key_state: Option<BlsKeyState> = match sp.bls_key_hex {
+            .None => .None,
+            .Some(bhex) => {
+                if bhex.is_empty() || (bhex.len() % 2u64) != 0u64 {
+                    fail .CodecFailure
+                }
+                let raw_bytes = try {
+                    std.enc.hex_decode_vec(bhex)?
+                } catch {
+                    std.Malformed { .. } => fail .CodecFailure,
+                }
+                let key_192: Vec<u8> = if raw_bytes.len() == 192u64 {
+                    move raw_bytes
+                } else if raw_bytes.len() == 96u64 {
+                    let g2 = try {
+                        aorta_crypto.bls12_381_g2_uncompress(raw_bytes.view_of())?
+                    } catch {
+                        _ => fail .CryptoFailure,
+                    }
+                    let ser = aorta_crypto.bls12_381_g2_serialize_uncompressed(g2)
+                    let v: Vec<u8> = Vec.with_capacity(192u64)
+                    for b in ser {
+                        v.push(b)
+                    }
+                    move v
+                } else {
+                    fail .CodecFailure
+                }
+                let key_hash = aorta_crypto.blake2b_256(key_192.view_of())
+                if state.bls_key_hashes.contains(key_hash) {
+                    fail .DuplicatePoolOrAccount
+                }
+                let _ = state.bls_key_hashes.insert(key_hash)
+                .Some(BlsKeyState {
+                    key_192: move key_192,
+                    key_hash,
+                    registered_in: state.current_epoch,
+                })
+            },
+        }
+        state.pools.insert(
+            params.operator,
+            PoolRecord {
+                params: params.clone(),
+                retiring_epoch: .None,
+                last_ocert_counter: .None,
+                blocks_minted_in_epoch: 0u64,
+                deposit: aorta_types.Coin { lovelace: 0u64 },
+                bls_key_state: move bls_key_state,
+            },
+        )
+    }
+
+    for sc in extra.stake_credentials {
+        let next_acc = match state.accounts.get_view(sc.credential) {
+            .Some(existing) => StakeAccount {
+                registered: true,
+                deposit: existing.deposit,
+                reward_balance: existing.reward_balance,
+                delegated_pool: .Some(sc.pool_id),
+                delegated_drep: existing.delegated_drep,
+            },
+            .None => StakeAccount {
+                registered: true,
+                deposit: aorta_types.Coin { lovelace: 0u64 },
+                reward_balance: aorta_types.Coin { lovelace: 0u64 },
+                delegated_pool: .Some(sc.pool_id),
+                delegated_drep: .None,
+            },
+        }
+        state_put_account(mut state, sc.credential, next_acc)
+    }
+
+    let base_snap = snapshot_active_stake(state.utxos, state.accounts, state.pools)
+    if state.current_era == .Dijkstra {
+        let max_key_age = kes_max_key_age_epochs(
+            state.praos_params.max_kes_evolutions,
+            state.praos_params.slots_per_kes_period,
+            state.praos_params.epoch_length,
+        )
+        let next_ep = aorta_types.EpochNo { raw: state.current_epoch.raw + 1u64 }
+        let mark_snap = base_snap.clone()
+        mark_snap.leios_committee = select_leios_committee(
+            mark_snap,
+            state.pools,
+            next_ep,
+            max_key_age,
+            state.pparams.leios_committee_size,
+        )
+        let set_snap = base_snap.clone()
+        set_snap.leios_committee = select_leios_committee(
+            set_snap,
+            state.pools,
+            state.current_epoch,
+            max_key_age,
+            state.pparams.leios_committee_size,
+        )
+        let go_snap = set_snap.clone()
+        state.snapshots = StakeSnapshots {
+            mark: move mark_snap,
+            set: move set_snap,
+            go: move go_snap,
+        }
+    } else {
+        state.snapshots = StakeSnapshots {
+            mark: base_snap.clone(),
+            set: base_snap.clone(),
+            go: base_snap,
+        }
+    }
+    state.prev_go_snapshot = state.snapshots.go.clone()
+}
+
 pub fn LedgerState.from_geneses(
     shelley: aorta_codec.ShelleyGenesis,
     alonzo: aorta_codec.AlonzoGenesis,
@@ -1032,7 +1208,7 @@ pub fn LedgerState.from_geneses(
         gen_delegs.insert(gd.genesis_key_hash.hash, (gd.delegate.hash, gd.vrf))
     }
 
-    LedgerState {
+    let state = LedgerState {
         utxos,
         accounts: std.Map.new(),
         pools: std.Map.new(),
@@ -1067,6 +1243,10 @@ pub fn LedgerState.from_geneses(
         genesis_alonzo: .Some(alonzo.clone()),
         genesis_conway: .Some(conway.clone()),
     }
+    if shelley.extra_config is .Some(extra) {
+        state.apply_shelley_extra_config(extra)?
+    }
+    state
 }
 
 pub fn LedgerState.seed_byron_utxos(
