@@ -150,9 +150,16 @@ pub fn sqlite_index_file_path(database_path: str) -> str {
     "${database_path}/index.sqlite"
 }
 
+pub fn sqlite_index_configure_session() needs { sql.Db } fails { sql.Error } {
+    let _ = sql.exec("PRAGMA cache_size=-512", [])?
+    let _ = sql.exec("PRAGMA wal_autocheckpoint=100", [])?
+    let _ = sql.exec("PRAGMA mmap_size=0", [])?
+}
+
 pub fn sqlite_index_init() needs { sql.Db } fails { sql.Error } {
     let _ = sql.exec("PRAGMA journal_mode=WAL", [])?
     let _ = sql.exec("PRAGMA synchronous=NORMAL", [])?
+    sqlite_index_configure_session()?
     let _ = sql.exec(IndexedBlock.create_table_sql(), [])?
     let _ = sql.exec(IndexedTx.create_table_sql(), [])?
     let _ = sql.exec(IndexMeta.create_table_sql(), [])?
@@ -256,7 +263,17 @@ pub fn sqlite_index_stats() -> SqliteIndexStats needs { sql.Db } fails { sql.Err
     }
 }
 
-pub fn sqlite_index_record_block_with_expanded(
+pub struct SqliteBackfillRow {
+    pub height: u64,
+    pub slot: u64,
+    pub epoch: u64,
+    pub hash_hex: str,
+    pub prev_hash_hex: str,
+    pub tx_hashes: Vec<str>,
+    pub expanded_opt: Option<ExpandedBlockPayload>,
+}
+
+priv fn record_block_in_active_tx(
     height: u64,
     slot: u64,
     epoch: u64,
@@ -272,71 +289,117 @@ pub fn sqlite_index_record_block_with_expanded(
     let e_i64: i64 = epoch.to_i64()
     let tx_cnt: i64 = tx_hashes.len().to_i64()
     let ts_i64: i64 = adopted_unix_ms.to_i64()
+    let forged_i64: i64 = if forged { 1i64 } else { 0i64 }
 
+    let _ = sql.exec("DELETE FROM txs WHERE block_height = ?", [sql.int(h_i64)])?
+    let _ = sql.exec(
+        "INSERT OR REPLACE INTO blocks(height, slot, epoch, hash, prev_hash, tx_count, forged, adopted_unix_ms) VALUES(?, ?, ?, ?, ?, ?, ?, ?)",
+        [
+            sql.int(h_i64),
+            sql.int(s_i64),
+            sql.int(e_i64),
+            sql.text(hash_hex),
+            sql.text(prev_hash_hex),
+            sql.int(tx_cnt),
+            sql.int(forged_i64),
+            sql.int(ts_i64),
+        ],
+    )?
+    for i in 0u64..tx_hashes.len() {
+        let _ = sql.exec(
+            "INSERT OR REPLACE INTO txs(tx_hash, block_height, slot, tx_index) VALUES(?, ?, ?, ?)",
+            [sql.text(tx_hashes[i]), sql.int(h_i64), sql.int(s_i64), sql.int(i.to_i64())],
+        )?
+    }
+    if expanded_opt is .Some(exp) {
+        for u in exp.created_utxos {
+            let _ = sql.exec(
+                "INSERT OR REPLACE INTO utxos(tx_id, tx_ix, address, coin, created_height, spent_height, spent_tx) VALUES(?, ?, ?, ?, ?, NULL, NULL)",
+                [sql.text(u.tx_id), sql.int(u.tx_ix), sql.text(u.address_hex), sql.int(u.coin), sql.int(h_i64)],
+            )?
+        }
+        for a in exp.native_assets {
+            let _ = sql.exec(
+                "INSERT OR REPLACE INTO native_assets(tx_id, tx_ix, policy_id, asset_name, quantity, created_height) VALUES(?, ?, ?, ?, ?, ?)",
+                [sql.text(a.tx_id), sql.int(a.tx_ix), sql.text(a.policy_id), sql.text(a.asset_name_hex), sql.int(a.quantity), sql.int(h_i64)],
+            )?
+        }
+        for sc in exp.scripts {
+            let _ = sql.exec(
+                "INSERT OR IGNORE INTO scripts(script_hash, script_type, script_bytes, created_height) VALUES(?, ?, ?, ?)",
+                [sql.text(sc.script_hash), sql.text(sc.script_type), sql.text(sc.script_bytes_hex), sql.int(h_i64)],
+            )?
+        }
+        for dt in exp.datums {
+            let _ = sql.exec(
+                "INSERT OR IGNORE INTO datums(datum_hash, datum_cbor, created_height) VALUES(?, ?, ?)",
+                [sql.text(dt.datum_hash), sql.text(dt.datum_cbor_hex), sql.int(h_i64)],
+            )?
+        }
+        for sp in exp.spent_inputs {
+            let _ = sql.exec(
+                "UPDATE utxos SET spent_height = ?, spent_tx = ? WHERE tx_id = ? AND tx_ix = ?",
+                [sql.int(h_i64), sql.text(sp.spent_tx), sql.text(sp.tx_id), sql.int(sp.tx_ix)],
+            )?
+        }
+    }
+}
+
+pub fn sqlite_index_record_backfill_batch(rows: [SqliteBackfillRow]) needs { sql.Db } fails { sql.Error } {
+    if rows.is_empty() {
+        return ()
+    }
     sql.tx_write(|tx| {
         provide { sql.InTx(tx.id()) } {
-            let t = IndexedTx.cols()
-            let _ = spatter.delete(IndexedTx.table())
-                .filter(t.block_height.eq(h_i64))
-                .exec()?
-            let _ = spatter.insert(IndexedBlock.table())
-                .or_replace()
-                .values(.{
-                    height: .Some(h_i64),
-                    slot: s_i64,
-                    epoch: e_i64,
-                    hash: hash_hex.clone(),
-                    prev_hash: prev_hash_hex.clone(),
-                    tx_count: tx_cnt,
-                    forged,
-                    adopted_unix_ms: ts_i64,
-                })
-                .exec()?
-            for i in 0u64..tx_hashes.len() {
-                let _ = spatter.insert(IndexedTx.table())
-                    .or_replace()
-                    .values(.{
-                        tx_hash: tx_hashes[i].clone(),
-                        block_height: h_i64,
-                        slot: s_i64,
-                        tx_index: i.to_i64(),
-                    })
-                    .exec()?
+            let last_h: u64 = 0u64
+            let last_s: u64 = 0u64
+            for row in rows {
+                record_block_in_active_tx(
+                    row.height,
+                    row.slot,
+                    row.epoch,
+                    row.hash_hex.clone(),
+                    row.prev_hash_hex.clone(),
+                    row.tx_hashes.view_of(),
+                    false,
+                    0u64,
+                    row.expanded_opt.clone(),
+                )?
+                last_h = row.height
+                last_s = row.slot
             }
-            if expanded_opt is .Some(exp) {
-                for u in exp.created_utxos {
-                    let _ = sql.exec(
-                        "INSERT OR REPLACE INTO utxos(tx_id, tx_ix, address, coin, created_height, spent_height, spent_tx) VALUES(?, ?, ?, ?, ?, NULL, NULL)",
-                        [sql.text(u.tx_id), sql.int(u.tx_ix), sql.text(u.address_hex), sql.int(u.coin), sql.int(h_i64)],
-                    )?
-                }
-                for a in exp.native_assets {
-                    let _ = sql.exec(
-                        "INSERT OR REPLACE INTO native_assets(tx_id, tx_ix, policy_id, asset_name, quantity, created_height) VALUES(?, ?, ?, ?, ?, ?)",
-                        [sql.text(a.tx_id), sql.int(a.tx_ix), sql.text(a.policy_id), sql.text(a.asset_name_hex), sql.int(a.quantity), sql.int(h_i64)],
-                    )?
-                }
-                for sc in exp.scripts {
-                    let _ = sql.exec(
-                        "INSERT OR IGNORE INTO scripts(script_hash, script_type, script_bytes, created_height) VALUES(?, ?, ?, ?)",
-                        [sql.text(sc.script_hash), sql.text(sc.script_type), sql.text(sc.script_bytes_hex), sql.int(h_i64)],
-                    )?
-                }
-                for dt in exp.datums {
-                    let _ = sql.exec(
-                        "INSERT OR IGNORE INTO datums(datum_hash, datum_cbor, created_height) VALUES(?, ?, ?)",
-                        [sql.text(dt.datum_hash), sql.text(dt.datum_cbor_hex), sql.int(h_i64)],
-                    )?
-                }
-                for sp in exp.spent_inputs {
-                    let _ = sql.exec(
-                        "UPDATE utxos SET spent_height = ?, spent_tx = ? WHERE tx_id = ? AND tx_ix = ?",
-                        [sql.int(h_i64), sql.text(sp.spent_tx), sql.text(sp.tx_id), sql.int(sp.tx_ix)],
-                    )?
-                }
-            }
-            meta_set_str("tip_height", "${height}")?
-            meta_set_str("tip_slot", "${slot}")?
+            let _ = sql.exec("INSERT OR REPLACE INTO meta(k, v) VALUES('tip_height', ?)", [sql.text("${last_h}")])?
+            let _ = sql.exec("INSERT OR REPLACE INTO meta(k, v) VALUES('tip_slot', ?)", [sql.text("${last_s}")])?
+        }
+    })?
+}
+
+pub fn sqlite_index_record_block_with_expanded(
+    height: u64,
+    slot: u64,
+    epoch: u64,
+    hash_hex: str,
+    prev_hash_hex: str,
+    tx_hashes: [str],
+    forged: bool,
+    adopted_unix_ms: u64,
+    expanded_opt: Option<ExpandedBlockPayload>,
+) needs { sql.Db } fails { sql.Error } {
+    sql.tx_write(|tx| {
+        provide { sql.InTx(tx.id()) } {
+            record_block_in_active_tx(
+                height,
+                slot,
+                epoch,
+                hash_hex,
+                prev_hash_hex,
+                tx_hashes,
+                forged,
+                adopted_unix_ms,
+                expanded_opt,
+            )?
+            let _ = sql.exec("INSERT OR REPLACE INTO meta(k, v) VALUES('tip_height', ?)", [sql.text("${height}")])?
+            let _ = sql.exec("INSERT OR REPLACE INTO meta(k, v) VALUES('tip_slot', ?)", [sql.text("${slot}")])?
         }
     })?
 }
