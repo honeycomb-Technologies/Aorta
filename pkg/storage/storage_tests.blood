@@ -1210,3 +1210,287 @@ test "LeiosDb detects CRC32C corruption on disk and cleans stale tmp files on op
         assert open_err is .Some(.ChecksumMismatch { .. })
     }
 }
+
+priv fn make_byron_test_block(
+    slot: u64,
+    block_no: u64,
+    hash_tag: u8,
+    prev_tag: Option<u8>,
+    is_ebb: bool,
+) -> StoredBlock fails { StorageError } {
+    let enc: cbor.Encoder = cbor.Encoder.new()
+    enc.array(2u64)
+    enc.u64(hash_tag.to_u64())
+    enc.bytes([hash_tag, if is_ebb { 1u8 } else { 0u8 }])
+    let body: Vec<u8> = enc.finish()
+    let env_struct = aorta_codec.EraBlockEnvelope {
+        era: aorta_types.Era.Byron,
+        is_ebb,
+        block_bytes: body,
+    }
+    let env: Vec<u8> = try {
+        env_struct.encode()?
+    } catch {
+        cause => fail .CodecError { cause }
+    }
+    let hash: aorta_types.Hash32 = test_hash32(hash_tag)
+    let prev_hash: Option<aorta_types.Hash32> = match prev_tag {
+        .None => .None,
+        .Some(pt) => .Some(test_hash32(pt)),
+    }
+    let meta = StoredBlockMeta {
+        point: .Block { slot: aorta_types.SlotNo { raw: slot }, hash },
+        prev_hash,
+        block_no: aorta_types.BlockNo { raw: block_no },
+        era: aorta_types.Era.Byron,
+        is_ebb,
+        body_size: env.len(),
+    }
+    StoredBlock.new(meta, move env)
+}
+
+priv fn run_byron_ebb_gc_scenario(
+    root: str,
+    vol_max_per_file: u64,
+) needs { std.sys.Fs, std.r#test.Asserts } fails { StorageError } {
+    let cfg = ChainDbConfig {
+        slots_per_chunk: 21_600u64,
+        volatile_max_blocks_per_file: vol_max_per_file,
+        ledger_config: kv.Config { durability: kv.Durability.Stable },
+    }
+    let b_prev: StoredBlock = make_byron_test_block(21_599u64, 100u64, 1u8, .None, false)?
+    let b_fork: StoredBlock = make_byron_test_block(21_599u64, 100u64, 2u8, .None, false)?
+    let b_ebb: StoredBlock = make_byron_test_block(21_600u64, 100u64, 3u8, .Some(1u8), true)?
+    let b_reg: StoredBlock = make_byron_test_block(21_600u64, 101u64, 4u8, .Some(3u8), false)?
+    let b_reg_fork: StoredBlock = make_byron_test_block(21_600u64, 101u64, 5u8, .Some(3u8), false)?
+
+    let u1: UtxoKey = test_utxo(11u8, 0u64)
+    let u2: UtxoKey = test_utxo(12u8, 0u64)
+    let u3: UtxoKey = test_utxo(13u8, 0u64)
+
+    let db: ChainDb = ChainDb.open(root, cfg)?
+    let p1_res: Result<(), StorageError> = try {
+        let d_prev = make_delta(b_prev, [], [(u1, bytes_vec(b"v1"))], [], .None)
+        let d_ebb = LedgerBlockDelta {
+            point: b_ebb.meta.point,
+            block_no: b_ebb.meta.block_no,
+            spent: [],
+            created: [(u2, bytes_vec(b"v2"))],
+            pool_updates: [],
+            new_epoch_state: .None,
+            is_ebb: true,
+        }
+        let d_reg = make_delta(b_reg, [u1], [(u3, bytes_vec(b"v3"))], [], .None)
+
+        db.add_and_apply_block(b_prev, d_prev)?
+        db.put_volatile_block(b_fork)?
+        db.add_and_apply_block(b_ebb, d_ebb)?
+        db.add_and_apply_block(b_reg, d_reg)?
+        db.put_volatile_block(b_reg_fork)?
+
+        assert db.volatile_block_count() == 5u64
+
+        let promoted: u64 = db.promote_immutable([test_hash32(1u8), test_hash32(3u8)])?
+        assert promoted == 2u64
+        assert db.immutable_block_count() == 2u64
+        assert db.immutable_tip().point == b_ebb.meta.point
+        assert db.volatile_block_count() == 2u64
+        assert db.get_block(test_hash32(2u8))? == .None
+        assert db.get_block(test_hash32(4u8))? == .Some(b_reg.clone_block())
+        assert db.get_block(test_hash32(5u8))? == .Some(b_reg_fork.clone_block())
+        db.verify_integrity()?
+
+        let tail_to_ebb: Vec<UndoBlock> = db.load_undo_tail_until(b_ebb.meta.point)?
+        assert tail_to_ebb.len() == 1u64
+        assert tail_to_ebb[0].point == b_reg.meta.point
+        assert tail_to_ebb[0].prev_tip.point == b_ebb.meta.point
+        Result.Ok(())
+    } catch {
+        err => Result.Err(err),
+    }
+    if p1_res is .Err(err) {
+        ChainDb.close_quiet(move db)
+        fail err
+    }
+    ChainDb.close(move db)?
+
+    let db2: ChainDb = ChainDb.open(root, cfg)?
+    defer ChainDb.close_quiet(move db2)
+    assert db2.immutable_block_count() == 2u64
+    assert db2.volatile_block_count() == 2u64
+    assert db2.get_block(test_hash32(4u8))? == .Some(b_reg.clone_block())
+    assert db2.get_block(test_hash32(5u8))? == .Some(b_reg_fork.clone_block())
+    db2.verify_integrity()?
+
+    let snap = db2.snapshot()
+    release_chain_snap_or_panic(mut db2, move snap)
+
+    let rewound: u64 = db2.rollback_to(b_ebb.meta.point)?
+    assert rewound == 1u64
+    assert db2.ledger_tip().point == b_ebb.meta.point
+    assert db2.get_utxo(u1)? == .Some(bytes_vec(b"v1"))
+    assert db2.get_utxo(u3)? == .None
+    db2.verify_integrity()?
+
+    let promoted_again: u64 = db2.promote_immutable([test_hash32(3u8)])?
+    assert promoted_again == 0u64
+    assert db2.volatile_block_count() == 2u64
+    assert db2.get_block(test_hash32(4u8))? == .Some(b_reg.clone_block())
+
+    db2.apply_ledger_delta(make_delta(b_reg, [u1], [(u3, bytes_vec(b"v3"))], [], .None))?
+    let b_next: StoredBlock = make_byron_test_block(21_601u64, 102u64, 6u8, .Some(4u8), false)?
+    let u4: UtxoKey = test_utxo(14u8, 0u64)
+    db2.add_and_apply_block(b_next, make_delta(b_next, [u3], [(u4, bytes_vec(b"v4"))], [], .None))?
+    let rb_to_reg: u64 = db2.rollback_to(b_reg.meta.point)?
+    assert rb_to_reg == 1u64
+    assert db2.ledger_tip().point == b_reg.meta.point
+    assert db2.get_utxo(u3)? == .Some(bytes_vec(b"v3"))
+    assert db2.get_utxo(u4)? == .None
+
+    let promoted_reg: u64 = db2.promote_immutable([test_hash32(4u8)])?
+    assert promoted_reg == 1u64
+    assert db2.immutable_block_count() == 3u64
+    assert db2.volatile_block_count() == 1u64
+    assert db2.get_block(test_hash32(5u8))? == .None
+    assert db2.get_block(test_hash32(6u8))? == .Some(b_next.clone_block())
+    db2.verify_integrity()?
+}
+
+test "promote_immutable of Byron EBB at slot 21_600 preserves same-slot regular blocks in VolatileDb across reopen" {
+    provide { std.sys.MemFs } {
+        run_byron_ebb_gc_scenario("/byron_ebb_same_seg", 10u64)?
+        run_byron_ebb_gc_scenario("/byron_ebb_split_seg", 1u64)?
+    }
+}
+
+test "LedgerDb.load_undo_tail_until reconstructs deep undo chains and rejects pruned or missing keys" {
+    provide { std.sys.MemFs } {
+        let dir: str = "/undo_tail_test"
+        let db: LedgerDb = LedgerDb.open(dir)?
+        let points: Vec<aorta_types.Point> = Vec.with_capacity(70u64)
+        let body_res: Result<(), StorageError> = try {
+            let empty_at_origin: Vec<UndoBlock> = db.load_undo_tail_until(.Origin)?
+            assert empty_at_origin.is_empty()
+
+            let bad_origin_target = aorta_types.Point.Block {
+                slot: aorta_types.SlotNo { raw: 10u64 },
+                hash: test_hash32(1u8),
+            }
+            let origin_err: bool = match (try db.load_undo_tail_until(bad_origin_target)) {
+                .Err(StorageError.InvalidRollbackTarget) => true,
+                _ => false,
+            }
+            assert origin_err
+
+            let total_blocks: u64 = 70u64
+            let prev_utxo: Option<UtxoKey> = .None
+            for i in 1u64..(total_blocks + 1u64) {
+                let tag: u8 = i.to_u8()
+                let prev_tag: Option<u8> = if i == 1u64 { .None } else { .Some((i - 1u64).to_u8()) }
+                let blk: StoredBlock = make_test_block(i * 10u64, i, tag, prev_tag)?
+                points.push(blk.meta.point)
+                let spent: Vec<UtxoKey> = match prev_utxo {
+                    .None => [],
+                    .Some(pk) => [pk],
+                }
+                let new_utxo: UtxoKey = test_utxo(tag, i)
+                let created: Vec<(UtxoKey, Vec<u8>)> = [(new_utxo, bytes_vec([tag, 0x42u8]))]
+                let ep_opt: Option<Vec<u8>> = if i % 10u64 == 0u64 {
+                    .Some(bytes_vec([tag, 0xe0u8]))
+                } else {
+                    .None
+                }
+                db.apply_block(make_delta(blk, move spent, move created, [], move ep_opt))?
+                prev_utxo = .Some(new_utxo)
+            }
+
+            let tip_tail: Vec<UndoBlock> = db.load_undo_tail_until(points[total_blocks - 1u64])?
+            assert tip_tail.is_empty()
+
+            let target_idx: u64 = 57u64
+            let tail12: Vec<UndoBlock> = db.load_undo_tail_until(points[target_idx])?
+            assert tail12.len() == 12u64
+            for j in 0u64..12u64 {
+                let blk_num: u64 = total_blocks - j
+                assert tail12[j].seq == blk_num
+                assert tail12[j].point == points[blk_num - 1u64]
+                assert tail12[j].prev_tip.point == points[blk_num - 2u64]
+                assert tail12[j].created_utxos.len() == 1u64
+                assert tail12[j].created_utxos[0] == test_utxo(blk_num.to_u8(), blk_num)
+                assert tail12[j].spent_utxos.len() == 1u64
+                assert tail12[j].spent_utxos[0].0 == test_utxo((blk_num - 1u64).to_u8(), blk_num - 1u64)
+            }
+
+            let full_tail: Vec<UndoBlock> = db.load_undo_tail_until(.Origin)?
+            assert full_tail.len() == total_blocks
+            assert full_tail[0].seq == total_blocks
+            assert full_tail[total_blocks - 1u64].seq == 1u64
+            assert full_tail[total_blocks - 1u64].prev_tip.point == .Origin
+
+            let pruned: u64 = db.prune_undo_older_than(aorta_types.SlotNo { raw: 51u64 })?
+            assert pruned == 5u64
+
+            let past_pruned_err: bool = match (try db.load_undo_tail_until(points[2u64])) {
+                .Err(StorageError.RollbackPastImmutable) => true,
+                _ => false,
+            }
+            assert past_pruned_err
+
+            let pruned_origin_err: bool = match (try db.load_undo_tail_until(.Origin)) {
+                .Err(StorageError.RollbackPastImmutable) => true,
+                _ => false,
+            }
+            assert pruned_origin_err
+
+            let at_prune_boundary: Vec<UndoBlock> = db.load_undo_tail_until(points[4u64])?
+            assert at_prune_boundary.len() == 65u64
+            assert at_prune_boundary[64u64].seq == 6u64
+            assert at_prune_boundary[64u64].prev_tip.point == points[4u64]
+
+            let unknown_pt = aorta_types.Point.Block {
+                slot: aorta_types.SlotNo { raw: 600u64 },
+                hash: test_hash32(250u8),
+            }
+            let unknown_err: bool = match (try db.load_undo_tail_until(unknown_pt)) {
+                .Err(StorageError.InvalidRollbackTarget) => true,
+                _ => false,
+            }
+            assert unknown_err
+            Result.Ok(())
+        } catch {
+            err => Result.Err(err),
+        }
+        if body_res is .Err(err) {
+            LedgerDb.close_quiet(move db)
+            fail err
+        }
+        LedgerDb.close(move db)?
+
+        let raw_kv: kv.KvDb = try { kv.KvDb.open(dir)? } catch { cause => fail StorageError.KvError { cause } }
+        let del_res: Result<(), StorageError> = try {
+            let missing_k: Vec<u8> = encode_undo_key(65u64)
+            raw_kv.delete(missing_k.view_of())?
+            Result.Ok(())
+        } catch {
+            cause => Result.Err(.KvError { cause })
+        }
+        kv.KvDb.close_quiet(move raw_kv)
+        if del_res is .Err(err) {
+            fail err
+        }
+
+        let db2: LedgerDb = LedgerDb.open(dir)?
+        defer LedgerDb.close_quiet(move db2)
+
+        let gap_err: bool = match (try db2.load_undo_tail_until(points[57u64])) {
+            .Err(StorageError.InvalidRollbackTarget) => true,
+            _ => false,
+        }
+        assert gap_err
+
+        let tail_above_gap: Vec<UndoBlock> = db2.load_undo_tail_until(points[65u64])?
+        assert tail_above_gap.len() == 4u64
+        assert tail_above_gap[0].seq == 70u64
+        assert tail_above_gap[3].seq == 67u64
+    }
+}

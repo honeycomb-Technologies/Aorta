@@ -108,6 +108,7 @@ pub fn would_win_slot_battle(
         issuer_pool: our_win.pool_id,
         ocert_seq_no: ocert_seq,
         vrf_leader_value: our_win.leader_value,
+        vrf_raw_output: our_win.vrf_cert.output,
     }
     aorta_consensus.compare_praos_tips(our_summary, rival_header) is .PreferA
 }
@@ -244,6 +245,7 @@ priv fn assemble_block_body_with_leios(
 
     let total_mem: u64 = 0u64
     let total_steps: u64 = 0u64
+    let used_ref_script_bytes: u64 = 0u64
     let invalid_tx_count: u64 = 0u64
     let skipped_tx_count: u64 = 0u64
 
@@ -343,6 +345,21 @@ priv fn assemble_block_body_with_leios(
             continue
         }
 
+        let next_ref_script_bytes: u64 = if working.pparams.protocol_version.major >= 9u64 {
+            let tx_ref_bytes = aorta_ledger.compute_tx_dedup_ref_script_bytes(working, tx)
+            let .Some(nr) = checked_add_u64(used_ref_script_bytes, tx_ref_bytes) else {
+                skipped_tx_count += 1u64
+                continue
+            }
+            if nr > working.pparams.max_ref_script_size_per_block {
+                skipped_tx_count += 1u64
+                continue
+            }
+            nr
+        } else {
+            used_ref_script_bytes
+        }
+
         let tx_wire_size = tx.size_for_fee()
         let res: Result<aorta_ledger.TxValidationResult, aorta_ledger.LedgerError> = try {
             .Ok(aorta_ledger.validate_and_apply_tx(
@@ -360,6 +377,7 @@ priv fn assemble_block_body_with_leios(
         }
         total_mem = next_decl_mem
         total_steps = next_decl_steps
+        used_ref_script_bytes = next_ref_script_bytes
 
         tx_bodies.push(tx.body.clone())
         tx_witnesses.push(tx.witness_set.clone())
@@ -590,9 +608,29 @@ priv fn finalize_and_self_validate(
         e => fail .CodecError(e),
     }
 
+    let decoded_env = try {
+        aorta_codec.EraBlockEnvelope.decode(envelope_wire.view_of())?
+    } catch {
+        e => fail .CodecError(e),
+    }
+    if decoded_env.is_ebb || decoded_env.era != target_era {
+        fail .CodecError(.MalformedCbor)
+    }
+    let decoded_block = try {
+        aorta_codec.ConwayBlock.decode_for_era(decoded_env.era, decoded_env.block_bytes.view_of())?
+    } catch {
+        e => fail .CodecError(e),
+    }
+    if decoded_block.header.body.block_body_hash != block.header.body.block_body_hash {
+        fail .SelfValidationFailed(.BlockBodyHashMismatch)
+    }
+    if decoded_block.header.body.block_body_size != block.header.body.block_body_size {
+        fail .SelfValidationFailed(.BlockBodySizeMismatch)
+    }
+
     let dry_ledger = ledger.clone()
     let applied = try {
-        aorta_ledger.apply_post_byron_block_for_era(mut dry_ledger, .Some(target_era), block, true)?
+        aorta_ledger.apply_post_byron_block_for_era(mut dry_ledger, .Some(target_era), decoded_block, true)?
     } catch {
         e => fail .SelfValidationFailed(e),
     }
@@ -901,6 +939,97 @@ pub fn forge_block_from_context_with_kes_agent(
         candidate_txs,
         LeiosForgeInputs {},
     )?
+}
+
+pub fn try_sign_leios_vote_bytes(
+    state: aorta_ledger.LedgerState,
+    pool_id: aorta_types.PoolId,
+    sk_be32: [u8; 32],
+    announcing_rb_hash: aorta_types.Hash32,
+) -> Option<aorta_crypto.LeiosVoteShare> {
+    let sk_buf = sk_be32
+    defer aorta_crypto.wipe_bytes(mut sk_buf)
+    if state.current_era != .Dijkstra {
+        return .None
+    }
+    let committee = aorta_ledger.active_leios_committee(state)
+    let n = committee.len()
+    if n == 0u64 || n > 65_536u64 {
+        return .None
+    }
+    let pk_opt: Option<[u8; 192]> = try {
+        .Some(aorta_crypto.bls12_381_leios_pubkey_from_sk_bytes(sk_buf)?)
+    } catch {
+        aorta_crypto.CryptoError.InvalidMessageLength => .None,
+        aorta_crypto.CryptoError.InvalidBlsDstLength => .None,
+        aorta_crypto.CryptoError.SignFailed => .None,
+        aorta_crypto.CryptoError.InvalidKeyLength => .None,
+        aorta_crypto.CryptoError.InvalidBlsEncoding => .None,
+        aorta_crypto.CryptoError.BlsPointNotOnCurve => .None,
+        aorta_crypto.CryptoError.BlsPointNotInGroup => .None,
+        aorta_crypto.CryptoError.InitFailed => .None,
+        aorta_crypto.CryptoError.KeyDerivationFailed => .None,
+        aorta_crypto.CryptoError.VrfProveFailed => .None,
+        aorta_crypto.CryptoError.InvalidKesPeriod => .None,
+        aorta_crypto.CryptoError.InvalidPublicKey => .None,
+        aorta_crypto.CryptoError.InvalidSignatureEncoding => .None,
+        aorta_crypto.CryptoError.InvalidSignatureLength => .None,
+    }
+    let .Some(derived_pk) = pk_opt else {
+        return .None
+    }
+    for i in 0u64..n {
+        if committee[i].pool_id == pool_id {
+            let .Some(pk_bytes) = committee[i].bls_key_192 else {
+                return .None
+            }
+            if pk_bytes.len() != 192u64 {
+                return .None
+            }
+            for k in 0u64..192u64 {
+                if pk_bytes[k] != derived_pk[k] {
+                    return .None
+                }
+            }
+            let sig_opt: Option<[u8; 48]> = try {
+                .Some(aorta_crypto.bls12_381_leios_sign_vote_bytes(sk_buf, announcing_rb_hash.bytes)?)
+            } catch {
+                aorta_crypto.CryptoError.InvalidMessageLength => .None,
+                aorta_crypto.CryptoError.InvalidBlsDstLength => .None,
+                aorta_crypto.CryptoError.SignFailed => .None,
+                aorta_crypto.CryptoError.InvalidKeyLength => .None,
+                aorta_crypto.CryptoError.InvalidBlsEncoding => .None,
+                aorta_crypto.CryptoError.BlsPointNotOnCurve => .None,
+                aorta_crypto.CryptoError.BlsPointNotInGroup => .None,
+                aorta_crypto.CryptoError.InitFailed => .None,
+                aorta_crypto.CryptoError.KeyDerivationFailed => .None,
+                aorta_crypto.CryptoError.VrfProveFailed => .None,
+                aorta_crypto.CryptoError.InvalidKesPeriod => .None,
+                aorta_crypto.CryptoError.InvalidPublicKey => .None,
+                aorta_crypto.CryptoError.InvalidSignatureEncoding => .None,
+                aorta_crypto.CryptoError.InvalidSignatureLength => .None,
+            }
+            let .Some(sig_48) = sig_opt else {
+                return .None
+            }
+            return .Some(aorta_crypto.LeiosVoteShare {
+                seat_index: i.to_u16(),
+                sig_48,
+            })
+        }
+    }
+    .None
+}
+
+pub fn try_sign_leios_vote_with_key(
+    state: aorta_ledger.LedgerState,
+    pool_id: aorta_types.PoolId,
+    bls_sk: aorta_keys.BlsSecretKey,
+    announcing_rb_hash: aorta_types.Hash32,
+) -> Option<aorta_crypto.LeiosVoteShare> {
+    let sk_bytes = bls_sk.as_bytes()
+    defer aorta_crypto.wipe_bytes(mut sk_bytes)
+    try_sign_leios_vote_bytes(state, pool_id, sk_bytes, announcing_rb_hash)
 }
 
 pub fn try_sign_leios_vote(

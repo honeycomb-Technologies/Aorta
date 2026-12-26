@@ -951,7 +951,7 @@ test "KesAgentServer and KesAgentClient enforce SO_PEERCRED, evolve KES, verify 
     }
 }
 
-test "KesAgentServer rejects unauthorized peer via server-side SO_PEERCRED check" {
+test "KesAgentServer under --allowed-uid allows same-EUID GetInfo and Shutdown while rejecting SignHeaderBody and UpdateOpCert" {
     provide { std.sys.Host, std.tasks.PoolTasks, aorta_crypto.Sodium } {
         aorta_crypto.init()?
 
@@ -963,7 +963,8 @@ test "KesAgentServer rejects unauthorized peer via server-side SO_PEERCRED check
             assert false
             return
         }
-        let server_strict_other_uid = PeerPolicy.uid_only(my_uid + 1u32)
+        let other_uid: u32 = if my_uid == 99_999u32 { 99_998u32 } else { 99_999u32 }
+        let server_strict_other_uid = PeerPolicy.uid_only(other_uid)
         let client_policy = PeerPolicy.current_process()
 
         let cold_seed: [u8; 32] = [0xa1u8; 32]
@@ -974,6 +975,21 @@ test "KesAgentServer rejects unauthorized peer via server-side SO_PEERCRED check
         let kes_vk = probe_sk.public_key()
         probe_sk.wipe()
         let (opcert, cold_vk) = test_sign_opcert(cold_seed, kes_vk, 0u64, aorta_types.KesPeriod { raw: 0u64 })?
+        let (opcert_v2, _) = test_sign_opcert(cold_seed, kes_vk, 1u64, aorta_types.KesPeriod { raw: 0u64 })?
+
+        let hb = aorta_codec.HeaderBody {
+            block_number: aorta_types.BlockNo { raw: 1u64 },
+            slot: aorta_types.SlotNo { raw: 10u64 },
+            prev_hash: .None,
+            issuer_vkey: cold_vk.bytes,
+            vrf_vkey: [0x11u8; 32],
+            vrf_result: aorta_codec.VrfCert { output: [0x22u8; 64], proof: [0x33u8; 80] },
+            block_body_size: 0u64,
+            block_body_hash: aorta_types.Hash32 { bytes: [0x44u8; 32] },
+            operational_cert: opcert.clone(),
+            protocol_version: aorta_types.ProtocolVersion { major: 11u64, minor: 0u64 },
+        }
+        let hb_bytes = hb.encode()
 
         let ready = std.sync.Channel.new<u64>(1u64)
         defer std.sync.Channel.release(move ready)
@@ -1005,64 +1021,57 @@ test "KesAgentServer rejects unauthorized peer via server-side SO_PEERCRED check
                         server_strict_other_uid,
                     )?
                     assert s.send(1u64).is_ok()
-                    let (srv, outcome) = srv.serve_one()?
+                    let (srv, out_info) = srv.serve_one()?
+                    assert out_info == .Handled
+                    let (srv, out_sign) = srv.serve_one()?
+                    assert out_sign == .PeerRejected
+                    let (srv, out_upd) = srv.serve_one()?
+                    assert out_upd == .PeerRejected
+                    let (srv, out_sd) = srv.serve_one()?
+                    assert out_sd == .ShutdownRequested
+                    let final_rel = srv.current_rel_kes_period()
+                    let final_seq = srv.opcert().sequence_number
                     srv.close()
-                    outcome
+                    (final_rel, final_seq)
                 }
             }
             errdefer std.tasks.Task.cancel(move server_task)
 
             assert ready.recv()? == 1u64
 
-            let client = KesAgentClient.new(sock_path, client_policy)
-            let client_err: Option<KeyError> = try {
-                let _ = client.get_info()?
+            let status_client = KesAgentClient.new(sock_path, PeerPolicy.allow_any())
+            let info = status_client.get_info()?
+            assert info.kes_vkey == kes_vk
+            assert info.current_rel_period == 0u64
+            assert info.opcert == opcert
+
+            let sign_client = KesAgentClient.new(sock_path, client_policy)
+            let sign_err: Option<KeyError> = try {
+                let _ = sign_client.sign_header_body(aorta_types.KesPeriod { raw: 2u64 }, hb_bytes.view_of())?
                 .None
             } catch {
                 e => .Some(e),
             }
-            assert client_err is .Some(.AgentProtocolError | .IoError)
+            assert sign_err is .Some(.AgentProtocolError | .IoError)
+
+            let upd_client = KesAgentClient.new(sock_path, client_policy)
+            let upd_err: Option<KeyError> = try {
+                upd_client.update_opcert(opcert_v2, cold_vk)?
+                .None
+            } catch {
+                e => .Some(e),
+            }
+            assert upd_err is .Some(.AgentProtocolError | .IoError)
+
+            let sd_client = KesAgentClient.new(sock_path, client_policy)
+            sd_client.shutdown()?
 
             let srv_res = std.tasks.Task.join(move server_task)
             match srv_res {
-                .Ok(outcome) => assert outcome == .PeerRejected,
-                .Err(_) => assert false,
-            }
-        }
-
-        let sock_path2 = std.path.join(dir.path(), "s.s")
-        let ready2 = std.sync.Channel.new<u64>(1u64)
-        defer std.sync.Channel.release(move ready2)
-        let root_sink2 = ready2.sink()
-        defer std.sync.Sink.release(move root_sink2)
-        let srv_sock2 = sock_path2.clone()
-        let srv_opcert2 = opcert.clone()
-        let srv_kes_seed2 = kes_seed_raw
-        scope {
-            let server_task2 = fork {
-                let s = std.sync.Sink.share(root_sink2)
-                defer std.sync.Sink.release(move s)
-                provide { std.sys.Unix.Live } {
-                    let seed_buf = srv_kes_seed2
-                    let seed = aorta_crypto.SecretSeed.from_mut_bytes(mut seed_buf)
-                    let kes_sk = try {
-                        aorta_crypto.Sum6KesSecretKey.from_seed(move seed)?
-                    } catch {
-                        _ => fail KeyError.CryptoFailure,
-                    }
-                    let srv = KesAgentServer.bind(srv_sock2, move kes_sk, srv_opcert2, cold_vk, server_strict_other_uid)?
-                    assert s.send(1u64).is_ok()
-                    let (srv, outcome) = srv.serve_one()?
-                    srv.close()
-                    outcome
+                .Ok((final_rel, final_seq)) => {
+                    assert final_rel == 0u64
+                    assert final_seq == 0u64
                 }
-            }
-            errdefer std.tasks.Task.cancel(move server_task2)
-            assert ready2.recv()? == 1u64
-            let client2 = KesAgentClient.new(sock_path2, client_policy)
-            client2.shutdown()?
-            match std.tasks.Task.join(move server_task2) {
-                .Ok(outcome) => assert outcome == .ShutdownRequested,
                 .Err(_) => assert false,
             }
         }
@@ -1256,6 +1265,246 @@ test "payment and stake TextEnvelope round-trip and wrong-type rejection" {
             e => Result.Err(e),
         }
         assert wrong is .Err(.UnexpectedEnvelopeType)
+    }
+}
+
+test "BLS12-381 byte-array scalar helpers, Leios signing/PoP parity, and buffer zeroization" {
+    let zero_32: [u8; 32] = [0u8; 32]
+    let max_32: [u8; 32] = [0xffu8; 32]
+    assert !aorta_crypto.bls12_381_scalar_is_valid_bytes(zero_32)
+    assert !aorta_crypto.bls12_381_scalar_is_valid_bytes(max_32)
+
+    let r_bi = aorta_crypto.bls12_381_scalar_order()
+    let r_limbs: [u64; 4] = [0u64; 4]
+    let cur = r_bi.clone()
+    for i in 0u64..4u64 {
+        r_limbs[i] = cur.to_u64_wrapping()
+        cur = cur.shr(64u64)
+    }
+    assert !aorta_crypto.bls12_381_scalar_is_valid_limbs(r_limbs)
+    let r_be = aorta_crypto.bls12_381_limbs_to_be32(r_limbs)
+    assert !aorta_crypto.bls12_381_scalar_is_valid_bytes(r_be)
+
+    let r_minus_1_limbs: [u64; 4] = [r_limbs[0] - 1u64, r_limbs[1], r_limbs[2], r_limbs[3]]
+    assert aorta_crypto.bls12_381_scalar_is_valid_limbs(r_minus_1_limbs)
+    let r_minus_1_be = aorta_crypto.bls12_381_limbs_to_be32(r_minus_1_limbs)
+    assert aorta_crypto.bls12_381_scalar_is_valid_bytes(r_minus_1_be)
+
+    let one_be: [u8; 32] = [0u8; 32]
+    one_be[31] = 1u8
+    assert aorta_crypto.bls12_381_scalar_is_valid_bytes(one_be)
+
+    let u0: [u8; 64] = [0u8; 64]
+    let s0 = aorta_crypto.bls12_381_scalar_from_uniform64(mut u0)
+    assert s0 == one_be
+
+    let u1: [u8; 64] = [0xffu8; 64]
+    let u1_copy: [u8; 64] = u1
+    let s1 = aorta_crypto.bls12_381_scalar_from_uniform64(mut u1)
+    assert u1 == [0u8; 64]
+    assert aorta_crypto.bls12_381_scalar_is_valid_bytes(s1)
+
+    let u1_bi = std.bigint.BigInt.zero()
+    for b in u1_copy {
+        u1_bi = u1_bi.shl(8u64).bit_or(std.bigint.BigInt.from_u64(b.to_u64()))
+    }
+    let expected_bi = u1_bi.rem(r_bi.sub(std.bigint.BigInt.one()))?.add(std.bigint.BigInt.one())
+    let expected_be: [u8; 32] = [0u8; 32]
+    let mask = std.bigint.BigInt.from_u64(0xffu64)
+    for idx in 0u64..32u64 {
+        expected_be[idx] = expected_bi.shr((31u64 - idx) * 8u64).bit_and(mask).to_u64_wrapping().to_u8()
+    }
+    assert s1 == expected_be
+
+    let u_bad: [u8; 63] = [0xabu8; 63]
+    let bad_u_err: Option<aorta_crypto.CryptoError> = try {
+        let _ = aorta_crypto.bls12_381_scalar_from_uniform_bytes(mut u_bad)?
+        .None
+    } catch {
+        e => .Some(e),
+    }
+    assert bad_u_err == .Some(.InvalidKeyLength)
+    assert u_bad == [0u8; 63]
+
+    let sk_bytes = test_hex_32("27c69221d4f6a03b975422284e5777aa55e4334a08190b7cc3650f204e6879c4")
+    let sk_bi = std.bigint.BigInt.zero()
+    for b in sk_bytes {
+        sk_bi = sk_bi.shl(8u64).bit_or(std.bigint.BigInt.from_u64(b.to_u64()))
+    }
+
+    let pk_bytes = aorta_crypto.bls12_381_leios_pubkey_from_sk_bytes(sk_bytes)?
+    assert pk_bytes == aorta_crypto.bls12_381_leios_pubkey_from_sk(sk_bi)
+
+    let (kp_pk, kp_pop) = aorta_crypto.bls12_381_leios_keypair_and_pop_bytes(sk_bytes)?
+    let (legacy_pk, legacy_pop) = aorta_crypto.bls12_381_leios_keypair_and_pop(sk_bi)?
+    assert kp_pk == legacy_pk
+    assert kp_pop == legacy_pop
+    assert aorta_crypto.bls12_381_leios_verify_pop(kp_pk, kp_pop)
+
+    let msg_hash: [u8; 32] = [0x5au8; 32]
+    let sig_bytes = aorta_crypto.bls12_381_leios_sign_vote_bytes(sk_bytes, msg_hash)?
+    assert sig_bytes == aorta_crypto.bls12_381_leios_sign_vote(sk_bi, msg_hash)?
+    let pk_vec = Vec.with_capacity<u8>(192u64)
+    pk_vec.push_bytes(kp_pk)
+    assert aorta_crypto.bls12_381_leios_verify_agg_sig([pk_vec], msg_hash, sig_bytes)
+
+    let bad_pk_err: Option<aorta_crypto.CryptoError> = try {
+        let _ = aorta_crypto.bls12_381_leios_pubkey_from_sk_bytes(zero_32)?
+        .None
+    } catch {
+        e => .Some(e),
+    }
+    assert bad_pk_err == .Some(.KeyDerivationFailed)
+
+    let bad_pop_err: Option<aorta_crypto.CryptoError> = try {
+        let _ = aorta_crypto.bls12_381_leios_keypair_and_pop_bytes(r_be)?
+        .None
+    } catch {
+        e => .Some(e),
+    }
+    assert bad_pop_err == .Some(.KeyDerivationFailed)
+
+    let bad_vote_err: Option<aorta_crypto.CryptoError> = try {
+        let _ = aorta_crypto.bls12_381_leios_sign_vote_bytes(max_32, msg_hash)?
+        .None
+    } catch {
+        e => .Some(e),
+    }
+    assert bad_vote_err == .Some(.KeyDerivationFailed)
+
+    let bad_msg: [u8; 31] = [0x5au8; 31]
+    let bad_msg_err: Option<aorta_crypto.CryptoError> = try {
+        let _ = aorta_crypto.bls12_381_leios_sign_vote_bytes(sk_bytes, bad_msg)?
+        .None
+    } catch {
+        e => .Some(e),
+    }
+    assert bad_msg_err == .Some(.InvalidMessageLength)
+}
+
+test "BlsSecretKey, decode_bls_skey_bytes, and load_bls_skey_bytes wipe secrets on success and failure" {
+    provide { std.sys.Host } {
+        let raw_valid = test_hex_32("27c69221d4f6a03b975422284e5777aa55e4334a08190b7cc3650f204e6879c4")
+        let expected_raw = raw_valid
+        let sk = BlsSecretKey.from_mut_bytes(mut raw_valid)?
+        assert raw_valid == [0u8; 32]
+        assert sk.as_bytes() == expected_raw
+        assert !sk.is_wiped()
+
+        let env = encode_bls_skey_envelope_from_key(sk, "Stake Pool Leios BLS Signing Key")
+        let env_json = env.to_json()
+        env.wipe()
+
+        sk.wipe()
+        assert sk.is_wiped()
+        assert sk.as_bytes() == [0u8; 32]
+
+        let raw_zero: [u8; 32] = [0u8; 32]
+        let err_zero: Option<KeyError> = try {
+            let _ = BlsSecretKey.from_mut_bytes(mut raw_zero)?
+            .None
+        } catch {
+            e => .Some(e),
+        }
+        assert err_zero == .Some(.CryptoFailure)
+        assert raw_zero == [0u8; 32]
+
+        let raw_max: [u8; 32] = [0xffu8; 32]
+        let err_max: Option<KeyError> = try {
+            let _ = BlsSecretKey.from_mut_bytes(mut raw_max)?
+            .None
+        } catch {
+            e => .Some(e),
+        }
+        assert err_max == .Some(.CryptoFailure)
+        assert raw_max == [0u8; 32]
+
+        let u_good: [u8; 64] = [0x3cu8; 64]
+        let sk_u = BlsSecretKey.from_uniform64(mut u_good)
+        assert u_good == [0u8; 64]
+        assert aorta_crypto.bls12_381_scalar_is_valid_bytes(sk_u.as_bytes())
+        sk_u.wipe()
+        assert sk_u.is_wiped()
+
+        let u_bad: [u8; 32] = [0x4du8; 32]
+        let err_u_len: Option<KeyError> = try {
+            let _ = BlsSecretKey.from_uniform_bytes(mut u_bad)?
+            .None
+        } catch {
+            e => .Some(e),
+        }
+        assert err_u_len == .Some(.InvalidKeyLength)
+        assert u_bad == [0u8; 32]
+
+        let env_bytes = test_str_bytes(env_json)
+        let decoded = decode_bls_skey_bytes(env_bytes.view_of())?
+        assert decoded.as_bytes() == expected_raw
+        decoded.wipe()
+        assert decoded.is_wiped()
+
+        let escaped_json = "{\"type\":\"StakePoolBlsSigningKey_bls12381\",\"description\":\"x\",\"cborHex\":\"\\u0035\\u00382027c69221d4f6a03b975422284e5777aa55e4334a08190b7cc3650f204e6879c4\"}"
+        let dec_escaped = decode_bls_skey_bytes(std.bytes.of_str(escaped_json).view_of())?
+        assert dec_escaped.as_bytes() == expected_raw
+        dec_escaped.wipe()
+
+        let err_wrong: Option<KeyError> = try {
+            let _ = decode_bls_skey_bytes(b"{\"type\":\"StakePoolBlsVerificationKey_bls12381\",\"description\":\"x\",\"cborHex\":\"582027c69221d4f6a03b975422284e5777aa55e4334a08190b7cc3650f204e6879c4\"}")?
+            .None
+        } catch {
+            e => .Some(e),
+        }
+        assert err_wrong == .Some(.UnexpectedEnvelopeType)
+
+        let err_bad_hex: Option<KeyError> = try {
+            let _ = decode_bls_skey_bytes(b"{\"type\":\"StakePoolBlsSigningKey_bls12381\",\"description\":\"x\",\"cborHex\":\"582z\"}")?
+            .None
+        } catch {
+            e => .Some(e),
+        }
+        assert err_bad_hex == .Some(.InvalidHex)
+
+        let err_bad_len: Option<KeyError> = try {
+            let _ = decode_bls_skey_bytes(b"{\"type\":\"StakePoolBlsSigningKey_bls12381\",\"description\":\"x\",\"cborHex\":\"43010203\"}")?
+            .None
+        } catch {
+            e => .Some(e),
+        }
+        assert err_bad_len == .Some(.InvalidKeyLength)
+
+        let err_zero_cbor: Option<KeyError> = try {
+            let _ = decode_bls_skey_bytes(b"{\"type\":\"StakePoolBlsSigningKey_bls12381\",\"description\":\"x\",\"cborHex\":\"58200000000000000000000000000000000000000000000000000000000000000000\"}")?
+            .None
+        } catch {
+            e => .Some(e),
+        }
+        assert err_zero_cbor == .Some(.CryptoFailure)
+
+        let err_trailing: Option<KeyError> = try {
+            let _ = decode_bls_skey_bytes(b"{\"type\":\"StakePoolBlsSigningKey_bls12381\",\"description\":\"x\",\"cborHex\":\"582027c69221d4f6a03b975422284e5777aa55e4334a08190b7cc3650f204e6879c4\"} {}")?
+            .None
+        } catch {
+            e => .Some(e),
+        }
+        assert err_trailing == .Some(.MalformedJson)
+
+        let dir = std.r#test.TempDir.with_prefix("bls")?
+        defer dir.close_quiet()
+        let good_path = std.path.join(dir.path(), "bls.skey")
+        test_write_file_with_mode(good_path, env_bytes.view_of(), 384u32)?
+        let loaded = load_bls_skey_bytes(good_path)?
+        assert loaded.as_bytes() == expected_raw
+        loaded.wipe()
+        assert loaded.is_wiped()
+
+        let bad_mode_path = std.path.join(dir.path(), "bls_open.skey")
+        test_write_file_with_mode(bad_mode_path, env_bytes.view_of(), 420u32)?
+        let err_mode: Option<KeyError> = try {
+            let _ = load_bls_skey_bytes(bad_mode_path)?
+            .None
+        } catch {
+            e => .Some(e),
+        }
+        assert err_mode is .Some(.InsecurePermissions { .. })
     }
 }
 

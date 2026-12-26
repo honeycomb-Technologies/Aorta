@@ -1,5 +1,10 @@
 namespace aorta_net
 
+pub const MUST_REPLY_TIMEOUT_NS: u64 = 180_000_000_000u64
+pub const CAN_AWAIT_TIMEOUT_NS: u64 = 15_000_000_000u64
+pub const BLOCK_FETCH_DEFAULT_MAX_BATCH_BLOCKS: u64 = 1_024u64
+pub const BLOCK_FETCH_DEFAULT_MAX_BATCH_BYTES: u64 = 134_217_728u64
+
 @derive(Copy, Eq, Hash)
 pub enum IntersectOutcome {
     Found { point: aorta_types.Point, tip: aorta_types.Tip },
@@ -22,6 +27,9 @@ pub struct ChainSyncClientSession {
     pub proto_id: aorta_ouroboros.MiniProtocolId,
     pub state: aorta_ouroboros.ChainSyncState,
     pub timeout_ns: Option<u64>,
+    pub must_reply_timeout_ns: u64 = MUST_REPLY_TIMEOUT_NS,
+    pub can_await_since_ns: Option<u64> = .None,
+    pub must_reply_since_ns: Option<u64> = .None,
 }
 
 @derive(Copy, Eq, Show)
@@ -74,6 +82,85 @@ pub fn ChainSyncClientSession.with_timeout(
         proto_id: s.proto_id,
         state: s.state,
         timeout_ns,
+        must_reply_timeout_ns: s.must_reply_timeout_ns,
+        can_await_since_ns: s.can_await_since_ns,
+        must_reply_since_ns: s.must_reply_since_ns,
+    }
+}
+
+pub fn ChainSyncClientSession.with_must_reply_timeout(
+    s: ChainSyncClientSession,
+    must_reply_timeout_ns: u64,
+) -> ChainSyncClientSession {
+    ChainSyncClientSession {
+        proto_id: s.proto_id,
+        state: s.state,
+        timeout_ns: s.timeout_ns,
+        must_reply_timeout_ns,
+        can_await_since_ns: s.can_await_since_ns,
+        must_reply_since_ns: s.must_reply_since_ns,
+    }
+}
+
+priv fn ChainSyncClientSession.sync_deadlines(mut s: ChainSyncClientSession, now_ns: u64) {
+    match s.state {
+        .CanAwait => {
+            if s.can_await_since_ns is .None {
+                s.can_await_since_ns = .Some(now_ns)
+            }
+            s.must_reply_since_ns = .None
+        }
+        .MustReply => {
+            s.can_await_since_ns = .None
+            if s.must_reply_since_ns is .None {
+                s.must_reply_since_ns = .Some(now_ns)
+            }
+        }
+        _ => {
+            s.can_await_since_ns = .None
+            s.must_reply_since_ns = .None
+        }
+    }
+}
+
+pub fn ChainSyncClientSession.must_reply_deadline_ns(s: ChainSyncClientSession) -> Option<u64> {
+    if !(s.state is .MustReply) {
+        return .None
+    }
+    match s.must_reply_since_ns {
+        .Some(since) => .Some(saturating_add_u64(since, s.must_reply_timeout_ns)),
+        .None => .None,
+    }
+}
+
+pub fn ChainSyncClientSession.is_must_reply_expired(s: ChainSyncClientSession, now_ns: u64) -> bool {
+    if !(s.state is .MustReply) {
+        return false
+    }
+    match s.must_reply_since_ns {
+        .Some(since) => now_ns >= since && (now_ns - since) >= s.must_reply_timeout_ns,
+        .None => false,
+    }
+}
+
+pub fn ChainSyncClientSession.check_reply_deadline(
+    mut s: ChainSyncClientSession,
+    now_ns: u64,
+    can_await_timeout_ns: u64,
+) fails { NetError } {
+    s.sync_deadlines(now_ns)
+    if s.state is .CanAwait {
+        if s.can_await_since_ns is .Some(since) {
+            if now_ns >= since && (now_ns - since) >= can_await_timeout_ns {
+                fail NetError.Timeout
+            }
+        }
+    } else if s.state is .MustReply {
+        if s.must_reply_since_ns is .Some(since) {
+            if now_ns >= since && (now_ns - since) >= s.must_reply_timeout_ns {
+                fail NetError.Timeout
+            }
+        }
     }
 }
 
@@ -107,18 +194,28 @@ pub fn ChainSyncClientSession.request_next(
     fails { NetError }
 {
     match s.state {
-        .CanAwait | .MustReply => {},
+        .CanAwait | .MustReply => s.sync_deadlines(std.sys.Clock.now()),
         _ => {
             let req: aorta_ouroboros.ChainSyncMsg = .RequestNext
             s.state = step_chain_sync(s.state, req)?
+            s.sync_deadlines(std.sys.Clock.now())
             b.send_cbor_with_timeout(s.proto_id, req.encode_cbor().view_of(), s.timeout_ns)?
         }
     }
 
     loop {
-        let wire: Vec<u8> = b.recv_cbor(s.proto_id, s.timeout_ns)?
+        let recv_timeout: Option<u64> = if s.state is .MustReply {
+            match s.timeout_ns {
+                .Some(t) => .Some(t),
+                .None => .Some(s.must_reply_timeout_ns),
+            }
+        } else {
+            s.timeout_ns
+        }
+        let wire: Vec<u8> = b.recv_cbor(s.proto_id, recv_timeout)?
         let reply: aorta_ouroboros.ChainSyncMsg = decode_chain_sync(wire.view_of())?
         s.state = step_chain_sync(s.state, reply)?
+        s.sync_deadlines(std.sys.Clock.now())
         match move reply {
             .AwaitReply => continue,
             .RollForward { payload_cbor, tip } => return .RollForward { payload_cbor, tip },
@@ -136,10 +233,11 @@ pub fn ChainSyncClientSession.poll_next_duplex(
     fails { NetError }
 {
     match s.state {
-        .CanAwait | .MustReply => {},
+        .CanAwait | .MustReply => s.sync_deadlines(std.sys.Clock.now()),
         _ => {
             let req: aorta_ouroboros.ChainSyncMsg = .RequestNext
             s.state = step_chain_sync(s.state, req)?
+            s.sync_deadlines(std.sys.Clock.now())
             b.send_cbor_with_timeout(s.proto_id, req.encode_cbor().view_of(), s.timeout_ns)?
         }
     }
@@ -150,6 +248,7 @@ pub fn ChainSyncClientSession.poll_next_duplex(
         }
         let reply: aorta_ouroboros.ChainSyncMsg = decode_chain_sync(wire.view_of())?
         s.state = step_chain_sync(s.state, reply)?
+        s.sync_deadlines(std.sys.Clock.now())
         match move reply {
             .AwaitReply => continue,
             .RollForward { payload_cbor, tip } => return .Some(.RollForward { payload_cbor, tip }),
@@ -280,6 +379,8 @@ pub enum BlockFetchRequest {
 pub struct BlockFetchClientSession {
     pub state: aorta_ouroboros.BlockFetchState,
     pub timeout_ns: Option<u64>,
+    pub max_batch_blocks: u64 = BLOCK_FETCH_DEFAULT_MAX_BATCH_BLOCKS,
+    pub max_batch_bytes: u64 = BLOCK_FETCH_DEFAULT_MAX_BATCH_BYTES,
 }
 
 @derive(Copy, Eq, Show)
@@ -315,15 +416,33 @@ pub fn BlockFetchClientSession.with_timeout(
     s: BlockFetchClientSession,
     timeout_ns: Option<u64>,
 ) -> BlockFetchClientSession {
-    BlockFetchClientSession { state: s.state, timeout_ns }
+    BlockFetchClientSession {
+        state: s.state,
+        timeout_ns,
+        max_batch_blocks: s.max_batch_blocks,
+        max_batch_bytes: s.max_batch_bytes,
+    }
 }
 
-pub fn BlockFetchClientSession.request_range_collect(
+pub fn BlockFetchClientSession.with_max_batch(
+    s: BlockFetchClientSession,
+    max_batch_blocks: u64,
+    max_batch_bytes: u64,
+) -> BlockFetchClientSession {
+    BlockFetchClientSession {
+        state: s.state,
+        timeout_ns: s.timeout_ns,
+        max_batch_blocks,
+        max_batch_bytes,
+    }
+}
+
+pub fn BlockFetchClientSession.start_range(
     mut s: BlockFetchClientSession,
     mut b: MuxBearer,
     lower: aorta_types.Point,
     upper: aorta_types.Point,
-) -> BlockFetchBatch
+) -> bool
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
     fails { NetError }
 {
@@ -335,22 +454,81 @@ pub fn BlockFetchClientSession.request_range_collect(
     let first: aorta_ouroboros.BlockFetchMsg = decode_block_fetch(first_wire.view_of())?
     s.state = step_block_fetch(s.state, first)?
     match first {
-        .NoBlocks => return .NoBlocks,
-        .StartBatch => {}
+        .NoBlocks => false,
+        .StartBatch => true,
         _ => fail NetError.ProtocolError { err: .UnexpectedMessage },
     }
+}
 
-    let blocks: Vec<Vec<u8>> = []
-    loop {
-        let wire: Vec<u8> = b.recv_cbor(.BlockFetch, s.timeout_ns)?
-        let msg: aorta_ouroboros.BlockFetchMsg = decode_block_fetch(wire.view_of())?
-        s.state = step_block_fetch(s.state, msg)?
-        match move msg {
-            .Block { wrapped_block } => blocks.push(move wrapped_block),
-            .BatchDone => return .Blocks { blocks },
-            _ => fail NetError.ProtocolError { err: .UnexpectedMessage },
-        }
+pub fn BlockFetchClientSession.recv_batch_block(
+    mut s: BlockFetchClientSession,
+    mut b: MuxBearer,
+) -> Option<Vec<u8>>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { NetError }
+{
+    if !(s.state is .Streaming) {
+        fail NetError.ProtocolError { err: .UnexpectedMessage }
     }
+    let wire: Vec<u8> = b.recv_cbor(.BlockFetch, s.timeout_ns)?
+    let msg: aorta_ouroboros.BlockFetchMsg = decode_block_fetch(wire.view_of())?
+    s.state = step_block_fetch(s.state, msg)?
+    match move msg {
+        .Block { wrapped_block } => .Some(wrapped_block),
+        .BatchDone => .None,
+        _ => fail NetError.ProtocolError { err: .UnexpectedMessage },
+    }
+}
+
+pub fn BlockFetchClientSession.request_range_bounded(
+    mut s: BlockFetchClientSession,
+    mut b: MuxBearer,
+    lower: aorta_types.Point,
+    upper: aorta_types.Point,
+    max_blocks: u64,
+    max_bytes: u64,
+) -> BlockFetchBatch
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { NetError }
+{
+    if !s.start_range(mut b, lower, upper)? {
+        return .NoBlocks
+    }
+    let blocks: Vec<Vec<u8>> = []
+    let total_bytes: u64 = 0u64
+    loop {
+        let .Some(wrapped_block) = s.recv_batch_block(mut b)? else {
+            return .Blocks { blocks }
+        }
+        let blk_len: u64 = wrapped_block.len()
+        if blocks.len() >= max_blocks {
+            fail NetError.ProtocolError { err: .UnexpectedMessage }
+        }
+        if blk_len > max_bytes || total_bytes > max_bytes - blk_len {
+            fail NetError.MuxError {
+                err: aorta_ouroboros.MuxError.IngressLimitExceeded {
+                    protocol_id: aorta_ouroboros.PROTO_BLOCK_FETCH,
+                    buffered: total_bytes,
+                    incoming: blk_len,
+                    limit: max_bytes,
+                },
+            }
+        }
+        total_bytes += blk_len
+        blocks.push(move wrapped_block)
+    }
+}
+
+pub fn BlockFetchClientSession.request_range_collect(
+    mut s: BlockFetchClientSession,
+    mut b: MuxBearer,
+    lower: aorta_types.Point,
+    upper: aorta_types.Point,
+) -> BlockFetchBatch
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { NetError }
+{
+    s.request_range_bounded(mut b, lower, upper, s.max_batch_blocks, s.max_batch_bytes)?
 }
 
 pub fn BlockFetchClientSession.done(
@@ -390,24 +568,56 @@ pub fn BlockFetchServerSession.recv_request(
     }
 }
 
+pub fn BlockFetchServerSession.start_batch(
+    mut s: BlockFetchServerSession,
+    mut b: MuxBearer,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { NetError } {
+    let start: aorta_ouroboros.BlockFetchMsg = .StartBatch
+    s.state = step_block_fetch(s.state, start)?
+    b.send_cbor_with_timeout(.BlockFetch, start.encode_cbor().view_of(), s.timeout_ns)?
+}
+
+pub fn BlockFetchServerSession.send_batch_block(
+    mut s: BlockFetchServerSession,
+    mut b: MuxBearer,
+    move wrapped_block: Vec<u8>,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { NetError } {
+    let blk_msg: aorta_ouroboros.BlockFetchMsg = .Block { wrapped_block }
+    s.state = step_block_fetch(s.state, blk_msg)?
+    b.send_cbor_with_timeout(.BlockFetch, blk_msg.encode_cbor().view_of(), s.timeout_ns)?
+}
+
+pub fn BlockFetchServerSession.finish_batch(
+    mut s: BlockFetchServerSession,
+    mut b: MuxBearer,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { NetError } {
+    let end_msg: aorta_ouroboros.BlockFetchMsg = .BatchDone
+    s.state = step_block_fetch(s.state, end_msg)?
+    b.send_cbor_with_timeout(.BlockFetch, end_msg.encode_cbor().view_of(), s.timeout_ns)?
+}
+
 pub fn BlockFetchServerSession.send_batch(
     mut s: BlockFetchServerSession,
     mut b: MuxBearer,
     move wrapped_blocks: Vec<Vec<u8>>,
 ) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { NetError } {
-    let start: aorta_ouroboros.BlockFetchMsg = .StartBatch
-    s.state = step_block_fetch(s.state, start)?
-    b.send_cbor_with_timeout(.BlockFetch, start.encode_cbor().view_of(), s.timeout_ns)?
-
+    s.start_batch(mut b)?
     for blk in move wrapped_blocks {
-        let blk_msg: aorta_ouroboros.BlockFetchMsg = .Block { wrapped_block: blk }
-        s.state = step_block_fetch(s.state, blk_msg)?
-        b.send_cbor_with_timeout(.BlockFetch, blk_msg.encode_cbor().view_of(), s.timeout_ns)?
+        s.send_batch_block(mut b, move blk)?
     }
+    s.finish_batch(mut b)?
+}
 
-    let end_msg: aorta_ouroboros.BlockFetchMsg = .BatchDone
-    s.state = step_block_fetch(s.state, end_msg)?
-    b.send_cbor_with_timeout(.BlockFetch, end_msg.encode_cbor().view_of(), s.timeout_ns)?
+pub fn BlockFetchServerSession.send_range_or_empty(
+    mut s: BlockFetchServerSession,
+    mut b: MuxBearer,
+    move wrapped_blocks: Vec<Vec<u8>>,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { NetError } {
+    if wrapped_blocks.is_empty() {
+        s.send_no_blocks(mut b)?
+    } else {
+        s.send_batch(mut b, move wrapped_blocks)?
+    }
 }
 
 pub fn BlockFetchServerSession.send_no_blocks(
@@ -1485,16 +1695,29 @@ pub enum LocalStateQueryRequest {
     Done,
 }
 
+@derive(Copy, Eq, Hash)
+pub enum LocalStateQueryTarget {
+    None,
+    Point { point: aorta_types.Point },
+    VolatileTip,
+    ImmutableTip,
+}
+
 @derive(Copy, Eq, Show)
 pub struct LocalStateQueryClientSession {
     pub state: aorta_ouroboros.LocalStateQueryState,
     pub timeout_ns: Option<u64>,
 }
 
-@derive(Copy, Eq, Show)
+@derive(Eq)
 pub struct LocalStateQueryServerSession {
     pub state: aorta_ouroboros.LocalStateQueryState,
     pub timeout_ns: Option<u64>,
+    pub idle_timeout_ns: Option<u64> = .None,
+    pub has_idle_timeout_override: bool = false,
+    pub acquired_target: LocalStateQueryTarget = .None,
+    pub pinned_point: Option<aorta_types.Point> = .None,
+    priv pending_target: LocalStateQueryTarget = .None,
 }
 
 priv fn step_lsq(
@@ -1653,11 +1876,82 @@ pub fn LocalStateQueryServerSession.new() -> LocalStateQueryServerSession {
     LocalStateQueryServerSession { state: .Idle, timeout_ns: .None }
 }
 
+pub fn LocalStateQueryServerSession.new_unbounded_idle(
+    active_timeout_ns: Option<u64>,
+) -> LocalStateQueryServerSession {
+    LocalStateQueryServerSession {
+        state: .Idle,
+        timeout_ns: active_timeout_ns,
+        idle_timeout_ns: .None,
+        has_idle_timeout_override: true,
+    }
+}
+
 pub fn LocalStateQueryServerSession.with_timeout(
     s: LocalStateQueryServerSession,
     timeout_ns: Option<u64>,
 ) -> LocalStateQueryServerSession {
-    LocalStateQueryServerSession { state: s.state, timeout_ns }
+    LocalStateQueryServerSession {
+        state: s.state,
+        timeout_ns,
+        idle_timeout_ns: s.idle_timeout_ns,
+        has_idle_timeout_override: s.has_idle_timeout_override,
+        acquired_target: s.acquired_target,
+        pinned_point: s.pinned_point,
+        pending_target: s.pending_target,
+    }
+}
+
+pub fn LocalStateQueryServerSession.with_idle_timeout(
+    s: LocalStateQueryServerSession,
+    idle_timeout_ns: Option<u64>,
+) -> LocalStateQueryServerSession {
+    LocalStateQueryServerSession {
+        state: s.state,
+        timeout_ns: s.timeout_ns,
+        idle_timeout_ns,
+        has_idle_timeout_override: true,
+        acquired_target: s.acquired_target,
+        pinned_point: s.pinned_point,
+        pending_target: s.pending_target,
+    }
+}
+
+pub fn LocalStateQueryServerSession.with_query_timeout(
+    s: LocalStateQueryServerSession,
+    query_timeout_ns: Option<u64>,
+) -> LocalStateQueryServerSession {
+    LocalStateQueryServerSession {
+        state: s.state,
+        timeout_ns: query_timeout_ns,
+        idle_timeout_ns: .None,
+        has_idle_timeout_override: true,
+        acquired_target: s.acquired_target,
+        pinned_point: s.pinned_point,
+        pending_target: s.pending_target,
+    }
+}
+
+pub fn LocalStateQueryServerSession.effective_idle_timeout(s: LocalStateQueryServerSession) -> Option<u64> {
+    if s.has_idle_timeout_override {
+        s.idle_timeout_ns
+    } else {
+        s.timeout_ns
+    }
+}
+
+pub fn LocalStateQueryServerSession.is_acquired(s: LocalStateQueryServerSession) -> bool {
+    s.state is .Acquired || s.state is .Querying
+}
+
+pub fn LocalStateQueryServerSession.pin_acquired(mut s: LocalStateQueryServerSession, point: aorta_types.Point) {
+    s.pinned_point = .Some(point)
+}
+
+pub fn LocalStateQueryServerSession.clear_pinned(mut s: LocalStateQueryServerSession) {
+    s.acquired_target = .None
+    s.pinned_point = .None
+    s.pending_target = .None
 }
 
 pub fn LocalStateQueryServerSession.recv_request(
@@ -1667,19 +1961,43 @@ pub fn LocalStateQueryServerSession.recv_request(
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
     fails { NetError }
 {
-    let wire: Vec<u8> = b.recv_cbor(.LocalStateQuery, s.timeout_ns)?
+    let wire: Vec<u8> = b.recv_cbor(.LocalStateQuery, s.effective_idle_timeout())?
     let msg: aorta_ouroboros.LocalStateQueryMsg = decode_lsq(wire.view_of())?
     s.state = step_lsq(s.state, msg)?
     match move msg {
-        .Acquire { point } => .Acquire { point },
-        .AcquireVolatileTip => .AcquireVolatileTip,
-        .AcquireImmutableTip => .AcquireImmutableTip,
-        .ReAcquire { point } => .ReAcquire { point },
-        .ReAcquireVolatileTip => .ReAcquireVolatileTip,
-        .ReAcquireImmutableTip => .ReAcquireImmutableTip,
+        .Acquire { point } => {
+            s.pending_target = .Point { point }
+            .Acquire { point }
+        }
+        .AcquireVolatileTip => {
+            s.pending_target = .VolatileTip
+            .AcquireVolatileTip
+        }
+        .AcquireImmutableTip => {
+            s.pending_target = .ImmutableTip
+            .AcquireImmutableTip
+        }
+        .ReAcquire { point } => {
+            s.pending_target = .Point { point }
+            .ReAcquire { point }
+        }
+        .ReAcquireVolatileTip => {
+            s.pending_target = .VolatileTip
+            .ReAcquireVolatileTip
+        }
+        .ReAcquireImmutableTip => {
+            s.pending_target = .ImmutableTip
+            .ReAcquireImmutableTip
+        }
         .Query { query_cbor } => .Query { query_cbor },
-        .Release => .Release,
-        .Done => .Done,
+        .Release => {
+            s.clear_pinned()
+            .Release
+        }
+        .Done => {
+            s.clear_pinned()
+            .Done
+        }
         _ => fail NetError.ProtocolError { err: .UnexpectedMessage },
     }
 }
@@ -1690,6 +2008,26 @@ pub fn LocalStateQueryServerSession.send_acquired(
 ) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { NetError } {
     let msg: aorta_ouroboros.LocalStateQueryMsg = .Acquired
     s.state = step_lsq(s.state, msg)?
+    s.acquired_target = s.pending_target
+    s.pending_target = .None
+    if s.acquired_target is .Point { point } {
+        s.pinned_point = .Some(point)
+    } else {
+        s.pinned_point = .None
+    }
+    b.send_cbor_with_timeout(.LocalStateQuery, msg.encode_cbor().view_of(), s.timeout_ns)?
+}
+
+pub fn LocalStateQueryServerSession.send_acquired_at(
+    mut s: LocalStateQueryServerSession,
+    mut b: MuxBearer,
+    point: aorta_types.Point,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { NetError } {
+    let msg: aorta_ouroboros.LocalStateQueryMsg = .Acquired
+    s.state = step_lsq(s.state, msg)?
+    s.acquired_target = if !(s.pending_target is .None) { s.pending_target } else { .Point { point } }
+    s.pending_target = .None
+    s.pinned_point = .Some(point)
     b.send_cbor_with_timeout(.LocalStateQuery, msg.encode_cbor().view_of(), s.timeout_ns)?
 }
 
@@ -1700,6 +2038,7 @@ pub fn LocalStateQueryServerSession.send_failure(
 ) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { NetError } {
     let msg: aorta_ouroboros.LocalStateQueryMsg = .Failure { failure }
     s.state = step_lsq(s.state, msg)?
+    s.clear_pinned()
     b.send_cbor_with_timeout(.LocalStateQuery, msg.encode_cbor().view_of(), s.timeout_ns)?
 }
 
