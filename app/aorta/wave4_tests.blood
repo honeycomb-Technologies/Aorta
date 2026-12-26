@@ -1257,7 +1257,7 @@ priv fn stored_block_from_envelope(
     } catch {
         err => fail NodeError.Codec { err },
     }
-    let summary = header_summary_from_header(blk.header)
+    let summary = header_summary_from_header_for_era(.Conway, blk.header)
     let meta = aorta_storage.StoredBlockMeta {
         point: aorta_types.Point.Block { slot: summary.slot, hash: summary.hash },
         prev_hash: summary.prev_hash,
@@ -10164,6 +10164,179 @@ test "P2.4 Warm outbound duplex session serves remote ChainSync RollForward push
         assert str_contains(after_done_snap, "aorta_peers_block_pullers 0\n")
         assert str_contains(after_done_snap, "aorta_peers_warm 1\n")
         assert !str_contains(after_done_snap, "cardano_node_metrics_served_block_count_int 0\n")
+    }
+}
+
+test "P2.5 probe-peer --blocks verifies multi-block body hashes, KES/OpCert signatures, chain links, and repeat timings" {
+    let parsed_cmd = parse_cli_args([
+        "probe-peer",
+        "--host",
+        "127.0.0.1",
+        "--magic",
+        "164",
+        "--skip-headers",
+        "100",
+        "--blocks",
+        "50",
+        "--repeat-verify",
+        "5",
+    ])?
+    match parsed_cmd {
+        .ProbePeer { args } => {
+            assert args.magic.raw == 164u32
+            assert args.skip_headers == 100u64
+            assert args.blocks == 50u64
+            assert args.repeat_verify == 5u64
+        }
+        _ => fail NodeError.InvalidState { message: "expected ProbePeer CLI command" },
+    }
+
+    let ok_arena = uplc.VmArena.new()
+    let ok_ast = uplc.ProgramAst.new(uplc.Version.v1_2_0())
+    ok_ast.root = ok_ast.add_const(uplc.Val.unit())
+    let flat_bytes = aorta_plutus.encode_flat_program(ok_ast, mut ok_arena)?
+    let terms_n = aorta_plutus.validate_script_bytes_for_protocol(flat_bytes.view_of(), .V4, 12u64)?
+    assert terms_n >= 1u64
+    let bad_res: Result<u64, aorta_plutus.PlutusError> = try {
+        Result.Ok(aorta_plutus.validate_script_bytes_for_protocol([0xffu8, 0xfeu8, 0xfdu8], .V4, 12u64)?)
+    } catch {
+        e => Result.Err(e),
+    }
+    assert bad_res is .Err(_)
+
+    provide { std.sys.Host, std.tasks.PoolTasks, aorta_crypto.Sodium, aorta_crypto.PraosVrf } {
+        let td = std.r#test.TempDir.with_prefix("p25_probe_stress")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let magic = aorta_types.NetworkMagic { raw: 42u32 }
+        let manifest = run_devnet_init(DevnetInitArgs {
+            out_dir: td.path(),
+            pools: 1u64,
+            magic,
+            slot_length_ms: 60u64,
+            epoch_length: 20u64,
+            slots_per_kes_period: 5u64,
+            base_port: 39850u16,
+        })?
+        let p0 = manifest.pools[0]
+        let db_dir = std.r#test.TempDir.join(td, "db")?
+        std.sys.Fs.make_dir_all(db_dir)?
+        let topo_path = std.r#test.TempDir.join(td, "topo.json")?
+        std.sys.Fs.write(topo_path, std.bytes.of_str("{\"localRoots\":[],\"publicRoots\":[]}"))?
+
+        let node_args = RunArgs {
+            config_path: p0.config_path.clone(),
+            topology_path: topo_path,
+            database_path: db_dir,
+            socket_path: .None,
+            host_addr: "127.0.0.1",
+            port: p0.port,
+            credentials: .LocalFiles {
+                paths: aorta_keys.KeyPaths {
+                    vrf_skey_path: p0.vrf_skey_path.clone(),
+                    kes_skey_path: p0.kes_skey_path.clone(),
+                    opcert_path: p0.opcert_path.clone(),
+                },
+            },
+            metrics_addr: .Some("127.0.0.1:0"),
+            log_level: .Error,
+            log_format: .Json,
+            validate_db: false,
+            max_slots: .None,
+            slot_length_ms: .Some(60u64),
+            system_start_now: true,
+            disable_peer_sync: true,
+            allow_loopback_peer_sharing: false,
+        }
+
+        let stop_flag = std.sync.Atomic.new(0u64)
+        let metrics_port_out = std.sync.Atomic.new(0u64)
+        let run_res: Result<(ProbePeerReport, NodeRunSummary), NodeError> = scope {
+            let node_task = fork {
+                let nr: Result<NodeRunSummary, NodeError> = try {
+                    Result.Ok(run_node_with_shutdown_and_port(node_args, stop_flag, metrics_port_out)?)
+                } catch {
+                    e => Result.Err(e),
+                }
+                nr
+            }
+            let probe_res: Result<ProbePeerReport, NodeError> = try {
+                let mport: u16 = 0u16
+                let mp_wait: u64 = 0u64
+                while mp_wait < 5_000u64 {
+                    let raw = metrics_port_out.load(.Acquire)
+                    if raw > 0u64 {
+                        mport = raw.to_u16()
+                        break
+                    }
+                    test_pause_ms(20u64)
+                    mp_wait += 20u64
+                }
+                if mport == 0u16 {
+                    fail NodeError.InvalidState { message: "metrics port not bound" }
+                }
+                let ready: bool = false
+                let w: u64 = 0u64
+                while w < 8_000u64 {
+                    if try_http_get_once(mport, "/metrics") is .Ok(body) {
+                        if str_contains(body, "cardano_node_metrics_blockNum_int ")
+                            && !str_contains(body, "cardano_node_metrics_blockNum_int 0\n")
+                            && !str_contains(body, "cardano_node_metrics_blockNum_int 1\n")
+                            && !str_contains(body, "cardano_node_metrics_blockNum_int 2\n")
+                        {
+                            ready = true
+                            break
+                        }
+                    }
+                    test_pause_ms(40u64)
+                    w += 40u64
+                }
+                if !ready {
+                    fail NodeError.InvalidState { message: "devnet node did not forge >= 3 blocks" }
+                }
+                let report = run_probe_peer(ProbePeerArgs {
+                    host: "127.0.0.1",
+                    port: p0.port,
+                    magic,
+                    headers: 3u64,
+                    fetch_tip: false,
+                    timeout_ms: 5_000u64,
+                    skip_headers: 0u64,
+                    blocks: 3u64,
+                    from_slot: .None,
+                    from_hash_hex: .None,
+                    repeat_verify: 3u64,
+                    slots_per_kes_period: 5u64,
+                    max_kes_evolutions: 62u64,
+                })?
+                Result.Ok(report)
+            } catch {
+                e => Result.Err(e),
+            }
+            stop_flag.store(1u64, .Relaxed)
+            let ns_res = std.tasks.Task.join_ok(move node_task)
+            try {
+                let rep = probe_res?
+                let sm = ns_res?
+                Result.Ok((rep, sm))
+            } catch {
+                e => Result.Err(e),
+            }
+        }
+        let (rep, _sm) = run_res?
+        let .Some(st) = rep.stress else {
+            fail NodeError.InvalidState { message: "missing stress report" }
+        }
+        assert st.blocks_fetched == 3u64
+        assert st.decode_ok == 3u64
+        assert st.decode_errors == 0u64
+        assert st.body_hash_ok == 3u64
+        assert st.body_hash_errors == 0u64
+        assert st.kes_opcert_ok == 3u64
+        assert st.kes_opcert_errors == 0u64
+        assert st.chain_links_ok == 2u64
+        assert st.chain_link_errors == 0u64
+        assert st.verify_runs_us.len() == 3u64
+        assert st.verify_min_us <= st.verify_median_us && st.verify_median_us <= st.verify_max_us
     }
 }
 
