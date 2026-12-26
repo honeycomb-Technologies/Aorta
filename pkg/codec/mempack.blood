@@ -186,6 +186,7 @@ priv fn mp_push_grouped_asset(
 priv fn mp_decode_classic_multiasset(
     buf: [u8],
     mut pos: u64,
+    enforce_entry_cap: bool,
 ) -> Vec<PolicyAssets> fails { aorta_types.CodecError } {
     let num_ma: u64 = mp_read_varlen(buf, mut pos)?
     if num_ma == 0u64 {
@@ -193,7 +194,7 @@ priv fn mp_decode_classic_multiasset(
     }
     let rep: [u8] = mp_read_bytes_slice(buf, mut pos)?
     let rlen: u64 = rep.len()
-    if num_ma > 65_535u64 || num_ma * 12u64 > rlen {
+    if (enforce_entry_cap && num_ma > 65_535u64) || num_ma * 12u64 > rlen {
         fail .MalformedCbor
     }
 
@@ -240,6 +241,7 @@ priv fn mp_decode_classic_multiasset(
 priv fn mp_decode_packed_multiasset(
     buf: [u8],
     mut pos: u64,
+    enforce_entry_cap: bool,
 ) -> Vec<PolicyAssets> fails { aorta_types.CodecError } {
     let ma: [u8] = mp_read_bytes_slice(buf, mut pos)?
     let mpos: u64 = 0u64
@@ -247,11 +249,16 @@ priv fn mp_decode_packed_multiasset(
     if n_pol == 0u64 {
         fail .MalformedCbor
     }
+    let total_entries: u64 = 0u64
     let policies: Vec<PolicyAssets> = Vec.with_capacity(n_pol)
     for _ in 0u64..n_pol {
         let ph: aorta_types.Hash28 = mp_read_hash28(ma, mut mpos)?
         let pid = aorta_types.ScriptHash { hash: ph }
         let n_assets: u64 = mp_read_varlen(ma, mut mpos)?
+        total_entries = total_entries + n_assets
+        if enforce_entry_cap && total_entries > 65_535u64 {
+            fail .MalformedCbor
+        }
         let assets: Vec<AssetQuantity> = Vec.with_capacity(n_assets)
         for _ in 0u64..n_assets {
             let hdr: u8 = mp_read_u8(ma, mut mpos)?
@@ -287,35 +294,55 @@ priv fn mp_decode_packed_multiasset(
     policies
 }
 
-priv fn mp_read_compact_value(buf: [u8], mut pos: u64) -> Value fails { aorta_types.CodecError } {
+priv fn mp_encoded_value_len(val: Value) -> u64 {
+    let enc = cbor.Encoder.new()
+    val.encode_into(mut enc)
+    enc.finish().len()
+}
+
+priv fn mp_read_compact_value(
+    buf: [u8],
+    mut pos: u64,
+    proto_major: u64,
+    max_value_size: u64,
+) -> Value fails { aorta_types.CodecError } {
     let vtag: u8 = mp_read_u8(buf, mut pos)?
     let coin: u64 = mp_read_varlen(buf, mut pos)?
     if vtag == 0u8 {
-        return Value.lovelace(coin)
+        let v = Value.lovelace(coin)
+        if max_value_size > 0u64 && mp_encoded_value_len(v) > max_value_size {
+            fail .MalformedCbor
+        }
+        return v
     }
     if vtag != 1u8 {
         fail .MalformedCbor
     }
+    let enforce_cap: bool = proto_major < 12u64
     let saved_pos: u64 = pos
     let classic_res: Result<(Vec<PolicyAssets>, u64), aorta_types.CodecError> = try {
         let p: u64 = saved_pos
-        let ma: Vec<PolicyAssets> = mp_decode_classic_multiasset(buf, mut p)?
+        let ma: Vec<PolicyAssets> = mp_decode_classic_multiasset(buf, mut p, enforce_cap)?
         Result.Ok((move ma, p))
     } catch {
         err => Result.Err(err),
     }
-    match move classic_res {
+    let val = match move classic_res {
         .Ok(pair) => {
             pos = pair.1
             Value { coin: aorta_types.Coin { lovelace: coin }, multi_asset: move pair.0 }
         },
         .Err(_) => {
             let p2: u64 = saved_pos
-            let ma2: Vec<PolicyAssets> = mp_decode_packed_multiasset(buf, mut p2)?
+            let ma2: Vec<PolicyAssets> = mp_decode_packed_multiasset(buf, mut p2, enforce_cap)?
             pos = p2
             Value { coin: aorta_types.Coin { lovelace: coin }, multi_asset: move ma2 }
         },
     }
+    if max_value_size > 0u64 && mp_encoded_value_len(val) > max_value_size {
+        fail .MalformedCbor
+    }
+    val
 }
 
 priv fn mp_read_compact_coin(buf: [u8], mut pos: u64) -> u64 fails { aorta_types.CodecError } {
@@ -415,7 +442,7 @@ priv fn mp_read_script_ref(buf: [u8], mut pos: u64) -> Vec<u8> fails { aorta_typ
     }
     if stag == 1u8 {
         let ptag: u8 = mp_read_u8(buf, mut pos)?
-        if ptag > 2u8 {
+        if ptag > 3u8 {
             fail .MalformedCbor
         }
         let plutus_cbor: [u8] = mp_read_bytes_slice(buf, mut pos)?
@@ -428,13 +455,196 @@ priv fn mp_read_script_ref(buf: [u8], mut pos: u64) -> Vec<u8> fails { aorta_typ
     fail .MalformedCbor
 }
 
-pub fn decode_mempack_babbage_txout(bytes: [u8]) -> TxOut fails { aorta_types.CodecError } {
+priv fn mp_push_varlen(mut dst: Vec<u8>, val: u64) {
+    let v: u64 = val
+    let tmp: [u8; 10] = [0u8; 10]
+    let n: u64 = 0u64
+    tmp[0u64] = (v & 0x7fu64).to_u8()
+    v = v >> 7u64
+    n = 1u64
+    while v > 0u64 {
+        tmp[n] = ((v & 0x7fu64) | 0x80u64).to_u8()
+        v = v >> 7u64
+        n = n + 1u64
+    }
+    let idx: u64 = n
+    while idx > 0u64 {
+        idx = idx - 1u64
+        dst.push(tmp[idx])
+    }
+}
+
+priv fn mp_push_u16_le(mut dst: Vec<u8>, v: u64) {
+    dst.push((v & 0xffu64).to_u8())
+    dst.push(((v >> 8u64) & 0xffu64).to_u8())
+}
+
+priv fn mp_push_u32_le(mut dst: Vec<u8>, v: u64) {
+    dst.push((v & 0xffu64).to_u8())
+    dst.push(((v >> 8u64) & 0xffu64).to_u8())
+    dst.push(((v >> 16u64) & 0xffu64).to_u8())
+    dst.push(((v >> 24u64) & 0xffu64).to_u8())
+}
+
+priv fn mp_push_u64_le(mut dst: Vec<u8>, v: u64) {
+    dst.push((v & 0xffu64).to_u8())
+    dst.push(((v >> 8u64) & 0xffu64).to_u8())
+    dst.push(((v >> 16u64) & 0xffu64).to_u8())
+    dst.push(((v >> 24u64) & 0xffu64).to_u8())
+    dst.push(((v >> 32u64) & 0xffu64).to_u8())
+    dst.push(((v >> 40u64) & 0xffu64).to_u8())
+    dst.push(((v >> 48u64) & 0xffu64).to_u8())
+    dst.push(((v >> 56u64) & 0xffu64).to_u8())
+}
+
+priv fn mp_push_bytes_slice(mut dst: Vec<u8>, src: [u8]) {
+    mp_push_varlen(mut dst, src.len())
+    for b in src {
+        dst.push(b)
+    }
+}
+
+priv fn mp_write_compact_value(
+    mut dst: Vec<u8>,
+    val: Value,
+    proto_major: u64,
+    max_value_size: u64,
+) fails { aorta_types.CodecError } {
+    if max_value_size > 0u64 && mp_encoded_value_len(val) > max_value_size {
+        fail .MalformedCbor
+    }
+    if val.multi_asset.is_empty() {
+        dst.push(0u8)
+        mp_push_varlen(mut dst, val.coin.lovelace)
+        return
+    }
+    let total_entries: u64 = 0u64
+    for pa in val.multi_asset {
+        total_entries = total_entries + pa.assets.len()
+    }
+    if proto_major < 12u64 && total_entries > 65_535u64 {
+        fail .MalformedCbor
+    }
+    dst.push(1u8)
+    mp_push_varlen(mut dst, val.coin.lovelace)
+    let ma: Vec<u8> = Vec.new()
+    mp_push_varlen(mut ma, val.multi_asset.len())
+    for pa in val.multi_asset {
+        for b in pa.policy_id.hash.bytes {
+            ma.push(b)
+        }
+        mp_push_varlen(mut ma, pa.assets.len())
+        for a in pa.assets {
+            if a.name.len() > MAX_ASSET_NAME_BYTES {
+                fail .MalformedCbor
+            }
+            let width: u8 = if a.quantity <= 0xffu64 {
+                0u8
+            } else if a.quantity <= 0xffffu64 {
+                1u8
+            } else if a.quantity <= 0xffff_ffffu64 {
+                2u8
+            } else {
+                3u8
+            }
+            let hdr: u8 = ((a.name.len().to_u8()) << 2u8) | width
+            ma.push(hdr)
+            if width == 0u8 {
+                ma.push(a.quantity.to_u8())
+            } else if width == 1u8 {
+                mp_push_u16_le(mut ma, a.quantity)
+            } else if width == 2u8 {
+                mp_push_u32_le(mut ma, a.quantity)
+            } else {
+                mp_push_u64_le(mut ma, a.quantity)
+            }
+            for b in a.name {
+                ma.push(b)
+            }
+        }
+    }
+    mp_push_bytes_slice(mut dst, ma.view_of())
+}
+
+pub fn encode_mempack_babbage_txout_for_protocol(
+    txout: TxOut,
+    proto_major: u64,
+    max_value_size: u64,
+) -> Vec<u8> fails { aorta_types.CodecError } {
+    let dst: Vec<u8> = Vec.new()
+    if txout.script_ref is .Some(sr) {
+        dst.push(5u8)
+        mp_push_bytes_slice(mut dst, txout.address.view_of())
+        mp_write_compact_value(mut dst, txout.value, proto_major, max_value_size)?
+        match txout.datum {
+            .None => dst.push(0u8),
+            .Some(.Hash(dh)) => {
+                dst.push(1u8)
+                for b in dh.bytes {
+                    dst.push(b)
+                }
+            },
+            .Some(.Inline(raw)) => {
+                dst.push(2u8)
+                mp_push_bytes_slice(mut dst, raw.view_of())
+            },
+        }
+        let dec = new_decoder(sr.view_of())?
+        let indef = dec_fixed_array_len(mut dec, sr.view_of(), 2u64)?
+        let tag = dec_u64(mut dec, sr.view_of())?
+        if tag == 0u64 {
+            let start = dec.at()
+            try { dec.skip(sr.view_of())? } catch { e => fail map_cbor_err(e) }
+            let end = dec.at()
+            dec_end_fixed_array(mut dec, sr.view_of(), indef)?
+            dst.push(0u8)
+            mp_push_bytes_slice(mut dst, sr.view_of()[start..end])
+        } else if tag >= 1u64 && tag <= 4u64 {
+            let script_bytes = dec_bytes(mut dec, sr.view_of())?
+            dec_end_fixed_array(mut dec, sr.view_of(), indef)?
+            dst.push(1u8)
+            dst.push((tag - 1u64).to_u8())
+            mp_push_bytes_slice(mut dst, script_bytes.view_of())
+        } else {
+            fail .MalformedCbor
+        }
+        return dst
+    }
+    match txout.datum {
+        .None => {
+            dst.push(0u8)
+            mp_push_bytes_slice(mut dst, txout.address.view_of())
+            mp_write_compact_value(mut dst, txout.value, proto_major, max_value_size)?
+        },
+        .Some(.Hash(dh)) => {
+            dst.push(1u8)
+            mp_push_bytes_slice(mut dst, txout.address.view_of())
+            mp_write_compact_value(mut dst, txout.value, proto_major, max_value_size)?
+            for b in dh.bytes {
+                dst.push(b)
+            }
+        },
+        .Some(.Inline(raw)) => {
+            dst.push(4u8)
+            mp_push_bytes_slice(mut dst, txout.address.view_of())
+            mp_write_compact_value(mut dst, txout.value, proto_major, max_value_size)?
+            mp_push_bytes_slice(mut dst, raw.view_of())
+        },
+    }
+    dst
+}
+
+pub fn decode_mempack_babbage_txout_for_protocol(
+    bytes: [u8],
+    proto_major: u64,
+    max_value_size: u64,
+) -> TxOut fails { aorta_types.CodecError } {
     let pos: u64 = 0u64
     let tag: u8 = mp_read_u8(bytes, mut pos)?
 
     let result: TxOut = if tag == 0u8 {
         let addr_s: [u8] = mp_read_bytes_slice(bytes, mut pos)?
-        let val: Value = mp_read_compact_value(bytes, mut pos)?
+        let val: Value = mp_read_compact_value(bytes, mut pos, proto_major, max_value_size)?
         TxOut {
             address: mp_slice_to_vec(addr_s),
             value: move val,
@@ -444,7 +654,7 @@ pub fn decode_mempack_babbage_txout(bytes: [u8]) -> TxOut fails { aorta_types.Co
         }
     } else if tag == 1u8 {
         let addr_s: [u8] = mp_read_bytes_slice(bytes, mut pos)?
-        let val: Value = mp_read_compact_value(bytes, mut pos)?
+        let val: Value = mp_read_compact_value(bytes, mut pos, proto_major, max_value_size)?
         let dh: aorta_types.Hash32 = mp_read_hash32(bytes, mut pos)?
         TxOut {
             address: mp_slice_to_vec(addr_s),
@@ -456,9 +666,13 @@ pub fn decode_mempack_babbage_txout(bytes: [u8]) -> TxOut fails { aorta_types.Co
     } else if tag == 2u8 {
         let addr: Vec<u8> = mp_read_addr28_base(bytes, mut pos)?
         let coin: u64 = mp_read_compact_coin(bytes, mut pos)?
+        let val = Value.lovelace(coin)
+        if max_value_size > 0u64 && mp_encoded_value_len(val) > max_value_size {
+            fail .MalformedCbor
+        }
         TxOut {
             address: move addr,
-            value: Value.lovelace(coin),
+            value: move val,
             datum: .None,
             script_ref: .None,
             format: .Babbage,
@@ -466,17 +680,21 @@ pub fn decode_mempack_babbage_txout(bytes: [u8]) -> TxOut fails { aorta_types.Co
     } else if tag == 3u8 {
         let addr: Vec<u8> = mp_read_addr28_base(bytes, mut pos)?
         let coin: u64 = mp_read_compact_coin(bytes, mut pos)?
+        let val = Value.lovelace(coin)
+        if max_value_size > 0u64 && mp_encoded_value_len(val) > max_value_size {
+            fail .MalformedCbor
+        }
         let dh: aorta_types.Hash32 = mp_read_datahash32(bytes, mut pos)?
         TxOut {
             address: move addr,
-            value: Value.lovelace(coin),
+            value: move val,
             datum: .Some(.Hash(dh)),
             script_ref: .None,
             format: .Babbage,
         }
     } else if tag == 4u8 {
         let addr_s: [u8] = mp_read_bytes_slice(bytes, mut pos)?
-        let val: Value = mp_read_compact_value(bytes, mut pos)?
+        let val: Value = mp_read_compact_value(bytes, mut pos, proto_major, max_value_size)?
         let raw_datum: [u8] = mp_read_bytes_slice(bytes, mut pos)?
         TxOut {
             address: mp_slice_to_vec(addr_s),
@@ -487,7 +705,7 @@ pub fn decode_mempack_babbage_txout(bytes: [u8]) -> TxOut fails { aorta_types.Co
         }
     } else if tag == 5u8 {
         let addr_s: [u8] = mp_read_bytes_slice(bytes, mut pos)?
-        let val: Value = mp_read_compact_value(bytes, mut pos)?
+        let val: Value = mp_read_compact_value(bytes, mut pos, proto_major, max_value_size)?
         let datum: Option<DatumOption> = mp_read_datum(bytes, mut pos)?
         let sref: Vec<u8> = mp_read_script_ref(bytes, mut pos)?
         TxOut {
@@ -505,6 +723,10 @@ pub fn decode_mempack_babbage_txout(bytes: [u8]) -> TxOut fails { aorta_types.Co
         fail .TrailingBytes
     }
     result
+}
+
+pub fn decode_mempack_babbage_txout(bytes: [u8]) -> TxOut fails { aorta_types.CodecError } {
+    decode_mempack_babbage_txout_for_protocol(bytes, 12u64, 0u64)?
 }
 
 pub fn peek_mempack_txout_coin(bytes: [u8]) -> u64 fails { aorta_types.CodecError } {
