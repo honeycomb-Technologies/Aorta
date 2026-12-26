@@ -1016,6 +1016,17 @@ priv fn test_sig48(tag: u8) -> [u8; 48] {
     out
 }
 
+priv fn test_hash32_u64(idx: u64) -> aorta_types.Hash32 {
+    let bytes: [u8; 32] = [0u8; 32]
+    let v: u64 = idx
+    for i in 0u64..8u64 {
+        bytes[i] = (v & 0xffu64).to_u8()
+        v = v >> 8u64
+    }
+    bytes[8] = 0xa5u8
+    aorta_types.Hash32 { bytes }
+}
+
 test "LeiosDb persistence across reopen, deduplicated tx refcounting, vote dedup, and independent pruning" {
     provide { std.sys.SystemEnv, std.sys.SystemFs } {
         let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("aorta_leios")?
@@ -1121,6 +1132,7 @@ test "LeiosDb persistence across reopen, deduplicated tx refcounting, vote dedup
 
         let pruned1: u64 = db2.prune_older_than(150u64)?
         assert pruned1 == 4u64
+        assert db2.segment_count() == 2u64
         assert !db2.has_eb_references(eb1)
         assert db2.get_eb_references(eb1)? == .None
         assert !db2.has_tx(tx_only_1)
@@ -1152,6 +1164,7 @@ test "LeiosDb persistence across reopen, deduplicated tx refcounting, vote dedup
         assert db3.tx_count() == 0u64
         assert db3.vote_bundle_count() == 0u64
         assert db3.cert_count() == 0u64
+        assert db3.segment_count() == 0u64
         assert !db3.has_tx(tx_shared)
         assert !db3.has_tx(tx_only_2)
         assert db3.get_tx(tx_shared)? == .None
@@ -1174,16 +1187,23 @@ test "LeiosDb detects CRC32C corruption on disk and cleans stale tmp files on op
         let db: LeiosDb = LeiosDb.open(root)?
         db.put_tx(tx_id, tx_bytes.view_of())?
 
-        let tmp_junk_path: str = std.path.join(std.path.join(root, "eb_refs"), "${test_hash32(88u8).hex()}.eb.tmp")
+        let seg_dir: str = std.path.join(root, "segments")
+        let tmp_junk_path: str = std.path.join(seg_dir, "bucket_00000000000000000000.seg.tmp")
         fs_write_durable(tmp_junk_path, [1u8, 2u8, 3u8])?
+        let legacy_eb_dir: str = std.path.join(root, "eb_refs")
+        fs_ensure_dir_durable(legacy_eb_dir)?
+        let legacy_tmp_path: str = std.path.join(legacy_eb_dir, "${test_hash32(88u8).hex()}.eb.tmp")
+        fs_write_durable(legacy_tmp_path, [4u8, 5u8, 6u8])?
+
         let db_clean: LeiosDb = LeiosDb.open(root)?
         assert !std.sys.Fs.exists(tmp_junk_path)?
+        assert !std.sys.Fs.exists(legacy_tmp_path)?
         assert db_clean.has_tx(tx_id)
 
-        let tx_path: str = std.path.join(std.path.join(root, "eb_txs"), "${tx_id.hex()}.tx")
-        let raw_on_disk: Vec<u8> = std.sys.Fs.read(tx_path)?
-        let corrupted: Vec<u8> = flip_byte_at(raw_on_disk.view_of(), 0u64)
-        fs_write_durable(tx_path, corrupted.view_of())?
+        let seg_path: str = std.path.join(seg_dir, "bucket_00000000000000000000.seg")
+        let raw_on_disk: Vec<u8> = std.sys.Fs.read(seg_path)?
+        let corrupted_body: Vec<u8> = flip_byte_at(raw_on_disk.view_of(), raw_on_disk.len() - 1u64)
+        fs_write_durable(seg_path, corrupted_body.view_of())?
 
         let get_err: Option<StorageError> = try {
             let _ = db_clean.get_tx(tx_id)?
@@ -1208,6 +1228,410 @@ test "LeiosDb detects CRC32C corruption on disk and cleans stale tmp files on op
             err => .Some(err),
         }
         assert open_err is .Some(.ChecksumMismatch { .. })
+
+        let corrupted_crc: Vec<u8> = flip_byte_at(raw_on_disk.view_of(), 12u64)
+        fs_write_durable(seg_path, corrupted_crc.view_of())?
+
+        let get_crc_err: Option<StorageError> = try {
+            let _ = db_clean.get_tx(tx_id)?
+            .None
+        } catch {
+            err => .Some(err),
+        }
+        assert get_crc_err is .Some(.ChecksumMismatch { .. })
+
+        let open_crc_err: Option<StorageError> = try {
+            let _ = LeiosDb.open(root)?
+            .None
+        } catch {
+            err => .Some(err),
+        }
+        assert open_crc_err is .Some(.ChecksumMismatch { .. })
+    }
+}
+
+test "LeiosDb put_tx_batch deduplicates, persists across reopen, and unlinks bucket in O(1)" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("aorta_leios_tx_batch")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = std.r#test.TempDir.join(td, "leios")?
+
+        let db: LeiosDb = LeiosDb.open(root)?
+        let total: u64 = 3_000u64
+        let tx_ids: Vec<aorta_types.Hash32> = Vec.with_capacity<aorta_types.Hash32>(total + 100u64)
+        let wires: Vec<Vec<u8>> = Vec.with_capacity<Vec<u8>>(total + 100u64)
+        let ref_entries: Vec<(aorta_types.Hash32, u32)> = Vec.with_capacity<(aorta_types.Hash32, u32)>(total + 10u64)
+        let unique_ids: Vec<aorta_types.Hash32> = Vec.with_capacity<aorta_types.Hash32>(total + 10u64)
+
+        for i in 0u64..total {
+            let tid: aorta_types.Hash32 = test_hash32_u64(i)
+            let wire: Vec<u8> = bytes_vec([(i & 0xffu64).to_u8(), ((i >> 8u64) & 0xffu64).to_u8(), 0x42u8, 0x99u8])
+            tx_ids.push(tid)
+            wires.push(wire)
+            unique_ids.push(tid)
+            ref_entries.push((tid, 4u32))
+        }
+        for i in 0u64..100u64 {
+            tx_ids.push(test_hash32_u64(i))
+            wires.push(bytes_vec([(i & 0xffu64).to_u8(), ((i >> 8u64) & 0xffu64).to_u8(), 0x42u8, 0x99u8]))
+        }
+
+        let added1: u64 = db.put_tx_batch(128u64, tx_ids.view_of(), wires.view_of())?
+        assert added1 == 3_000u64
+        assert db.tx_count() == 3_000u64
+        assert db.segment_count() == 1u64
+
+        let extra_ids: Vec<aorta_types.Hash32> = Vec.with_capacity<aorta_types.Hash32>(60u64)
+        let extra_wires: Vec<Vec<u8>> = Vec.with_capacity<Vec<u8>>(60u64)
+        for i in 0u64..50u64 {
+            extra_ids.push(test_hash32_u64(i))
+            extra_wires.push(bytes_vec([0x11u8]))
+        }
+        for i in total..(total + 10u64) {
+            let tid: aorta_types.Hash32 = test_hash32_u64(i)
+            extra_ids.push(tid)
+            extra_wires.push(bytes_vec([(i & 0xffu64).to_u8(), 0x77u8, 0x88u8]))
+            unique_ids.push(tid)
+            ref_entries.push((tid, 3u32))
+        }
+
+        let added2: u64 = db.put_tx_batch(128u64, extra_ids.view_of(), extra_wires.view_of())?
+        assert added2 == 10u64
+        assert db.tx_count() == 3_010u64
+        assert db.segment_count() == 1u64
+
+        let eb_refs: Vec<u8> = make_test_eb_refs_cbor(ref_entries.view_of())
+        db.put_eb_references(128u64, test_hash32(1u8), test_hash32(2u8), eb_refs.view_of(), unique_ids.view_of())?
+
+        let db2: LeiosDb = LeiosDb.open(root)?
+        assert db2.tx_count() == 3_010u64
+        assert db2.segment_count() == 1u64
+        assert db2.get_tx(test_hash32_u64(0u64))? == .Some(bytes_vec([0u8, 0u8, 0x42u8, 0x99u8]))
+        assert db2.get_tx(test_hash32_u64(1500u64))? == .Some(bytes_vec([0xdcu8, 0x05u8, 0x42u8, 0x99u8]))
+        assert db2.get_tx(test_hash32_u64(3009u64))? == .Some(bytes_vec([(3009u64 & 0xffu64).to_u8(), 0x77u8, 0x88u8]))
+
+        let seg_file: str = std.path.join(std.path.join(root, "segments"), "bucket_00000000000000000002.seg")
+        assert std.sys.Fs.exists(seg_file)?
+        let pruned: u64 = db2.prune_older_than(200u64)?
+        assert pruned == 3_011u64
+        assert db2.segment_count() == 0u64
+        assert !std.sys.Fs.exists(seg_file)?
+    }
+}
+
+test "LeiosDb put_vote_batch deduplicates, normalizes first-slot-wins, sorts on get_votes, and prunes by bucket" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("aorta_leios_vote_batch")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = std.r#test.TempDir.join(td, "leios")?
+
+        let db: LeiosDb = LeiosDb.open(root)?
+        let rb1: aorta_types.Hash32 = test_hash32(11u8)
+        let rb2: aorta_types.Hash32 = test_hash32(22u8)
+
+        let items: Vec<LeiosVoteBatchItem> = Vec.with_capacity<LeiosVoteBatchItem>(610u64)
+        for k in 0u64..600u64 {
+            let vid: u16 = (599u64 - k).to_u16()
+            let slot_val: u64 = if k == 0u64 { 200u64 } else if k % 2u64 == 0u64 { 300u64 } else { 200u64 }
+            items.push(LeiosVoteBatchItem {
+                slot: slot_val,
+                rb_hash: rb1,
+                voter_id: vid,
+                sig_48: test_sig48((vid.to_u64() & 0xffu64).to_u8()),
+            })
+        }
+        items.push(LeiosVoteBatchItem {
+            slot: 200u64,
+            rb_hash: rb1,
+            voter_id: 0u16,
+            sig_48: test_sig48(99u8),
+        })
+        items.push(LeiosVoteBatchItem {
+            slot: 80u64,
+            rb_hash: rb2,
+            voter_id: 4u16,
+            sig_48: test_sig48(40u8),
+        })
+        items.push(LeiosVoteBatchItem {
+            slot: 80u64,
+            rb_hash: rb2,
+            voter_id: 1u16,
+            sig_48: test_sig48(10u8),
+        })
+
+        let added1: u64 = db.put_vote_batch(items.view_of())?
+        assert added1 == 602u64
+        assert db.segment_count() == 2u64
+
+        let more_items: Vec<LeiosVoteBatchItem> = [
+            LeiosVoteBatchItem { slot: 400u64, rb_hash: rb1, voter_id: 0u16, sig_48: test_sig48(1u8) },
+            LeiosVoteBatchItem { slot: 400u64, rb_hash: rb1, voter_id: 600u16, sig_48: test_sig48(60u8) },
+        ]
+        let added2: u64 = db.put_vote_batch(more_items.view_of())?
+        assert added2 == 1u64
+        assert db.segment_count() == 2u64
+
+        let got1: Vec<(u16, [u8; 48])> = db.get_votes(rb1)?
+        assert got1.len() == 601u64
+        for idx in 0u64..601u64 {
+            assert got1[idx].0 == idx.to_u16()
+        }
+        assert got1[0].1 == test_sig48(0u8)
+        assert got1[600].1 == test_sig48(60u8)
+
+        let db2: LeiosDb = LeiosDb.open(root)?
+        assert db2.vote_bundle_count() == 2u64
+        assert db2.segment_count() == 2u64
+        let got2: Vec<(u16, [u8; 48])> = db2.get_votes(rb1)?
+        assert got2.len() == 601u64
+        for idx in 0u64..601u64 {
+            assert got2[idx].0 == idx.to_u16()
+        }
+
+        let p1: u64 = db2.prune_older_than(150u64)?
+        assert p1 == 1u64
+        assert db2.segment_count() == 1u64
+        assert db2.get_votes(rb2)?.is_empty()
+        assert db2.get_votes(rb1)?.len() == 601u64
+
+        let p2: u64 = db2.prune_older_than(250u64)?
+        assert p2 == 1u64
+        assert db2.segment_count() == 0u64
+        assert db2.get_votes(rb1)?.is_empty()
+    }
+}
+
+test "LeiosDb open recovers torn EOF tail, rejects mid-file corruption, and replays PruneMeta" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("aorta_leios_torn")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = std.r#test.TempDir.join(td, "leios_torn")?
+
+        let tx1: aorta_types.Hash32 = test_hash32(1u8)
+        let tx2: aorta_types.Hash32 = test_hash32(2u8)
+        let b1: Vec<u8> = bytes_vec(b"torn-test-tx-1")
+        let b2: Vec<u8> = bytes_vec(b"torn-test-tx-2")
+
+        let db: LeiosDb = LeiosDb.open(root)?
+        let _ = db.put_tx_batch(64u64, [tx1, tx2], [b1.clone(), b2.clone()])?
+        let seg_path: str = std.path.join(std.path.join(root, "segments"), "bucket_00000000000000000001.seg")
+        let clean_bytes: Vec<u8> = std.sys.Fs.read(seg_path)?
+
+        let torn_hdr: Vec<u8> = clone_u8_vec(clean_bytes.view_of())
+        torn_hdr.push_bytes([0x4cu8, 0x53u8, 0x45u8, 0x47u8, 0x01u8, 0x00u8, 0x00u8])
+        fs_write_durable(seg_path, torn_hdr.view_of())?
+
+        let db_rec1: LeiosDb = LeiosDb.open(root)?
+        assert db_rec1.tx_count() == 2u64
+        assert std.sys.Fs.read(seg_path)?.len() == clean_bytes.len()
+        assert db_rec1.get_tx(tx1)? == .Some(b1.clone())
+        assert db_rec1.get_tx(tx2)? == .Some(b2.clone())
+
+        let torn_body: Vec<u8> = clone_u8_vec(clean_bytes.view_of())
+        let partial_hdr: std.bytes.Bytes = std.bytes.Bytes.with_capacity(36u64)
+        partial_hdr.push_bytes([0x4cu8, 0x53u8, 0x45u8, 0x47u8])
+        partial_hdr.push_byte(1u8)
+        partial_hdr.push_byte(0u8)
+        partial_hdr.push_u16_le(0u16)
+        partial_hdr.push_u32_le(500u32)
+        partial_hdr.push_u32_le(0u32)
+        for _ in 0u64..20u64 {
+            partial_hdr.push_byte(0xabu8)
+        }
+        torn_body.push_bytes(partial_hdr.view_of())
+        fs_write_durable(seg_path, torn_body.view_of())?
+
+        let db_rec2: LeiosDb = LeiosDb.open(root)?
+        assert db_rec2.tx_count() == 2u64
+        assert std.sys.Fs.read(seg_path)?.len() == clean_bytes.len()
+        assert db_rec2.get_tx(tx1)? == .Some(b1.clone())
+        assert db_rec2.get_tx(tx2)? == .Some(b2.clone())
+
+        let mid_bad: Vec<u8> = flip_byte_at(clean_bytes.view_of(), 4u64)
+        fs_write_durable(seg_path, mid_bad.view_of())?
+        let mid_err: Option<StorageError> = try {
+            let _ = LeiosDb.open(root)?
+            .None
+        } catch {
+            err => .Some(err),
+        }
+        assert mid_err is .Some(.CorruptChunk)
+
+        let root2: str = std.r#test.TempDir.join(td, "leios_partial_prune")?
+        let db_p: LeiosDb = LeiosDb.open(root2)?
+        let eb_a: aorta_types.Hash32 = test_hash32(31u8)
+        let eb_b: aorta_types.Hash32 = test_hash32(32u8)
+        let refs_a: Vec<u8> = make_test_eb_refs_cbor([])
+        let refs_b: Vec<u8> = make_test_eb_refs_cbor([])
+        db_p.put_eb_references(80u64, test_hash32(41u8), eb_a, refs_a.view_of(), [])?
+        db_p.put_eb_references(120u64, test_hash32(42u8), eb_b, refs_b.view_of(), [])?
+        assert db_p.segment_count() == 1u64
+
+        let pruned_a: u64 = db_p.prune_older_than(100u64)?
+        assert pruned_a == 1u64
+        assert !db_p.has_eb_references(eb_a)
+        assert db_p.has_eb_references(eb_b)
+        assert db_p.segment_count() == 1u64
+
+        let db_p2: LeiosDb = LeiosDb.open(root2)?
+        assert !db_p2.has_eb_references(eb_a)
+        assert db_p2.has_eb_references(eb_b)
+        assert db_p2.segment_count() == 1u64
+
+        let pruned_b: u64 = db_p2.prune_older_than(130u64)?
+        assert pruned_b == 1u64
+        assert db_p2.segment_count() == 0u64
+    }
+}
+
+test "LeiosDb higher-bucket overwrite unlinks empty old segment immediately and on reopen" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("aorta_leios_s1")?
+        defer std.r#test.TempDir.close_quiet(move td)
+
+        let root: str = std.r#test.TempDir.join(td, "leios_s1")?
+        let db: LeiosDb = LeiosDb.open(root)?
+        let eb1: aorta_types.Hash32 = test_hash32(1u8)
+        let rb1: aorta_types.Hash32 = test_hash32(2u8)
+        let rb2: aorta_types.Hash32 = test_hash32(3u8)
+        let tx1: aorta_types.Hash32 = test_hash32(4u8)
+        let tx2: aorta_types.Hash32 = test_hash32(5u8)
+        let refs1: Vec<u8> = make_test_eb_refs_cbor([(tx1, 10u32)])
+        let refs2: Vec<u8> = make_test_eb_refs_cbor([(tx2, 12u32)])
+
+        db.put_eb_references(64u64, rb1, eb1, refs1.view_of(), [tx1])?
+        assert db.segment_count() == 1u64
+        let b1_path: str = std.path.join(std.path.join(root, "segments"), "bucket_00000000000000000001.seg")
+        let b1_saved: Vec<u8> = std.sys.Fs.read(b1_path)?
+
+        db.put_eb_references(192u64, rb2, eb1, refs2.view_of(), [tx2])?
+        assert db.segment_count() == 1u64
+        assert !std.sys.Fs.exists(b1_path)?
+        let .Some((s_live, rb_live, raw_live)) = db.get_eb_record(eb1)? else {
+            assert false
+            return
+        }
+        assert s_live == 192u64 && rb_live == rb2 && raw_live == refs2
+
+        let db2: LeiosDb = LeiosDb.open(root)?
+        assert db2.segment_count() == 1u64
+        let .Some((s_r2, rb_r2, raw_r2)) = db2.get_eb_record(eb1)? else {
+            assert false
+            return
+        }
+        assert s_r2 == 192u64 && rb_r2 == rb2 && raw_r2 == refs2
+
+        fs_write_durable(b1_path, b1_saved.view_of())?
+        assert std.sys.Fs.exists(b1_path)?
+
+        let db3: LeiosDb = LeiosDb.open(root)?
+        assert db3.segment_count() == 1u64
+        assert !std.sys.Fs.exists(b1_path)?
+        let .Some((s_r3, rb_r3, raw_r3)) = db3.get_eb_record(eb1)? else {
+            assert false
+            return
+        }
+        assert s_r3 == 192u64 && rb_r3 == rb2 && raw_r3 == refs2
+        assert db3.tx_ref_count_of(tx1) == 0u64
+        assert db3.tx_ref_count_of(tx2) == 1u64
+    }
+}
+
+test "LeiosDb decreasing-slot cross-bucket overwrite preserves newer EB and certificate across reopen" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("aorta_leios_s2")?
+        defer std.r#test.TempDir.close_quiet(move td)
+
+        let root1: str = std.r#test.TempDir.join(td, "leios_s2_empty_old")?
+        let db1: LeiosDb = LeiosDb.open(root1)?
+        let eb1: aorta_types.Hash32 = test_hash32(10u8)
+        let rb1: aorta_types.Hash32 = test_hash32(11u8)
+        let rb2: aorta_types.Hash32 = test_hash32(12u8)
+        let tx_a: aorta_types.Hash32 = test_hash32(13u8)
+        let tx_b: aorta_types.Hash32 = test_hash32(14u8)
+        let refs1: Vec<u8> = make_test_eb_refs_cbor([(tx_a, 10u32)])
+        let refs2: Vec<u8> = make_test_eb_refs_cbor([(tx_b, 12u32)])
+
+        db1.put_eb_references(200u64, rb1, eb1, refs1.view_of(), [tx_a])?
+        db1.put_eb_references(10u64, rb2, eb1, refs2.view_of(), [tx_b])?
+        assert db1.segment_count() == 1u64
+        assert db1.tx_ref_count_of(tx_a) == 0u64
+        assert db1.tx_ref_count_of(tx_b) == 1u64
+
+        let db1_reopened: LeiosDb = LeiosDb.open(root1)?
+        assert db1_reopened.segment_count() == 1u64
+        let .Some((s_eb1_a, rb_eb1_a, raw_eb1_a)) = db1_reopened.get_eb_record(eb1)? else {
+            assert false
+            return
+        }
+        assert s_eb1_a == 10u64 && rb_eb1_a == rb2 && raw_eb1_a == refs2
+        assert db1_reopened.tx_ref_count_of(tx_a) == 0u64
+        assert db1_reopened.tx_ref_count_of(tx_b) == 1u64
+
+        let root2: str = std.r#test.TempDir.join(td, "leios_s2_live_old")?
+        let db2: LeiosDb = LeiosDb.open(root2)?
+        let eb_keep: aorta_types.Hash32 = test_hash32(20u8)
+        let rb_keep: aorta_types.Hash32 = test_hash32(21u8)
+        let rb3: aorta_types.Hash32 = test_hash32(22u8)
+        let tx_keep: aorta_types.Hash32 = test_hash32(23u8)
+        let tx_c: aorta_types.Hash32 = test_hash32(24u8)
+        let refs_keep: Vec<u8> = make_test_eb_refs_cbor([(tx_keep, 15u32)])
+        let refs3: Vec<u8> = make_test_eb_refs_cbor([(tx_c, 16u32)])
+
+        let rb_cert: aorta_types.Hash32 = test_hash32(30u8)
+        let rb_cert_keep: aorta_types.Hash32 = test_hash32(31u8)
+        let signers1: [u8; 2] = [0x01u8, 0x02u8]
+        let signers2: [u8; 2] = [0x03u8, 0x04u8]
+        let signers_k: [u8; 2] = [0x05u8, 0x06u8]
+        let sig1: [u8; 48] = test_sig48(1u8)
+        let sig2: [u8; 48] = test_sig48(2u8)
+        let sig_k: [u8; 48] = test_sig48(3u8)
+
+        db2.put_eb_references(200u64, rb1, eb1, refs1.view_of(), [tx_a])?
+        db2.put_eb_references(200u64, rb_keep, eb_keep, refs_keep.view_of(), [tx_keep])?
+        db2.put_certificate(200u64, rb_cert, signers1, sig1)?
+        db2.put_certificate(200u64, rb_cert_keep, signers_k, sig_k)?
+
+        db2.put_eb_references(10u64, rb2, eb1, refs2.view_of(), [tx_b])?
+        db2.put_certificate(10u64, rb_cert, signers2, sig2)?
+
+        let db2_reopened: LeiosDb = LeiosDb.open(root2)?
+        assert db2_reopened.segment_count() == 2u64
+        let .Some((s_eb1_b, rb_eb1_b, raw_eb1_b)) = db2_reopened.get_eb_record(eb1)? else {
+            assert false
+            return
+        }
+        assert s_eb1_b == 10u64 && rb_eb1_b == rb2 && raw_eb1_b == refs2
+        let .Some((s_keep, rb_k, raw_keep)) = db2_reopened.get_eb_record(eb_keep)? else {
+            assert false
+            return
+        }
+        assert s_keep == 200u64 && rb_k == rb_keep && raw_keep == refs_keep
+        assert db2_reopened.tx_ref_count_of(tx_a) == 0u64
+        assert db2_reopened.tx_ref_count_of(tx_b) == 1u64
+        assert db2_reopened.tx_ref_count_of(tx_keep) == 1u64
+        let .Some((c_signers, c_sig)) = db2_reopened.get_certificate(rb_cert)? else {
+            assert false
+            return
+        }
+        assert c_signers == bytes_vec(signers2) && c_sig == sig2
+        let .Some((ck_signers, ck_sig)) = db2_reopened.get_certificate(rb_cert_keep)? else {
+            assert false
+            return
+        }
+        assert ck_signers == bytes_vec(signers_k) && ck_sig == sig_k
+
+        db2_reopened.put_eb_references(205u64, rb3, eb1, refs3.view_of(), [tx_c])?
+        let db2_reopened_again: LeiosDb = LeiosDb.open(root2)?
+        let .Some((s_eb1_c, rb_eb1_c, raw_eb1_c)) = db2_reopened_again.get_eb_record(eb1)? else {
+            assert false
+            return
+        }
+        assert s_eb1_c == 205u64 && rb_eb1_c == rb3 && raw_eb1_c == refs3
+        assert db2_reopened_again.tx_ref_count_of(tx_a) == 0u64
+        assert db2_reopened_again.tx_ref_count_of(tx_b) == 0u64
+        assert db2_reopened_again.tx_ref_count_of(tx_c) == 1u64
+        assert db2_reopened_again.tx_ref_count_of(tx_keep) == 1u64
     }
 }
 

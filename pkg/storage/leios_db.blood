@@ -1,17 +1,75 @@
 namespace aorta_storage
 
+pub const LEIOS_SLOT_BUCKET_SIZE: u64 = 64u64
+
+priv const LSEG_MAGIC: [u8; 4] = [0x4cu8, 0x53u8, 0x45u8, 0x47u8]
+priv const LSEG_HEADER_LEN: u64 = 16u64
+
+priv const LSEG_KIND_TX: u8 = 1u8
+priv const LSEG_KIND_EB_REFS: u8 = 2u8
+priv const LSEG_KIND_VOTE: u8 = 3u8
+priv const LSEG_KIND_CERT: u8 = 4u8
+priv const LSEG_KIND_VOTE_BATCH: u8 = 5u8
+priv const LSEG_KIND_PRUNE_META: u8 = 6u8
+priv const LSEG_KIND_DROP_RECORD: u8 = 7u8
+
+@derive(Copy, Eq)
+pub struct LeiosVoteBatchItem {
+    pub slot: u64,
+    pub rb_hash: aorta_types.Hash32,
+    pub voter_id: u16,
+    pub sig_48: [u8; 48],
+}
+
+@derive(Copy, Eq)
+priv struct SegmentLoc {
+    pub bucket_id: u64,
+    pub payload_offset: u64,
+    pub payload_len: u64,
+    pub expected_crc: u32,
+    pub record_offset: u64,
+    pub record_len: u64,
+}
+
+@derive(Copy, Eq)
+priv struct VoteRecordLoc {
+    pub bucket_id: u64,
+    pub voter_id: u16,
+    pub record_offset: u64,
+    pub record_len: u64,
+    pub entry_offset: u64,
+    pub expected_crc: u32,
+}
+
+@derive(Copy, Eq, Hash)
+priv struct VoteKey {
+    pub rb_hash: aorta_types.Hash32,
+    pub voter_id: u16,
+}
+
+@derive(Copy, Eq, Hash)
+priv struct SegmentRecordKey {
+    pub bucket_id: u64,
+    pub record_offset: u64,
+}
+
 pub struct LeiosDb {
     priv root: str,
-    priv eb_refs_dir: str,
-    priv eb_txs_dir: str,
-    priv votes_dir: str,
-    priv certs_dir: str,
+    priv segments_dir: str,
+    priv bucket_lengths: std.Map<u64, u64>,
+    priv bucket_live_counts: std.Map<u64, u64>,
+    priv tx_locs: std.Map<aorta_types.Hash32, SegmentLoc>,
+    priv eb_locs: std.Map<aorta_types.Hash32, SegmentLoc>,
+    priv vote_locs_by_rb: std.Map<aorta_types.Hash32, Vec<VoteRecordLoc>>,
+    priv vote_seen: std.Set<VoteKey>,
+    priv cert_locs: std.Map<aorta_types.Hash32, SegmentLoc>,
     priv eb_slot_by_hash: std.Map<aorta_types.Hash32, u64>,
     priv vote_slot_by_hash: std.Map<aorta_types.Hash32, u64>,
     priv cert_slot_by_hash: std.Map<aorta_types.Hash32, u64>,
     priv eb_tx_ids: std.Map<aorta_types.Hash32, Vec<aorta_types.Hash32>>,
     priv tx_ref_count: std.Map<aorta_types.Hash32, u64>,
     priv stored_txs: std.Set<aorta_types.Hash32>,
+    priv active_tx_slot: u64,
 }
 
 priv fn leios_hash32_from_slice(src: [u8]) -> aorta_types.Hash32 {
@@ -20,35 +78,6 @@ priv fn leios_hash32_from_slice(src: [u8]) -> aorta_types.Hash32 {
         bytes[i] = src[i]
     }
     aorta_types.Hash32 { bytes }
-}
-
-priv fn leios_parse_hex_hash32(hex_view: view str) -> aorta_types.Hash32 fails { StorageError } {
-    if hex_view.len != 64u64 {
-        fail .CorruptChunk
-    }
-    let hex_str: str = std.text.with_capacity(64u64)
-    hex_str.push(hex_view)
-    let out: [u8; 32] = [0u8; 32]
-    let n: u64 = try {
-        std.enc.hex_decode(hex_str, mut out)?
-    } catch {
-        _ => fail .CorruptChunk,
-    }
-    if n != 32u64 {
-        fail .CorruptChunk
-    }
-    aorta_types.Hash32 { bytes: out }
-}
-
-priv fn leios_parse_entry_hash32(name: str, ext: str) -> Option<aorta_types.Hash32> fails { StorageError } {
-    if !name.ends_with(ext) {
-        return .None
-    }
-    if name.len() <= ext.len() {
-        fail .CorruptChunk
-    }
-    let stem: view str = name[0u64..(name.len() - ext.len())]
-    .Some(leios_parse_hex_hash32(stem)?)
 }
 
 priv fn leios_bytes_equal(a: [u8], b: [u8]) -> bool {
@@ -75,22 +104,24 @@ priv fn leios_compare_hash32(a: aorta_types.Hash32, b: aorta_types.Hash32) -> st
     .Equal
 }
 
-priv fn leios_write_atomic(
-    final_path: str,
-    tmp_path: str,
-    parent_dir: str,
-    data: [u8],
-) needs { std.sys.Fs } fails { StorageError } {
-    fs_write_durable(tmp_path, data)?
-    try {
-        std.sys.Fs.rename(tmp_path, final_path)?
-        fs_sync_dir(parent_dir)?
-    } catch {
-        _ => {
-            let _ = (try std.sys.Fs.remove(tmp_path)).ok()
-            fail .IoError
-        },
+priv fn leios_load_u16_le(src: [u8], off: u64) -> u16 {
+    let lo: u64 = src[off].to_u64()
+    let hi: u64 = src[off + 1u64].to_u64()
+    (lo + hi * 256u64).to_u16()
+}
+
+priv fn leios_segment_path(segments_dir: str, bucket_id: u64) -> str {
+    std.path.join(segments_dir, "bucket_${format_zero_padded(bucket_id, 20u64)}.seg")
+}
+
+priv fn parse_leios_segment_bucket_id(name: view str) -> Option<u64> {
+    if !name.starts_with("bucket_") || !name.ends_with(".seg") {
+        return .None
     }
+    if name.len <= 11u64 {
+        return .None
+    }
+    parse_ascii_u64(name[7u64..(name.len - 4u64)])
 }
 
 priv fn leios_list_dir_clean_tmps(dir: str) -> Vec<std.sys.DirEntry> needs { std.sys.Fs } fails { StorageError } {
@@ -112,6 +143,20 @@ priv fn leios_list_dir_clean_tmps(dir: str) -> Vec<std.sys.DirEntry> needs { std
         fs_sync_dir(dir)?
     }
     entries
+}
+
+priv fn leios_clean_legacy_dir_tmps(root: str, sub: str) needs { std.sys.Fs } fails { StorageError } {
+    let dir: str = std.path.join(root, sub)
+    let is_dir: bool = try {
+        let st: std.sys.Stat = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(dir))?
+        st.kind is std.sys.FileKind.Dir
+    } catch {
+        std.sys.IoError { kind: std.sys.IoKind.NotFound, .. } => false,
+        _ => fail .IoError,
+    }
+    if is_dir {
+        let _ = leios_list_dir_clean_tmps(dir)?
+    }
 }
 
 priv fn leios_dedup_hashes(ids: [aorta_types.Hash32]) -> Vec<aorta_types.Hash32> {
@@ -262,236 +307,687 @@ priv fn leios_dec_tx_refs(
     }
 }
 
-priv fn leios_eb_file_path(dir: str, eb_hash: aorta_types.Hash32) -> str {
-    std.path.join(dir, "${eb_hash.hex()}.eb")
-}
-
-priv fn leios_tx_file_path(dir: str, tx_id: aorta_types.Hash32) -> str {
-    std.path.join(dir, "${tx_id.hex()}.tx")
-}
-
-priv fn leios_votes_file_path(dir: str, rb_hash: aorta_types.Hash32) -> str {
-    std.path.join(dir, "${rb_hash.hex()}.votes")
-}
-
-priv fn leios_cert_file_path(dir: str, rb_hash: aorta_types.Hash32) -> str {
-    std.path.join(dir, "${rb_hash.hex()}.cert")
-}
-
-priv fn encode_eb_file(slot: u64, rb_hash: aorta_types.Hash32, raw_refs: [u8]) -> Vec<u8> {
-    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(44u64 + raw_refs.len)
-    out.push_u64_be(slot)
-    out.push_bytes(rb_hash.bytes)
-    if raw_refs.len > 0u64 {
-        out.push_bytes(raw_refs)
+priv fn leios_inc_bucket_live(
+    mut bucket_live_counts: std.Map<u64, u64>,
+    bucket_id: u64,
+    delta: u64,
+) {
+    if delta == 0u64 {
+        return
     }
-    let csum: u32 = crc32c(out.view_of())
-    out.push_u32_be(csum)
-    out.into_vec()
+    let cur: u64 = bucket_live_counts.get_cloned(bucket_id) ?? 0u64
+    bucket_live_counts.insert(bucket_id, cur + delta)
 }
 
-priv fn decode_eb_file(raw: [u8]) -> (u64, aorta_types.Hash32, Vec<u8>) fails { StorageError } {
-    if raw.len < 44u64 {
+priv fn leios_dec_bucket_live(
+    mut bucket_live_counts: std.Map<u64, u64>,
+    bucket_id: u64,
+) {
+    if bucket_live_counts.get_cloned(bucket_id) is .Some(cur) {
+        if cur > 1u64 {
+            bucket_live_counts.insert(bucket_id, cur - 1u64)
+        } else {
+            bucket_live_counts.insert(bucket_id, 0u64)
+        }
+    }
+}
+
+priv fn leios_push_record_header(
+    mut out: std.bytes.Bytes,
+    kind: u8,
+    body_len: u32,
+    body_crc: u32,
+) {
+    out.push_bytes(LSEG_MAGIC)
+    out.push_byte(kind)
+    out.push_byte(0u8)
+    out.push_u16_le(0u16)
+    out.push_u32_le(body_len)
+    out.push_u32_le(body_crc)
+}
+
+priv fn leios_decode_record_header(
+    raw: [u8],
+    pos: u64,
+) -> (u8, u64, u32) fails { StorageError } {
+    for i in 0u64..4u64 {
+        if raw[pos + i] != LSEG_MAGIC[i] {
+            fail .CorruptChunk
+        }
+    }
+    let kind: u8 = raw[pos + 4u64]
+    let flags: u8 = raw[pos + 5u64]
+    let reserved: u16 = leios_load_u16_le(raw, pos + 6u64)
+    if flags != 0u8 || reserved != 0u16 || kind < LSEG_KIND_TX || kind > LSEG_KIND_DROP_RECORD {
         fail .CorruptChunk
     }
-    let crc_at: u64 = raw.len - 4u64
-    let expected_crc: u32 = std.bytes.load_u32_be(raw, crc_at)
-    verify_crc32c(raw[0u64..crc_at], expected_crc)?
-    let slot: u64 = std.bytes.load_u64_be(raw, 0u64)
-    let rb_hash: aorta_types.Hash32 = leios_hash32_from_slice(raw[8u64..40u64])
-    let refs: Vec<u8> = clone_u8_vec(raw[40u64..crc_at])
-    (slot, rb_hash, refs)
+    let body_len: u64 = std.bytes.load_u32_le(raw, pos + 8u64).to_u64()
+    let body_crc: u32 = std.bytes.load_u32_le(raw, pos + 12u64)
+    (kind, body_len, body_crc)
 }
 
-priv fn encode_tx_file(raw_tx_cbor: [u8]) -> Vec<u8> {
-    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(raw_tx_cbor.len + 4u64)
+priv fn leios_read_verified_record(
+    segments_dir: str,
+    loc: SegmentLoc,
+    expected_kind: u8,
+) -> Vec<u8> needs { std.sys.Fs } fails { StorageError } {
+    let seg_path: str = leios_segment_path(segments_dir, loc.bucket_id)
+    let raw: Vec<u8> = fs_read_exact_at(seg_path, loc.record_offset, loc.record_len)?
+    let slice: [u8] = raw.view_of()
+    if slice.len < LSEG_HEADER_LEN || slice.len != loc.record_len {
+        fail .CorruptChunk
+    }
+    let (kind, body_len, stored_crc) = leios_decode_record_header(slice, 0u64)?
+    if kind != expected_kind || LSEG_HEADER_LEN + body_len != loc.record_len {
+        fail .CorruptChunk
+    }
+    let body: [u8] = slice[LSEG_HEADER_LEN..loc.record_len]
+    verify_crc32c(body, stored_crc)?
+    verify_crc32c(body, loc.expected_crc)?
+    raw
+}
+
+priv fn leios_push_vote_entry_into(
+    mut out: std.bytes.Bytes,
+    slot: u64,
+    rb_hash: aorta_types.Hash32,
+    voter_id: u16,
+    sig_48: [u8; 48],
+) {
+    out.push_u64_le(slot)
+    out.push_bytes(rb_hash.bytes)
+    out.push_u16_le(voter_id)
+    out.push_bytes(sig_48)
+}
+
+priv fn leios_encode_tx_record_into(
+    mut out: std.bytes.Bytes,
+    tx_id: aorta_types.Hash32,
+    raw_tx_cbor: [u8],
+) -> (u32, u64) fails { StorageError } {
+    let body_len: u64 = 32u64 + raw_tx_cbor.len
+    if body_len > 0xffff_ffffu64 {
+        fail .IntegrityError
+    }
+    let crc0: u32 = crc32c(tx_id.bytes)
+    let body_crc: u32 = if raw_tx_cbor.len > 0u64 {
+        crc32c_extend(crc0, raw_tx_cbor)
+    } else {
+        crc0
+    }
+    leios_push_record_header(mut out, LSEG_KIND_TX, body_len.to_u32(), body_crc)
+    out.push_bytes(tx_id.bytes)
     if raw_tx_cbor.len > 0u64 {
         out.push_bytes(raw_tx_cbor)
     }
-    let csum: u32 = crc32c(out.view_of())
-    out.push_u32_be(csum)
-    out.into_vec()
+    (body_crc, LSEG_HEADER_LEN + body_len)
 }
 
-priv fn decode_tx_file(raw: [u8]) -> Vec<u8> fails { StorageError } {
-    if raw.len < 4u64 {
-        fail .CorruptChunk
-    }
-    let crc_at: u64 = raw.len - 4u64
-    let expected_crc: u32 = std.bytes.load_u32_be(raw, crc_at)
-    verify_crc32c(raw[0u64..crc_at], expected_crc)?
-    clone_u8_vec(raw[0u64..crc_at])
-}
-
-priv fn encode_votes_file(slot: u64, entries: [(u16, [u8; 48])]) -> Vec<u8> fails { StorageError } {
-    if entries.len > 0xffff_ffffu64 {
+priv fn leios_encode_eb_refs_record(
+    slot: u64,
+    rb_hash: aorta_types.Hash32,
+    eb_hash: aorta_types.Hash32,
+    raw_refs: [u8],
+) -> (Vec<u8>, u32) fails { StorageError } {
+    let body_len: u64 = 72u64 + raw_refs.len
+    if body_len > 0xffff_ffffu64 {
         fail .IntegrityError
     }
-    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16u64 + entries.len * 50u64)
-    out.push_u64_be(slot)
-    out.push_u32_be(entries.len.to_u32())
-    for i in 0u64..entries.len {
-        out.push_u16_be(entries[i].0)
-        out.push_bytes(entries[i].1)
+    let body: std.bytes.Bytes = std.bytes.Bytes.with_capacity(body_len)
+    body.push_u64_le(slot)
+    body.push_bytes(rb_hash.bytes)
+    body.push_bytes(eb_hash.bytes)
+    if raw_refs.len > 0u64 {
+        body.push_bytes(raw_refs)
     }
-    let csum: u32 = crc32c(out.view_of())
-    out.push_u32_be(csum)
-    out.into_vec()
+    let body_view: [u8] = body.view_of()
+    let body_crc: u32 = crc32c(body_view)
+    let rec: std.bytes.Bytes = std.bytes.Bytes.with_capacity(LSEG_HEADER_LEN + body_len)
+    leios_push_record_header(mut rec, LSEG_KIND_EB_REFS, body_len.to_u32(), body_crc)
+    rec.push_bytes(body_view)
+    (rec.into_vec(), body_crc)
 }
 
-priv fn decode_votes_file(raw: [u8]) -> (u64, Vec<(u16, [u8; 48])>) fails { StorageError } {
-    if raw.len < 16u64 {
-        fail .CorruptChunk
-    }
-    let crc_at: u64 = raw.len - 4u64
-    let expected_crc: u32 = std.bytes.load_u32_be(raw, crc_at)
-    verify_crc32c(raw[0u64..crc_at], expected_crc)?
-    let slot: u64 = std.bytes.load_u64_be(raw, 0u64)
-    let count: u64 = std.bytes.load_u32_be(raw, 8u64).to_u64()
-    if 16u64 + count * 50u64 != raw.len {
-        fail .CorruptChunk
-    }
-    let entries: Vec<(u16, [u8; 48])> = Vec.with_capacity<(u16, [u8; 48])>(count)
-    let seen_voters: std.Set<u16> = std.Set.new<u16>()
-    for i in 0u64..count {
-        let base: u64 = 12u64 + i * 50u64
-        let voter_id: u16 = std.bytes.load_u16_be(raw, base)
-        if !seen_voters.insert(voter_id) {
-            fail .CorruptChunk
-        }
-        let sig_48: [u8; 48] = [0u8; 48]
-        for j in 0u64..48u64 {
-            sig_48[j] = raw[base + 2u64 + j]
-        }
-        entries.push((voter_id, sig_48))
-    }
-    (slot, entries)
+priv fn leios_encode_vote_record(
+    slot: u64,
+    rb_hash: aorta_types.Hash32,
+    voter_id: u16,
+    sig_48: [u8; 48],
+) -> (Vec<u8>, u32) {
+    let body_len: u64 = 90u64
+    let body: std.bytes.Bytes = std.bytes.Bytes.with_capacity(body_len)
+    leios_push_vote_entry_into(mut body, slot, rb_hash, voter_id, sig_48)
+    let body_view: [u8] = body.view_of()
+    let body_crc: u32 = crc32c(body_view)
+    let rec: std.bytes.Bytes = std.bytes.Bytes.with_capacity(LSEG_HEADER_LEN + body_len)
+    leios_push_record_header(mut rec, LSEG_KIND_VOTE, body_len.to_u32(), body_crc)
+    rec.push_bytes(body_view)
+    (rec.into_vec(), body_crc)
 }
 
-priv fn encode_cert_file(slot: u64, signers: [u8], sig_48: [u8; 48]) -> Vec<u8> fails { StorageError } {
+priv fn leios_encode_vote_batch_record(
+    items: [LeiosVoteBatchItem],
+) -> (Vec<u8>, u32) fails { StorageError } {
+    if items.len > 0xffff_ffffu64 {
+        fail .IntegrityError
+    }
+    let body_len: u64 = 4u64 + items.len * 90u64
+    if body_len > 0xffff_ffffu64 {
+        fail .IntegrityError
+    }
+    let body: std.bytes.Bytes = std.bytes.Bytes.with_capacity(body_len)
+    body.push_u32_le(items.len.to_u32())
+    for i in 0u64..items.len {
+        let it: LeiosVoteBatchItem = items[i]
+        leios_push_vote_entry_into(mut body, it.slot, it.rb_hash, it.voter_id, it.sig_48)
+    }
+    let body_view: [u8] = body.view_of()
+    let body_crc: u32 = crc32c(body_view)
+    let rec: std.bytes.Bytes = std.bytes.Bytes.with_capacity(LSEG_HEADER_LEN + body_len)
+    leios_push_record_header(mut rec, LSEG_KIND_VOTE_BATCH, body_len.to_u32(), body_crc)
+    rec.push_bytes(body_view)
+    (rec.into_vec(), body_crc)
+}
+
+priv fn leios_encode_cert_record(
+    slot: u64,
+    rb_hash: aorta_types.Hash32,
+    signers: [u8],
+    sig_48: [u8; 48],
+) -> (Vec<u8>, u32) fails { StorageError } {
     if signers.len > 0xffff_ffffu64 {
         fail .IntegrityError
     }
-    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64 + signers.len)
-    out.push_u64_be(slot)
-    out.push_u32_be(signers.len.to_u32())
-    if signers.len > 0u64 {
-        out.push_bytes(signers)
+    let body_len: u64 = 92u64 + signers.len
+    if body_len > 0xffff_ffffu64 {
+        fail .IntegrityError
     }
-    out.push_bytes(sig_48)
-    let csum: u32 = crc32c(out.view_of())
-    out.push_u32_be(csum)
-    out.into_vec()
+    let body: std.bytes.Bytes = std.bytes.Bytes.with_capacity(body_len)
+    body.push_u64_le(slot)
+    body.push_bytes(rb_hash.bytes)
+    body.push_u32_le(signers.len.to_u32())
+    if signers.len > 0u64 {
+        body.push_bytes(signers)
+    }
+    body.push_bytes(sig_48)
+    let body_view: [u8] = body.view_of()
+    let body_crc: u32 = crc32c(body_view)
+    let rec: std.bytes.Bytes = std.bytes.Bytes.with_capacity(LSEG_HEADER_LEN + body_len)
+    leios_push_record_header(mut rec, LSEG_KIND_CERT, body_len.to_u32(), body_crc)
+    rec.push_bytes(body_view)
+    (rec.into_vec(), body_crc)
 }
 
-priv fn decode_cert_file(raw: [u8]) -> (u64, Vec<u8>, [u8; 48]) fails { StorageError } {
-    if raw.len < 64u64 {
-        fail .CorruptChunk
+priv fn leios_encode_prune_meta_record(
+    min_keep_slot: u64,
+    pruned_txs: [aorta_types.Hash32],
+) -> Vec<u8> fails { StorageError } {
+    if pruned_txs.len > 0xffff_ffffu64 {
+        fail .IntegrityError
     }
-    let crc_at: u64 = raw.len - 4u64
-    let expected_crc: u32 = std.bytes.load_u32_be(raw, crc_at)
-    verify_crc32c(raw[0u64..crc_at], expected_crc)?
-    let slot: u64 = std.bytes.load_u64_be(raw, 0u64)
-    let signers_len: u64 = std.bytes.load_u32_be(raw, 8u64).to_u64()
-    if 64u64 + signers_len != raw.len {
-        fail .CorruptChunk
+    let body_len: u64 = 12u64 + pruned_txs.len * 32u64
+    if body_len > 0xffff_ffffu64 {
+        fail .IntegrityError
     }
-    let signers_end: u64 = 12u64 + signers_len
-    let signers: Vec<u8> = clone_u8_vec(raw[12u64..signers_end])
-    let sig_48: [u8; 48] = [0u8; 48]
-    for i in 0u64..48u64 {
-        sig_48[i] = raw[signers_end + i]
+    let body: std.bytes.Bytes = std.bytes.Bytes.with_capacity(body_len)
+    body.push_u64_le(min_keep_slot)
+    body.push_u32_le(pruned_txs.len.to_u32())
+    for i in 0u64..pruned_txs.len {
+        body.push_bytes(pruned_txs[i].bytes)
     }
-    (slot, signers, sig_48)
+    let body_view: [u8] = body.view_of()
+    let body_crc: u32 = crc32c(body_view)
+    let rec: std.bytes.Bytes = std.bytes.Bytes.with_capacity(LSEG_HEADER_LEN + body_len)
+    leios_push_record_header(mut rec, LSEG_KIND_PRUNE_META, body_len.to_u32(), body_crc)
+    rec.push_bytes(body_view)
+    rec.into_vec()
+}
+
+priv fn leios_encode_drop_record(
+    target_kind: u8,
+    target_hash: aorta_types.Hash32,
+    dropped_offset: u64,
+) -> Vec<u8> {
+    let body_len: u64 = 41u64
+    let body: std.bytes.Bytes = std.bytes.Bytes.with_capacity(body_len)
+    body.push_byte(target_kind)
+    body.push_bytes(target_hash.bytes)
+    body.push_u64_le(dropped_offset)
+    let body_view: [u8] = body.view_of()
+    let body_crc: u32 = crc32c(body_view)
+    let rec: std.bytes.Bytes = std.bytes.Bytes.with_capacity(LSEG_HEADER_LEN + body_len)
+    leios_push_record_header(mut rec, LSEG_KIND_DROP_RECORD, body_len.to_u32(), body_crc)
+    rec.push_bytes(body_view)
+    rec.into_vec()
+}
+
+priv fn leios_retire_overwritten_loc(
+    mut db: LeiosDb,
+    old_loc: SegmentLoc,
+    new_bucket_id: u64,
+    target_kind: u8,
+    target_hash: aorta_types.Hash32,
+) needs { std.sys.Fs } fails { StorageError } {
+    leios_dec_bucket_live(mut db.bucket_live_counts, old_loc.bucket_id)
+    if old_loc.bucket_id == new_bucket_id {
+        return
+    }
+    let old_live: u64 = db.bucket_live_counts.get_cloned(old_loc.bucket_id) ?? 0u64
+    let old_seg_path: str = leios_segment_path(db.segments_dir, old_loc.bucket_id)
+    if old_live == 0u64 {
+        fs_remove_durable(old_seg_path, db.segments_dir)?
+        let _ = db.bucket_lengths.remove(old_loc.bucket_id)
+        let _ = db.bucket_live_counts.remove(old_loc.bucket_id)
+    } else if old_loc.bucket_id > new_bucket_id {
+        let drop_rec: Vec<u8> = leios_encode_drop_record(target_kind, target_hash, old_loc.record_offset)
+        let base_offset: u64 = db.bucket_lengths.get_cloned(old_loc.bucket_id) ?? 0u64
+        fs_append_durable(old_seg_path, db.segments_dir, base_offset, drop_rec.view_of(), false)?
+        db.bucket_lengths.insert(old_loc.bucket_id, base_offset + drop_rec.len())
+    }
+}
+
+priv fn leios_insert_vote_loc(
+    mut vote_locs_by_rb: std.Map<aorta_types.Hash32, Vec<VoteRecordLoc>>,
+    rb_hash: aorta_types.Hash32,
+    loc: VoteRecordLoc,
+) {
+    let locs: Vec<VoteRecordLoc> = match vote_locs_by_rb.remove(rb_hash) {
+        .Some(v) => v,
+        .None => Vec.new<VoteRecordLoc>(),
+    }
+    locs.push(loc)
+    vote_locs_by_rb.insert(rb_hash, move locs)
+}
+
+priv fn leios_replay_prune_meta(
+    bucket_id: u64,
+    min_keep_slot: u64,
+    pruned_tx_slice: [u8],
+    pruned_tx_count: u64,
+    mut bucket_live_counts: std.Map<u64, u64>,
+    mut tx_locs: std.Map<aorta_types.Hash32, SegmentLoc>,
+    mut eb_locs: std.Map<aorta_types.Hash32, SegmentLoc>,
+    mut vote_locs_by_rb: std.Map<aorta_types.Hash32, Vec<VoteRecordLoc>>,
+    mut vote_seen: std.Set<VoteKey>,
+    mut cert_locs: std.Map<aorta_types.Hash32, SegmentLoc>,
+    mut eb_slot_by_hash: std.Map<aorta_types.Hash32, u64>,
+    mut vote_slot_by_hash: std.Map<aorta_types.Hash32, u64>,
+    mut cert_slot_by_hash: std.Map<aorta_types.Hash32, u64>,
+    mut eb_tx_ids: std.Map<aorta_types.Hash32, Vec<aorta_types.Hash32>>,
+    mut tx_ref_count: std.Map<aorta_types.Hash32, u64>,
+    mut stored_txs: std.Set<aorta_types.Hash32>,
+) {
+    let eb_keys: Vec<aorta_types.Hash32> = eb_slot_by_hash.keys()
+    for i in 0u64..eb_keys.len() {
+        let eb_hash: aorta_types.Hash32 = eb_keys[i]
+        let .Some(slot) = eb_slot_by_hash.get_cloned(eb_hash) else { continue }
+        if slot < min_keep_slot {
+            if eb_locs.get_cloned(eb_hash) is .Some(loc) && loc.bucket_id == bucket_id {
+                let _ = eb_locs.remove(eb_hash)
+                let _ = eb_slot_by_hash.remove(eb_hash)
+                if eb_tx_ids.remove(eb_hash) is .Some(old_ids) {
+                    let unused: Vec<aorta_types.Hash32> = Vec.new<aorta_types.Hash32>()
+                    leios_dec_tx_refs(mut tx_ref_count, old_ids.view_of(), mut unused)
+                }
+                leios_dec_bucket_live(mut bucket_live_counts, bucket_id)
+            }
+        }
+    }
+
+    let vote_keys: Vec<aorta_types.Hash32> = vote_slot_by_hash.keys()
+    for i in 0u64..vote_keys.len() {
+        let rb_hash: aorta_types.Hash32 = vote_keys[i]
+        let .Some(slot) = vote_slot_by_hash.get_cloned(rb_hash) else { continue }
+        if slot < min_keep_slot {
+            if vote_locs_by_rb.remove(rb_hash) is .Some(vlocs) {
+                let kept: Vec<VoteRecordLoc> = Vec.new<VoteRecordLoc>()
+                for j in 0u64..vlocs.len() {
+                    let vloc: VoteRecordLoc = vlocs[j]
+                    if vloc.bucket_id == bucket_id {
+                        let _ = vote_seen.remove(VoteKey { rb_hash, voter_id: vloc.voter_id })
+                        leios_dec_bucket_live(mut bucket_live_counts, bucket_id)
+                    } else {
+                        kept.push(vloc)
+                    }
+                }
+                if kept.is_empty() {
+                    let _ = vote_slot_by_hash.remove(rb_hash)
+                } else {
+                    vote_locs_by_rb.insert(rb_hash, move kept)
+                }
+            }
+        }
+    }
+
+    let cert_keys: Vec<aorta_types.Hash32> = cert_slot_by_hash.keys()
+    for i in 0u64..cert_keys.len() {
+        let rb_hash: aorta_types.Hash32 = cert_keys[i]
+        let .Some(slot) = cert_slot_by_hash.get_cloned(rb_hash) else { continue }
+        if slot < min_keep_slot {
+            if cert_locs.get_cloned(rb_hash) is .Some(loc) && loc.bucket_id == bucket_id {
+                let _ = cert_locs.remove(rb_hash)
+                let _ = cert_slot_by_hash.remove(rb_hash)
+                leios_dec_bucket_live(mut bucket_live_counts, bucket_id)
+            }
+        }
+    }
+
+    for k in 0u64..pruned_tx_count {
+        let start: u64 = k * 32u64
+        let tx_id: aorta_types.Hash32 = leios_hash32_from_slice(pruned_tx_slice[start..(start + 32u64)])
+        if tx_locs.get_cloned(tx_id) is .Some(tloc) && tloc.bucket_id == bucket_id {
+            let _ = tx_locs.remove(tx_id)
+            let _ = stored_txs.remove(tx_id)
+            leios_dec_bucket_live(mut bucket_live_counts, bucket_id)
+        }
+    }
 }
 
 pub fn LeiosDb.open(root: str) -> LeiosDb needs { std.sys.Fs } fails { StorageError } {
     fs_ensure_dir_durable(root)?
-    let eb_refs_dir: str = std.path.join(root, "eb_refs")
-    let eb_txs_dir: str = std.path.join(root, "eb_txs")
-    let votes_dir: str = std.path.join(root, "votes")
-    let certs_dir: str = std.path.join(root, "certs")
+    let segments_dir: str = std.path.join(root, "segments")
+    fs_ensure_dir_durable(segments_dir)?
 
-    fs_ensure_dir_durable(eb_refs_dir)?
-    fs_ensure_dir_durable(eb_txs_dir)?
-    fs_ensure_dir_durable(votes_dir)?
-    fs_ensure_dir_durable(certs_dir)?
+    leios_clean_legacy_dir_tmps(root, "eb_refs")?
+    leios_clean_legacy_dir_tmps(root, "eb_txs")?
+    leios_clean_legacy_dir_tmps(root, "votes")?
+    leios_clean_legacy_dir_tmps(root, "certs")?
 
+    let dir_entries: Vec<std.sys.DirEntry> = leios_list_dir_clean_tmps(segments_dir)?
+    let bucket_ids: Vec<u64> = Vec.new<u64>()
+    for i in 0u64..dir_entries.len() {
+        let name: str = dir_entries[i].name
+        if !(dir_entries[i].kind is std.sys.FileKind.File) || name.ends_with(".tmp") {
+            continue
+        }
+        if parse_leios_segment_bucket_id(name) is .Some(bid) {
+            push_unique_u64(mut bucket_ids, bid)
+        }
+    }
+    bucket_ids.sort_by(|a: u64, b: u64| -> std.Ordering {
+        if a < b { std.Ordering.Less }
+        else if a > b { std.Ordering.Greater }
+        else { std.Ordering.Equal }
+    })
+
+    let bucket_lengths: std.Map<u64, u64> = std.Map.new<u64, u64>()
+    let bucket_live_counts: std.Map<u64, u64> = std.Map.new<u64, u64>()
+    let tx_locs: std.Map<aorta_types.Hash32, SegmentLoc> = std.Map.new<aorta_types.Hash32, SegmentLoc>()
+    let eb_locs: std.Map<aorta_types.Hash32, SegmentLoc> = std.Map.new<aorta_types.Hash32, SegmentLoc>()
+    let vote_locs_by_rb: std.Map<aorta_types.Hash32, Vec<VoteRecordLoc>> = std.Map.new<aorta_types.Hash32, Vec<VoteRecordLoc>>()
+    let vote_seen: std.Set<VoteKey> = std.Set.new<VoteKey>()
+    let cert_locs: std.Map<aorta_types.Hash32, SegmentLoc> = std.Map.new<aorta_types.Hash32, SegmentLoc>()
     let eb_slot_by_hash: std.Map<aorta_types.Hash32, u64> = std.Map.new<aorta_types.Hash32, u64>()
     let vote_slot_by_hash: std.Map<aorta_types.Hash32, u64> = std.Map.new<aorta_types.Hash32, u64>()
     let cert_slot_by_hash: std.Map<aorta_types.Hash32, u64> = std.Map.new<aorta_types.Hash32, u64>()
     let eb_tx_ids: std.Map<aorta_types.Hash32, Vec<aorta_types.Hash32>> = std.Map.new<aorta_types.Hash32, Vec<aorta_types.Hash32>>()
     let tx_ref_count: std.Map<aorta_types.Hash32, u64> = std.Map.new<aorta_types.Hash32, u64>()
     let stored_txs: std.Set<aorta_types.Hash32> = std.Set.new<aorta_types.Hash32>()
+    let active_tx_slot: u64 = 0u64
 
-    let eb_entries: Vec<std.sys.DirEntry> = leios_list_dir_clean_tmps(eb_refs_dir)?
-    for i in 0u64..eb_entries.len() {
-        let name: str = eb_entries[i].name
-        if !(eb_entries[i].kind is std.sys.FileKind.File) || name.ends_with(".tmp") {
-            continue
+    for bi in 0u64..bucket_ids.len() {
+        let bucket_id: u64 = bucket_ids[bi]
+        let seg_path: str = leios_segment_path(segments_dir, bucket_id)
+        let .Some(raw) = fs_read_file_opt(seg_path)? else { continue }
+        let slice: [u8] = raw.view_of()
+        let pos: u64 = 0u64
+        let valid_end: u64 = 0u64
+        let dropped_offsets: std.Set<u64> = std.Set.new<u64>()
+
+        while pos < slice.len {
+            let remaining: u64 = slice.len - pos
+            if remaining < LSEG_HEADER_LEN {
+                break
+            }
+            let (kind, body_len, stored_crc) = leios_decode_record_header(slice, pos)?
+            if body_len > remaining - LSEG_HEADER_LEN {
+                break
+            }
+            let body_start: u64 = pos + LSEG_HEADER_LEN
+            let body_end: u64 = body_start + body_len
+            let body: [u8] = slice[body_start..body_end]
+            verify_crc32c(body, stored_crc)?
+            if kind == LSEG_KIND_DROP_RECORD {
+                if body.len != 41u64 {
+                    fail .CorruptChunk
+                }
+                let target_kind: u8 = body[0u64]
+                if target_kind != LSEG_KIND_TX && target_kind != LSEG_KIND_EB_REFS && target_kind != LSEG_KIND_CERT {
+                    fail .CorruptChunk
+                }
+                let dropped_offset: u64 = std.bytes.load_u64_le(body, 33u64)
+                let _ = dropped_offsets.insert(dropped_offset)
+            }
+            valid_end = body_end
+            pos = body_end
         }
-        let .Some(eb_hash) = leios_parse_entry_hash32(name, ".eb")? else { continue }
-        let full_path: str = std.path.join(eb_refs_dir, name)
-        let .Some(raw) = fs_read_file_opt(full_path)? else { continue }
-        let (slot, _, raw_refs) = decode_eb_file(raw.view_of())?
-        eb_slot_by_hash.insert(eb_hash, slot)
-        let ids: Vec<aorta_types.Hash32> = leios_extract_tx_ids(raw_refs.view_of())
-        let ids_copy: Vec<aorta_types.Hash32> = leios_clone_hashes(ids.view_of())
-        leios_inc_tx_refs(mut tx_ref_count, ids.view_of())
-        eb_tx_ids.insert(eb_hash, ids_copy)
+
+        if valid_end < slice.len {
+            fs_truncate_durable(seg_path, valid_end)?
+        }
+        bucket_lengths.insert(bucket_id, valid_end)
+
+        let has_drops: bool = !dropped_offsets.is_empty()
+        let rpos: u64 = 0u64
+        while rpos < valid_end {
+            let kind: u8 = slice[rpos + 4u64]
+            let body_len: u64 = std.bytes.load_u32_le(slice, rpos + 8u64).to_u64()
+            let stored_crc: u32 = std.bytes.load_u32_le(slice, rpos + 12u64)
+            let body_start: u64 = rpos + LSEG_HEADER_LEN
+            let body_end: u64 = body_start + body_len
+            if (has_drops && dropped_offsets.contains(rpos)) || kind == LSEG_KIND_DROP_RECORD {
+                rpos = body_end
+                continue
+            }
+            let body: [u8] = slice[body_start..body_end]
+            let rec_len: u64 = LSEG_HEADER_LEN + body_len
+            if kind == LSEG_KIND_TX {
+                if body.len < 32u64 {
+                    fail .CorruptChunk
+                }
+                let tx_id: aorta_types.Hash32 = leios_hash32_from_slice(body[0u64..32u64])
+                if tx_locs.get_cloned(tx_id) is .Some(old_loc) {
+                    leios_dec_bucket_live(mut bucket_live_counts, old_loc.bucket_id)
+                }
+                let loc = SegmentLoc {
+                    bucket_id,
+                    payload_offset: body_start + 32u64,
+                    payload_len: body.len - 32u64,
+                    expected_crc: stored_crc,
+                    record_offset: rpos,
+                    record_len: rec_len,
+                }
+                tx_locs.insert(tx_id, loc)
+                let _ = stored_txs.insert(tx_id)
+                leios_inc_bucket_live(mut bucket_live_counts, bucket_id, 1u64)
+            } else if kind == LSEG_KIND_EB_REFS {
+                if body.len < 72u64 {
+                    fail .CorruptChunk
+                }
+                let slot: u64 = std.bytes.load_u64_le(body, 0u64)
+                let eb_hash: aorta_types.Hash32 = leios_hash32_from_slice(body[40u64..72u64])
+                let raw_refs: [u8] = body[72u64..body.len]
+                if slot > active_tx_slot {
+                    active_tx_slot = slot
+                }
+                if eb_locs.get_cloned(eb_hash) is .Some(old_loc) {
+                    leios_dec_bucket_live(mut bucket_live_counts, old_loc.bucket_id)
+                }
+                if eb_tx_ids.remove(eb_hash) is .Some(old_ids) {
+                    let unused: Vec<aorta_types.Hash32> = Vec.new<aorta_types.Hash32>()
+                    leios_dec_tx_refs(mut tx_ref_count, old_ids.view_of(), mut unused)
+                }
+                let loc = SegmentLoc {
+                    bucket_id,
+                    payload_offset: body_start + 72u64,
+                    payload_len: body.len - 72u64,
+                    expected_crc: stored_crc,
+                    record_offset: rpos,
+                    record_len: rec_len,
+                }
+                eb_locs.insert(eb_hash, loc)
+                eb_slot_by_hash.insert(eb_hash, slot)
+                let ids: Vec<aorta_types.Hash32> = leios_extract_tx_ids(raw_refs)
+                let ids_copy: Vec<aorta_types.Hash32> = leios_clone_hashes(ids.view_of())
+                leios_inc_tx_refs(mut tx_ref_count, ids.view_of())
+                eb_tx_ids.insert(eb_hash, ids_copy)
+                leios_inc_bucket_live(mut bucket_live_counts, bucket_id, 1u64)
+            } else if kind == LSEG_KIND_VOTE {
+                if body.len != 90u64 {
+                    fail .CorruptChunk
+                }
+                let slot: u64 = std.bytes.load_u64_le(body, 0u64)
+                let rb_hash: aorta_types.Hash32 = leios_hash32_from_slice(body[8u64..40u64])
+                let voter_id: u16 = leios_load_u16_le(body, 40u64)
+                if slot > active_tx_slot {
+                    active_tx_slot = slot
+                }
+                let vk = VoteKey { rb_hash, voter_id }
+                if vote_seen.insert(vk) {
+                    if !vote_slot_by_hash.contains(rb_hash) {
+                        vote_slot_by_hash.insert(rb_hash, slot)
+                    }
+                    let vloc = VoteRecordLoc {
+                        bucket_id,
+                        voter_id,
+                        record_offset: rpos,
+                        record_len: rec_len,
+                        entry_offset: body_start,
+                        expected_crc: stored_crc,
+                    }
+                    leios_insert_vote_loc(mut vote_locs_by_rb, rb_hash, vloc)
+                    leios_inc_bucket_live(mut bucket_live_counts, bucket_id, 1u64)
+                }
+            } else if kind == LSEG_KIND_CERT {
+                if body.len < 92u64 {
+                    fail .CorruptChunk
+                }
+                let slot: u64 = std.bytes.load_u64_le(body, 0u64)
+                let rb_hash: aorta_types.Hash32 = leios_hash32_from_slice(body[8u64..40u64])
+                let signers_len: u64 = std.bytes.load_u32_le(body, 40u64).to_u64()
+                if 92u64 + signers_len != body.len {
+                    fail .CorruptChunk
+                }
+                if slot > active_tx_slot {
+                    active_tx_slot = slot
+                }
+                if cert_locs.get_cloned(rb_hash) is .Some(old_loc) {
+                    leios_dec_bucket_live(mut bucket_live_counts, old_loc.bucket_id)
+                }
+                let loc = SegmentLoc {
+                    bucket_id,
+                    payload_offset: body_start,
+                    payload_len: body.len,
+                    expected_crc: stored_crc,
+                    record_offset: rpos,
+                    record_len: rec_len,
+                }
+                cert_locs.insert(rb_hash, loc)
+                cert_slot_by_hash.insert(rb_hash, slot)
+                leios_inc_bucket_live(mut bucket_live_counts, bucket_id, 1u64)
+            } else if kind == LSEG_KIND_VOTE_BATCH {
+                if body.len < 4u64 {
+                    fail .CorruptChunk
+                }
+                let count: u64 = std.bytes.load_u32_le(body, 0u64).to_u64()
+                if 4u64 + count * 90u64 != body.len {
+                    fail .CorruptChunk
+                }
+                for j in 0u64..count {
+                    let ebase: u64 = 4u64 + j * 90u64
+                    let slot: u64 = std.bytes.load_u64_le(body, ebase)
+                    let rb_hash: aorta_types.Hash32 = leios_hash32_from_slice(body[(ebase + 8u64)..(ebase + 40u64)])
+                    let voter_id: u16 = leios_load_u16_le(body, ebase + 40u64)
+                    if slot > active_tx_slot {
+                        active_tx_slot = slot
+                    }
+                    let vk = VoteKey { rb_hash, voter_id }
+                    if vote_seen.insert(vk) {
+                        if !vote_slot_by_hash.contains(rb_hash) {
+                            vote_slot_by_hash.insert(rb_hash, slot)
+                        }
+                        let vloc = VoteRecordLoc {
+                            bucket_id,
+                            voter_id,
+                            record_offset: rpos,
+                            record_len: rec_len,
+                            entry_offset: body_start + ebase,
+                            expected_crc: stored_crc,
+                        }
+                        leios_insert_vote_loc(mut vote_locs_by_rb, rb_hash, vloc)
+                        leios_inc_bucket_live(mut bucket_live_counts, bucket_id, 1u64)
+                    }
+                }
+            } else if kind == LSEG_KIND_PRUNE_META {
+                if body.len < 12u64 {
+                    fail .CorruptChunk
+                }
+                let min_keep_slot: u64 = std.bytes.load_u64_le(body, 0u64)
+                let pruned_tx_count: u64 = std.bytes.load_u32_le(body, 8u64).to_u64()
+                if 12u64 + pruned_tx_count * 32u64 != body.len {
+                    fail .CorruptChunk
+                }
+                leios_replay_prune_meta(
+                    bucket_id,
+                    min_keep_slot,
+                    body[12u64..body.len],
+                    pruned_tx_count,
+                    mut bucket_live_counts,
+                    mut tx_locs,
+                    mut eb_locs,
+                    mut vote_locs_by_rb,
+                    mut vote_seen,
+                    mut cert_locs,
+                    mut eb_slot_by_hash,
+                    mut vote_slot_by_hash,
+                    mut cert_slot_by_hash,
+                    mut eb_tx_ids,
+                    mut tx_ref_count,
+                    mut stored_txs,
+                )
+            } else {
+                fail .CorruptChunk
+            }
+
+            rpos = body_end
+        }
     }
 
-    let tx_entries: Vec<std.sys.DirEntry> = leios_list_dir_clean_tmps(eb_txs_dir)?
-    for i in 0u64..tx_entries.len() {
-        let name: str = tx_entries[i].name
-        if !(tx_entries[i].kind is std.sys.FileKind.File) || name.ends_with(".tmp") {
-            continue
+    let unlink_dirty: bool = false
+    for bi in 0u64..bucket_ids.len() {
+        let bucket_id: u64 = bucket_ids[bi]
+        let live: u64 = bucket_live_counts.get_cloned(bucket_id) ?? 0u64
+        let b_len: u64 = bucket_lengths.get_cloned(bucket_id) ?? 0u64
+        if b_len == 0u64 || live == 0u64 {
+            let seg_path: str = leios_segment_path(segments_dir, bucket_id)
+            if leios_remove_file_if_present(seg_path)? {
+                unlink_dirty = true
+            }
+            let _ = bucket_lengths.remove(bucket_id)
+            let _ = bucket_live_counts.remove(bucket_id)
         }
-        let .Some(tx_id) = leios_parse_entry_hash32(name, ".tx")? else { continue }
-        let full_path: str = std.path.join(eb_txs_dir, name)
-        let .Some(raw) = fs_read_file_opt(full_path)? else { continue }
-        let _ = decode_tx_file(raw.view_of())?
-        let _ = stored_txs.insert(tx_id)
     }
-
-    let vote_entries: Vec<std.sys.DirEntry> = leios_list_dir_clean_tmps(votes_dir)?
-    for i in 0u64..vote_entries.len() {
-        let name: str = vote_entries[i].name
-        if !(vote_entries[i].kind is std.sys.FileKind.File) || name.ends_with(".tmp") {
-            continue
-        }
-        let .Some(rb_hash) = leios_parse_entry_hash32(name, ".votes")? else { continue }
-        let full_path: str = std.path.join(votes_dir, name)
-        let .Some(raw) = fs_read_file_opt(full_path)? else { continue }
-        let (slot, _) = decode_votes_file(raw.view_of())?
-        vote_slot_by_hash.insert(rb_hash, slot)
-    }
-
-    let cert_entries: Vec<std.sys.DirEntry> = leios_list_dir_clean_tmps(certs_dir)?
-    for i in 0u64..cert_entries.len() {
-        let name: str = cert_entries[i].name
-        if !(cert_entries[i].kind is std.sys.FileKind.File) || name.ends_with(".tmp") {
-            continue
-        }
-        let .Some(rb_hash) = leios_parse_entry_hash32(name, ".cert")? else { continue }
-        let full_path: str = std.path.join(certs_dir, name)
-        let .Some(raw) = fs_read_file_opt(full_path)? else { continue }
-        let (slot, _, _) = decode_cert_file(raw.view_of())?
-        cert_slot_by_hash.insert(rb_hash, slot)
+    if unlink_dirty {
+        fs_sync_dir(segments_dir)?
     }
 
     LeiosDb {
         root: root.clone(),
-        eb_refs_dir,
-        eb_txs_dir,
-        votes_dir,
-        certs_dir,
+        segments_dir,
+        bucket_lengths,
+        bucket_live_counts,
+        tx_locs,
+        eb_locs,
+        vote_locs_by_rb,
+        vote_seen,
+        cert_locs,
         eb_slot_by_hash,
         vote_slot_by_hash,
         cert_slot_by_hash,
         eb_tx_ids,
         tx_ref_count,
         stored_txs,
+        active_tx_slot,
     }
 }
 
@@ -503,10 +999,32 @@ pub fn LeiosDb.put_eb_references(
     raw_refs: [u8],
     tx_ids: [aorta_types.Hash32],
 ) needs { std.sys.Fs } fails { StorageError } {
-    let encoded: Vec<u8> = encode_eb_file(slot, rb_hash, raw_refs)
-    let path: str = leios_eb_file_path(db.eb_refs_dir, eb_hash)
-    let tmp_path: str = "${path}.tmp"
-    leios_write_atomic(path, tmp_path, db.eb_refs_dir, encoded.view_of())?
+    let (rec_bytes, body_crc) = leios_encode_eb_refs_record(slot, rb_hash, eb_hash, raw_refs)?
+    let bucket_id: u64 = slot / LEIOS_SLOT_BUCKET_SIZE
+    let (base_offset, is_new_file): (u64, bool) = match db.bucket_lengths.get_cloned(bucket_id) {
+        .Some(len) => (len, false),
+        .None => (0u64, true),
+    }
+    let seg_path: str = leios_segment_path(db.segments_dir, bucket_id)
+    fs_append_durable(seg_path, db.segments_dir, base_offset, rec_bytes.view_of(), is_new_file)?
+
+    db.bucket_lengths.insert(bucket_id, base_offset + rec_bytes.len())
+    if slot > db.active_tx_slot {
+        db.active_tx_slot = slot
+    }
+    if db.eb_locs.get_cloned(eb_hash) is .Some(old_loc) {
+        leios_retire_overwritten_loc(mut db, old_loc, bucket_id, LSEG_KIND_EB_REFS, eb_hash)?
+    }
+    let loc = SegmentLoc {
+        bucket_id,
+        payload_offset: base_offset + LSEG_HEADER_LEN + 72u64,
+        payload_len: raw_refs.len,
+        expected_crc: body_crc,
+        record_offset: base_offset,
+        record_len: rec_bytes.len(),
+    }
+    db.eb_locs.insert(eb_hash, loc)
+    leios_inc_bucket_live(mut db.bucket_live_counts, bucket_id, 1u64)
 
     let dedup_ids: Vec<aorta_types.Hash32> = leios_dedup_hashes(tx_ids)
     if db.eb_tx_ids.remove(eb_hash) is .Some(old_ids) {
@@ -523,9 +1041,7 @@ pub fn LeiosDb.get_eb_references(
     db: LeiosDb,
     eb_hash: aorta_types.Hash32,
 ) -> Option<Vec<u8>> needs { std.sys.Fs } fails { StorageError } {
-    let path: str = leios_eb_file_path(db.eb_refs_dir, eb_hash)
-    let .Some(raw) = fs_read_file_opt(path)? else { return .None }
-    let (_, _, refs) = decode_eb_file(raw.view_of())?
+    let .Some((_, _, refs)) = db.get_eb_record(eb_hash)? else { return .None }
     .Some(refs)
 }
 
@@ -533,9 +1049,21 @@ pub fn LeiosDb.get_eb_record(
     db: LeiosDb,
     eb_hash: aorta_types.Hash32,
 ) -> Option<(u64, aorta_types.Hash32, Vec<u8>)> needs { std.sys.Fs } fails { StorageError } {
-    let path: str = leios_eb_file_path(db.eb_refs_dir, eb_hash)
-    let .Some(raw) = fs_read_file_opt(path)? else { return .None }
-    .Some(decode_eb_file(raw.view_of())?)
+    let .Some(loc) = db.eb_locs.get_cloned(eb_hash) else { return .None }
+    let raw: Vec<u8> = leios_read_verified_record(db.segments_dir, loc, LSEG_KIND_EB_REFS)?
+    let slice: [u8] = raw.view_of()
+    let body: [u8] = slice[LSEG_HEADER_LEN..slice.len]
+    if body.len < 72u64 {
+        fail .CorruptChunk
+    }
+    let slot: u64 = std.bytes.load_u64_le(body, 0u64)
+    let rb_hash: aorta_types.Hash32 = leios_hash32_from_slice(body[8u64..40u64])
+    let disk_eb_hash: aorta_types.Hash32 = leios_hash32_from_slice(body[40u64..72u64])
+    if disk_eb_hash != eb_hash {
+        fail .CorruptChunk
+    }
+    let refs: Vec<u8> = clone_u8_vec(body[72u64..body.len])
+    .Some((slot, rb_hash, refs))
 }
 
 pub fn LeiosDb.put_tx(
@@ -543,27 +1071,139 @@ pub fn LeiosDb.put_tx(
     tx_id: aorta_types.Hash32,
     raw_tx_cbor: [u8],
 ) needs { std.sys.Fs } fails { StorageError } {
-    let path: str = leios_tx_file_path(db.eb_txs_dir, tx_id)
-    if fs_read_file_opt(path)? is .Some(existing) {
-        let existing_payload: Vec<u8> = decode_tx_file(existing.view_of())?
+    if db.tx_locs.contains(tx_id) {
+        let existing_payload: Vec<u8> = match db.get_tx(tx_id)? {
+            .Some(v) => v,
+            .None => fail .CorruptChunk,
+        }
         if leios_bytes_equal(existing_payload.view_of(), raw_tx_cbor) {
-            let _ = db.stored_txs.insert(tx_id)
             return
         }
     }
-    let encoded: Vec<u8> = encode_tx_file(raw_tx_cbor)
-    let tmp_path: str = "${path}.tmp"
-    leios_write_atomic(path, tmp_path, db.eb_txs_dir, encoded.view_of())?
+
+    let bucket_id: u64 = db.active_tx_slot / LEIOS_SLOT_BUCKET_SIZE
+    let (base_offset, is_new_file): (u64, bool) = match db.bucket_lengths.get_cloned(bucket_id) {
+        .Some(len) => (len, false),
+        .None => (0u64, true),
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(LSEG_HEADER_LEN + 32u64 + raw_tx_cbor.len)
+    let (body_crc, rec_len) = leios_encode_tx_record_into(mut out, tx_id, raw_tx_cbor)?
+    let seg_path: str = leios_segment_path(db.segments_dir, bucket_id)
+    fs_append_durable(seg_path, db.segments_dir, base_offset, out.view_of(), is_new_file)?
+
+    db.bucket_lengths.insert(bucket_id, base_offset + rec_len)
+    if db.tx_locs.get_cloned(tx_id) is .Some(old_loc) {
+        leios_retire_overwritten_loc(mut db, old_loc, bucket_id, LSEG_KIND_TX, tx_id)?
+    }
+    let loc = SegmentLoc {
+        bucket_id,
+        payload_offset: base_offset + LSEG_HEADER_LEN + 32u64,
+        payload_len: raw_tx_cbor.len,
+        expected_crc: body_crc,
+        record_offset: base_offset,
+        record_len: rec_len,
+    }
+    db.tx_locs.insert(tx_id, loc)
     let _ = db.stored_txs.insert(tx_id)
+    leios_inc_bucket_live(mut db.bucket_live_counts, bucket_id, 1u64)
+}
+
+pub fn LeiosDb.put_tx_batch(
+    mut db: LeiosDb,
+    slot: u64,
+    tx_ids: [aorta_types.Hash32],
+    raw_tx_wires: [Vec<u8>],
+) -> u64 needs { std.sys.Fs } fails { StorageError } {
+    if tx_ids.len != raw_tx_wires.len {
+        fail .IntegrityError
+    }
+    if slot > db.active_tx_slot {
+        db.active_tx_slot = slot
+    }
+
+    let batch_seen: std.Set<aorta_types.Hash32> = std.Set.new<aorta_types.Hash32>()
+    let keep_indices: Vec<u64> = Vec.new<u64>()
+    let total_bytes: u64 = 0u64
+    for i in 0u64..tx_ids.len {
+        let tx_id: aorta_types.Hash32 = tx_ids[i]
+        if db.tx_locs.contains(tx_id) {
+            continue
+        }
+        if !batch_seen.insert(tx_id) {
+            continue
+        }
+        let wire_len: u64 = raw_tx_wires[i].len()
+        let body_len: u64 = 32u64 + wire_len
+        if body_len > 0xffff_ffffu64 {
+            fail .IntegrityError
+        }
+        total_bytes += LSEG_HEADER_LEN + body_len
+        keep_indices.push(i)
+    }
+
+    if keep_indices.is_empty() {
+        return 0u64
+    }
+
+    let bucket_id: u64 = slot / LEIOS_SLOT_BUCKET_SIZE
+    let (base_offset, is_new_file): (u64, bool) = match db.bucket_lengths.get_cloned(bucket_id) {
+        .Some(len) => (len, false),
+        .None => (0u64, true),
+    }
+
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(total_bytes)
+    let pending: Vec<(aorta_types.Hash32, SegmentLoc)> = Vec.with_capacity<(aorta_types.Hash32, SegmentLoc)>(keep_indices.len())
+    for k in 0u64..keep_indices.len() {
+        let idx: u64 = keep_indices[k]
+        let tx_id: aorta_types.Hash32 = tx_ids[idx]
+        let wire: [u8] = raw_tx_wires[idx].view_of()
+        let rel_off: u64 = buf.len()
+        let (body_crc, rec_len) = leios_encode_tx_record_into(mut buf, tx_id, wire)?
+        let rec_off: u64 = base_offset + rel_off
+        let loc = SegmentLoc {
+            bucket_id,
+            payload_offset: rec_off + LSEG_HEADER_LEN + 32u64,
+            payload_len: wire.len,
+            expected_crc: body_crc,
+            record_offset: rec_off,
+            record_len: rec_len,
+        }
+        pending.push((tx_id, loc))
+    }
+
+    let seg_path: str = leios_segment_path(db.segments_dir, bucket_id)
+    fs_append_durable(seg_path, db.segments_dir, base_offset, buf.view_of(), is_new_file)?
+
+    db.bucket_lengths.insert(bucket_id, base_offset + buf.len())
+    for k in 0u64..pending.len() {
+        let (tx_id, loc) = pending[k]
+        db.tx_locs.insert(tx_id, loc)
+        let _ = db.stored_txs.insert(tx_id)
+    }
+    let added: u64 = pending.len()
+    leios_inc_bucket_live(mut db.bucket_live_counts, bucket_id, added)
+    added
 }
 
 pub fn LeiosDb.get_tx(
     db: LeiosDb,
     tx_id: aorta_types.Hash32,
 ) -> Option<Vec<u8>> needs { std.sys.Fs } fails { StorageError } {
-    let path: str = leios_tx_file_path(db.eb_txs_dir, tx_id)
-    let .Some(raw) = fs_read_file_opt(path)? else { return .None }
-    .Some(decode_tx_file(raw.view_of())?)
+    let .Some(loc) = db.tx_locs.get_cloned(tx_id) else { return .None }
+    let raw: Vec<u8> = leios_read_verified_record(db.segments_dir, loc, LSEG_KIND_TX)?
+    let slice: [u8] = raw.view_of()
+    let body_len: u64 = slice.len - LSEG_HEADER_LEN
+    if body_len < 32u64 {
+        fail .CorruptChunk
+    }
+    let disk_tx_id: aorta_types.Hash32 = leios_hash32_from_slice(slice[LSEG_HEADER_LEN..(LSEG_HEADER_LEN + 32u64)])
+    if disk_tx_id != tx_id {
+        fail .CorruptChunk
+    }
+    if LSEG_HEADER_LEN + 32u64 + loc.payload_len != slice.len {
+        fail .CorruptChunk
+    }
+    .Some(clone_u8_vec(slice[(LSEG_HEADER_LEN + 32u64)..slice.len]))
 }
 
 pub fn LeiosDb.has_tx(db: LeiosDb, tx_id: aorta_types.Hash32) -> bool {
@@ -577,26 +1217,204 @@ pub fn LeiosDb.put_vote(
     voter_id: u16,
     sig_48: [u8; 48],
 ) needs { std.sys.Fs } fails { StorageError } {
-    let path: str = leios_votes_file_path(db.votes_dir, rb_hash)
-    let (file_slot, entries) = match fs_read_file_opt(path)? {
-        .Some(existing) => {
-            let (existing_slot, existing_entries) = decode_votes_file(existing.view_of())?
-            for i in 0u64..existing_entries.len() {
-                if existing_entries[i].0 == voter_id {
-                    db.vote_slot_by_hash.insert(rb_hash, existing_slot)
-                    return
-                }
-            }
-            existing_entries.push((voter_id, sig_48))
-            (existing_slot, existing_entries)
-        }
-        .None => {
-            let fresh: Vec<(u16, [u8; 48])> = Vec.with_capacity<(u16, [u8; 48])>(1u64)
-            fresh.push((voter_id, sig_48))
-            (slot, fresh)
-        }
+    let vk = VoteKey { rb_hash, voter_id }
+    if db.vote_seen.contains(vk) {
+        return
     }
-    entries.sort_by(|a: (u16, [u8; 48]), b: (u16, [u8; 48])| -> std.Ordering {
+    let eff_slot: u64 = db.vote_slot_by_hash.get_cloned(rb_hash) ?? slot
+    let bucket_id: u64 = eff_slot / LEIOS_SLOT_BUCKET_SIZE
+    let (base_offset, is_new_file): (u64, bool) = match db.bucket_lengths.get_cloned(bucket_id) {
+        .Some(len) => (len, false),
+        .None => (0u64, true),
+    }
+    let (rec_bytes, body_crc) = leios_encode_vote_record(eff_slot, rb_hash, voter_id, sig_48)
+    let seg_path: str = leios_segment_path(db.segments_dir, bucket_id)
+    fs_append_durable(seg_path, db.segments_dir, base_offset, rec_bytes.view_of(), is_new_file)?
+
+    db.bucket_lengths.insert(bucket_id, base_offset + rec_bytes.len())
+    if eff_slot > db.active_tx_slot {
+        db.active_tx_slot = eff_slot
+    }
+    let vloc = VoteRecordLoc {
+        bucket_id,
+        voter_id,
+        record_offset: base_offset,
+        record_len: rec_bytes.len(),
+        entry_offset: base_offset + LSEG_HEADER_LEN,
+        expected_crc: body_crc,
+    }
+    leios_insert_vote_loc(mut db.vote_locs_by_rb, rb_hash, vloc)
+    let _ = db.vote_seen.insert(vk)
+    if !db.vote_slot_by_hash.contains(rb_hash) {
+        db.vote_slot_by_hash.insert(rb_hash, eff_slot)
+    }
+    leios_inc_bucket_live(mut db.bucket_live_counts, bucket_id, 1u64)
+}
+
+pub fn LeiosDb.put_vote_batch(
+    mut db: LeiosDb,
+    votes: [LeiosVoteBatchItem],
+) -> u64 needs { std.sys.Fs } fails { StorageError } {
+    if votes.len == 0u64 {
+        return 0u64
+    }
+
+    let pending_seen: std.Set<VoteKey> = std.Set.new<VoteKey>()
+    let pending_slot_by_rb: std.Map<aorta_types.Hash32, u64> = std.Map.new<aorta_types.Hash32, u64>()
+    let grouped: std.Map<u64, Vec<LeiosVoteBatchItem>> = std.Map.new<u64, Vec<LeiosVoteBatchItem>>()
+    let bucket_ids: Vec<u64> = Vec.new<u64>()
+
+    for i in 0u64..votes.len {
+        let item: LeiosVoteBatchItem = votes[i]
+        let vk = VoteKey { rb_hash: item.rb_hash, voter_id: item.voter_id }
+        if db.vote_seen.contains(vk) || !pending_seen.insert(vk) {
+            continue
+        }
+        let eff_slot: u64 = match db.vote_slot_by_hash.get_cloned(item.rb_hash) {
+            .Some(s) => s,
+            .None => match pending_slot_by_rb.get_cloned(item.rb_hash) {
+                .Some(ps) => ps,
+                .None => {
+                    pending_slot_by_rb.insert(item.rb_hash, item.slot)
+                    item.slot
+                }
+            },
+        }
+        let normalized = LeiosVoteBatchItem {
+            slot: eff_slot,
+            rb_hash: item.rb_hash,
+            voter_id: item.voter_id,
+            sig_48: item.sig_48,
+        }
+        let bucket_id: u64 = eff_slot / LEIOS_SLOT_BUCKET_SIZE
+        let bucket_items: Vec<LeiosVoteBatchItem> = match grouped.remove(bucket_id) {
+            .Some(v) => v,
+            .None => {
+                bucket_ids.push(bucket_id)
+                Vec.new<LeiosVoteBatchItem>()
+            }
+        }
+        bucket_items.push(normalized)
+        grouped.insert(bucket_id, move bucket_items)
+    }
+
+    if bucket_ids.is_empty() {
+        return 0u64
+    }
+
+    bucket_ids.sort_by(|a: u64, b: u64| -> std.Ordering {
+        if a < b { std.Ordering.Less }
+        else if a > b { std.Ordering.Greater }
+        else { std.Ordering.Equal }
+    })
+
+    let total_added: u64 = 0u64
+    for bi in 0u64..bucket_ids.len() {
+        let bucket_id: u64 = bucket_ids[bi]
+        let .Some(items) = grouped.remove(bucket_id) else { continue }
+        let count: u64 = items.len()
+        if count == 0u64 {
+            continue
+        }
+        let (rec_bytes, body_crc) = leios_encode_vote_batch_record(items.view_of())?
+        let (base_offset, is_new_file): (u64, bool) = match db.bucket_lengths.get_cloned(bucket_id) {
+            .Some(len) => (len, false),
+            .None => (0u64, true),
+        }
+        let seg_path: str = leios_segment_path(db.segments_dir, bucket_id)
+        fs_append_durable(seg_path, db.segments_dir, base_offset, rec_bytes.view_of(), is_new_file)?
+
+        db.bucket_lengths.insert(bucket_id, base_offset + rec_bytes.len())
+        for j in 0u64..count {
+            let it: LeiosVoteBatchItem = items[j]
+            if it.slot > db.active_tx_slot {
+                db.active_tx_slot = it.slot
+            }
+            let vloc = VoteRecordLoc {
+                bucket_id,
+                voter_id: it.voter_id,
+                record_offset: base_offset,
+                record_len: rec_bytes.len(),
+                entry_offset: base_offset + LSEG_HEADER_LEN + 4u64 + j * 90u64,
+                expected_crc: body_crc,
+            }
+            leios_insert_vote_loc(mut db.vote_locs_by_rb, it.rb_hash, vloc)
+            let _ = db.vote_seen.insert(VoteKey { rb_hash: it.rb_hash, voter_id: it.voter_id })
+            if !db.vote_slot_by_hash.contains(it.rb_hash) {
+                db.vote_slot_by_hash.insert(it.rb_hash, it.slot)
+            }
+        }
+        leios_inc_bucket_live(mut db.bucket_live_counts, bucket_id, count)
+        total_added += count
+    }
+
+    total_added
+}
+
+pub fn LeiosDb.get_votes(
+    db: LeiosDb,
+    rb_hash: aorta_types.Hash32,
+) -> Vec<(u16, [u8; 48])> needs { std.sys.Fs } fails { StorageError } {
+    let .Some(locs_view) = db.vote_locs_by_rb.get_view(rb_hash) else {
+        return Vec.new<(u16, [u8; 48])>()
+    }
+    let locs: [VoteRecordLoc] = locs_view.view_of()
+    if locs.len == 0u64 {
+        return Vec.new<(u16, [u8; 48])>()
+    }
+
+    let record_cache: std.Map<SegmentRecordKey, Vec<u8>> = std.Map.new<SegmentRecordKey, Vec<u8>>()
+    let out: Vec<(u16, [u8; 48])> = Vec.with_capacity<(u16, [u8; 48])>(locs.len)
+
+    for i in 0u64..locs.len {
+        let loc: VoteRecordLoc = locs[i]
+        let rkey = SegmentRecordKey {
+            bucket_id: loc.bucket_id,
+            record_offset: loc.record_offset,
+        }
+        if !record_cache.contains(rkey) {
+            let seg_path: str = leios_segment_path(db.segments_dir, loc.bucket_id)
+            let raw: Vec<u8> = fs_read_exact_at(seg_path, loc.record_offset, loc.record_len)?
+            let slice: [u8] = raw.view_of()
+            if slice.len < LSEG_HEADER_LEN || slice.len != loc.record_len {
+                fail .CorruptChunk
+            }
+            let (kind, body_len, stored_crc) = leios_decode_record_header(slice, 0u64)?
+            if (kind != LSEG_KIND_VOTE && kind != LSEG_KIND_VOTE_BATCH) || LSEG_HEADER_LEN + body_len != loc.record_len {
+                fail .CorruptChunk
+            }
+            let body: [u8] = slice[LSEG_HEADER_LEN..loc.record_len]
+            verify_crc32c(body, stored_crc)?
+            verify_crc32c(body, loc.expected_crc)?
+            record_cache.insert(rkey, move raw)
+        }
+        let sig_48: [u8; 48] = {
+            let .Some(cached_raw) = record_cache.get_view(rkey) else {
+                fail .IntegrityError
+            }
+            let slice: [u8] = cached_raw.view_of()
+            if loc.entry_offset < loc.record_offset {
+                fail .CorruptChunk
+            }
+            let rel: u64 = loc.entry_offset - loc.record_offset
+            if rel < LSEG_HEADER_LEN || rel + 90u64 > slice.len {
+                fail .CorruptChunk
+            }
+            let disk_rb: aorta_types.Hash32 = leios_hash32_from_slice(slice[(rel + 8u64)..(rel + 40u64)])
+            let disk_voter: u16 = leios_load_u16_le(slice, rel + 40u64)
+            if disk_rb != rb_hash || disk_voter != loc.voter_id {
+                fail .CorruptChunk
+            }
+            let sig: [u8; 48] = [0u8; 48]
+            for j in 0u64..48u64 {
+                sig[j] = slice[rel + 42u64 + j]
+            }
+            sig
+        }
+        out.push((loc.voter_id, sig_48))
+    }
+
+    out.sort_by(|a: (u16, [u8; 48]), b: (u16, [u8; 48])| -> std.Ordering {
         if a.0 < b.0 {
             std.Ordering.Less
         } else if a.0 > b.0 {
@@ -605,20 +1423,7 @@ pub fn LeiosDb.put_vote(
             std.Ordering.Equal
         }
     })
-    let encoded: Vec<u8> = encode_votes_file(file_slot, entries.view_of())?
-    let tmp_path: str = "${path}.tmp"
-    leios_write_atomic(path, tmp_path, db.votes_dir, encoded.view_of())?
-    db.vote_slot_by_hash.insert(rb_hash, file_slot)
-}
-
-pub fn LeiosDb.get_votes(
-    db: LeiosDb,
-    rb_hash: aorta_types.Hash32,
-) -> Vec<(u16, [u8; 48])> needs { std.sys.Fs } fails { StorageError } {
-    let path: str = leios_votes_file_path(db.votes_dir, rb_hash)
-    let .Some(raw) = fs_read_file_opt(path)? else { return Vec.new<(u16, [u8; 48])>() }
-    let (_, entries) = decode_votes_file(raw.view_of())?
-    entries
+    out
 }
 
 pub fn LeiosDb.put_certificate(
@@ -628,20 +1433,60 @@ pub fn LeiosDb.put_certificate(
     signers: [u8],
     sig_48: [u8; 48],
 ) needs { std.sys.Fs } fails { StorageError } {
-    let encoded: Vec<u8> = encode_cert_file(slot, signers, sig_48)?
-    let path: str = leios_cert_file_path(db.certs_dir, rb_hash)
-    let tmp_path: str = "${path}.tmp"
-    leios_write_atomic(path, tmp_path, db.certs_dir, encoded.view_of())?
+    let (rec_bytes, body_crc) = leios_encode_cert_record(slot, rb_hash, signers, sig_48)?
+    let bucket_id: u64 = slot / LEIOS_SLOT_BUCKET_SIZE
+    let (base_offset, is_new_file): (u64, bool) = match db.bucket_lengths.get_cloned(bucket_id) {
+        .Some(len) => (len, false),
+        .None => (0u64, true),
+    }
+    let seg_path: str = leios_segment_path(db.segments_dir, bucket_id)
+    fs_append_durable(seg_path, db.segments_dir, base_offset, rec_bytes.view_of(), is_new_file)?
+
+    db.bucket_lengths.insert(bucket_id, base_offset + rec_bytes.len())
+    if slot > db.active_tx_slot {
+        db.active_tx_slot = slot
+    }
+    if db.cert_locs.get_cloned(rb_hash) is .Some(old_loc) {
+        leios_retire_overwritten_loc(mut db, old_loc, bucket_id, LSEG_KIND_CERT, rb_hash)?
+    }
+    let loc = SegmentLoc {
+        bucket_id,
+        payload_offset: base_offset + LSEG_HEADER_LEN,
+        payload_len: rec_bytes.len() - LSEG_HEADER_LEN,
+        expected_crc: body_crc,
+        record_offset: base_offset,
+        record_len: rec_bytes.len(),
+    }
+    db.cert_locs.insert(rb_hash, loc)
     db.cert_slot_by_hash.insert(rb_hash, slot)
+    leios_inc_bucket_live(mut db.bucket_live_counts, bucket_id, 1u64)
 }
 
 pub fn LeiosDb.get_certificate(
     db: LeiosDb,
     rb_hash: aorta_types.Hash32,
 ) -> Option<(Vec<u8>, [u8; 48])> needs { std.sys.Fs } fails { StorageError } {
-    let path: str = leios_cert_file_path(db.certs_dir, rb_hash)
-    let .Some(raw) = fs_read_file_opt(path)? else { return .None }
-    let (_, signers, sig_48) = decode_cert_file(raw.view_of())?
+    let .Some(loc) = db.cert_locs.get_cloned(rb_hash) else { return .None }
+    let raw: Vec<u8> = leios_read_verified_record(db.segments_dir, loc, LSEG_KIND_CERT)?
+    let slice: [u8] = raw.view_of()
+    let body: [u8] = slice[LSEG_HEADER_LEN..slice.len]
+    if body.len < 92u64 {
+        fail .CorruptChunk
+    }
+    let disk_rb_hash: aorta_types.Hash32 = leios_hash32_from_slice(body[8u64..40u64])
+    if disk_rb_hash != rb_hash {
+        fail .CorruptChunk
+    }
+    let signers_len: u64 = std.bytes.load_u32_le(body, 40u64).to_u64()
+    if 92u64 + signers_len != body.len {
+        fail .CorruptChunk
+    }
+    let signers_end: u64 = 44u64 + signers_len
+    let signers: Vec<u8> = clone_u8_vec(body[44u64..signers_end])
+    let sig_48: [u8; 48] = [0u8; 48]
+    for i in 0u64..48u64 {
+        sig_48[i] = body[signers_end + i]
+    }
     .Some((signers, sig_48))
 }
 
@@ -660,20 +1505,21 @@ pub fn LeiosDb.prune_older_than(
     min_keep_slot: u64,
 ) -> u64 needs { std.sys.Fs } fails { StorageError } {
     let pruned: u64 = 0u64
+    let pruned_buckets: std.Set<u64> = std.Set.new<u64>()
+    let pruned_txs_by_bucket: std.Map<u64, Vec<aorta_types.Hash32>> = std.Map.new<u64, Vec<aorta_types.Hash32>>()
 
     let eb_keys: Vec<aorta_types.Hash32> = db.eb_slot_by_hash.keys()
     eb_keys.sort_by(|a: aorta_types.Hash32, b: aorta_types.Hash32| -> std.Ordering {
         leios_compare_hash32(a, b)
     })
-    let eb_dir_dirty: bool = false
     let zeroed_txs: Vec<aorta_types.Hash32> = Vec.new<aorta_types.Hash32>()
     for i in 0u64..eb_keys.len() {
         let eb_hash: aorta_types.Hash32 = eb_keys[i]
         let .Some(slot) = db.eb_slot_by_hash.get_cloned(eb_hash) else { continue }
         if slot < min_keep_slot {
-            let path: str = leios_eb_file_path(db.eb_refs_dir, eb_hash)
-            if leios_remove_file_if_present(path)? {
-                eb_dir_dirty = true
+            if db.eb_locs.remove(eb_hash) is .Some(loc) {
+                leios_dec_bucket_live(mut db.bucket_live_counts, loc.bucket_id)
+                let _ = pruned_buckets.insert(loc.bucket_id)
                 pruned += 1u64
             }
             let _ = db.eb_slot_by_hash.remove(eb_hash)
@@ -682,71 +1528,100 @@ pub fn LeiosDb.prune_older_than(
             }
         }
     }
-    if eb_dir_dirty {
-        fs_sync_dir(db.eb_refs_dir)?
-    }
 
     let unique_zeroed: Vec<aorta_types.Hash32> = leios_dedup_hashes(zeroed_txs.view_of())
     unique_zeroed.sort_by(|a: aorta_types.Hash32, b: aorta_types.Hash32| -> std.Ordering {
         leios_compare_hash32(a, b)
     })
-    let tx_dir_dirty: bool = false
     for i in 0u64..unique_zeroed.len() {
         let tx_id: aorta_types.Hash32 = unique_zeroed[i]
         if db.tx_ref_count.contains(tx_id) {
             continue
         }
-        let path: str = leios_tx_file_path(db.eb_txs_dir, tx_id)
-        if leios_remove_file_if_present(path)? {
-            tx_dir_dirty = true
+        if db.tx_locs.remove(tx_id) is .Some(loc) {
+            leios_dec_bucket_live(mut db.bucket_live_counts, loc.bucket_id)
+            let _ = pruned_buckets.insert(loc.bucket_id)
+            let btxs: Vec<aorta_types.Hash32> = match pruned_txs_by_bucket.remove(loc.bucket_id) {
+                .Some(v) => v,
+                .None => Vec.new<aorta_types.Hash32>(),
+            }
+            btxs.push(tx_id)
+            pruned_txs_by_bucket.insert(loc.bucket_id, move btxs)
             pruned += 1u64
         }
         let _ = db.stored_txs.remove(tx_id)
-    }
-    if tx_dir_dirty {
-        fs_sync_dir(db.eb_txs_dir)?
     }
 
     let vote_keys: Vec<aorta_types.Hash32> = db.vote_slot_by_hash.keys()
     vote_keys.sort_by(|a: aorta_types.Hash32, b: aorta_types.Hash32| -> std.Ordering {
         leios_compare_hash32(a, b)
     })
-    let votes_dir_dirty: bool = false
     for i in 0u64..vote_keys.len() {
         let rb_hash: aorta_types.Hash32 = vote_keys[i]
         let .Some(slot) = db.vote_slot_by_hash.get_cloned(rb_hash) else { continue }
         if slot < min_keep_slot {
-            let path: str = leios_votes_file_path(db.votes_dir, rb_hash)
-            if leios_remove_file_if_present(path)? {
-                votes_dir_dirty = true
-                pruned += 1u64
-            }
             let _ = db.vote_slot_by_hash.remove(rb_hash)
+            if db.vote_locs_by_rb.remove(rb_hash) is .Some(locs) {
+                if !locs.is_empty() {
+                    pruned += 1u64
+                }
+                for j in 0u64..locs.len() {
+                    let vloc: VoteRecordLoc = locs[j]
+                    leios_dec_bucket_live(mut db.bucket_live_counts, vloc.bucket_id)
+                    let _ = pruned_buckets.insert(vloc.bucket_id)
+                    let _ = db.vote_seen.remove(VoteKey { rb_hash, voter_id: vloc.voter_id })
+                }
+            }
         }
-    }
-    if votes_dir_dirty {
-        fs_sync_dir(db.votes_dir)?
     }
 
     let cert_keys: Vec<aorta_types.Hash32> = db.cert_slot_by_hash.keys()
     cert_keys.sort_by(|a: aorta_types.Hash32, b: aorta_types.Hash32| -> std.Ordering {
         leios_compare_hash32(a, b)
     })
-    let certs_dir_dirty: bool = false
     for i in 0u64..cert_keys.len() {
         let rb_hash: aorta_types.Hash32 = cert_keys[i]
         let .Some(slot) = db.cert_slot_by_hash.get_cloned(rb_hash) else { continue }
         if slot < min_keep_slot {
-            let path: str = leios_cert_file_path(db.certs_dir, rb_hash)
-            if leios_remove_file_if_present(path)? {
-                certs_dir_dirty = true
+            let _ = db.cert_slot_by_hash.remove(rb_hash)
+            if db.cert_locs.remove(rb_hash) is .Some(loc) {
+                leios_dec_bucket_live(mut db.bucket_live_counts, loc.bucket_id)
+                let _ = pruned_buckets.insert(loc.bucket_id)
                 pruned += 1u64
             }
-            let _ = db.cert_slot_by_hash.remove(rb_hash)
         }
     }
-    if certs_dir_dirty {
-        fs_sync_dir(db.certs_dir)?
+
+    let all_buckets: Vec<u64> = db.bucket_lengths.keys()
+    all_buckets.sort_by(|a: u64, b: u64| -> std.Ordering {
+        if a < b { std.Ordering.Less }
+        else if a > b { std.Ordering.Greater }
+        else { std.Ordering.Equal }
+    })
+    let dir_dirty: bool = false
+    for bi in 0u64..all_buckets.len() {
+        let bucket_id: u64 = all_buckets[bi]
+        let live: u64 = db.bucket_live_counts.get_cloned(bucket_id) ?? 0u64
+        let seg_path: str = leios_segment_path(db.segments_dir, bucket_id)
+        if live == 0u64 {
+            if leios_remove_file_if_present(seg_path)? {
+                dir_dirty = true
+            }
+            let _ = db.bucket_lengths.remove(bucket_id)
+            let _ = db.bucket_live_counts.remove(bucket_id)
+        } else if pruned_buckets.contains(bucket_id) {
+            let ptxs: Vec<aorta_types.Hash32> = match pruned_txs_by_bucket.remove(bucket_id) {
+                .Some(v) => v,
+                .None => Vec.new<aorta_types.Hash32>(),
+            }
+            let meta_rec: Vec<u8> = leios_encode_prune_meta_record(min_keep_slot, ptxs.view_of())?
+            let base_offset: u64 = db.bucket_lengths.get_cloned(bucket_id) ?? 0u64
+            fs_append_durable(seg_path, db.segments_dir, base_offset, meta_rec.view_of(), false)?
+            db.bucket_lengths.insert(bucket_id, base_offset + meta_rec.len())
+        }
+    }
+    if dir_dirty {
+        fs_sync_dir(db.segments_dir)?
     }
 
     pruned
@@ -782,4 +1657,8 @@ pub fn LeiosDb.cert_count(db: LeiosDb) -> u64 {
 
 pub fn LeiosDb.tx_ref_count_of(db: LeiosDb, tx_id: aorta_types.Hash32) -> u64 {
     db.tx_ref_count.get_cloned(tx_id) ?? 0u64
+}
+
+pub fn LeiosDb.segment_count(db: LeiosDb) -> u64 {
+    db.bucket_lengths.len()
 }

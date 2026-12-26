@@ -1625,7 +1625,7 @@ priv fn sync_mempool_with_disk(
     std.sys.Fs,
     aorta_crypto.Sodium,
 } {
-    if core.ledger.mode == .DiskBackedFull && core.mempool.is_empty() {
+    if core.mempool.is_empty() {
         core.mempool.sync_empty_metadata(
             core.ledger.tip,
             eval_slot,
@@ -1862,34 +1862,17 @@ priv fn try_cast_leios_vote_for_ann(
     })
 }
 
-priv fn apply_announced_eb_with_delta(
+priv fn finish_applied_eb_with_delta(
     mut core: NodeCore,
-    eb: aorta_codec.DijkstraEndorserBlock,
+    applied: aorta_ledger.AppliedBlock,
+    ann: aorta_ledger.EbAnnouncement,
+    prev_disk_utxos: u64,
+    sync_metrics: bool,
 ) -> (bool, Option<aorta_ouroboros.LeiosVoteMsg>) needs {
     std.sys.Fs,
+    std.sys.Clock,
     aorta_crypto.Sodium,
 } {
-    if !core.config.experimental_protocols_enabled || core.ledger.current_era != .Dijkstra {
-        return (false, .None)
-    }
-    let .Some(ann) = core.ledger.last_eb_announcement else {
-        return (false, .None)
-    }
-    if ann.is_applied || ann.eb_hash != eb.references.eb_hash() {
-        return (false, .None)
-    }
-    if core.ledger.mode == .DiskBackedFull {
-        prefill_eb_for_apply(mut core.ledger, mut core.chain_db, eb, false)
-    }
-    let prev_disk_utxos = core.ledger.disk_utxo_count
-    let app_res: Result<aorta_ledger.AppliedBlock, aorta_ledger.LedgerError> = try {
-        Result.Ok(aorta_ledger.apply_endorser_block(mut core.ledger, eb, ann.slot)?)
-    } catch {
-        err => Result.Err(err),
-    }
-    let .Ok(applied) = app_res else {
-        return (false, .None)
-    }
     let storage_delta = bridge_eb_storage_delta(applied.storage_delta)
     let op_cnt = delta_overlay_op_count(storage_delta)
     let delta_res: Result<(), aorta_storage.StorageError> = try {
@@ -1920,13 +1903,62 @@ priv fn apply_announced_eb_with_delta(
         let _ = m.leios_ebs_applied_total.fetch_add(1u64, .Relaxed)
     })
     let vote_opt = try_cast_leios_vote_for_ann(mut core, ann)
+    if sync_metrics {
+        let cur_slot = match core.slot_clock.slot_at_wall_ns(std.sys.Clock.wall().ns) {
+            .Some(s) => s,
+            .None => aorta_types.SlotNo { raw: 0u64 },
+        }
+        sync_metrics_from_state(
+            core.metrics,
+            core.ledger,
+            core.chain_db,
+            core.mempool,
+            core.slot_clock,
+            core.signer,
+            core.max_kes_evolutions,
+            cur_slot,
+        )
+    }
     (true, vote_opt)
+}
+
+priv fn apply_announced_eb_with_delta(
+    mut core: NodeCore,
+    eb: aorta_codec.DijkstraEndorserBlock,
+) -> (bool, Option<aorta_ouroboros.LeiosVoteMsg>) needs {
+    std.sys.Fs,
+    std.sys.Clock,
+    aorta_crypto.Sodium,
+} {
+    if !core.config.experimental_protocols_enabled || core.ledger.current_era != .Dijkstra {
+        return (false, .None)
+    }
+    let .Some(ann) = core.ledger.last_eb_announcement else {
+        return (false, .None)
+    }
+    if ann.is_applied || ann.eb_hash != eb.references.eb_hash() {
+        return (false, .None)
+    }
+    if core.ledger.mode == .DiskBackedFull {
+        prefill_eb_for_apply(mut core.ledger, mut core.chain_db, eb, false)
+    }
+    let prev_disk_utxos = core.ledger.disk_utxo_count
+    let app_res: Result<aorta_ledger.AppliedBlock, aorta_ledger.LedgerError> = try {
+        Result.Ok(aorta_ledger.apply_endorser_block(mut core.ledger, eb, ann.slot)?)
+    } catch {
+        err => Result.Err(err),
+    }
+    let .Ok(applied) = app_res else {
+        return (false, .None)
+    }
+    finish_applied_eb_with_delta(mut core, applied, ann, prev_disk_utxos, false)
 }
 
 priv fn try_apply_announced_eb_from_leios_db(
     mut core: NodeCore,
 ) -> Option<aorta_ouroboros.LeiosVoteMsg> needs {
     std.sys.Fs,
+    std.sys.Clock,
     aorta_crypto.Sodium,
 } {
     if !core.config.experimental_protocols_enabled || core.ledger.current_era != .Dijkstra {
@@ -2024,6 +2056,132 @@ pub fn NodeCore.missing_leios_tx_indices(
         }
     }
     missing
+}
+
+pub fn NodeCore.get_leios_committee_keys(
+    core: NodeCore,
+) -> (u64, u64, Vec<Option<aorta_crypto.PreparsedLeiosCommitteeKey>>) {
+    let epoch = core.ledger.current_epoch.raw
+    let rollbacks_gen = core.metrics.with(|m| m.rollbacks_total.load(.Acquire))
+    if !core.config.experimental_protocols_enabled || core.ledger.current_era != .Dijkstra {
+        return (epoch, rollbacks_gen, Vec.new())
+    }
+    (epoch, rollbacks_gen, aorta_ledger.active_leios_committee_preparsed(core.ledger))
+}
+
+priv fn resolve_vote_slot_memoized(
+    core: NodeCore,
+    rb_hash: aorta_types.Hash32,
+    mut slot_by_rb: std.Map<aorta_types.Hash32, u64>,
+) -> u64 {
+    if slot_by_rb.get_cloned(rb_hash) is .Some(cached) {
+        return cached
+    }
+    let resolved: u64 = match core.ledger.last_eb_announcement {
+        .Some(ann) if ann.header_hash == rb_hash => ann.slot.raw,
+        _ => {
+            let found_slot: Option<u64> = for rec in core.canonical_chain {
+                if rec.hash == rb_hash {
+                    break .Some(rec.summary.slot.raw)
+                }
+            } else {
+                .None
+            }
+            match found_slot {
+                .Some(s) => s,
+                .None => match core.ledger.tip.point {
+                    .Origin => 0u64,
+                    .Block { slot, .. } => slot.raw,
+                },
+            }
+        }
+    }
+    slot_by_rb.insert(rb_hash, resolved)
+    resolved
+}
+
+pub fn NodeCore.on_inbound_verified_leios_votes(
+    mut core: NodeCore,
+    epoch: u64,
+    rollbacks_gen: u64,
+    votes: [aorta_ouroboros.LeiosVoteMsg],
+) -> Vec<aorta_ouroboros.LeiosVoteMsg> needs { std.sys.Fs } {
+    if !core.config.experimental_protocols_enabled || core.ledger.current_era != .Dijkstra || votes.is_empty() {
+        return Vec.new()
+    }
+    let committee = aorta_ledger.active_leios_committee_preparsed(core.ledger)
+    if committee.is_empty() {
+        return Vec.new()
+    }
+    let candidates: Vec<aorta_ouroboros.LeiosVoteMsg> = Vec.with_capacity(votes.len)
+    for v in votes {
+        let idx = v.voter_id.to_u64()
+        if idx >= committee.len() {
+            continue
+        }
+        let .Some(ck) = committee[idx] else {
+            continue
+        }
+        if ck.seat_index != v.voter_id || ck.pk.inf {
+            continue
+        }
+        candidates.push(v)
+    }
+    if candidates.is_empty() {
+        return Vec.new()
+    }
+
+    let cur_epoch = core.ledger.current_epoch.raw
+    let cur_rollbacks = core.metrics.with(|m| m.rollbacks_total.load(.Acquire))
+    let verified: Vec<aorta_ouroboros.LeiosVoteMsg> = if epoch == cur_epoch && rollbacks_gen == cur_rollbacks {
+        move candidates
+    } else {
+        let batch_inputs: Vec<aorta_crypto.LeiosBatchVoteInput> = Vec.with_capacity(candidates.len())
+        for v in candidates {
+            batch_inputs.push(aorta_crypto.LeiosBatchVoteInput {
+                seat_index: v.voter_id,
+                rb_hash: v.announcing_rb_hash.bytes,
+                sig_48: v.vote_signature,
+            })
+        }
+        let flags = aorta_crypto.bls12_381_leios_verify_vote_batch(committee.view_of(), batch_inputs.view_of())
+        let kept: Vec<aorta_ouroboros.LeiosVoteMsg> = Vec.with_capacity(candidates.len())
+        for i in 0u64..candidates.len() {
+            if i < flags.len() && flags[i] {
+                kept.push(candidates[i])
+            }
+        }
+        kept
+    }
+    if verified.is_empty() {
+        return Vec.new()
+    }
+
+    let slot_by_rb: std.Map<aorta_types.Hash32, u64> = std.Map.new()
+    let items: Vec<aorta_storage.LeiosVoteBatchItem> = Vec.with_capacity(verified.len())
+    for v in verified {
+        let vote_slot = resolve_vote_slot_memoized(core, v.announcing_rb_hash, mut slot_by_rb)
+        items.push(aorta_storage.LeiosVoteBatchItem {
+            slot: vote_slot,
+            rb_hash: v.announcing_rb_hash,
+            voter_id: v.voter_id,
+            sig_48: v.vote_signature,
+        })
+    }
+    let put_res: Result<u64, aorta_storage.StorageError> = try {
+        Result.Ok(core.leios_db.put_vote_batch(items.view_of())?)
+    } catch {
+        err => Result.Err(err),
+    }
+    let .Ok(added) = put_res else {
+        return Vec.new()
+    }
+    if added > 0u64 {
+        core.metrics.with(|m| {
+            let _ = m.leios_votes_received_total.fetch_add(added, .Relaxed)
+        })
+    }
+    verified
 }
 
 pub fn NodeCore.on_inbound_leios_vote(
@@ -2194,6 +2352,228 @@ pub fn NodeCore.on_apply_cached_leios_eb(
     core.on_inbound_endorser_block(eb)
 }
 
+priv fn all_leios_txs_present(core: NodeCore, refs: aorta_codec.DijkstraEbReferences) -> bool {
+    for entry in refs.entries {
+        if !core.leios_db.has_tx(entry.tx_id) {
+            return false
+        }
+    }
+    true
+}
+
+pub fn NodeCore.store_verified_leios_tx_batch(
+    mut core: NodeCore,
+    slot: u64,
+    eb_hash: aorta_types.Hash32,
+    move tx_ids: Vec<aorta_types.Hash32>,
+    move raw_tx_wires: Vec<Vec<u8>>,
+) -> StoreVerifiedLeiosTxReply needs { std.sys.Fs } {
+    if !core.config.experimental_protocols_enabled {
+        return StoreVerifiedLeiosTxReply {
+            stored_ok: false,
+            ready_to_apply: false,
+            ann_slot: 0u64,
+            release_tx_ids: .Some(move tx_ids),
+            release_wires: .Some(move raw_tx_wires),
+        }
+    }
+    let put_res: Result<u64, aorta_storage.StorageError> = try {
+        Result.Ok(core.leios_db.put_tx_batch(slot, tx_ids.view_of(), raw_tx_wires.view_of())?)
+    } catch {
+        err => Result.Err(err),
+    }
+    let .Ok(added) = put_res else {
+        return StoreVerifiedLeiosTxReply {
+            stored_ok: false,
+            ready_to_apply: false,
+            ann_slot: 0u64,
+            release_tx_ids: .Some(move tx_ids),
+            release_wires: .Some(move raw_tx_wires),
+        }
+    }
+    if added > 0u64 {
+        core.metrics.with(|m| {
+            let _ = m.leios_eb_txs_fetched_total.fetch_add(added, .Relaxed)
+        })
+    }
+    let ready_to_apply: bool = false
+    let ann_slot: u64 = 0u64
+    if core.ledger.last_eb_announcement is .Some(ann) {
+        if !ann.is_applied && ann.eb_hash == eb_hash {
+            if core.get_leios_eb_references(eb_hash) is .Some(raw_refs) {
+                let refs_res: Result<aorta_codec.DijkstraEbReferences, aorta_types.CodecError> = try {
+                    Result.Ok(aorta_codec.DijkstraEbReferences.decode(raw_refs.view_of())?)
+                } catch {
+                    err => Result.Err(err),
+                }
+                if refs_res is .Ok(refs) && all_leios_txs_present(core, refs) {
+                    ready_to_apply = true
+                    ann_slot = ann.slot.raw
+                }
+            }
+        }
+    }
+    StoreVerifiedLeiosTxReply {
+        stored_ok: true,
+        ready_to_apply,
+        ann_slot,
+        release_tx_ids: .Some(move tx_ids),
+        release_wires: .Some(move raw_tx_wires),
+    }
+}
+
+pub fn NodeCore.prepare_eb_validation_slice(
+    mut core: NodeCore,
+    eb_hash: aorta_types.Hash32,
+    move eb: aorta_codec.DijkstraEndorserBlock,
+    shard_ranges: [(u64, u64)],
+) -> Option<PreparedEbSliceReply> needs { std.sys.Fs } {
+    if !core.config.experimental_protocols_enabled || core.ledger.current_era != .Dijkstra {
+        return .None
+    }
+    let .Some(ann) = core.ledger.last_eb_announcement else {
+        return .None
+    }
+    if ann.is_applied || ann.eb_hash != eb_hash || eb.references.eb_hash() != eb_hash {
+        return .None
+    }
+    if core.ledger.mode == .DiskBackedFull {
+        prefill_eb_for_apply(mut core.ledger, mut core.chain_db, eb, false)
+    }
+    let shard_slices = aorta_ledger.extract_eb_shard_slices(core.ledger, eb, shard_ranges)
+    .Some(PreparedEbSliceReply {
+        ann_slot: ann.slot.raw,
+        expected_tip: core.ledger.tip.point,
+        shard_slices,
+        release_eb: .Some(move eb),
+    })
+}
+
+pub fn NodeCore.apply_preverified_leios_eb(
+    mut core: NodeCore,
+    eb_hash: aorta_types.Hash32,
+    expected_slot: u64,
+    expected_tip: aorta_types.Point,
+    move eb: aorta_codec.DijkstraEndorserBlock,
+    move preverified: Vec<aorta_ledger.PreverifiedEbTx>,
+) -> ApplyLeiosEbReply needs {
+    std.sys.Fs,
+    std.sys.Clock,
+    aorta_crypto.Sodium,
+} {
+    let zero_hash = aorta_types.Hash32 { bytes: [0u8; 32] }
+    let zero_sig: [u8; 48] = [0u8; 48]
+    if !core.config.experimental_protocols_enabled || core.ledger.current_era != .Dijkstra {
+        return ApplyLeiosEbReply {
+            valid: false,
+            applied: false,
+            has_vote: false,
+            vote_rb_hash: zero_hash,
+            vote_voter_id: 0u16,
+            vote_sig: zero_sig,
+            retry_needed: false,
+            release_eb: .Some(move eb),
+            release_preverified: .Some(move preverified),
+        }
+    }
+    let .Some(ann) = core.ledger.last_eb_announcement else {
+        return ApplyLeiosEbReply {
+            valid: true,
+            applied: false,
+            has_vote: false,
+            vote_rb_hash: zero_hash,
+            vote_voter_id: 0u16,
+            vote_sig: zero_sig,
+            retry_needed: false,
+            release_eb: .Some(move eb),
+            release_preverified: .Some(move preverified),
+        }
+    }
+    if ann.is_applied && ann.eb_hash == eb_hash {
+        return ApplyLeiosEbReply {
+            valid: true,
+            applied: false,
+            has_vote: false,
+            vote_rb_hash: zero_hash,
+            vote_voter_id: 0u16,
+            vote_sig: zero_sig,
+            retry_needed: false,
+            release_eb: .Some(move eb),
+            release_preverified: .Some(move preverified),
+        }
+    }
+    if ann.eb_hash != eb_hash || ann.slot.raw != expected_slot || core.ledger.tip.point != expected_tip {
+        return ApplyLeiosEbReply {
+            valid: true,
+            applied: false,
+            has_vote: false,
+            vote_rb_hash: zero_hash,
+            vote_voter_id: 0u16,
+            vote_sig: zero_sig,
+            retry_needed: true,
+            release_eb: .Some(move eb),
+            release_preverified: .Some(move preverified),
+        }
+    }
+    let prev_disk_utxos = core.ledger.disk_utxo_count
+    let app_res: Result<aorta_ledger.AppliedBlock, aorta_ledger.LedgerError> = try {
+        Result.Ok(aorta_ledger.apply_endorser_block_preverified(mut core.ledger, eb, ann.slot, preverified.view_of())?)
+    } catch {
+        err => Result.Err(err),
+    }
+    let .Ok(applied) = app_res else {
+        return ApplyLeiosEbReply {
+            valid: false,
+            applied: false,
+            has_vote: false,
+            vote_rb_hash: zero_hash,
+            vote_voter_id: 0u16,
+            vote_sig: zero_sig,
+            retry_needed: false,
+            release_eb: .Some(move eb),
+            release_preverified: .Some(move preverified),
+        }
+    }
+    let (ok, vote_opt) = finish_applied_eb_with_delta(mut core, applied, ann, prev_disk_utxos, true)
+    if !ok {
+        return ApplyLeiosEbReply {
+            valid: false,
+            applied: false,
+            has_vote: false,
+            vote_rb_hash: zero_hash,
+            vote_voter_id: 0u16,
+            vote_sig: zero_sig,
+            retry_needed: false,
+            release_eb: .Some(move eb),
+            release_preverified: .Some(move preverified),
+        }
+    }
+    match vote_opt {
+        .Some(v) => ApplyLeiosEbReply {
+            valid: true,
+            applied: true,
+            has_vote: true,
+            vote_rb_hash: v.announcing_rb_hash,
+            vote_voter_id: v.voter_id,
+            vote_sig: v.vote_signature,
+            retry_needed: false,
+            release_eb: .Some(move eb),
+            release_preverified: .Some(move preverified),
+        },
+        .None => ApplyLeiosEbReply {
+            valid: true,
+            applied: true,
+            has_vote: false,
+            vote_rb_hash: zero_hash,
+            vote_voter_id: 0u16,
+            vote_sig: zero_sig,
+            retry_needed: false,
+            release_eb: .Some(move eb),
+            release_preverified: .Some(move preverified),
+        },
+    }
+}
+
 pub fn NodeCore.on_fetched_leios_tx_batch(
     mut core: NodeCore,
     eb_hash: aorta_types.Hash32,
@@ -2210,7 +2590,11 @@ pub fn NodeCore.on_fetched_leios_tx_batch(
     if indices.len() != raw_tx_wires.len() {
         return (false, false, .None)
     }
-    let .Some(raw_refs) = core.get_leios_eb_references(eb_hash) else {
+    let rec_opt: Option<(u64, aorta_types.Hash32, Vec<u8>)> = match (try core.leios_db.get_eb_record(eb_hash)) {
+        .Ok(v) => v,
+        .Err(_) => .None,
+    }
+    let .Some((eb_slot, _, raw_refs)) = rec_opt else {
         return (false, false, .None)
     }
     let refs_res: Result<aorta_codec.DijkstraEbReferences, aorta_types.CodecError> = try {
@@ -2233,7 +2617,7 @@ pub fn NodeCore.on_fetched_leios_tx_batch(
             return (false, false, .None)
         }
         let tx_res: Result<aorta_codec.ConwayTx, aorta_types.CodecError> = try {
-            Result.Ok(aorta_codec.ConwayTx.decode(wire)?)
+            Result.Ok(aorta_codec.ConwayTx.decode_for_era(.Dijkstra, wire)?)
         } catch {
             err => Result.Err(err),
         }
@@ -2245,18 +2629,29 @@ pub fn NodeCore.on_fetched_leios_tx_batch(
         }
         verified_ids.push(entry.tx_id)
     }
-    let stored_n: u64 = 0u64
-    for k in 0u64..indices.len() {
-        if core.store_leios_tx_wire(verified_ids[k], raw_tx_wires[k].view_of()) {
-            stored_n += 1u64
+    if indices.len() == 1u64 {
+        if !core.leios_db.has_tx(verified_ids[0]) && core.store_leios_tx_wire(verified_ids[0], raw_tx_wires[0].view_of()) {
+            core.metrics.with(|m| {
+                let _ = m.leios_eb_txs_fetched_total.fetch_add(1u64, .Relaxed)
+            })
+        }
+    } else {
+        let put_res: Result<u64, aorta_storage.StorageError> = try {
+            Result.Ok(core.leios_db.put_tx_batch(eb_slot, verified_ids.view_of(), raw_tx_wires)?)
+        } catch {
+            err => Result.Err(err),
+        }
+        if put_res is .Ok(stored_n) {
+            if stored_n > 0u64 {
+                core.metrics.with(|m| {
+                    let _ = m.leios_eb_txs_fetched_total.fetch_add(stored_n, .Relaxed)
+                })
+            }
+        } else {
+            return (false, false, .None)
         }
     }
-    if stored_n > 0u64 {
-        core.metrics.with(|m| {
-            let _ = m.leios_eb_txs_fetched_total.fetch_add(stored_n, .Relaxed)
-        })
-    }
-    if core.missing_leios_tx_indices(refs).is_empty() {
+    if all_leios_txs_present(core, refs) {
         let (applied, vote_opt) = core.on_apply_cached_leios_eb(eb_hash)
         (true, applied, vote_opt)
     } else {
@@ -2896,7 +3291,7 @@ priv fn sync_metrics_from_state(
     shared_metrics.with(|m| {
         m.block_num.store(tip_block_raw, .Relaxed)
         m.slot_num.store(tip_slot_raw, .Relaxed)
-        m.epoch_num.store(epoch_raw, .Relaxed)
+        m.epoch_num.store(epoch_raw, .Release)
         m.slot_in_epoch.store(slot_in_ep, .Relaxed)
         m.immutable_blocks.store(imm_cnt, .Relaxed)
         m.volatile_blocks.store(vol_cnt, .Relaxed)
@@ -6450,7 +6845,7 @@ priv fn NodeCore.on_inbound_block_inner(
     if rolled_back_count > 0u64 {
         core.schedule_inc_scan = .None
         core.metrics.with(|m| {
-            let _ = m.rollbacks_total.fetch_add(1u64, .Relaxed)
+            let _ = m.rollbacks_total.fetch_add(1u64, .AcqRel)
             m.invalidate_schedule_on_rollback(core.ledger.current_epoch.raw)
         })
     }
