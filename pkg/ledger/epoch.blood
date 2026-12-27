@@ -1346,6 +1346,7 @@ priv fn spo_approves(
 priv fn enact_gov_action(
     mut state: LedgerState,
     action: aorta_codec.GovAction,
+    new_epoch: aorta_types.EpochNo,
 ) -> bool {
     match action {
         .ParameterChange { update, .. } => {
@@ -1357,9 +1358,10 @@ priv fn enact_gov_action(
         .HardForkInitiation { protocol_version, .. } => {
             let target_era = era_for_protocol_major(protocol_version.major)
             if era_ord(target_era) > era_ord(state.current_era) {
-                state.translate_to_era(target_era)
+                state.translate_to_era_at_epoch(target_era, new_epoch)
             }
             state.pparams.protocol_version = protocol_version
+            refresh_disk_leios_committees(mut state, new_epoch)
             true
         },
         .TreasuryWithdrawals { withdrawals, .. } => {
@@ -1557,16 +1559,29 @@ priv fn compute_full_drep_distr(
     (move drep_stakes, always_no_conf_stake)
 }
 
+priv fn has_votable_proposals(
+    proposals: [GovActionState],
+    ep_no: aorta_types.EpochNo,
+) -> bool {
+    for gas in proposals {
+        if ep_no.raw <= gas.expires_after.raw {
+            return true
+        }
+    }
+    false
+}
+
 priv fn capture_drep_pulser_full(mut state: LedgerState) {
     let (ds, anc) = compute_full_drep_distr(state)
     state.pulser_drep_stakes = move ds
     state.pulser_always_no_conf_stake = anc
     state.pulser_dreps_snapshot = state.dreps.clone()
+    state.pulser_proposals = state.proposals.clone()
     state.pulser_initialized = true
 }
 
 priv fn ratify_and_enact_proposals(mut state: LedgerState, new_epoch: aorta_types.EpochNo) {
-    if state.proposals.is_empty() {
+    if state.pulser_proposals.is_empty() {
         return
     }
     let (drep_stakes, always_no_conf_stake, dreps_snapshot): (
@@ -1584,22 +1599,25 @@ priv fn ratify_and_enact_proposals(mut state: LedgerState, new_epoch: aorta_type
         (move ds, anc, state.dreps.clone())
     }
 
-    let spo_snap = state.snapshots.mark.clone()
+    let spo_snap = if state.snapshots.set.pool_stakes.is_empty() {
+        state.snapshots.mark.clone()
+    } else {
+        state.snapshots.set.clone()
+    }
     let eval_epoch = state.current_epoch
 
-    let pending = std.mem.replace(mut state.proposals, Vec.new())
-    pending.sort_by(|a: GovActionState, b: GovActionState| -> std.Ordering {
+    let pulsing = std.mem.replace(mut state.pulser_proposals, Vec.new())
+    pulsing.sort_by(|a: GovActionState, b: GovActionState| -> std.Ordering {
         let pa = gov_action_priority(a.proposal.gov_action)
         let pb = gov_action_priority(b.proposal.gov_action)
         if pa < pb { .Less } else if pa > pb { .Greater } else { .Equal }
     })
-    let surviving: Vec<GovActionState> = Vec.new()
     let ratify_delayed: bool = false
+    let enacted_ids: std.Set<aorta_codec.GovActionId> = std.Set.new()
     let enacted_conflicts: Vec<(u8, Option<aorta_codec.GovActionId>)> = Vec.new()
     let dropped_ids: std.Set<aorta_codec.GovActionId> = std.Set.new()
-    let refund_queue: Vec<(Vec<u8>, u64)> = Vec.new()
 
-    for gas in move pending {
+    for gas in move pulsing {
         let pre_sibling = is_competing_sibling(gas.proposal.gov_action, enacted_conflicts.view_of())
         let pre_descendant = match gov_action_prev_id(gas.proposal.gov_action) {
             .Some(pid) => dropped_ids.contains(pid),
@@ -1607,7 +1625,6 @@ priv fn ratify_and_enact_proposals(mut state: LedgerState, new_epoch: aorta_type
         }
         if pre_sibling || pre_descendant {
             let _ = dropped_ids.insert(gas.id)
-            refund_queue.push((gas.proposal.reward_account.clone(), gas.proposal.deposit.lovelace))
             continue
         }
 
@@ -1629,8 +1646,9 @@ priv fn ratify_and_enact_proposals(mut state: LedgerState, new_epoch: aorta_type
         let spo_ok = spo_approves(state, state.accounts, gas, spo_snap, in_no_confidence)
 
         if !ratify_delayed && prev_ok && term_ok && cc_ok && drep_ok && spo_ok
-            && enact_gov_action(mut state, gas.proposal.gov_action)
+            && enact_gov_action(mut state, gas.proposal.gov_action, new_epoch)
         {
+            let _ = enacted_ids.insert(gas.id)
             if gov_action_purpose(gas.proposal.gov_action) is .Some(purpose) {
                 enacted_conflicts.push((purpose, gov_action_prev_id(gas.proposal.gov_action)))
             }
@@ -1638,8 +1656,20 @@ priv fn ratify_and_enact_proposals(mut state: LedgerState, new_epoch: aorta_type
             if gov_action_is_delaying(gas.proposal.gov_action) {
                 ratify_delayed = true
             }
+        } else if gas.expires_after.raw < eval_epoch.raw {
+            let _ = dropped_ids.insert(gas.id)
+        }
+    }
+
+    let working = std.mem.replace(mut state.proposals, Vec.new())
+    let surviving: Vec<GovActionState> = Vec.new()
+    let refund_queue: Vec<(Vec<u8>, u64)> = Vec.new()
+    for gas in move working {
+        if enacted_ids.contains(gas.id) {
             refund_queue.push((gas.proposal.reward_account.clone(), gas.proposal.deposit.lovelace))
-        } else if new_epoch.raw > gas.expires_after.raw {
+        } else if dropped_ids.contains(gas.id)
+            || is_competing_sibling(gas.proposal.gov_action, enacted_conflicts.view_of())
+        {
             let _ = dropped_ids.insert(gas.id)
             refund_queue.push((gas.proposal.reward_account.clone(), gas.proposal.deposit.lovelace))
         } else {
@@ -1778,6 +1808,7 @@ priv fn capture_drep_pulser_disk(mut state: LedgerState, rollover: DiskEpochRoll
         state.pulser_drep_stakes = std.Map.new()
         state.pulser_always_no_conf_stake = 0u64
         state.pulser_dreps_snapshot = state.dreps.clone()
+        state.pulser_proposals = state.proposals.clone()
         state.pulser_initialized = true
         return
     }
@@ -1785,6 +1816,7 @@ priv fn capture_drep_pulser_disk(mut state: LedgerState, rollover: DiskEpochRoll
     state.pulser_drep_stakes = move ds
     state.pulser_always_no_conf_stake = anc
     state.pulser_dreps_snapshot = state.dreps.clone()
+    state.pulser_proposals = state.proposals.clone()
     state.pulser_initialized = true
 }
 
@@ -1793,7 +1825,7 @@ priv fn ratify_and_enact_proposals_disk(
     rollover: DiskEpochRolloverInput,
     new_epoch: aorta_types.EpochNo,
 ) {
-    if state.proposals.is_empty() {
+    if state.pulser_proposals.is_empty() {
         return
     }
     let (drep_stakes, always_no_conf_stake, dreps_snapshot): (
@@ -1811,22 +1843,25 @@ priv fn ratify_and_enact_proposals_disk(
         (move ds, anc, state.dreps.clone())
     }
 
-    let spo_snap = state.snapshots.mark.clone()
+    let spo_snap = if state.snapshots.set.pool_stakes.is_empty() {
+        state.snapshots.mark.clone()
+    } else {
+        state.snapshots.set.clone()
+    }
     let eval_epoch = state.current_epoch
 
-    let pending = std.mem.replace(mut state.proposals, Vec.new())
-    pending.sort_by(|a: GovActionState, b: GovActionState| -> std.Ordering {
+    let pulsing = std.mem.replace(mut state.pulser_proposals, Vec.new())
+    pulsing.sort_by(|a: GovActionState, b: GovActionState| -> std.Ordering {
         let pa = gov_action_priority(a.proposal.gov_action)
         let pb = gov_action_priority(b.proposal.gov_action)
         if pa < pb { .Less } else if pa > pb { .Greater } else { .Equal }
     })
-    let surviving: Vec<GovActionState> = Vec.new()
     let ratify_delayed: bool = false
+    let enacted_ids: std.Set<aorta_codec.GovActionId> = std.Set.new()
     let enacted_conflicts: Vec<(u8, Option<aorta_codec.GovActionId>)> = Vec.new()
     let dropped_ids: std.Set<aorta_codec.GovActionId> = std.Set.new()
-    let refund_queue: Vec<(Vec<u8>, u64)> = Vec.new()
 
-    for gas in move pending {
+    for gas in move pulsing {
         let pre_sibling = is_competing_sibling(gas.proposal.gov_action, enacted_conflicts.view_of())
         let pre_descendant = match gov_action_prev_id(gas.proposal.gov_action) {
             .Some(pid) => dropped_ids.contains(pid),
@@ -1834,7 +1869,6 @@ priv fn ratify_and_enact_proposals_disk(
         }
         if pre_sibling || pre_descendant {
             let _ = dropped_ids.insert(gas.id)
-            refund_queue.push((gas.proposal.reward_account.clone(), gas.proposal.deposit.lovelace))
             continue
         }
 
@@ -1871,7 +1905,8 @@ priv fn ratify_and_enact_proposals_disk(
                     }
                 }
             }
-            if enact_gov_action(mut state, gas.proposal.gov_action) {
+            if enact_gov_action(mut state, gas.proposal.gov_action, new_epoch) {
+                let _ = enacted_ids.insert(gas.id)
                 if gov_action_purpose(gas.proposal.gov_action) is .Some(purpose) {
                     enacted_conflicts.push((purpose, gov_action_prev_id(gas.proposal.gov_action)))
                 }
@@ -1879,14 +1914,23 @@ priv fn ratify_and_enact_proposals_disk(
                 if gov_action_is_delaying(gas.proposal.gov_action) {
                     ratify_delayed = true
                 }
-                refund_queue.push((gas.proposal.reward_account.clone(), gas.proposal.deposit.lovelace))
-            } else if new_epoch.raw > gas.expires_after.raw {
+            } else if gas.expires_after.raw < eval_epoch.raw {
                 let _ = dropped_ids.insert(gas.id)
-                refund_queue.push((gas.proposal.reward_account.clone(), gas.proposal.deposit.lovelace))
-            } else {
-                surviving.push(move gas)
             }
-        } else if new_epoch.raw > gas.expires_after.raw {
+        } else if gas.expires_after.raw < eval_epoch.raw {
+            let _ = dropped_ids.insert(gas.id)
+        }
+    }
+
+    let working = std.mem.replace(mut state.proposals, Vec.new())
+    let surviving: Vec<GovActionState> = Vec.new()
+    let refund_queue: Vec<(Vec<u8>, u64)> = Vec.new()
+    for gas in move working {
+        if enacted_ids.contains(gas.id) {
+            refund_queue.push((gas.proposal.reward_account.clone(), gas.proposal.deposit.lovelace))
+        } else if dropped_ids.contains(gas.id)
+            || is_competing_sibling(gas.proposal.gov_action, enacted_conflicts.view_of())
+        {
             let _ = dropped_ids.insert(gas.id)
             refund_queue.push((gas.proposal.reward_account.clone(), gas.proposal.deposit.lovelace))
         } else {
@@ -2330,6 +2374,14 @@ pub fn refresh_disk_leios_committees(mut state: LedgerState, active_ep: aorta_ty
 }
 
 pub fn LedgerState.translate_to_era(mut state: LedgerState, target: aorta_types.Era) {
+    state.translate_to_era_at_epoch(target, state.current_epoch)
+}
+
+pub fn LedgerState.translate_to_era_at_epoch(
+    mut state: LedgerState,
+    target: aorta_types.Era,
+    active_ep: aorta_types.EpochNo,
+) {
     while era_ord(state.current_era) < era_ord(target) {
         match state.current_era {
             .Byron => {
@@ -2456,6 +2508,11 @@ pub fn LedgerState.translate_to_era(mut state: LedgerState, target: aorta_types.
                 }
                 state.pparams.protocol_version = aorta_types.ProtocolVersion { major: 9u64, minor: 0u64 }
                 state.current_era = .Conway
+                state.pulser_proposals = Vec.new()
+                state.pulser_drep_stakes = std.Map.new()
+                state.pulser_always_no_conf_stake = 0u64
+                state.pulser_dreps_snapshot = std.Map.new()
+                state.pulser_initialized = false
             },
             .Conway => {
                 if state.genesis_dijkstra is .Some(dg) {
@@ -2491,7 +2548,7 @@ pub fn LedgerState.translate_to_era(mut state: LedgerState, target: aorta_types.
                                     bls_key_state: .Some(BlsKeyState {
                                         key_192: bk.bls_pubkey.clone(),
                                         key_hash: h,
-                                        registered_in: state.current_epoch,
+                                        registered_in: active_ep,
                                     }),
                                 },
                             )
@@ -2505,7 +2562,7 @@ pub fn LedgerState.translate_to_era(mut state: LedgerState, target: aorta_types.
                     state.praos_params.slots_per_kes_period,
                     state.praos_params.epoch_length,
                 )
-                let cur_mark_target = aorta_types.EpochNo { raw: state.current_epoch.raw + 1u64 }
+                let cur_mark_target = aorta_types.EpochNo { raw: active_ep.raw + 1u64 }
                 state.snapshots.mark.leios_committee = select_leios_committee(
                     state.snapshots.mark,
                     state.pools,
@@ -2516,18 +2573,18 @@ pub fn LedgerState.translate_to_era(mut state: LedgerState, target: aorta_types.
                 state.snapshots.set.leios_committee = select_leios_committee(
                     state.snapshots.set,
                     state.pools,
-                    state.current_epoch,
+                    active_ep,
                     max_key_age,
                     state.pparams.leios_committee_size,
                 )
                 state.snapshots.go.leios_committee = select_leios_committee(
                     state.snapshots.go,
                     state.pools,
-                    state.current_epoch,
+                    active_ep,
                     max_key_age,
                     state.pparams.leios_committee_size,
                 )
-                refresh_disk_leios_committees(mut state, state.current_epoch)
+                refresh_disk_leios_committees(mut state, active_ep)
             },
             .Dijkstra => break,
         }
@@ -2551,7 +2608,7 @@ priv fn apply_pending_pp_updates(mut state: LedgerState, ep_no: aorta_types.Epoc
     state.pending_pp_updates = move kept
     let hf_era = era_for_protocol_major(state.pparams.protocol_version.major)
     if era_ord(hf_era) > era_ord(state.current_era) {
-        state.translate_to_era(hf_era)
+        state.translate_to_era_at_epoch(hf_era, ep_no)
         refresh_disk_leios_committees(mut state, ep_no)
     }
 }
@@ -2617,9 +2674,9 @@ pub fn tick_epoch(mut state: LedgerState, new_epoch: aorta_types.EpochNo) {
                     && ep_no.raw >= hf_ep
                     && era_ord(state.current_era) < era_ord(.Dijkstra)
                 {
-                    state.translate_to_era(.Dijkstra)
+                    state.translate_to_era_at_epoch(.Dijkstra, ep_no)
                 }
-                if state.proposals.is_empty() {
+                if !has_votable_proposals(state.proposals.view_of(), ep_no) {
                     state.num_dormant_epochs += 1u64
                 } else {
                     if state.num_dormant_epochs > 0u64 {
@@ -2752,10 +2809,10 @@ pub fn tick_epoch(mut state: LedgerState, new_epoch: aorta_types.EpochNo) {
                             && ep_no.raw >= hf_ep
                             && era_ord(state.current_era) < era_ord(.Dijkstra)
                         {
-                            state.translate_to_era(.Dijkstra)
+                            state.translate_to_era_at_epoch(.Dijkstra, ep_no)
                             refresh_disk_leios_committees(mut state, ep_no)
                         }
-                        if state.proposals.is_empty() {
+                        if !has_votable_proposals(state.proposals.view_of(), ep_no) {
                             state.num_dormant_epochs += 1u64
                         } else {
                             if state.num_dormant_epochs > 0u64 {
@@ -2787,9 +2844,7 @@ pub fn tick_epoch(mut state: LedgerState, new_epoch: aorta_types.EpochNo) {
                         }
 
                         if state.current_era == .Conway || state.current_era == .Dijkstra {
-                            if state.pulser_initialized {
-                                ratify_and_enact_proposals(mut state, ep_no)
-                            }
+                            ratify_and_enact_proposals(mut state, ep_no)
                             expire_inactive_dreps(state, ep_no)
                         }
 
@@ -2799,10 +2854,10 @@ pub fn tick_epoch(mut state: LedgerState, new_epoch: aorta_types.EpochNo) {
                             && ep_no.raw >= hf_ep
                             && era_ord(state.current_era) < era_ord(.Dijkstra)
                         {
-                            state.translate_to_era(.Dijkstra)
+                            state.translate_to_era_at_epoch(.Dijkstra, ep_no)
                             refresh_disk_leios_committees(mut state, ep_no)
                         }
-                        if state.proposals.is_empty() {
+                        if !has_votable_proposals(state.proposals.view_of(), ep_no) {
                             state.num_dormant_epochs += 1u64
                         } else {
                             if state.num_dormant_epochs > 0u64 {
@@ -2812,10 +2867,12 @@ pub fn tick_epoch(mut state: LedgerState, new_epoch: aorta_types.EpochNo) {
                         }
                         if state.pulser_initialized {
                             state.pulser_dreps_snapshot = state.dreps.clone()
+                            state.pulser_proposals = state.proposals.clone()
                         } else {
                             state.pulser_drep_stakes = std.Map.new()
                             state.pulser_always_no_conf_stake = 0u64
                             state.pulser_dreps_snapshot = state.dreps.clone()
+                            state.pulser_proposals = state.proposals.clone()
                             state.pulser_initialized = true
                         }
                     },
