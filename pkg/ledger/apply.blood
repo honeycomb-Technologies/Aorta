@@ -100,6 +100,7 @@ priv fn capture_pre_epoch_snapshot(state: LedgerState) -> PreEpochSnapshot {
         prev_pulser_dreps_snapshot: state.pulser_dreps_snapshot.clone(),
         prev_pulser_proposals: state.pulser_proposals.clone(),
         prev_pulser_initialized: state.pulser_initialized,
+        introduced_opcerts: state.introduced_opcerts.clone(),
     }
 }
 
@@ -261,6 +262,7 @@ priv fn restore_from_undo(mut state: LedgerState, move undo: LedgerUndo) {
             state.pulser_dreps_snapshot = move snap.prev_pulser_dreps_snapshot
             state.pulser_proposals = move snap.prev_pulser_proposals
             state.pulser_initialized = snap.prev_pulser_initialized
+            state.introduced_opcerts = move snap.introduced_opcerts
             if is_disk_backed {
                 for pair in move undo.prev_accounts {
                     match move pair.1 {
@@ -374,6 +376,9 @@ priv fn restore_from_undo(mut state: LedgerState, move undo: LedgerUndo) {
             state.nonce_state = move undo.prev_nonce_state
             state.current_epoch = undo.prev_epoch
             state.utxos_donation = undo.prev_utxos_donation
+            if undo.prev_introduced_opcert is .Some(oc_k) {
+                let _ = state.introduced_opcerts.remove(oc_k)
+            }
     }
 
     state.last_is_ebb = undo.prev_last_is_ebb
@@ -1696,6 +1701,442 @@ pub fn apply_endorser_block_preverified(
     }
 }
 
+pub fn apply_pq_dijkstra_block(
+    mut state: LedgerState,
+    blk: aorta_codec.PqEraBlock,
+    validate_header_sig: bool,
+) -> AppliedBlock fails { LedgerError } {
+    if !state.is_pq_enabled() {
+        fail .ConsensusFailure
+    }
+    let .Some(pq_cfg) = state.pq_crypto else {
+        fail .ConsensusFailure
+    }
+    let .Some(lav_params) = state.pq_lav_params else {
+        fail .ConsensusFailure
+    }
+    let tx_count = blk.tx_bodies.len()
+    if blk.tx_witnesses.len() != tx_count {
+        fail .BlockTxCountMismatch
+    }
+    let seen_invalid: std.Set<u64> = std.Set.new()
+    for inv_idx in blk.invalid_txs {
+        if inv_idx >= tx_count || !seen_invalid.insert(inv_idx) {
+            fail .BlockTxCountMismatch
+        }
+    }
+
+    let undo = empty_ledger_undo(state)
+    let touched_pools: Vec<aorta_types.PoolId> = Vec.new()
+
+    let res: Result<AppliedBlock, LedgerError> = try {
+        let block_slot = blk.header.body.slot
+        let target_epoch = state.slot_to_epoch(block_slot)
+        let epoch_changed = target_epoch.raw > state.current_epoch.raw
+        state.pending_rew_gen = .None
+        state.pending_snap_gen = .None
+
+        if epoch_changed {
+            undo.pre_epoch_snapshot.push(capture_pre_epoch_snapshot(state))
+            state.pools.for_each(|pid: aorta_types.PoolId, _rec: PoolRecord| {
+                push_unique_pool(mut touched_pools, pid)
+            })
+            let pre_tick_accounts: std.Map<aorta_codec.Credential, StakeAccount> =
+                if state.mode == .DiskBackedFull {
+                    state.accounts.clone()
+                } else {
+                    std.Map.new()
+                }
+            let disk_pre_accounts: std.Map<aorta_codec.Credential, StakeAccount> =
+                if state.mode == .DiskBackedFull {
+                    match state.pending_disk_rollover {
+                        .Some(ro) => {
+                            let pre = ro.targeted_accounts.clone()
+                            for d in ro.delegator_rewards {
+                                if !pre.contains(d.cred) {
+                                    pre.insert(d.cred, d.pre_account.clone())
+                                }
+                            }
+                            pre
+                        },
+                        .None => std.Map.new(),
+                    }
+                } else {
+                    std.Map.new()
+                }
+            let pre_tick_dreps: std.Map<aorta_codec.Credential, DRepRecord> =
+                if state.mode == .DiskBackedFull {
+                    state.dreps.clone()
+                } else {
+                    std.Map.new()
+                }
+            tick_epoch(mut state, target_epoch)
+            if state.mode == .DiskBackedFull {
+                let post_acct_creds: Vec<aorta_codec.Credential> = Vec.with_capacity(state.accounts.len())
+                state.accounts.for_each(|c: aorta_codec.Credential, _acc: StakeAccount| {
+                    post_acct_creds.push(c)
+                })
+                for c in post_acct_creds {
+                    let post_opt = state.accounts.get_cloned(c)
+                    let pre_opt: Option<StakeAccount> = match pre_tick_accounts.get_cloned(c) {
+                        .Some(a) => .Some(a),
+                        .None => disk_pre_accounts.get_cloned(c),
+                    }
+                    if pre_opt != post_opt {
+                        record_undo_account_opt(mut undo, c, move pre_opt)
+                    }
+                }
+                let pre_drep_creds: Vec<aorta_codec.Credential> = Vec.with_capacity(pre_tick_dreps.len())
+                pre_tick_dreps.for_each(|c: aorta_codec.Credential, _rec: DRepRecord| {
+                    pre_drep_creds.push(c)
+                })
+                for c in pre_drep_creds {
+                    if state.dreps.get_cloned(c) != pre_tick_dreps.get_cloned(c) {
+                        record_undo_drep(mut undo, pre_tick_dreps, c)
+                    }
+                }
+            }
+        }
+
+        if state.current_era != .Dijkstra {
+            fail .ConsensusFailure
+        }
+        let body_sz = blk.raw_body_bytes.len()
+        if body_sz > state.pparams.max_block_body_size {
+            fail .BlockBodySizeMismatch
+        }
+        if body_sz != blk.header.body.block_body_size {
+            fail .BlockBodySizeMismatch
+        }
+        if aorta_crypto.blake2b_256(blk.raw_body_bytes.view_of()) != blk.header.body.block_body_hash {
+            fail .BlockBodyHashMismatch
+        }
+        if blk.header.body.protocol_version.major < state.pparams.protocol_version.major {
+            fail .ConsensusFailure
+        }
+        if blk.peras_certificate.is_some() {
+            fail .ConsensusFailure
+        }
+        if blk.header.body.block_body_contains_leios_cert != blk.leios_certificate.is_some() {
+            fail .ConsensusFailure
+        }
+        if blk.header.body.eb_references_announcement is .Some(eb_ref) {
+            if eb_ref.eb_size > state.pparams.max_endorser_block_references_size {
+                fail .BlockBodySizeMismatch
+            }
+        }
+
+        let issuer_pool_id = blk.header.pool_id()
+        let header_hash: aorta_types.Hash32 = if validate_header_sig {
+            let ctx = aorta_consensus.HeaderValidationContext {
+                params: state.praos_params.clone(),
+                epoch_nonce: state.nonce_state.epoch_nonce,
+                total_active_stake: go_total_active_stake(state),
+                parent_tip: state.tip,
+                pool_info: pool_consensus_info(state, issuer_pool_id),
+            }
+            let validated = try {
+                aorta_consensus.validate_pq_header(
+                    blk.header,
+                    ctx,
+                    lav_params,
+                    pq_cfg.opcert_reuse,
+                    state.introduced_opcerts,
+                )?
+            } catch {
+                _ => fail .ConsensusFailure,
+            }
+            validated.header_hash
+        } else {
+            match state.tip.point {
+                .Origin => {
+                    if blk.header.body.block_number.raw != 0u64
+                        || !(blk.header.body.prev_hash is .None)
+                    {
+                        fail .ConsensusFailure
+                    }
+                },
+                .Block { slot: parent_slot, hash: parent_hash } => {
+                    let allow_ebb = state.last_is_ebb
+                    let slot_bad = block_slot.raw < parent_slot.raw
+                        || (!allow_ebb && block_slot.raw == parent_slot.raw)
+                    let bno_bad = (!allow_ebb && blk.header.body.block_number.raw != state.tip.block_no.raw + 1u64)
+                        || (allow_ebb
+                            && blk.header.body.block_number.raw != state.tip.block_no.raw
+                            && blk.header.body.block_number.raw != state.tip.block_no.raw + 1u64)
+                    if slot_bad || bno_bad || blk.header.body.prev_hash != .Some(parent_hash) {
+                        fail .ConsensusFailure
+                    }
+                },
+            }
+            blk.header.block_hash()
+        }
+
+        if blk.header.verify_opcert_inline() == .Some(true) {
+            let oc_key = aorta_consensus.IntroducedOpCertKey {
+                pool_id: issuer_pool_id,
+                hot_vkey: blk.header.body.operational_cert.hot_vkey,
+                sequence_number: blk.header.body.operational_cert.sequence_number,
+                kes_period: blk.header.body.operational_cert.kes_period,
+            }
+            if state.introduced_opcerts.insert(oc_key) {
+                undo.prev_introduced_opcert = .Some(oc_key)
+            }
+        }
+
+        if blk.leios_certificate is .Some(leios_cert) {
+            if tx_count > 0u64 {
+                fail .ConsensusFailure
+            }
+            let .Some(ann) = state.last_eb_announcement else {
+                fail .ConsensusFailure
+            }
+            if !ann.is_applied {
+                fail .ConsensusFailure
+            }
+            let ann_epoch = state.slot_to_epoch(ann.slot)
+            if target_epoch.raw != ann_epoch.raw {
+                fail .ConsensusFailure
+            }
+            let slot_ms = if state.slot_length_ms == 0u64 { 1_000u64 } else { state.slot_length_ms }
+            let delay_ms = 3u64 * state.pparams.leios_announcement_period_length
+                + state.pparams.leios_vote_period_length
+                + state.pparams.leios_diffusion_period_length
+            let delay_slots = (delay_ms + slot_ms - 1u64) / slot_ms
+            if block_slot.raw < ann.slot.raw + delay_slots {
+                fail .ConsensusFailure
+            }
+            verify_leios_certificate(
+                active_leios_committee(state),
+                state.pparams.leios_quorum_stake_threshold,
+                ann.header_hash.bytes,
+                leios_cert,
+            )?
+            if undo.prev_last_eb_announcement is .None {
+                undo.prev_last_eb_announcement = .Some(state.last_eb_announcement.clone())
+            }
+            state.last_eb_announcement = .None
+        }
+        if blk.header.body.eb_references_announcement is .Some(eb_ref) {
+            if undo.prev_last_eb_announcement is .None {
+                undo.prev_last_eb_announcement = .Some(state.last_eb_announcement.clone())
+            }
+            state.last_eb_announcement = .Some(EbAnnouncement {
+                eb_hash: eb_ref.eb_hash,
+                eb_size: eb_ref.eb_size,
+                slot: block_slot,
+                header_hash,
+                is_applied: false,
+            })
+        }
+
+        let total_mem: u64 = 0u64
+        let total_steps: u64 = 0u64
+        let total_ref_script_bytes: u64 = 0u64
+        let invalid_tx_count: u64 = 0u64
+        let net_spent: Vec<LedgerUtxoKey> = Vec.new()
+        let net_created: std.Map<LedgerUtxoKey, aorta_codec.TxOut> = std.Map.new()
+
+        if state.mode == .Full || state.mode == .DiskBackedFull {
+            for i in 0u64..tx_count {
+                let is_valid = !u64_in_slice(i, blk.invalid_txs.view_of())
+                let aux = find_aux_data(blk.aux_data.view_of(), i)
+                let tx = aorta_codec.ConwayTx {
+                    body: blk.tx_bodies[i].clone(),
+                    witness_set: blk.tx_witnesses[i].clone(),
+                    is_valid,
+                    auxiliary_data: move aux,
+                }
+                let tx_wire_size = tx.size_for_fee()
+                let tx_res = validate_and_apply_tx_inner(
+                    mut state,
+                    tx,
+                    tx_wire_size,
+                    block_slot,
+                    true,
+                    mut undo,
+                    mut touched_pools,
+                )?
+                if tx_res.is_collateral_only {
+                    invalid_tx_count += 1u64
+                }
+                let decl_mem: u64 = 0u64
+                let decl_steps: u64 = 0u64
+                for rd in tx.witness_set.redeemers {
+                    let .Some(dm) = checked_add_u64(decl_mem, rd.ex_units.mem) else {
+                        fail .ExUnitsExceeded
+                    }
+                    let .Some(ds) = checked_add_u64(decl_steps, rd.ex_units.steps) else {
+                        fail .ExUnitsExceeded
+                    }
+                    decl_mem = dm
+                    decl_steps = ds
+                }
+                if !tx_res.is_collateral_only {
+                    for sub in tx.body.sub_transactions {
+                        for rd in sub.witness_set.redeemers {
+                            let .Some(dm) = checked_add_u64(decl_mem, rd.ex_units.mem) else {
+                                fail .ExUnitsExceeded
+                            }
+                            let .Some(ds) = checked_add_u64(decl_steps, rd.ex_units.steps) else {
+                                fail .ExUnitsExceeded
+                            }
+                            decl_mem = dm
+                            decl_steps = ds
+                        }
+                    }
+                }
+                let .Some(nm) = checked_add_u64(total_mem, decl_mem) else {
+                    fail .ExUnitsExceeded
+                }
+                let .Some(ns) = checked_add_u64(total_steps, decl_steps) else {
+                    fail .ExUnitsExceeded
+                }
+                if nm > state.pparams.max_block_ex_units.mem || ns > state.pparams.max_block_ex_units.steps {
+                    fail .ExUnitsExceeded
+                }
+                total_mem = nm
+                total_steps = ns
+
+                if state.pparams.protocol_version.major >= 9u64 {
+                    let .Some(nref) = checked_add_u64(total_ref_script_bytes, tx_res.ref_script_bytes) else {
+                        fail .BlockBodySizeMismatch
+                    }
+                    if nref > state.pparams.max_ref_script_size_per_block {
+                        fail .BlockBodySizeMismatch
+                    }
+                    total_ref_script_bytes = nref
+                }
+
+                for sp in tx_res.spent_utxos {
+                    if net_created.contains(sp.0) {
+                        let _ = net_created.remove(sp.0)
+                    } else {
+                        net_spent.push(sp.0)
+                    }
+                }
+                for cr in tx_res.created_utxos {
+                    net_created.insert(cr.0, cr.1.clone())
+                }
+                if !tx_res.is_collateral_only && blk.tx_bodies[i].update is .Some(upd) {
+                    if undo.prev_pending_pp_updates is .None {
+                        undo.prev_pending_pp_updates = .Some(state.pending_pp_updates.clone())
+                    }
+                    for p in upd.proposals {
+                        state.pending_pp_updates.push((upd.epoch, p.clone()))
+                    }
+                }
+            }
+        } else {
+            invalid_tx_count = blk.invalid_txs.len()
+        }
+
+        if state.pools.get_cloned(issuer_pool_id) is .Some(rec) {
+            record_undo_pool(mut undo, state.pools, issuer_pool_id)
+            state.pools.insert(
+                issuer_pool_id,
+                PoolRecord {
+                    params: rec.params,
+                    retiring_epoch: rec.retiring_epoch,
+                    last_ocert_counter: .Some(blk.header.body.operational_cert.sequence_number),
+                    blocks_minted_in_epoch: rec.blocks_minted_in_epoch + 1u64,
+                    deposit: rec.deposit,
+                    bls_key_state: rec.bls_key_state,
+                },
+            )
+            push_unique_pool(mut touched_pools, issuer_pool_id)
+        }
+
+        let eta = aorta_consensus.Nonce.Hash(
+            aorta_consensus.vrf_nonce_value_bytes(blk.header.body.vrf_result.output.view_of()),
+        )
+        state.nonce_state = state.nonce_state.roll_block_nonce_for_era(
+            .Dijkstra,
+            block_slot,
+            blk.header.body.prev_hash,
+            eta,
+            state.praos_params,
+        )
+
+        let block_point = aorta_types.Point.Block { slot: block_slot, hash: header_hash }
+        state.tip = aorta_types.Tip {
+            point: block_point,
+            block_no: blk.header.body.block_number,
+        }
+        state.last_is_ebb = false
+        undo.point = block_point
+
+        let created_encoded: Vec<(LedgerUtxoKey, Vec<u8>)> = Vec.with_capacity(net_created.len())
+        net_created.for_each(|k: LedgerUtxoKey, tx_out: aorta_codec.TxOut| {
+            created_encoded.push((k, tx_out.encode()))
+        })
+        let pool_updates: Vec<(aorta_types.PoolId, Option<Vec<u8>>)> = Vec.with_capacity(touched_pools.len())
+        for pid in touched_pools {
+            match state.pools.get_view(pid) {
+                .Some(rec) => pool_updates.push((pid, .Some(encode_pool_record(rec)))),
+                .None => pool_updates.push((pid, .None)),
+            }
+        }
+        let account_updates: Vec<(Vec<u8>, Option<Vec<u8>>)> = Vec.with_capacity(undo.prev_accounts.len())
+        for pair in undo.prev_accounts {
+            let k29 = key29_to_vec(encode_credential_key29(pair.0))
+            match state.accounts.get_view(pair.0) {
+                .Some(acc) => account_updates.push((move k29, .Some(encode_stake_account(acc)))),
+                .None => account_updates.push((move k29, .None)),
+            }
+        }
+        let drep_updates: Vec<(Vec<u8>, Option<Vec<u8>>)> = Vec.with_capacity(undo.prev_dreps.len())
+        for pair in undo.prev_dreps {
+            let k29 = key29_to_vec(encode_credential_key29(pair.0))
+            match state.dreps.get_view(pair.0) {
+                .Some(rec) => drep_updates.push((move k29, .Some(encode_drep_record(rec)))),
+                .None => drep_updates.push((move k29, .None)),
+            }
+        }
+
+        let next_rew_gen = state.pending_rew_gen
+        let committed_snap_gen = state.pending_snap_gen
+        state.pending_rew_gen = .None
+        state.pending_snap_gen = .None
+
+        let delta = BlockStorageDelta {
+            point: block_point,
+            block_no: blk.header.body.block_number,
+            spent: move net_spent,
+            created: move created_encoded,
+            pool_updates: move pool_updates,
+            epoch_changed,
+            account_updates: move account_updates,
+            drep_updates: move drep_updates,
+            next_rew_gen,
+            committed_snap_gen,
+        }
+
+        .Ok(AppliedBlock {
+            header_hash,
+            slot: block_slot,
+            block_no: blk.header.body.block_number,
+            tx_count,
+            invalid_tx_count,
+            total_ex_units: aorta_codec.ExUnits { mem: total_mem, steps: total_steps },
+            storage_delta: move delta,
+        })
+    } catch {
+        err => .Err(err),
+    }
+
+    match move res {
+        .Ok(applied) => {
+            state.undo_stack.push(move undo)
+            applied
+        },
+        .Err(err) => {
+            restore_from_undo(mut state, move undo)
+            fail err
+        },
+    }
+}
+
 pub fn apply_era_block(
     mut state: LedgerState,
     blk: aorta_codec.EraBlock,
@@ -1884,6 +2325,9 @@ pub fn apply_era_block(
         .PostByron { era, block } => {
             apply_post_byron_block_for_era(mut state, .Some(era), block, validate_header_sig)?
         },
+        .PqDijkstra(pq_blk) => {
+            apply_pq_dijkstra_block(mut state, pq_blk, validate_header_sig)?
+        },
     }
 }
 
@@ -1918,6 +2362,7 @@ pub struct DiskUndoFrame {
     pub prev_base_rewards_applied: Option<bool> = .None,
     pub pre_epoch_snapshot: Option<PreEpochSnapshot> = .None,
     pub eb_undo: Vec<EbUndo> = Vec.new(),
+    pub prev_introduced_opcert: Option<aorta_consensus.IntroducedOpCertKey> = .None,
 }
 
 pub fn LedgerState.restore_from_disk_undo(
@@ -2014,6 +2459,7 @@ pub fn LedgerState.restore_from_disk_undo(
                     state.pulser_dreps_snapshot = move snap.prev_pulser_dreps_snapshot
                     state.pulser_proposals = move snap.prev_pulser_proposals
                     state.pulser_initialized = snap.prev_pulser_initialized
+                    state.introduced_opcerts = move snap.introduced_opcerts
                     if frame.prev_epoch is .Some(fe) {
                         state.current_epoch = fe
                     }
@@ -2141,6 +2587,11 @@ pub fn LedgerState.restore_from_disk_undo(
                 }
                 state.current_epoch = frame.prev_epoch ?? meta.prev_epoch
                 state.utxos_donation = meta.prev_utxos_donation
+                if frame.prev_introduced_opcert is .Some(oc_k) {
+                    let _ = state.introduced_opcerts.remove(oc_k)
+                } else if meta.prev_introduced_opcert is .Some(oc_k) {
+                    let _ = state.introduced_opcerts.remove(oc_k)
+                }
             }
             state.last_is_ebb = meta.prev_last_is_ebb
             if is_disk_backed {
@@ -2187,6 +2638,7 @@ pub fn LedgerState.restore_from_disk_undo(
                 state.pulser_dreps_snapshot = move snap.prev_pulser_dreps_snapshot
                 state.pulser_proposals = move snap.prev_pulser_proposals
                 state.pulser_initialized = snap.prev_pulser_initialized
+                state.introduced_opcerts = move snap.introduced_opcerts
                 if frame.prev_epoch is .Some(fe) {
                     state.current_epoch = fe
                 }
@@ -2319,6 +2771,9 @@ pub fn LedgerState.restore_from_disk_undo(
                 }
                 if frame.prev_utxos_donation is .Some(pud) {
                     state.utxos_donation = pud
+                }
+                if frame.prev_introduced_opcert is .Some(oc_k) {
+                    let _ = state.introduced_opcerts.remove(oc_k)
                 }
             }
             state.last_is_ebb = frame.prev_last_is_ebb
