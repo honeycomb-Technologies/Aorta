@@ -7,7 +7,7 @@
 
 ## Aorta Consensus Adaptations
 
-1. **Pure-Blood cryptography (`secp256k1.blood`, `bls12_381.blood`, `bls12_381_consts.blood`, `crypto.blood`)**: Uses `PureCrypto` by default for zero-FFI standalone UPLC evaluation (with Pippenger bucket-window MSM for BLS12-381), while `aorta_plutus` provides a `Crypto` layer routing Ed25519 verification through `aorta_crypto` (`libsodium`) for consensus parity.
+1. **Pure-Blood cryptography (`ed25519.blood`, `secp256k1.blood`, `bls12_381.blood`, `bls12_381_consts.blood`, `crypto.blood`)**: Uses `PureCrypto` by default for zero-FFI standalone UPLC evaluation (with Cardano-exact Ed25519 and Pippenger bucket-window MSM for BLS12-381), while `aorta_plutus` routes Ed25519 verification through pure-Blood `aorta_crypto`.
 2. **Cardano Flat wire tags for BLS12-381 (`types.blood`, `cost_params.blood`, `budget.blood`, `builtins.blood`)**: Remapped tags `58/59/60` and `65/66/67` from Haskell constructor order to `IntersectMBO/plutus` `instance Flat DefaultFun` wire order (`compress = 58/65`, `uncompress = 59/66`, `hashToGroup = 60/67`) across dispatch, default cost table entries, and all three ledger descriptor tables.
 3. **Budget tracking & clamping (`vm.blood`, `builtins.blood`)**: Added `run_ir_tracked` (`rem_out` + `errdefer`) with non-negative remaining budget clamping on errors, negative dynamic builtin cost clamping to `0` (overflow-safe `cpu_rem`/`mem_rem` check), and `step_case` gating constant casing on `PROTO_VAN_ROSSEM` (`V4`/PV11+) while gating `Data` casing (`caseBuiltinData`: `Data.Constr` only) on `UPLC >= 1.2.0` and `PROTO_DIJKSTRA` (PV12+).
 4. **Private descriptor tables (`cost_params.blood`)**: Marked `ledger_param_descriptors_v{1,2,3}` `priv` to keep the package surface clean and satisfy `blood lint`.
