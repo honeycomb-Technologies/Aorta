@@ -30,6 +30,8 @@ pub struct ChainSyncClientSession {
     pub must_reply_timeout_ns: u64 = MUST_REPLY_TIMEOUT_NS,
     pub can_await_since_ns: Option<u64> = .None,
     pub must_reply_since_ns: Option<u64> = .None,
+    pub in_flight: u64 = 0u64,
+    pub max_pipeline: u64 = 1u64,
 }
 
 @derive(Copy, Eq, Show)
@@ -85,6 +87,8 @@ pub fn ChainSyncClientSession.with_timeout(
         must_reply_timeout_ns: s.must_reply_timeout_ns,
         can_await_since_ns: s.can_await_since_ns,
         must_reply_since_ns: s.must_reply_since_ns,
+        in_flight: s.in_flight,
+        max_pipeline: s.max_pipeline,
     }
 }
 
@@ -99,6 +103,25 @@ pub fn ChainSyncClientSession.with_must_reply_timeout(
         must_reply_timeout_ns,
         can_await_since_ns: s.can_await_since_ns,
         must_reply_since_ns: s.must_reply_since_ns,
+        in_flight: s.in_flight,
+        max_pipeline: s.max_pipeline,
+    }
+}
+
+pub fn ChainSyncClientSession.with_max_pipeline(
+    s: ChainSyncClientSession,
+    max_pipeline: u64,
+) -> ChainSyncClientSession {
+    let capped: u64 = if max_pipeline == 0u64 { 1u64 } else { max_pipeline }
+    ChainSyncClientSession {
+        proto_id: s.proto_id,
+        state: s.state,
+        timeout_ns: s.timeout_ns,
+        must_reply_timeout_ns: s.must_reply_timeout_ns,
+        can_await_since_ns: s.can_await_since_ns,
+        must_reply_since_ns: s.must_reply_since_ns,
+        in_flight: s.in_flight,
+        max_pipeline: capped,
     }
 }
 
@@ -172,6 +195,9 @@ pub fn ChainSyncClientSession.find_intersect(
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
     fails { NetError }
 {
+    if s.in_flight != 0u64 {
+        fail NetError.ProtocolError { err: .UnexpectedMessage }
+    }
     let req: aorta_ouroboros.ChainSyncMsg = .FindIntersect { points }
     s.state = step_chain_sync(s.state, req)?
     b.send_cbor_with_timeout(s.proto_id, req.encode_cbor().view_of(), s.timeout_ns)?
@@ -186,6 +212,37 @@ pub fn ChainSyncClientSession.find_intersect(
     }
 }
 
+pub fn ChainSyncClientSession.pipeline_requests(
+    mut s: ChainSyncClientSession,
+    mut b: MuxBearer,
+    target_in_flight: u64,
+) -> u64
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { NetError }
+{
+    let target: u64 = if target_in_flight < s.max_pipeline { target_in_flight } else { s.max_pipeline }
+    if (s.state is .MustReply) || (s.state is .Intersect) || (s.state is .Done) {
+        return 0u64
+    }
+    if s.in_flight >= target {
+        return 0u64
+    }
+    let req_wire: Vec<u8> = aorta_ouroboros.ChainSyncMsg.RequestNext.encode_cbor()
+    let sent: u64 = 0u64
+    while s.in_flight < target {
+        if s.in_flight == 0u64 {
+            s.state = step_chain_sync(s.state, .RequestNext)?
+        } else if !(s.state is .CanAwait) {
+            break
+        }
+        b.send_cbor_with_timeout(s.proto_id, req_wire.view_of(), s.timeout_ns)?
+        s.in_flight += 1u64
+        sent += 1u64
+        s.sync_deadlines(std.sys.Clock.now())
+    }
+    sent
+}
+
 pub fn ChainSyncClientSession.request_next(
     mut s: ChainSyncClientSession,
     mut b: MuxBearer,
@@ -198,6 +255,7 @@ pub fn ChainSyncClientSession.request_next(
         _ => {
             let req: aorta_ouroboros.ChainSyncMsg = .RequestNext
             s.state = step_chain_sync(s.state, req)?
+            s.in_flight = 1u64
             s.sync_deadlines(std.sys.Clock.now())
             b.send_cbor_with_timeout(s.proto_id, req.encode_cbor().view_of(), s.timeout_ns)?
         }
@@ -214,12 +272,42 @@ pub fn ChainSyncClientSession.request_next(
         }
         let wire: Vec<u8> = b.recv_cbor(s.proto_id, recv_timeout)?
         let reply: aorta_ouroboros.ChainSyncMsg = decode_chain_sync(wire.view_of())?
-        s.state = step_chain_sync(s.state, reply)?
-        s.sync_deadlines(std.sys.Clock.now())
+        let next_state = step_chain_sync(s.state, reply)?
+        let now_ns = std.sys.Clock.now()
         match move reply {
-            .AwaitReply => continue,
-            .RollForward { payload_cbor, tip } => return .RollForward { payload_cbor, tip },
-            .RollBackward { point, tip } => return .RollBackward { point, tip },
+            .AwaitReply => {
+                s.state = next_state
+                s.sync_deadlines(now_ns)
+                continue
+            }
+            .RollForward { payload_cbor, tip } => {
+                if s.in_flight > 0u64 {
+                    s.in_flight -= 1u64
+                }
+                if s.in_flight == 0u64 {
+                    s.state = next_state
+                    s.sync_deadlines(now_ns)
+                } else {
+                    s.state = .CanAwait
+                    s.can_await_since_ns = .Some(now_ns)
+                    s.must_reply_since_ns = .None
+                }
+                return .RollForward { payload_cbor, tip }
+            }
+            .RollBackward { point, tip } => {
+                if s.in_flight > 0u64 {
+                    s.in_flight -= 1u64
+                }
+                if s.in_flight == 0u64 {
+                    s.state = next_state
+                    s.sync_deadlines(now_ns)
+                } else {
+                    s.state = .CanAwait
+                    s.can_await_since_ns = .Some(now_ns)
+                    s.must_reply_since_ns = .None
+                }
+                return .RollBackward { point, tip }
+            }
             _ => fail NetError.ProtocolError { err: .UnexpectedMessage },
         }
     }
@@ -237,6 +325,7 @@ pub fn ChainSyncClientSession.poll_next_duplex(
         _ => {
             let req: aorta_ouroboros.ChainSyncMsg = .RequestNext
             s.state = step_chain_sync(s.state, req)?
+            s.in_flight = 1u64
             s.sync_deadlines(std.sys.Clock.now())
             b.send_cbor_with_timeout(s.proto_id, req.encode_cbor().view_of(), s.timeout_ns)?
         }
@@ -247,12 +336,42 @@ pub fn ChainSyncClientSession.poll_next_duplex(
             return .None
         }
         let reply: aorta_ouroboros.ChainSyncMsg = decode_chain_sync(wire.view_of())?
-        s.state = step_chain_sync(s.state, reply)?
-        s.sync_deadlines(std.sys.Clock.now())
+        let next_state = step_chain_sync(s.state, reply)?
+        let now_ns = std.sys.Clock.now()
         match move reply {
-            .AwaitReply => continue,
-            .RollForward { payload_cbor, tip } => return .Some(.RollForward { payload_cbor, tip }),
-            .RollBackward { point, tip } => return .Some(.RollBackward { point, tip }),
+            .AwaitReply => {
+                s.state = next_state
+                s.sync_deadlines(now_ns)
+                continue
+            }
+            .RollForward { payload_cbor, tip } => {
+                if s.in_flight > 0u64 {
+                    s.in_flight -= 1u64
+                }
+                if s.in_flight == 0u64 {
+                    s.state = next_state
+                    s.sync_deadlines(now_ns)
+                } else {
+                    s.state = .CanAwait
+                    s.can_await_since_ns = .Some(now_ns)
+                    s.must_reply_since_ns = .None
+                }
+                return .Some(.RollForward { payload_cbor, tip })
+            }
+            .RollBackward { point, tip } => {
+                if s.in_flight > 0u64 {
+                    s.in_flight -= 1u64
+                }
+                if s.in_flight == 0u64 {
+                    s.state = next_state
+                    s.sync_deadlines(now_ns)
+                } else {
+                    s.state = .CanAwait
+                    s.can_await_since_ns = .Some(now_ns)
+                    s.must_reply_since_ns = .None
+                }
+                return .Some(.RollBackward { point, tip })
+            }
             _ => fail NetError.ProtocolError { err: .UnexpectedMessage },
         }
     }
@@ -262,6 +381,9 @@ pub fn ChainSyncClientSession.done(
     mut s: ChainSyncClientSession,
     mut b: MuxBearer,
 ) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { NetError } {
+    if s.in_flight != 0u64 {
+        fail NetError.ProtocolError { err: .UnexpectedMessage }
+    }
     let msg: aorta_ouroboros.ChainSyncMsg = .Done
     s.state = step_chain_sync(s.state, msg)?
     b.send_cbor_with_timeout(s.proto_id, msg.encode_cbor().view_of(), s.timeout_ns)?
@@ -1389,7 +1511,10 @@ pub fn PeerSession.promote_warm_to_hot(
     s.chain_sync_stopping = false
     s.tx_submission_stopping = false
     if s.chain_sync.state == .Done {
-        s.chain_sync = ChainSyncClientSession.new_ntn().with_timeout(timeout_ns)
+        let keep_pipe = s.chain_sync.max_pipeline
+        s.chain_sync = ChainSyncClientSession.new_ntn()
+            .with_timeout(timeout_ns)
+            .with_max_pipeline(keep_pipe)
     }
     let outcome: IntersectOutcome = if s.chain_sync.state == .Idle {
         s.chain_sync.find_intersect(mut b, move locator_points)?
