@@ -22,6 +22,10 @@ pub linear enum ForgingSigner {
         creds: aorta_keys.PoolCredentials,
         paths: aorta_keys.KeyPaths,
     },
+    LocalPq {
+        creds: aorta_keys.PqPoolCredentials,
+        paths: aorta_keys.KeyPaths,
+    },
     RemoteAgent {
         vrf_sk: aorta_crypto.VrfSecretKey,
         cold_vkey: aorta_crypto.Ed25519PublicKey,
@@ -34,10 +38,17 @@ pub linear enum ForgingSigner {
     },
 }
 
+priv struct ForgedEnvelope {
+    slot: aorta_types.SlotNo,
+    envelope_wire: Vec<u8>,
+    included_tx_count: u64,
+}
+
 pub fn ForgingSigner.wipe(move s: ForgingSigner) {
     match move s {
         .Relay => {},
         .Local { creds, .. } => creds.wipe(),
+        .LocalPq { creds, .. } => creds.wipe(),
         .RemoteAgent { vrf_sk, .. } => vrf_sk.wipe(),
     }
 }
@@ -46,6 +57,7 @@ pub fn ForgingSigner.is_block_producer(s: ForgingSigner) -> bool {
     match s {
         .Relay => false,
         .Local { .. } => true,
+        .LocalPq { .. } => true,
         .RemoteAgent { .. } => true,
     }
 }
@@ -54,6 +66,7 @@ pub fn ForgingSigner.pool_id(s: ForgingSigner) -> Option<aorta_types.PoolId> {
     match s {
         .Relay => .None,
         .Local { creds, .. } => .Some(creds.pool_id()),
+        .LocalPq { creds, .. } => .Some(creds.pool_id()),
         .RemoteAgent { pool_id, .. } => .Some(pool_id),
     }
 }
@@ -3025,19 +3038,53 @@ priv fn apply_bootstrap_state(
     }
 }
 
+priv fn draw_live_pq_forging_entropy() -> ([u8; 32], [u8; 40]) needs { std.sys.Random } fails { NodeError } {
+    let raw: Vec<u8> = try {
+        std.sys.Random.bytes(72u64)?
+    } catch {
+        err => fail NodeError.Io { message: "pq csprng failed: ${err}" },
+    }
+    if raw.len() != 72u64 {
+        fail NodeError.Io { message: "pq csprng returned short buffer" }
+    }
+    let vrf_eval_seed: [u8; 32] = [0u8; 32]
+    for i in 0u64..32u64 {
+        vrf_eval_seed[i] = raw[i]
+    }
+    let kes_sign_rnd: [u8; 40] = [0u8; 40]
+    for i in 0u64..40u64 {
+        kes_sign_rnd[i] = raw[32u64 + i]
+    }
+    (vrf_eval_seed, kes_sign_rnd)
+}
+
 priv fn load_forging_signer(
     mode: CredentialMode,
     current_kes_period: aorta_types.KesPeriod,
+    ledger: aorta_ledger.LedgerState,
 ) -> ForgingSigner needs { std.sys.Fs } fails { NodeError } {
     match mode {
         .Relay => .Relay,
         .LocalFiles { paths } => {
-            let creds: aorta_keys.PoolCredentials = try {
-                aorta_keys.PoolCredentials.load_from_files(paths, current_kes_period)?
-            } catch {
-                err => fail NodeError.Key { err },
+            if ledger.is_pq_enabled() && ledger.pq_lav_params.is_initialized() {
+                let creds: aorta_keys.PqPoolCredentials = try {
+                    aorta_keys.PqPoolCredentials.load_from_files(
+                        paths,
+                        ledger.pq_lav_params,
+                        current_kes_period,
+                    )?
+                } catch {
+                    err => fail NodeError.Key { err },
+                }
+                .LocalPq { creds, paths: paths.clone() }
+            } else {
+                let creds: aorta_keys.PoolCredentials = try {
+                    aorta_keys.PoolCredentials.load_from_files(paths, current_kes_period)?
+                } catch {
+                    err => fail NodeError.Key { err },
+                }
+                .Local { creds, paths: paths.clone() }
             }
-            .Local { creds, paths: paths.clone() }
         }
         .RemoteKesAgent { agent_socket, vrf_skey_path, opcert_path, cold_vkey_path } => {
             let vrf_sk: aorta_crypto.VrfSecretKey = try {
@@ -3283,6 +3330,13 @@ priv fn sync_metrics_from_state(
             let rem: u64 = if cur_kes < exp { exp - cur_kes } else { 0u64 }
             (true, sp, exp, oc.sequence_number, rem)
         }
+        .LocalPq { creds, .. } => {
+            let oc = creds.opcert()
+            let sp: u64 = oc.kes_period.raw
+            let exp: u64 = sp + max_kes_evolutions
+            let rem: u64 = if cur_kes < exp { exp - cur_kes } else { 0u64 }
+            (true, sp, exp, oc.sequence_number, rem)
+        }
         .RemoteAgent { opcert, .. } => {
             let sp: u64 = opcert.kes_period.raw
             let exp: u64 = sp + max_kes_evolutions
@@ -3341,6 +3395,13 @@ priv fn sync_metrics_from_state(
             let pinfo = creds.public_info()
             (true, pinfo.pool_id, pinfo.cold_vkey, pinfo.vrf_key_hash, paths.vrf_skey_path.clone())
         }
+        .LocalPq { creds, .. } => (
+            true,
+            creds.pool_id(),
+            aorta_crypto.Ed25519PublicKey { bytes: [0u8; 32] },
+            creds.vrf_key_hash(),
+            "",
+        ),
         .RemoteAgent { cold_vkey, pool_id, vrf_key_hash, vrf_skey_path, .. } => (
             true,
             pool_id,
@@ -4449,7 +4510,7 @@ pub fn NodeCore.open(
     let cur_kes: aorta_types.KesPeriod = slot_clock.kes_period_of_slot(cur_slot)
 
     let signer_res: Result<ForgingSigner, NodeError> = try {
-        Result.Ok(load_forging_signer(args.credentials, cur_kes)?)
+        Result.Ok(load_forging_signer(args.credentials, cur_kes, recovered_ledger)?)
     } catch {
         err => Result.Err(err),
     }
@@ -5383,6 +5444,7 @@ pub fn NodeCore.on_slot_tick(
     std.sys.Unix,
     std.sys.Net,
     std.sys.Clock,
+    std.sys.Random,
     std.sys.Stdio,
 } {
     if slot.raw > core.mempool.eval_slot().raw {
@@ -5578,6 +5640,24 @@ pub fn NodeCore.on_slot_tick(
             }
             (win_res, .Local { creds, paths }, true)
         }
+        .LocalPq { creds, paths } => {
+            let win_res: Result<Option<aorta_forger.SlotLeaderWin>, aorta_forger.ForgerError> = try {
+                if is_battle {
+                    let battle_eval = aorta_forger.ledger_for_slot(parent_ledger, slot)
+                    Result.Ok(aorta_forger.check_pq_pool_leadership_for_slot(battle_eval, creds, slot)?)
+                } else if crosses_epoch {
+                    match epoch_preview_cache {
+                        .Some((_, _, cached_eval)) => Result.Ok(aorta_forger.check_pq_pool_leadership_for_slot(cached_eval, creds, slot)?),
+                        .None => Result.Ok(aorta_forger.check_pq_pool_leadership_for_slot(ledger, creds, slot)?),
+                    }
+                } else {
+                    Result.Ok(aorta_forger.check_pq_pool_leadership_for_slot(ledger, creds, slot)?)
+                }
+            } catch {
+                err => Result.Err(err),
+            }
+            (win_res, .LocalPq { creds, paths }, true)
+        }
         .RemoteAgent { vrf_sk, cold_vkey, pool_id, vrf_key_hash, opcert, agent_socket, vrf_skey_path, opcert_path } => {
             let win_res: Result<Option<aorta_forger.SlotLeaderWin>, aorta_forger.ForgerError> = try {
                 if is_battle {
@@ -5604,7 +5684,7 @@ pub fn NodeCore.on_slot_tick(
 
     let has_leios_cert: bool = false
     let pending_cert_info: Option<(aorta_types.Hash32, Vec<u8>, [u8; 48])> = .None
-    let (next_signer, forged_opt, early_outcome): (ForgingSigner, Option<aorta_forger.ForgedBlock>, Option<SlotTickOutcome>) =
+    let (next_signer, forged_opt, early_outcome): (ForgingSigner, Option<ForgedEnvelope>, Option<SlotTickOutcome>) =
         if !is_leader_check {
             (move next_signer_mid, .None, .Some(.RelayTick))
         } else {
@@ -5725,7 +5805,15 @@ pub fn NodeCore.on_slot_tick(
                                     err => Result.Err(err),
                                 }
                                 match move f_res {
-                                    .Ok((c_after, .Ok(fb))) => (.Local { creds: c_after, paths }, .Some(fb), .None),
+                                    .Ok((c_after, .Ok(fb))) => (
+                                        .Local { creds: c_after, paths },
+                                        .Some(ForgedEnvelope {
+                                            slot: fb.slot,
+                                            envelope_wire: fb.envelope_wire,
+                                            included_tx_count: fb.included_tx_count,
+                                        }),
+                                        .None,
+                                    ),
                                     .Ok((c_after, .Err(fe))) => {
                                         metrics.with(|m| { let _ = m.forge_didnt_adopt.fetch_add(1u64, .Relaxed) })
                                         (.Local { creds: c_after, paths }, .None, .Some(.ForgeSkipped { slot, reason: "${fe}" }))
@@ -5733,6 +5821,59 @@ pub fn NodeCore.on_slot_tick(
                                     .Err(fe) => {
                                         metrics.with(|m| { let _ = m.forge_didnt_adopt.fetch_add(1u64, .Relaxed) })
                                         (.Relay, .None, .Some(.ForgeSkipped { slot, reason: "${fe}" }))
+                                    }
+                                }
+                            }
+                        }
+                        .LocalPq { creds, paths } => {
+                            if rival_summary is .Some(rival_hdr)
+                                && !aorta_forger.would_win_slot_battle(win, rival_hdr, creds.opcert().sequence_number)
+                            {
+                                metrics.with(|m| { let _ = m.forge_didnt_adopt.fetch_add(1u64, .Relaxed) })
+                                (.LocalPq { creds, paths }, .None, .Some(.LostSlotBattle { slot }))
+                            } else {
+                                let ent_res: Result<([u8; 32], [u8; 40]), NodeError> = try {
+                                    Result.Ok(draw_live_pq_forging_entropy()?)
+                                } catch {
+                                    err => Result.Err(err),
+                                }
+                                match ent_res {
+                                    .Err(ent_err) => {
+                                        metrics.with(|m| { let _ = m.forge_didnt_adopt.fetch_add(1u64, .Relaxed) })
+                                        (.LocalPq { creds, paths }, .None, .Some(.ForgeSkipped { slot, reason: "${ent_err}" }))
+                                    }
+                                    .Ok((vrf_eval_seed, kes_sign_rnd)) => {
+                                        let f_res: Result<(aorta_keys.PqPoolCredentials, Result<aorta_forger.ForgedPqBlock, aorta_forger.ForgerError>), aorta_forger.ForgerError> = try {
+                                            Result.Ok(aorta_forger.forge_pq_block_from_context_local(
+                                                move creds,
+                                                ctx,
+                                                slot,
+                                                candidate_txs.view_of(),
+                                                vrf_eval_seed,
+                                                kes_sign_rnd,
+                                            )?)
+                                        } catch {
+                                            err => Result.Err(err),
+                                        }
+                                        match move f_res {
+                                            .Ok((c_after, .Ok(fb))) => (
+                                                .LocalPq { creds: c_after, paths },
+                                                .Some(ForgedEnvelope {
+                                                    slot: fb.slot,
+                                                    envelope_wire: fb.envelope_wire,
+                                                    included_tx_count: fb.included_tx_count,
+                                                }),
+                                                .None,
+                                            ),
+                                            .Ok((c_after, .Err(fe))) => {
+                                                metrics.with(|m| { let _ = m.forge_didnt_adopt.fetch_add(1u64, .Relaxed) })
+                                                (.LocalPq { creds: c_after, paths }, .None, .Some(.ForgeSkipped { slot, reason: "${fe}" }))
+                                            }
+                                            .Err(fe) => {
+                                                metrics.with(|m| { let _ = m.forge_didnt_adopt.fetch_add(1u64, .Relaxed) })
+                                                (.Relay, .None, .Some(.ForgeSkipped { slot, reason: "${fe}" }))
+                                            }
+                                        }
                                     }
                                 }
                             }
@@ -5769,7 +5910,11 @@ pub fn NodeCore.on_slot_tick(
                                 match f_res {
                                     .Ok(fb) => (
                                         .RemoteAgent { vrf_sk, cold_vkey, pool_id, vrf_key_hash, opcert, agent_socket, vrf_skey_path, opcert_path },
-                                        .Some(fb),
+                                        .Some(ForgedEnvelope {
+                                            slot: fb.slot,
+                                            envelope_wire: fb.envelope_wire,
+                                            included_tx_count: fb.included_tx_count,
+                                        }),
                                         .None,
                                     ),
                                     .Err(fe) => {
@@ -7188,6 +7333,7 @@ priv fn check_signer_leadership_for_slot_params(
             }
             res is .Ok(.Leader { .. })
         }
+        .LocalPq { .. } => false,
         .RemoteAgent { vrf_sk, .. } => {
             let res: Result<aorta_consensus.LeadershipOutcome, aorta_consensus.ConsensusError> = try {
                 Result.Ok(aorta_consensus.check_slot_leadership(
@@ -7249,6 +7395,10 @@ priv fn step_incremental_schedule_scan(
     batch_slots: u64,
 ) {
     if !core.signer.is_block_producer() {
+        core.schedule_inc_scan = .None
+        return ()
+    }
+    if core.signer is .LocalPq { .. } {
         core.schedule_inc_scan = .None
         return ()
     }
@@ -7383,6 +7533,7 @@ priv fn compute_schedule_for_small_epoch(
     let sched_res: Result<aorta_forger.EpochLeaderSchedule, aorta_forger.ForgerError> = try {
         match signer {
             .Local { creds, .. } => Result.Ok(aorta_forger.compute_epoch_schedule(ledger, creds, ep, .None)?),
+            .LocalPq { creds, .. } => Result.Ok(aorta_forger.compute_pq_epoch_schedule(ledger, creds, ep, .None)?),
             .RemoteAgent { vrf_sk, cold_vkey, .. } => {
                 Result.Ok(aorta_forger.compute_epoch_schedule_for_keys(ledger, cold_vkey, vrf_sk, ep, .None)?)
             }
@@ -10450,6 +10601,21 @@ pub fn NodeCore.on_hot_reload(
                 .PreservedOnError { error } => {
                     logger.warn("keys", "hot reload failed; preserved existing credentials", [kv_str("error", "${error}")])
                     (.Local { creds: updated, paths }, false)
+                }
+            }
+        }
+        .LocalPq { creds, paths } => {
+            let (updated, outcome) = aorta_keys.PqPoolCredentials.hot_reload(
+                move creds,
+                paths,
+                ledger.pq_lav_params,
+                cur_kes,
+            )
+            match outcome {
+                .Reloaded => (.LocalPq { creds: updated, paths }, true),
+                .PreservedOnError { error } => {
+                    logger.warn("keys", "hot reload failed; preserved existing pq credentials", [kv_str("error", "${error}")])
+                    (.LocalPq { creds: updated, paths }, false)
                 }
             }
         }
