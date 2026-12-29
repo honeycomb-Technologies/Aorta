@@ -34,6 +34,7 @@ priv const BLOCK_FETCH_CATCHUP_BATCH_SPAN: u64 = 256u64
 priv const SQLITE_CATCHUP_BATCH_LIMIT: u64 = 256u64
 priv const PREVERIFY_PARALLEL_WORKERS: u64 = 4u64
 priv const CHAIN_SYNC_PIPELINE_WINDOW: u64 = aorta_ouroboros.CHAIN_SYNC_DEFAULT_MAX_PIPELINE
+priv const CHAIN_SYNC_PIPELINE_LOW_WATERMARK: u64 = aorta_ouroboros.CHAIN_SYNC_DEFAULT_LOW_WATERMARK
 priv const CHAIN_SYNC_CATCHUP_SLOT_GAP: u64 = 200u64
 priv const CHAIN_SYNC_BATCH_WAIT_NS: u64 = 1_500_000_000u64
 priv const NTN_ACCEPT_TOKEN: std.sys.Token = std.sys.Token { raw: 101u64 }
@@ -4899,6 +4900,9 @@ priv fn run_peer_session(
     let cached_comm_rollbacks: u64 = 0u64
     let cached_comm_keys: Vec<Option<aorta_crypto.PreparsedLeiosCommitteeKey>> = Vec.new()
     let peer_tip_slot: u64 = 0u64
+    let peer_tip_block_no: u64 = 0u64
+    let peer_cursor_slot: u64 = 0u64
+    let peer_cursor_block_no: Option<u64> = .None
     let reported_must_reply: bool = false
     defer {
         if burst_enabled && reported_must_reply {
@@ -4925,6 +4929,15 @@ priv fn run_peer_session(
                         match isect_res {
                             .Ok(.Found { point: isect_pt, tip: isect_tip }) => {
                                 peer_tip_slot = tip_slot_or_zero(isect_tip)
+                                peer_tip_block_no = isect_tip.block_no.raw
+                                peer_cursor_slot = match isect_pt {
+                                    .Origin => 0u64,
+                                    .Block { slot: pt_slot, .. } => pt_slot.raw,
+                                }
+                                peer_cursor_block_no = match isect_pt {
+                                    .Origin => .Some(0u64),
+                                    .Block { .. } => .None,
+                                }
                                 if burst_enabled && reported_must_reply {
                                     burst_peers.with_mutex(|mut bp| bp.clear_slot(slot))
                                     reported_must_reply = false
@@ -4957,6 +4970,24 @@ priv fn run_peer_session(
                                     }
                                 }
                                 let _ = event_sink.try_send(.HotActivated { slot, peer: peer.clone() })
+                                if (sess.chain_sync.state is .Idle) || (sess.chain_sync.state is .CanAwait) {
+                                    let init_pipe_res: Result<u64, aorta_net.NetError> = try {
+                                        Result.Ok(sess.chain_sync.pipeline_low_high(
+                                            mut bearer,
+                                            CHAIN_SYNC_PIPELINE_LOW_WATERMARK,
+                                            peer_cursor_block_no,
+                                            peer_tip_block_no,
+                                            peer_cursor_slot,
+                                            peer_tip_slot,
+                                        )?)
+                                    } catch {
+                                        err => Result.Err(err),
+                                    }
+                                    if init_pipe_res is .Err(_) {
+                                        cmd_break = true
+                                        break
+                                    }
+                                }
                             }
                             .Ok(.NotFound { .. }) | .Err(_) => {
                                 cmd_break = true
@@ -5553,10 +5584,30 @@ priv fn run_peer_session(
                 }
                 let j_now_ms = std.sys.Clock.now() / 1_000_000u64
                 match jump_res {
-                    .Ok(.Found { point: isect_pt, .. }) if isect_pt == target_pt => {
+                    .Ok(.Found { point: isect_pt, tip: isect_tip }) if isect_pt == target_pt => {
+                        peer_tip_slot = tip_slot_or_zero(isect_tip)
+                        peer_tip_block_no = isect_tip.block_no.raw
+                        peer_cursor_slot = match isect_pt {
+                            .Origin => 0u64,
+                            .Block { slot: pt_slot, .. } => pt_slot.raw,
+                        }
+                        peer_cursor_block_no = match isect_pt {
+                            .Origin => .Some(0u64),
+                            .Block { .. } => .None,
+                        }
                         genesis_sync_gov.with_mutex(|mut g| {
                             g.on_csj_jump_accepted(gov_peer_id, target_seq, target_pt, j_now_ms)
                         })
+                        let _ = (try {
+                            sess.chain_sync.pipeline_low_high(
+                                mut bearer,
+                                CHAIN_SYNC_PIPELINE_LOW_WATERMARK,
+                                peer_cursor_block_no,
+                                peer_tip_block_no,
+                                peer_cursor_slot,
+                                peer_tip_slot,
+                            )?
+                        }).ok()
                     }
                     .Ok(_) => {
                         genesis_sync_gov.with_mutex(|mut g| {
@@ -5568,6 +5619,36 @@ priv fn run_peer_session(
             }
         }
 
+        let pending_csj_jump: bool = if gov_registered {
+            genesis_sync_gov.with_mutex(|g| {
+                match g.peer_role(gov_peer_id) {
+                    .Some(.Jumper { pending_target: .Some(_), .. }) => true,
+                    _ => false,
+                }
+            })
+        } else {
+            false
+        }
+        if !pending_csj_jump
+            && (deferred_cs is .None)
+            && ((sess.chain_sync.state is .Idle) || (sess.chain_sync.state is .CanAwait))
+        {
+            let outer_pipe_res: Result<u64, aorta_net.NetError> = try {
+                Result.Ok(sess.chain_sync.pipeline_low_high(
+                    mut bearer,
+                    CHAIN_SYNC_PIPELINE_LOW_WATERMARK,
+                    peer_cursor_block_no,
+                    peer_tip_block_no,
+                    peer_cursor_slot,
+                    peer_tip_slot,
+                )?)
+            } catch {
+                err => Result.Err(err),
+            }
+            if outer_pipe_res is .Err(_) {
+                break
+            }
+        }
         let next_res: Result<Option<aorta_net.ChainSyncNext>, aorta_net.NetError> = match std.mem.replace(mut deferred_cs, .None) {
             .Some(ev) => .Ok(.Some(ev)),
             .None => try {
@@ -5638,6 +5719,15 @@ priv fn run_peer_session(
             .Err(_) => break,
             .Ok(.Some(.RollBackward { point, tip })) => {
                 peer_tip_slot = tip_slot_or_zero(tip)
+                peer_tip_block_no = tip.block_no.raw
+                peer_cursor_slot = match point {
+                    .Origin => 0u64,
+                    .Block { slot: pt_slot, .. } => pt_slot.raw,
+                }
+                peer_cursor_block_no = match point {
+                    .Origin => .Some(0u64),
+                    .Block { .. } => .None,
+                }
                 if burst_enabled && reported_must_reply {
                     burst_peers.with_mutex(|mut bp| bp.clear_slot(slot))
                     reported_must_reply = false
@@ -5666,6 +5756,7 @@ priv fn run_peer_session(
             }
             .Ok(.Some(.RollForward { payload_cbor, tip })) => {
                 peer_tip_slot = tip_slot_or_zero(tip)
+                peer_tip_block_no = tip.block_no.raw
                 if burst_enabled && reported_must_reply {
                     burst_peers.with_mutex(|mut bp| bp.clear_slot(slot))
                     reported_must_reply = false
@@ -5679,6 +5770,8 @@ priv fn run_peer_session(
                 ) else {
                     break
                 }
+                peer_cursor_slot = first_slot.raw
+                peer_cursor_block_no = .Some(first_sum.block_no.raw)
                 if gov_registered {
                     let rf_now_ms = std.sys.Clock.now() / 1_000_000u64
                     if !genesis_sync_step_on_roll_forward(
@@ -5731,11 +5824,16 @@ priv fn run_peer_session(
                         break
                     }
                     let catching_up: bool = last_tip_slot > last_slot && (last_tip_slot - last_slot) >= CHAIN_SYNC_CATCHUP_SLOT_GAP
-                    if catching_up && ((sess.chain_sync.state is .Idle) || (sess.chain_sync.state is .CanAwait)) {
-                        let remaining: u64 = eff_batch_span - batch_pts.len()
-                        let target: u64 = if remaining < CHAIN_SYNC_PIPELINE_WINDOW { remaining } else { CHAIN_SYNC_PIPELINE_WINDOW }
+                    if !pending_csj_jump && ((sess.chain_sync.state is .Idle) || (sess.chain_sync.state is .CanAwait)) {
                         let pipe_res: Result<u64, aorta_net.NetError> = try {
-                            Result.Ok(sess.chain_sync.pipeline_requests(mut bearer, target)?)
+                            Result.Ok(sess.chain_sync.pipeline_low_high(
+                                mut bearer,
+                                CHAIN_SYNC_PIPELINE_LOW_WATERMARK,
+                                peer_cursor_block_no,
+                                peer_tip_block_no,
+                                peer_cursor_slot,
+                                peer_tip_slot,
+                            )?)
                         } catch {
                             err => Result.Err(err),
                         }
@@ -5854,6 +5952,9 @@ priv fn run_peer_session(
                             last_slot = nslot.raw
                             last_tip_slot = tip_slot_or_zero(nt)
                             peer_tip_slot = last_tip_slot
+                            peer_tip_block_no = nt.block_no.raw
+                            peer_cursor_slot = nslot.raw
+                            peer_cursor_block_no = .Some(nsum.block_no.raw)
                         }
                     }
                 }
@@ -5861,13 +5962,19 @@ priv fn run_peer_session(
                     release_batch_claims(recent_blocks, batch_pts.view_of(), 0u64)
                     break
                 }
-                if deferred_cs is .None
-                    && last_tip_slot > last_slot
-                    && (last_tip_slot - last_slot) >= 400u64
+                if !pending_csj_jump
+                    && (deferred_cs is .None)
                     && ((sess.chain_sync.state is .Idle) || (sess.chain_sync.state is .CanAwait))
                 {
                     let prefetch_res: Result<u64, aorta_net.NetError> = try {
-                        Result.Ok(sess.chain_sync.pipeline_requests(mut bearer, CHAIN_SYNC_PIPELINE_WINDOW)?)
+                        Result.Ok(sess.chain_sync.pipeline_low_high(
+                            mut bearer,
+                            CHAIN_SYNC_PIPELINE_LOW_WATERMARK,
+                            peer_cursor_block_no,
+                            peer_tip_block_no,
+                            peer_cursor_slot,
+                            peer_tip_slot,
+                        )?)
                     } catch {
                         err => Result.Err(err),
                     }
