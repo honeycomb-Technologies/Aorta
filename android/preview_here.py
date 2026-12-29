@@ -15,7 +15,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-REPO_ROOT = "/home/burgess/Work/Aorta"
+REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 ANDROID_DIR = os.path.join(REPO_ROOT, "android")
 APK_PATH = os.path.join(ANDROID_DIR, "AortaNode.apk")
 SANDBOX_ROOT = os.path.join(ANDROID_DIR, ".preview-state")

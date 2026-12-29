@@ -1,39 +1,329 @@
 # Aorta
 
-Aorta is a lightweight Cardano node and block producer written in [Blood](https://blood-lang.org). It compiles to a single native binary with no garbage collector, linear handles for sockets, files, and keys, and typed effects across 15 workspace packages (including `pkg/uplc`). On live Preview it runs in about 25 to 36 MiB of RAM.
+Aorta is a Cardano node, block producer, and query server written in [Blood](https://blood-lang.org). It compiles to one native binary with no garbage collector, linear handles for sockets, files, and keys, and typed capability grants across 21 workspace packages. Dynamic linkage uses only `libc` and `libm`.
 
-Aorta targets Conway because Conway is the live Cardano era. Mithril snapshots let a node verify and jump straight to the current tip with UTxO-HD disk tables instead of replaying history back to 2017. Inside the binary you get Praos VRF/KES consensus, full-duplex NtN and NtC networking with PeerGovernor and TxSubmission2 gossip, smart contract evaluation through [Nash](https://github.com/rvcas/nash) (`pkg/uplc`) with dynamic protocol cost models, embedded SQLite chain indexing through [Spatter](https://github.com/rvcas/spatter) over Blood's pure-Blood `bsqlite` WAL engine, and a built-in web dashboard.
+Inside the binary you get Praos VRF and KES consensus, Genesis `.Origin` sync from Byron through Conway and Dijkstra, Mithril UTxO-HD snapshot bootstrap, full-duplex NtN and NtC networking with `PeerGovernor` and `TxSubmission2`, Plutus V1, V2, and V3 evaluation through [Nash](https://github.com/rvcas/nash) (`pkg/uplc`), embedded SQLite chain indexing through [Spatter](https://github.com/rvcas/spatter) over Blood's pure-Blood `bsqlite` WAL engine, Dolos-compatible query servers, out-of-process KES isolation, a background Mithril SPO signer, and a built-in web dashboard.
 
-Blake2b, SHA-256, and memory zeroing live in pure Blood. `pkg/crypto` keeps a narrow 32-symbol C FFI boundary for `libsodium` (Ed25519), `vrf03` (Praos VRF), `libsecp256k1`, and `libblst` (BLS12-381). SQLite needs no `libsqlite3`.
+All cryptography is pure Blood with zero C crypto libraries. Classical primitives cover Ed25519, Praos VRF-03, `Sum6KES`, `secp256k1`, `BLS12-381`, Blake2b, and SHA-256. Post-quantum primitives in `pkg/pq` cover FIPS 204 ML-DSA-65, FN-DSA-512, `HashedCompactSum6` KES, and `LaV-128-FS` VRF for Dijkstra and `QuantumDingo` (magic `165`).
 
-## Setup and build
+## Install from release
 
-You need Blood `v0.0.21`, `clang`, `lld`, `libsodium-dev`, `libsecp256k1-dev`, and `supranational/blst` `v0.3.17` installed under `/usr/local`. On Debian or Ubuntu, `bash .agents/setup` installs the dependencies.
+Download the latest Linux x86_64 archive and checksum file from [GitHub Releases](https://github.com/honeycomb-Technologies/Aorta/releases), verify the SHA-256 hash, and extract `aorta`.
 
 ```sh
-blood check --all-errors
-blood lint pkg/types pkg/crypto pkg/codec pkg/ouroboros pkg/consensus pkg/storage pkg/uplc pkg/plutus pkg/ledger pkg/keys pkg/net pkg/mempool pkg/forger pkg/mithril app/aorta
-BLOOD_NO_VERDICT_CACHE=1 blood test
-blood build aorta.main --release -o ./aorta
+ver=v0.1.0
+pkg="aorta-${ver}-linux-x86_64"
+base="https://github.com/honeycomb-Technologies/Aorta/releases/download/${ver}"
+curl -fsSL "${base}/${pkg}.tar.gz" -o "${pkg}.tar.gz"
+curl -fsSL "${base}/SHA256SUMS.txt" -o SHA256SUMS.txt
+grep "  ${pkg}.tar.gz$" SHA256SUMS.txt | sha256sum -c -
+tar -xzf "${pkg}.tar.gz"
+install -m 0755 "${pkg}/aorta" ./aorta
 ./aorta --version
 ```
 
-## Running on Preview
+The same release publishes `AortaNode-v0.1.0-android-arm64.apk` for ARM64 Android 9 or newer devices. Verify it against the matching line in `SHA256SUMS.txt`.
 
-Start a relay with one command. Aorta fetches the official config, topology, and genesis files into `.aorta-preview/`, verifies the pinned genesis hashes, bootstraps the latest verified Mithril snapshot and UTxO-HD tables on first boot, and starts syncing. Restarts skip network bootstrap when the database already holds a chain or snapshot.
+## Build from source
+
+You need Blood `v0.0.21`, `clang`, and `lld`. On Debian or Ubuntu, `bash .agents/setup` installs the toolchain and fetches the locked Blood dependencies.
+
+```sh
+bash .agents/setup
+python3 .agents/comments.py --check
+blood check --all-errors
+blood lint \
+	pkg/types pkg/crypto pkg/pq pkg/codec pkg/ouroboros pkg/consensus \
+	pkg/storage pkg/uplc pkg/plutus pkg/ledger pkg/keys pkg/net \
+	pkg/mempool pkg/forger pkg/mithril pkg/query pkg/api_minibf \
+	pkg/api_minikupo pkg/api_utxorpc pkg/api_trp app/aorta
+BLOOD_NO_VERDICT_CACHE=1 BLOOD_TEST_ALL_REACHING=1 blood test
+blood build aorta.main --release -o ./aorta
+./aorta --version
+ldd ./aorta
+```
+
+`ldd ./aorta` prints only `linux-vdso.so.1`, `libm.so.6`, `libc.so.6`, and `/lib64/ld-linux-x86-64.so.2`.
+
+## Run a Mithril-bootstrapped relay
+
+Start a relay on Preview, Preprod, or Mainnet with one command. Aorta downloads the official config, topology, and genesis files into `--state-dir` (default `.aorta-<network>`), verifies the pinned genesis hashes, bootstraps the latest verified Mithril snapshot and UTxO-HD tables on first boot, and starts syncing. Restarts skip snapshot bootstrap once the database already holds a chain or snapshot.
 
 ```sh
 ./aorta run --network preview --port 0 --metrics-addr 127.0.0.1:9120
+./aorta run --network preprod --port 0 --metrics-addr 127.0.0.1:9121
+./aorta run --network mainnet --port 0 --metrics-addr 127.0.0.1:9122
 ```
 
-Use `--state-dir <DIR>` to choose a different state directory. Preprod and Mainnet work the same way with `--network preprod` or `--network mainnet`. Pass `--no-mithril-bootstrap` to disable automatic first-boot snapshot bootstrap.
+Use `--state-dir <DIR>` to store files under a custom path. For explicit configuration files, pass `--config`, `--topology`, `--database-path`, and `--socket-path`.
 
-For explicit paths, keep runtime state, keys, databases, and sockets inside a gitignored directory like `.local-preview/` and pass `--config`, `--topology`, `--database-path`, and `--socket-path`.
+```sh
+./aorta run \
+	--config .local-mainnet/cfg/config.json \
+	--topology .local-mainnet/cfg/topology.json \
+	--database-path .local-mainnet/db \
+	--socket-path .local-mainnet/node.socket \
+	--host-addr 127.0.0.1 \
+	--port 3003 \
+	--metrics-addr 127.0.0.1:9122 \
+	--validate-db \
+	--log-level info \
+	--log-format json
+```
 
-To run as a block producer, set `--port 3001` and pass `0o600` pool credentials with `--shelley-kes-key`, `--shelley-vrf-key`, and `--shelley-operational-certificate`. To keep the KES signing key out of the main node process, start `aorta kes-agent` on a Unix socket and pass `--kes-agent-socket` and `--pool-cold-vkey` to `aorta run` instead of `--shelley-kes-key`. When block-producer credentials are loaded on a verified public network, Aorta automatically registers STM keys and signs Mithril epochs in the background. Pass `--no-mithril-signer` to turn that off or `--mithril-signer-aggregator-url` to target a different aggregator. Sending `SIGHUP` reloads keys and `topology.json` without a restart.
+Common relay flags:
 
-## Dashboard, index, and CLI
+- `--host-addr <IP>` sets the NtN TCP listen address (default `127.0.0.1`).
+- `--port <PORT>` sets the NtN TCP listen port (default `3001`, `0` disables listening).
+- `--log-level <debug|info|warn|error>` sets log verbosity (default `info`).
+- `--log-format <json|text>` sets log output format (default `json`).
+- `--validate-db` verifies ImmutableDB, VolatileDB, and LedgerDB integrity at startup.
+- `--no-client-id-signal` emits CIP-0203 opt-out minor version `255` instead of `33`.
+- `--max-slots <N>` stops cleanly after processing `N` slots.
+- `--slot-length-ms <MS>` overrides the genesis slot length for devnets or testing.
+- `--system-start-now` anchors genesis `systemStart` to the current wall clock.
 
-When `--metrics-addr` is set, Aorta serves a live operator dashboard at `/` and `/dashboard`, JSON telemetry at `/api/status`, Prometheus metrics at `/metrics`, and health probes at `/healthz` and `/readyz`. The Spatter indexer writes blocks, transaction hashes, and rollback counters to `<database-path>/index.sqlite` and rewinds atomically on rollbacks.
+## Sync from Genesis Origin
 
-Available subcommands are `run`, `mithril` (`list`, `verify`, `bootstrap`), `probe-peer`, `query` (`tip`, `era`, `epoch`, `utxo-count`, `mempool`, `pparams`, `utxos <ADDR>`, `pool <ID>`, `account <STAKE>`, `submit-tx <FILE>` over the NtC Unix socket), `register-pool` (native Conway pool registration, stake registration, and stake delegation over NtC), `kes-agent`, `devnet-init`, `version`, and `help`.
+Disable first-boot Mithril bootstrap with `--no-mithril-bootstrap` and retain full chain history with `--history-mode full` to validate from Byron block `0` through Conway and Dijkstra.
+
+```sh
+./aorta run \
+	--network mainnet \
+	--state-dir .local-mainnet-origin \
+	--port 3005 \
+	--metrics-addr 127.0.0.1:9124 \
+	--no-mithril-bootstrap \
+	--history-mode full
+```
+
+Explicit path form:
+
+```sh
+./aorta run \
+	--config .local-mainnet-origin/cfg/config.json \
+	--topology .local-mainnet-origin/cfg/topology.json \
+	--database-path .local-mainnet-origin/db \
+	--socket-path .local-mainnet-origin/node.sock \
+	--host-addr 127.0.0.1 \
+	--port 3005 \
+	--metrics-addr 127.0.0.1:9124 \
+	--no-mithril-bootstrap \
+	--history-mode full \
+	--log-level info \
+	--log-format json
+```
+
+History and index options:
+
+- `--history-mode <none|rolling|rolling:SLOTS|full>` selects history retention. Block producers default to `none`.
+- `--history-rolling-slots <N>` sets the rolling retention window when `--history-mode rolling` is used.
+- `--sqlite-index-expanded` enables expanded SQLite tables (`utxos`, `native_assets`, `scripts`, and `datums`).
+
+## Run Dolos-compatible query APIs
+
+Relay nodes serve four Dolos-compatible APIs directly from pure Blood. Block producers reject these flags by design to keep producer exposure isolated.
+
+```sh
+./aorta run \
+	--network mainnet \
+	--state-dir .local-mainnet-origin \
+	--port 3005 \
+	--metrics-addr 127.0.0.1:9124 \
+	--minibf-addr 127.0.0.1:9125 \
+	--minikupo-addr 127.0.0.1:9126 \
+	--utxorpc-addr 127.0.0.1:9127 \
+	--trp-addr 127.0.0.1:9128 \
+	--no-mithril-bootstrap \
+	--history-mode full
+```
+
+- `--minibf-addr <IP:PORT>` serves the Blockfrost-compatible MiniBF HTTP API.
+- `--minikupo-addr <IP:PORT>` serves the Kupo-compatible MiniKupo HTTP API.
+- `--utxorpc-addr <IP:PORT>` serves UTxO RPC `v1beta` over gRPC and gRPC-Web.
+- `--trp-addr <IP:PORT>` serves Tx3 TRP JSON-RPC over HTTP.
+
+## Run a block producer and KES agent
+
+Generate pool credentials (`0o600` permissions) or rotate an existing KES key and operational certificate:
+
+```sh
+./aorta pool-keygen \
+	--keys-dir .local-preview/keys \
+	--network preview \
+	--socket-path .local-preview/node.socket \
+	--bls-key
+```
+
+Add `--rotate-kes` to rotate the KES key and increment the operational certificate counter. Pass `--kes-period <N>` and `--opcert-seq <N>` instead of `--socket-path` when signing offline.
+
+Run with local credential files:
+
+```sh
+./aorta run \
+	--config .local-preview/cfg/config.json \
+	--topology .local-preview/cfg/topology.json \
+	--database-path .local-preview/db \
+	--socket-path .local-preview/node.socket \
+	--host-addr 0.0.0.0 \
+	--port 3001 \
+	--shelley-vrf-key .local-preview/keys/vrf.skey \
+	--shelley-kes-key .local-preview/keys/kes.skey \
+	--shelley-operational-certificate .local-preview/keys/node.cert \
+	--bls-signing-key .local-preview/keys/bls.skey \
+	--metrics-addr 127.0.0.1:9120 \
+	--validate-db
+```
+
+To keep the KES signing key outside the main node process, start `aorta kes-agent` first and pass `--kes-agent-socket` and `--pool-cold-vkey` to `aorta run`:
+
+```sh
+./aorta kes-agent \
+	--socket-path .local-preview/kes-agent.socket \
+	--shelley-kes-key .local-preview/keys/kes.skey \
+	--shelley-operational-certificate .local-preview/keys/node.cert \
+	--pool-cold-vkey .local-preview/keys/cold.vkey
+
+./aorta kes-agent --socket-path .local-preview/kes-agent.socket --status
+
+./aorta run \
+	--config .local-preview/cfg/config.json \
+	--topology .local-preview/cfg/topology.json \
+	--database-path .local-preview/db \
+	--socket-path .local-preview/node.socket \
+	--host-addr 0.0.0.0 \
+	--port 3001 \
+	--kes-agent-socket .local-preview/kes-agent.socket \
+	--pool-cold-vkey .local-preview/keys/cold.vkey \
+	--bls-signing-key .local-preview/keys/bls.skey \
+	--shelley-vrf-key .local-preview/keys/vrf.skey \
+	--shelley-operational-certificate .local-preview/keys/node.cert \
+	--metrics-addr 127.0.0.1:9120 \
+	--validate-db
+```
+
+Register a pool on-chain over the NtC Unix socket (`--dry-run` builds the transaction without submitting it, and `--out-tx <FILE>` writes the signed CBOR transaction to disk):
+
+```sh
+./aorta register-pool \
+	--socket-path .local-preview/node.socket \
+	--keys-dir .local-preview/keys \
+	--pledge 100000000 \
+	--cost 170000000 \
+	--margin-num 1 \
+	--margin-den 100 \
+	--relay-dns relay.example.com \
+	--relay-port 3001 \
+	--metadata-url https://example.com/pool.json \
+	--metadata-hash <HEX> \
+	--bls-key
+```
+
+When block-producer credentials are loaded on a verified public network, Aorta runs a background Mithril SPO signer that registers STM keys and signs epochs. Pass `--no-mithril-signer` to disable it, `--mithril-signer-aggregator-url <URL>` to target another aggregator, or `--mithril-signer-interval-ms <MS>` to adjust polling (default `60000`, minimum `100`). Send `SIGHUP` to reload keys and `topology.json` without restarting.
+
+## Post-quantum and QuantumDingo
+
+Aorta supports pure-Blood post-quantum wallets, pool credentials, pool registration, and block forging on `QuantumDingo` (network magic `165`) and Dijkstra devnets.
+
+```sh
+./aorta pq-wallet-keygen --keys-dir .local-quantum-dingo/wallet --network quantum-dingo
+
+./aorta pq-pool-keygen \
+	--out-dir .local-quantum-dingo/keys \
+	--vrf-params-seed <HEX> \
+	--socket-path .local-quantum-dingo/node.socket \
+	--magic 165
+
+./aorta register-pool \
+	--socket-path .local-quantum-dingo/node.socket \
+	--keys-dir .local-quantum-dingo/keys \
+	--magic 165 \
+	--pq
+
+./aorta run \
+	--config .local-quantum-dingo/config/config.json \
+	--topology .local-quantum-dingo/config/topology-public.json \
+	--database-path .local-quantum-dingo/db \
+	--socket-path .local-quantum-dingo/node.socket \
+	--host-addr 0.0.0.0 \
+	--port 3004 \
+	--metrics-addr 127.0.0.1:9123 \
+	--shelley-vrf-key .local-quantum-dingo/keys/vrf.skey \
+	--shelley-kes-key .local-quantum-dingo/keys/kes.skey \
+	--shelley-operational-certificate .local-quantum-dingo/keys/node.cert
+```
+
+Use `upgrade-config` to migrate a node configuration directory to Dijkstra:
+
+```sh
+./aorta upgrade-config \
+	--config-dir .local-preview/cfg \
+	--dijkstra-genesis .local-preview/cfg/dijkstra-genesis.json \
+	--target-version 5
+```
+
+## Mithril, query, and utility commands
+
+### Mithril snapshots
+
+```sh
+./aorta mithril list --network preview --limit 5
+./aorta mithril verify --network preprod --snapshot latest --verify-digests
+./aorta mithril bootstrap --network mainnet --database-path .local-mainnet/db --utxo-tables
+```
+
+Useful `mithril bootstrap` and `run --mithril-bootstrap` flags include `--aggregator-url <URL>`, `--genesis-vkey <HEX>`, `--genesis-vkey-file <FILE>`, `--ancillary-vkey <HEX>`, `--ancillary-vkey-file <FILE>`, `--no-ancillary`, `--no-utxo-tables`, `--recent-chunks <N>`, `--from-chunk <A> --to-chunk <B>`, and `--no-import-chaindb`. On `aorta run`, prefix those flags with `--mithril-` (for example `--mithril-recent-chunks 3`).
+
+### NtC queries
+
+Run local state queries and transaction submission over `--socket-path`:
+
+```sh
+./aorta query --socket-path .local-mainnet/node.socket tip
+./aorta query --socket-path .local-mainnet/node.socket era
+./aorta query --socket-path .local-mainnet/node.socket epoch
+./aorta query --socket-path .local-mainnet/node.socket utxo-count
+./aorta query --socket-path .local-mainnet/node.socket mempool
+./aorta query --socket-path .local-mainnet/node.socket pparams
+./aorta query --socket-path .local-mainnet/node.socket utxos <ADDR>
+./aorta query --socket-path .local-mainnet/node.socket pool <ID>
+./aorta query --socket-path .local-mainnet/node.socket pool-state --pool-id <ID> --delegators
+./aorta query --socket-path .local-mainnet/node.socket leios-committee
+./aorta query --socket-path .local-mainnet/node.socket account <STAKE>
+./aorta query --socket-path .local-mainnet/node.socket schedule --epoch <N>
+./aorta query --socket-path .local-mainnet/node.socket block <HEIGHT|HASH>
+./aorta query --socket-path .local-mainnet/node.socket tx <HASH>
+./aorta query --socket-path .local-mainnet/node.socket submit-tx <FILE>
+```
+
+### Peer probes, devnets, and benchmarks
+
+```sh
+./aorta probe-peer --host 127.0.0.1 --port 3001 --magic 2 --headers 10 --fetch-tip
+./aorta devnet-init --out-dir .local-devnet --pools 2 --magic 42 --slot-length-ms 1000 --epoch-length 20
+./aorta bench-leios --repeat 7 --txs 3000 --votes 600 --committee 900 --plutus-steps 200000000000
+./aorta version
+./aorta help
+```
+
+## Dashboard, metrics, and health endpoints
+
+When `--metrics-addr` is set, Aorta serves:
+
+- `/` and `/dashboard` for the live operator dashboard.
+- `/api/status` for JSON node, peer, storage, sync, forge, and process telemetry.
+- `/metrics` for Prometheus scraping.
+- `/healthz` for liveness (`200` when the process is running).
+- `/readyz` for readiness (`200` when synced, `503` while syncing).
+
+## Android app
+
+`android/` packages Aorta as an ARM64 Android APK (`org.aorta.node`) supporting Preview, Preprod, and Mainnet with `5G Burst` (default), `Eco`, `Balanced`, and `Performance` power profiles.
+
+```sh
+adb install -r AortaNode-v0.1.0-android-arm64.apk
+bash android/build-apk.sh
+python3 android/preview_here.py --port 19180
+```
+
+See [android/README.md](android/README.md) for power profile behavior, NDK build details, and the local phone-frame preview server.
