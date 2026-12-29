@@ -12,9 +12,7 @@ KEYSTORE="${ANDROID_DIR}/aorta-debug.keystore"
 OUT_APK="${ANDROID_DIR}/AortaNode.apk"
 
 HEAD_SHA="$(git -C "${REPO_ROOT}" rev-parse HEAD)"
-OVERLAY_DIR="${ANDROID_DIR}/overlay"
-OVERLAY_SHA="$(find "${OVERLAY_DIR}" -type f | LC_ALL=C sort | xargs sha256sum | sha256sum | cut -c1-16)"
-NATIVE_CACHE_DIR="${BUILD_DIR}/native-cache/${HEAD_SHA}-${OVERLAY_SHA}"
+NATIVE_CACHE_DIR="${BUILD_DIR}/native-cache/${HEAD_SHA}"
 CACHED_SO="${NATIVE_CACHE_DIR}/libaorta.so"
 
 mkdir -p "${NATIVE_CACHE_DIR}"
@@ -28,7 +26,6 @@ if [[ ! -f "${CACHED_SO}" ]]; then
     trap 'rm -rf "${STAGE}"' EXIT
     mkdir -p "${STAGE}/src"
     git -C "${REPO_ROOT}" archive HEAD | tar -x -C "${STAGE}/src"
-    cp -r "${OVERLAY_DIR}/." "${STAGE}/src/"
     if [[ -d "${REPO_ROOT}/.blood/pkgs" ]]; then
         mkdir -p "${STAGE}/src/.blood"
         cp -al "${REPO_ROOT}/.blood/pkgs" "${STAGE}/src/.blood/pkgs"

@@ -11,7 +11,7 @@ All cryptography is pure Blood with zero C crypto libraries. Classical primitive
 Download the latest Linux x86_64 archive and checksum file from [GitHub Releases](https://github.com/honeycomb-Technologies/Aorta/releases), verify the SHA-256 hash, and extract `aorta`.
 
 ```sh
-ver=v0.1.0
+ver=v0.2.0
 pkg="aorta-${ver}-linux-x86_64"
 base="https://github.com/honeycomb-Technologies/Aorta/releases/download/${ver}"
 curl -fsSL "${base}/${pkg}.tar.gz" -o "${pkg}.tar.gz"
@@ -22,7 +22,7 @@ install -m 0755 "${pkg}/aorta" ./aorta
 ./aorta --version
 ```
 
-The same release publishes `AortaNode-v0.1.0-android-arm64.apk` for ARM64 Android 9 or newer devices. Verify it against the matching line in `SHA256SUMS.txt`.
+The same release publishes `AortaNode-v0.2.0-android-arm64.apk` for ARM64 Android 9 or newer devices. Verify it against the matching line in `SHA256SUMS.txt`.
 
 ## Build from source
 
@@ -342,9 +342,16 @@ When `--metrics-addr` is set, Aorta serves:
 `android/` packages Aorta as an ARM64 Android APK (`org.aorta.node`) supporting Preview, Preprod, and Mainnet with `5G Burst` (default), `Eco`, `Balanced`, and `Performance` power profiles.
 
 ```sh
-adb install -r AortaNode-v0.1.0-android-arm64.apk
+adb install -r AortaNode-v0.2.0-android-arm64.apk
 bash android/build-apk.sh
 python3 android/preview_here.py --port 19180
 ```
+
+Power profile and burst flags on `aorta run` control mobile CPU, wakeup, and peer budgets:
+
+- `--power-profile <performance|balanced|eco>` sets wakeup intervals and peer limits (default `performance`).
+- `--burst-sync` catches up to tip, writes an optional offline snapshot, and exits cleanly.
+- `--burst-snapshot-dir <DIR>` writes static `dashboard.html` and `status.json` snapshots for offline viewing.
+- `--burst-timeout-secs <SECS>` bounds `--burst-sync` runtime before clean shutdown (default `180`).
 
 See [android/README.md](android/README.md) for power profile behavior, NDK build details, and the local phone-frame preview server.

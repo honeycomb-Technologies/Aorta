@@ -953,6 +953,33 @@ priv fn HttpConn.close_quiet(
     std.sys.Net.close_quiet(move fd)
 }
 
+priv fn http_poll_wait_ns(profile: PowerProfile, conn_count: u64) -> u64 {
+    if conn_count > 0u64 {
+        return HTTP_POLL_STEP_NS
+    }
+    match profile {
+        .Performance => HTTP_POLL_STEP_NS,
+        .Balanced => 250_000_000u64,
+        .Eco => 1_000_000_000u64,
+    }
+}
+
+priv fn dashboard_sample_step_ns(profile: PowerProfile) -> u64 {
+    match profile {
+        .Performance => DASHBOARD_SAMPLE_STEP_NS,
+        .Balanced => 10_000_000_000u64,
+        .Eco => 15_000_000_000u64,
+    }
+}
+
+priv fn dashboard_poll_ms(profile: PowerProfile) -> u64 {
+    match profile {
+        .Performance => 2_000u64,
+        .Balanced => 5_000u64,
+        .Eco => 10_000u64,
+    }
+}
+
 priv fn step_http_conn_read(
     mut c: HttpConn,
     mut poller: std.sys.Poller,
@@ -961,6 +988,7 @@ priv fn step_http_conn_read(
     mut chunk: std.bytes.Bytes,
     now_ns: u64,
     has_index: bool,
+    dash_poll_ms: u64,
 ) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, sql.Db } {
     if now_ns >= c.deadline_ns {
         return false
@@ -1053,7 +1081,13 @@ priv fn step_http_conn_read(
     } else {
         ProcessTelemetry.empty()
     }
-    let resp: str = route_metrics_http_with_index(req, snap, proc_stats, hist, sched_override, has_index)
+    let resp: str = match req {
+        .Some(r) if (r.method == "GET" || r.method == "HEAD") && (r.path == "/" || r.path == "/dashboard") => {
+            let html: str = render_dashboard_html_with_poll_ms(snap, proc_stats, hist, dash_poll_ms)
+            build_http_response_no_cache("200 OK", "text/html; charset=utf-8", html, r.method == "HEAD")
+        }
+        _ => route_metrics_http_with_index(req, snap, proc_stats, hist, sched_override, has_index),
+    }
     c.resp_bytes = std.bytes.Bytes.from_vec(std.bytes.of_str(resp))
     c.send_off = 0u64
     c.phase = .Writing
@@ -1168,13 +1202,13 @@ priv fn run_schedule_background_worker(
     while worker_stop.load(.Relaxed) == 0u64 && shutdown_flag.load(.Relaxed) == 0u64 {
         let inp_opt: Option<ScheduleWorkerInput> = metrics.with(|m| m.read_schedule_input())
         let .Some(inp) = inp_opt else {
-            if !worker_sleep_ms(25i64) {
+            if !worker_sleep_ms(500i64) {
                 break
             }
             continue
         }
         if !inp.is_bp || inp.vrf_skey_path.is_empty() || inp.praos_params.epoch_length == 0u64 {
-            if !worker_sleep_ms(25i64) {
+            if !worker_sleep_ms(500i64) {
                 break
             }
             continue
@@ -1183,7 +1217,7 @@ priv fn run_schedule_background_worker(
         let target_opt: Option<(u64, aorta_consensus.Nonce, u64, u64)> =
             metrics.with(|m| worker_pick_pending_target(m, inp))
         let .Some((target_ep, target_nonce, target_pool_stake, target_total_stake)) = target_opt else {
-            if !worker_sleep_ms(25i64) {
+            if !worker_sleep_ms(500i64) {
                 break
             }
             continue
@@ -1431,6 +1465,16 @@ priv fn run_metrics_http_poll_loop(
     has_index: bool,
     shutdown_flag: std.sync.Atomic<u64>,
 ) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.tasks.Tasks, sql.Db } {
+    run_metrics_http_poll_loop_with_profile(move listener, metrics, has_index, .Performance, shutdown_flag)
+}
+
+pub fn run_metrics_http_poll_loop_with_profile(
+    move listener: std.os.Fd,
+    metrics: std.sync.Shared<NodeMetrics>,
+    has_index: bool,
+    profile: PowerProfile,
+    shutdown_flag: std.sync.Atomic<u64>,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.tasks.Tasks, sql.Db } {
     defer std.sys.Net.close_quiet(move listener)
     let nb_res: Result<(), std.sys.IoError> = try {
         std.sys.Net.set_nonblocking(listener, true)?
@@ -1466,12 +1510,21 @@ priv fn run_metrics_http_poll_loop(
         return ()
     }
 
+    let is_bp_node: bool = metrics.with(|m| m.is_block_producer.load(.Relaxed) != 0u64)
+    if !is_bp_node {
+        metrics.with(|m| m.schedule_set_worker_active(0u64))
+    }
+    let sample_step_ns: u64 = dashboard_sample_step_ns(profile)
+    let dash_poll_ms: u64 = dashboard_poll_ms(profile)
+    let demand_gate_telemetry: bool = !(profile is .Performance)
     let worker_stop = std.sync.Atomic.new(0u64)
     scope {
             let sched_worker = fork {
-                let mw = metrics.share()
-                defer mw.release()
-                run_schedule_background_worker(mw, worker_stop, shutdown_flag)
+                if is_bp_node {
+                    let mw = metrics.share()
+                    defer mw.release()
+                    run_schedule_background_worker(mw, worker_stop, shutdown_flag)
+                }
             }
 
             let conns: std.sync.Channel<HttpConn> = std.sync.Channel.new<HttpConn>(HTTP_MAX_CONNS)
@@ -1480,7 +1533,9 @@ priv fn run_metrics_http_poll_loop(
             let events: Vec<std.sys.PollEvent> = Vec.with_capacity(32u64)
             let read_chunk: std.bytes.Bytes = std.bytes.Bytes.with_capacity(512u64)
             let dash_hist: DashboardHistory = DashboardHistory.new()
-            dash_hist.last_sample_ns = std.sys.Clock.now()
+            let now_init: u64 = std.sys.Clock.now()
+            let last_dashboard_req_ns: u64 = now_init
+            dash_hist.last_sample_ns = now_init
             dash_hist.record_sample(
                 read_linux_self_telemetry(),
                 metrics.with(|m| m.mempool_bytes.load(.Relaxed)),
@@ -1488,27 +1543,31 @@ priv fn run_metrics_http_poll_loop(
 
             while shutdown_flag.load(.Relaxed) == 0u64 {
                 events.clear()
+                let wait_ns: u64 = http_poll_wait_ns(profile, conn_count)
                 let pr: Result<u64, std.sys.IoError> = try {
-                    Result.Ok(std.sys.Poll.wait(mut poller, mut events, .Some(HTTP_POLL_STEP_NS))?)
+                    Result.Ok(std.sys.Poll.wait(mut poller, mut events, .Some(wait_ns))?)
                 } catch {
                     err => Result.Err(err),
                 }
                 let now_ns: u64 = std.sys.Clock.now()
-                if now_ns >= dash_hist.last_sample_ns + DASHBOARD_SAMPLE_STEP_NS {
-                    dash_hist.last_sample_ns = now_ns
-                    dash_hist.record_sample(
-                        read_linux_self_telemetry(),
-                        metrics.with(|m| m.mempool_bytes.load(.Relaxed)),
-                    )
-                }
 
                 let accept_ready: bool = false
                 if pr is .Ok(_) {
                     for ev in events {
                         if ev.token.raw == HTTP_LISTENER_TOKEN.raw {
                             accept_ready = true
+                            last_dashboard_req_ns = now_ns
                         }
                     }
+                }
+                let telemetry_active: bool = !demand_gate_telemetry
+                    || now_ns <= last_dashboard_req_ns + 30_000_000_000u64
+                if telemetry_active && now_ns >= dash_hist.last_sample_ns + sample_step_ns {
+                    dash_hist.last_sample_ns = now_ns
+                    dash_hist.record_sample(
+                        read_linux_self_telemetry(),
+                        metrics.with(|m| m.mempool_bytes.load(.Relaxed)),
+                    )
                 }
 
                 if conn_count > 0u64 {
@@ -1538,7 +1597,7 @@ priv fn run_metrics_http_poll_loop(
                             false
                         } else if is_ready {
                             match c.phase {
-                                .Reading => step_http_conn_read(mut c, mut poller, metrics, dash_hist, mut read_chunk, now_ns, has_index),
+                                .Reading => step_http_conn_read(mut c, mut poller, metrics, dash_hist, mut read_chunk, now_ns, has_index, dash_poll_ms),
                                 .Writing => step_http_conn_write(mut c, now_ns),
                             }
                         } else {
@@ -1605,7 +1664,7 @@ priv fn run_metrics_http_poll_loop(
                                     resp_bytes: std.bytes.Bytes.new(),
                                     send_off: 0u64,
                                 }
-                                let keep: bool = step_http_conn_read(mut c, mut poller, metrics, dash_hist, mut read_chunk, std.sys.Clock.now(), has_index)
+                                let keep: bool = step_http_conn_read(mut c, mut poller, metrics, dash_hist, mut read_chunk, std.sys.Clock.now(), has_index, dash_poll_ms)
                                 if keep {
                                     match conns.try_send(move c) {
                                         .Ok(()) => conn_count += 1u64,
@@ -1687,4 +1746,40 @@ priv fn run_metrics_http_server(
         err => Result.Err(err),
     }
     let _ = mem_res is .Ok(_)
+}
+
+pub fn write_burst_snapshot_files(
+    dir: str,
+    metrics: std.sync.Shared<NodeMetrics>,
+) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let mk_res: Result<(), std.sys.IoError> = try {
+        std.sys.Fs.make_dir_all(dir)?
+        Result.Ok(())
+    } catch {
+        err => Result.Err(err),
+    }
+    if mk_res is .Err(_) {
+        return false
+    }
+    let snap: MetricsSnapshot = metrics.with(|m| m.snapshot())
+    let proc_stats: ProcessTelemetry = read_linux_self_telemetry()
+    let hist: DashboardHistory = DashboardHistory.new()
+    hist.record_sample(proc_stats, snap.mempool_bytes)
+    let html: str = render_dashboard_html_with_poll_ms(snap, proc_stats, hist, 0u64)
+    let status_json: str = snap.render_status_json(proc_stats)
+    let html_path: str = std.path.join(dir, "dashboard.html")
+    let status_path: str = std.path.join(dir, "status.json")
+    let w_html: Result<(), std.sys.IoError> = try {
+        std.sys.Fs.write_atomic(html_path, std.bytes.of_str(html).view_of())?
+        Result.Ok(())
+    } catch {
+        err => Result.Err(err),
+    }
+    let w_status: Result<(), std.sys.IoError> = try {
+        std.sys.Fs.write_atomic(status_path, std.bytes.of_str(status_json).view_of())?
+        Result.Ok(())
+    } catch {
+        err => Result.Err(err),
+    }
+    (w_html is .Ok(_)) && (w_status is .Ok(_))
 }
