@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-REPO_ROOT="/home/burgess/Work/Aorta"
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 ANDROID_DIR="${REPO_ROOT}/android"
 BUILD_DIR="${ANDROID_DIR}/build"
 SDK_DIR="${ANDROID_HOME:-/mnt/data/SDKs/Android/Sdk}"
@@ -20,7 +20,11 @@ CACHED_SO="${NATIVE_CACHE_DIR}/libaorta.so"
 mkdir -p "${NATIVE_CACHE_DIR}"
 
 if [[ ! -f "${CACHED_SO}" ]]; then
-    STAGE="$(mktemp -d /mnt/data/aorta-android-build.XXXXXX)"
+    STAGE_BASE="${TMPDIR:-/tmp}"
+    if [[ -d /mnt/data && -w /mnt/data ]]; then
+        STAGE_BASE="/mnt/data"
+    fi
+    STAGE="$(mktemp -d "${STAGE_BASE}/aorta-android-build.XXXXXX")"
     trap 'rm -rf "${STAGE}"' EXIT
     mkdir -p "${STAGE}/src/.blood" "${STAGE}/db"
     git -C "${REPO_ROOT}" archive HEAD | tar -x -C "${STAGE}/src"
