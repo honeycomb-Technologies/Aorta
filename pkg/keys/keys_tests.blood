@@ -1723,3 +1723,139 @@ test "pq_vrf_envelope_roundtrip_and_strict_file_loads" {
     }
 }
 
+test "PoolCredentials and KesAgentServer sign valid Mithril vk_pop and reject invalid bytes non-destructively" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("km")?
+        defer dir.close_quiet()
+        let sock_path = std.path.join(dir.path(), "m.s")
+
+        let cold_seed: [u8; 32] = [0x41u8; 32]
+        let vrf_seed_raw: [u8; 32] = [0x42u8; 32]
+        let kes_seed_raw: [u8; 32] = [0x43u8; 32]
+
+        let probe_seed_buf = kes_seed_raw
+        let probe_sk = aorta_crypto.Sum6KesSecretKey.from_seed(aorta_crypto.SecretSeed.from_mut_bytes(mut probe_seed_buf))?
+        let kes_vk = probe_sk.public_key()
+        probe_sk.wipe()
+
+        let (opcert, cold_vk) = test_sign_opcert(cold_seed, kes_vk, 1u64, aorta_types.KesPeriod { raw: 5u64 })?
+
+        let ikm: [u8; 32] = [0x55u8; 32]
+        let bls_sk = aorta_crypto.bls12_381_mithril_keygen(mut ikm)?
+        let (bls_vk, bls_pop) = aorta_crypto.bls12_381_mithril_vk_and_pop(bls_sk)?
+        let vk_pop: [u8; 192] = [0u8; 192]
+        for i in 0u64..96u64 {
+            vk_pop[i] = bls_vk[i]
+            vk_pop[96u64 + i] = bls_pop[i]
+        }
+        let bad_vk_pop: [u8; 192] = vk_pop
+        bad_vk_pop[120] = bad_vk_pop[120] ^ 1u8
+
+        let vrf_buf = vrf_seed_raw
+        let (_, vrf_sk) = aorta_crypto.vrf_keypair_from_seed(aorta_crypto.SecretSeed.from_mut_bytes(mut vrf_buf))?
+        let kes_buf = kes_seed_raw
+        let kes_res: Result<aorta_crypto.Sum6KesSecretKey, aorta_crypto.CryptoError> = try {
+            Result.Ok(aorta_crypto.Sum6KesSecretKey.from_seed(aorta_crypto.SecretSeed.from_mut_bytes(mut kes_buf))?)
+        } catch {
+            e => Result.Err(e),
+        }
+        let local_kes = match move kes_res {
+            .Ok(k) => move k,
+            .Err(e) => {
+                vrf_sk.wipe()
+                fail e
+            }
+        }
+        let creds = PoolCredentials.from_keys(cold_vk, move vrf_sk, move local_kes, opcert.clone())?
+
+        let (creds_after_bad, bad_res) = PoolCredentials.sign_mithril_vk_pop(move creds, aorta_types.KesPeriod { raw: 7u64 }, bad_vk_pop)?
+        assert bad_res == .Err(.CryptoFailure)
+        let (creds_after_ok, ok_res) = PoolCredentials.sign_mithril_vk_pop(move creds_after_bad, aorta_types.KesPeriod { raw: 7u64 }, vk_pop)?
+        let local_sig: aorta_crypto.Sum6KesSignature = match ok_res {
+            .Ok(s) => s,
+            .Err(e) => {
+                creds_after_ok.wipe()
+                fail e
+            }
+        }
+        assert aorta_crypto.sum6_kes_verify(
+            kes_vk,
+            aorta_types.KesPeriod { raw: 2u64 },
+            vk_pop,
+            local_sig,
+        ) == .Valid
+        creds_after_ok.wipe()
+
+        let ready = std.sync.Channel.new<u64>(1u64)
+        defer std.sync.Channel.release(move ready)
+        let root_sink = ready.sink()
+        defer std.sync.Sink.release(move root_sink)
+        let srv_sock = sock_path.clone()
+        let srv_opcert = opcert.clone()
+        let srv_kes_seed = kes_seed_raw
+
+        scope {
+            let server_task = fork {
+                let s = std.sync.Sink.share(root_sink)
+                defer std.sync.Sink.release(move s)
+                provide { std.sys.Unix.Live } {
+                    let sb = srv_kes_seed
+                    let sk = try {
+                        aorta_crypto.Sum6KesSecretKey.from_seed(aorta_crypto.SecretSeed.from_mut_bytes(mut sb))?
+                    } catch {
+                        _ => fail KeyError.CryptoFailure,
+                    }
+                    let srv = KesAgentServer.bind(srv_sock, move sk, srv_opcert, cold_vk, PeerPolicy.current_process())?
+                    assert s.send(1u64).is_ok()
+                    let done = srv.serve_until_shutdown()?
+                    let final_rel = done.current_rel_kes_period()
+                    done.close()
+                    final_rel
+                }
+            }
+            let ready_res: Result<u64, std.sync.ChannelClosed> = try {
+                Result.Ok(ready.recv()?)
+            } catch {
+                e => Result.Err(e),
+            }
+            match ready_res {
+                .Ok(v) => assert v == 1u64,
+                .Err(e) => {
+                    std.tasks.Task.cancel(move server_task)
+                    fail e
+                }
+            }
+            let body_res: Result<(), KeyError> = try {
+                let bad_agent_err: Option<KeyError> = try {
+                    let _ = kes_agent_sign_mithril_registration(sock_path, aorta_types.KesPeriod { raw: 8u64 }, bad_vk_pop)?
+                    .None
+                } catch {
+                    e => .Some(e),
+                }
+                assert bad_agent_err == .Some(.CryptoFailure)
+
+                let agent_sig = kes_agent_sign_mithril_registration(sock_path, aorta_types.KesPeriod { raw: 8u64 }, vk_pop)?
+                assert aorta_crypto.sum6_kes_verify(
+                    kes_vk,
+                    aorta_types.KesPeriod { raw: 3u64 },
+                    vk_pop,
+                    agent_sig,
+                ) == .Valid
+
+                let cli = KesAgentClient.new(sock_path, PeerPolicy.current_process())
+                cli.shutdown()?
+                .Ok(())
+            } catch {
+                e => .Err(e),
+            }
+            match body_res {
+                .Ok(()) => assert std.tasks.Task.join(move server_task)? == 3u64,
+                .Err(e) => {
+                    std.tasks.Task.cancel(move server_task)
+                    fail e
+                }
+            }
+        }
+    }
+}
+
