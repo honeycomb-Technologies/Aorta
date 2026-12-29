@@ -30,6 +30,9 @@ priv const INBOUND_IDLE_NO_ACTIVITY_NS: u64 = 120_000_000_000u64
 priv const NTC_WORKER_COUNT: u64 = 6u64
 priv const NTC_ACCEPT_QUEUE_CAP: u64 = 32u64
 priv const BLOCK_FETCH_BATCH_SPAN: u64 = 64u64
+priv const BLOCK_FETCH_CATCHUP_BATCH_SPAN: u64 = 256u64
+priv const SQLITE_CATCHUP_BATCH_LIMIT: u64 = 256u64
+priv const PREVERIFY_PARALLEL_WORKERS: u64 = 4u64
 priv const CHAIN_SYNC_PIPELINE_WINDOW: u64 = aorta_ouroboros.CHAIN_SYNC_DEFAULT_MAX_PIPELINE
 priv const CHAIN_SYNC_CATCHUP_SLOT_GAP: u64 = 200u64
 priv const CHAIN_SYNC_BATCH_WAIT_NS: u64 = 1_500_000_000u64
@@ -68,7 +71,7 @@ pub const LEIOS_VERIFY_WORKERS: u64 = 16u64
 
 pub linear enum NodeCommand {
     SlotTick { slot: aorta_types.SlotNo },
-    InboundBlock { envelope_wire: Vec<u8> },
+    InboundBlock { envelope_wire: Vec<u8>, prepared: Option<PreparedInboundBlock> },
     SubmitTx {
         era_id: u16,
         tx_cbor: Vec<u8>,
@@ -891,6 +894,149 @@ priv fn send_cmd_quiet(sink: std.sync.Sink<NodeCommand>, move cmd: NodeCommand) 
             false
         }
     }
+}
+
+priv fn send_inbound_block_with_retry(
+    sink: std.sync.Sink<NodeCommand>,
+    move envelope_wire: Vec<u8>,
+    move prepared: Option<PreparedInboundBlock>,
+    shutdown_flag: std.sync.Atomic<u64>,
+) -> bool needs { std.sys.Clock } {
+    let cur: NodeCommand = .InboundBlock { envelope_wire, prepared }
+    match sink.send(move cur) {
+        .Ok(()) => return true,
+        .Err(.Closed { item }) => {
+            item.drop_quiet()
+            return false
+        }
+        .Err(.Full { item }) => {
+            cur = move item
+        }
+    }
+    for _ in 0u64..100u64 {
+        if shutdown_flag.load(.Relaxed) != 0u64 {
+            cur.drop_quiet()
+            return false
+        }
+        sleep_interruptible(5u64, shutdown_flag)
+        match sink.send(move cur) {
+            .Ok(()) => return true,
+            .Err(.Closed { item }) => {
+                item.drop_quiet()
+                return false
+            }
+            .Err(.Full { item }) => {
+                cur = move item
+            }
+        }
+    }
+    cur.drop_quiet()
+    false
+}
+
+priv fn prepare_chunk_off_core(
+    blocks: [Vec<u8>],
+    start: u64,
+    end: u64,
+    byron_pm: Option<u32>,
+    praos_params: aorta_consensus.PraosParams,
+    expanded_enabled: bool,
+) -> Vec<Option<PreparedInboundBlock>> {
+    let out: Vec<Option<PreparedInboundBlock>> = Vec.with_capacity(end - start)
+    for i in start..end {
+        out.push(prepare_inbound_block_off_core(
+            blocks[i].view_of(),
+            byron_pm,
+            praos_params,
+            expanded_enabled,
+        ))
+    }
+    out
+}
+
+priv fn run_prepare_workers(
+    chunk_idx: u64,
+    worker_count: u64,
+    blocks: [Vec<u8>],
+    byron_pm: Option<u32>,
+    praos_params: aorta_consensus.PraosParams,
+    expanded_enabled: bool,
+    res_sink: std.sync.Sink<(u64, Vec<Option<PreparedInboundBlock>>)>,
+) needs { std.tasks.Tasks } {
+    if chunk_idx >= worker_count {
+        return ()
+    }
+    let total: u64 = blocks.len()
+    let start: u64 = (total * chunk_idx) / worker_count
+    let end: u64 = (total * (chunk_idx + 1u64)) / worker_count
+    let slice_copy: Vec<Vec<u8>> = Vec.with_capacity(end - start)
+    for i in start..end {
+        slice_copy.push(blocks[i].clone())
+    }
+    scope {
+        let w = fork {
+            let s = std.sync.Sink.share(res_sink)
+            defer std.sync.Sink.release(move s)
+            let chunk_res = prepare_chunk_off_core(
+                slice_copy.view_of(),
+                0u64,
+                slice_copy.len(),
+                byron_pm,
+                praos_params,
+                expanded_enabled,
+            )
+            let _ = s.send((chunk_idx, move chunk_res))
+        }
+        run_prepare_workers(
+            chunk_idx + 1u64,
+            worker_count,
+            blocks,
+            byron_pm,
+            praos_params,
+            expanded_enabled,
+            res_sink,
+        )
+        std.tasks.Task.join_ok(move w)
+    }
+}
+
+priv fn prepare_inbound_batch_off_core(
+    blocks: [Vec<u8>],
+    byron_pm: Option<u32>,
+    praos_params: aorta_consensus.PraosParams,
+    expanded_enabled: bool,
+) -> Vec<Option<PreparedInboundBlock>> needs { std.tasks.Tasks } {
+    let total: u64 = blocks.len()
+    if total <= 4u64 {
+        return prepare_chunk_off_core(blocks, 0u64, total, byron_pm, praos_params, expanded_enabled)
+    }
+    let want_workers: u64 = (total + 3u64) / 4u64
+    let workers: u64 = if want_workers < PREVERIFY_PARALLEL_WORKERS { want_workers } else { PREVERIFY_PARALLEL_WORKERS }
+    let res_ch = std.sync.Channel.new<(u64, Vec<Option<PreparedInboundBlock>>)>(workers)
+    let res_sink = res_ch.sink()
+    run_prepare_workers(0u64, workers, blocks, byron_pm, praos_params, expanded_enabled, res_sink)
+    std.sync.Sink.release(move res_sink)
+    let parts: Vec<Option<Vec<Option<PreparedInboundBlock>>>> = Vec.with_capacity(workers)
+    for _ in 0u64..workers {
+        parts.push(.None)
+    }
+    for _ in 0u64..workers {
+        if res_ch.try_recv() is .Ok((cidx, chunk_vec)) {
+            if cidx < workers {
+                parts[cidx] = .Some(move chunk_vec)
+            }
+        }
+    }
+    std.sync.Channel.close_drain(move res_ch, |move _| {})
+    let out: Vec<Option<PreparedInboundBlock>> = Vec.with_capacity(total)
+    for ci in 0u64..workers {
+        if std.mem.replace(mut parts[ci], .None) is .Some(chunk_vec) {
+            for item in move chunk_vec {
+                out.push(move item)
+            }
+        }
+    }
+    out
 }
 
 priv fn send_reply_quiet<R: std.Portable>(move reply: std.sync.Sink<R>, move value: R) {
@@ -4078,9 +4224,9 @@ priv fn try_claim_block_fetch(
         if found_in_flight {
             return .InFlight
         }
-        if st.in_flight.len() >= 64u64 {
-            let trimmed: Vec<(aorta_types.Hash32, u64)> = Vec.with_capacity(64u64)
-            for i in 32u64..st.in_flight.len() {
+        if st.in_flight.len() >= 1024u64 {
+            let trimmed: Vec<(aorta_types.Hash32, u64)> = Vec.with_capacity(1024u64)
+            for i in 512u64..st.in_flight.len() {
                 trimmed.push(st.in_flight[i])
             }
             st.in_flight = move trimmed
@@ -4108,9 +4254,9 @@ priv fn mark_block_adopted(
                 return ()
             }
         }
-        if st.adopted.len() >= 256u64 {
-            let kept: Vec<aorta_types.Hash32> = Vec.with_capacity(256u64)
-            for i in 128u64..st.adopted.len() {
+        if st.adopted.len() >= 2048u64 {
+            let kept: Vec<aorta_types.Hash32> = Vec.with_capacity(2048u64)
+            for i in 1024u64..st.adopted.len() {
                 kept.push(st.adopted[i])
             }
             st.adopted = move kept
@@ -4447,6 +4593,7 @@ priv fn run_peer_session(
     local_ps_mode: aorta_ouroboros.PeerSharingMode,
     peras_enabled: bool,
     experimental_protocols_enabled: bool,
+    expanded_enabled: bool,
     allow_loopback: bool,
     mailboxes: std.sync.Shared<std.sync.Mutex<PeerWorkerMailboxes>>,
     event_sink: std.sync.Sink<PeerSessionEvent>,
@@ -4599,7 +4746,7 @@ priv fn run_peer_session(
                                     g.register_peer(gov_peer_id, now_ms)
                                 })
                                 block_fetch_sched.with_mutex(|mut s| {
-                                    s.set_peer_budget(gov_peer_id, 64u64, 16_777_216u64)
+                                    s.set_peer_budget(gov_peer_id, 256u64, 33_554_432u64)
                                 })
                                 gov_registered = true
                                 sess_byron_tip = if isect_pt is .Origin {
@@ -5355,13 +5502,18 @@ priv fn run_peer_session(
                 let last_tip_slot: u64 = tip_slot_or_zero(tip)
                 let future_rejected: bool = false
                 let cs_err: bool = false
-                while batch_pts.len() < BLOCK_FETCH_BATCH_SPAN && last_slot < last_tip_slot {
+                let eff_batch_span: u64 = if last_tip_slot > first_slot.raw && (last_tip_slot - first_slot.raw) >= CHAIN_SYNC_CATCHUP_SLOT_GAP {
+                    BLOCK_FETCH_CATCHUP_BATCH_SPAN
+                } else {
+                    BLOCK_FETCH_BATCH_SPAN
+                }
+                while batch_pts.len() < eff_batch_span && last_slot < last_tip_slot {
                     if shutdown_flag.load(.Relaxed) != 0u64 {
                         break
                     }
                     let catching_up: bool = last_tip_slot > last_slot && (last_tip_slot - last_slot) >= CHAIN_SYNC_CATCHUP_SLOT_GAP
                     if catching_up && ((sess.chain_sync.state is .Idle) || (sess.chain_sync.state is .CanAwait)) {
-                        let remaining: u64 = BLOCK_FETCH_BATCH_SPAN - batch_pts.len()
+                        let remaining: u64 = eff_batch_span - batch_pts.len()
                         let target: u64 = if remaining < CHAIN_SYNC_PIPELINE_WINDOW { remaining } else { CHAIN_SYNC_PIPELINE_WINDOW }
                         let pipe_res: Result<u64, aorta_net.NetError> = try {
                             Result.Ok(sess.chain_sync.pipeline_requests(mut bearer, target)?)
@@ -5541,22 +5693,24 @@ priv fn run_peer_session(
                         if blocks.len() < batch_pts.len() {
                             release_batch_claims(recent_blocks, batch_pts.view_of(), blocks.len())
                         }
+                        let byron_pm: Option<u32> = match byron_pbft_template {
+                            .Some(st) => .Some(st.protocol_magic.to_u32()),
+                            .None => .None,
+                        }
+                        let prepared_batch = prepare_inbound_batch_off_core(
+                            blocks.view_of(),
+                            byron_pm,
+                            praos_params,
+                            expanded_enabled,
+                        )
                         for bi in 0u64..blocks.len() {
                             let blk_wire = blocks[bi]
-                            let sent_ok: bool = send_cmd_quiet(cmd_sink, .InboundBlock { envelope_wire: blk_wire.clone() })
-                            if !sent_ok {
-                                for _ in 0u64..50u64 {
-                                    if shutdown_flag.load(.Relaxed) != 0u64 {
-                                        break
-                                    }
-                                    sleep_interruptible(10u64, shutdown_flag)
-                                    if send_cmd_quiet(cmd_sink, .InboundBlock { envelope_wire: blk_wire.clone() }) {
-                                        sent_ok = true
-                                        break
-                                    }
-                                }
+                            let prep_item: Option<PreparedInboundBlock> = if bi < prepared_batch.len() {
+                                std.mem.replace(mut prepared_batch[bi], .None)
+                            } else {
+                                .None
                             }
-                            if !sent_ok {
+                            if !send_inbound_block_with_retry(cmd_sink, blk_wire.clone(), move prep_item, shutdown_flag) {
                                 release_batch_claims(recent_blocks, batch_pts.view_of(), bi)
                                 break
                             }
@@ -5620,6 +5774,7 @@ priv fn run_outbound_slot_worker(
     byron_pbft_template: Option<aorta_consensus.ByronPbftState>,
     peras_enabled: bool,
     experimental_protocols_enabled: bool,
+    expanded_enabled: bool,
     cmd_sink: std.sync.Sink<NodeCommand>,
     rpc_sink: std.sync.Sink<NodeCommand>,
     metrics: std.sync.Shared<NodeMetrics>,
@@ -5647,6 +5802,7 @@ priv fn run_outbound_slot_worker(
                         peer_sharing_mode,
                         peras_enabled,
                         experimental_protocols_enabled,
+                        expanded_enabled,
                         allow_loopback,
                         mailboxes,
                         done_sink,
@@ -6365,6 +6521,7 @@ priv fn run_outbound_workers_and_governor(
     local_ps_mode: aorta_ouroboros.PeerSharingMode,
     peras_enabled: bool,
     experimental_protocols_enabled: bool,
+    expanded_enabled: bool,
     allow_loopback: bool,
     enable_rotation: bool,
     targets: aorta_net.GovernorTargets,
@@ -6413,7 +6570,7 @@ priv fn run_outbound_workers_and_governor(
             let gsg = genesis_sync_gov.share(); defer std.sync.Shared.release_mutex(move gsg)
             let bfs = block_fetch_sched.share(); defer std.sync.Shared.release_mutex(move bfs)
             let ct = canon_tail.share(); defer std.sync.Shared.release_mutex(move ct)
-            run_outbound_slot_worker(next_slot, mb, ds, magic, slot_clock, byron_slots_per_epoch, praos_params, byron_pbft_template, peras_enabled, experimental_protocols_enabled, s, rs, m, sp, lf, rb, gsg, bfs, ct, shutdown_flag)
+            run_outbound_slot_worker(next_slot, mb, ds, magic, slot_clock, byron_slots_per_epoch, praos_params, byron_pbft_template, peras_enabled, experimental_protocols_enabled, expanded_enabled, s, rs, m, sp, lf, rb, gsg, bfs, ct, shutdown_flag)
         }
         let rem_ch = run_outbound_workers_and_governor(
             next_slot + 1u64,
@@ -6427,6 +6584,7 @@ priv fn run_outbound_workers_and_governor(
             local_ps_mode,
             peras_enabled,
             experimental_protocols_enabled,
+            expanded_enabled,
             allow_loopback,
             enable_rotation,
             targets,
@@ -6459,6 +6617,7 @@ priv fn run_peer_governor_loop(
     local_ps_mode: aorta_ouroboros.PeerSharingMode,
     peras_enabled: bool,
     experimental_protocols_enabled: bool,
+    expanded_enabled: bool,
     allow_loopback: bool,
     targets_override: Option<aorta_net.GovernorTargets>,
     shared_peers: std.sync.Shared<std.sync.Mutex<Vec<aorta_ouroboros.PeerAddress>>>,
@@ -6505,6 +6664,7 @@ priv fn run_peer_governor_loop(
         local_ps_mode,
         peras_enabled,
         experimental_protocols_enabled,
+        expanded_enabled,
         allow_loopback,
         enable_rotation,
         targets,
@@ -6643,8 +6803,8 @@ pub fn dispatch_node_command(
             }
             (move next_core, true)
         }
-        .InboundBlock { envelope_wire } => {
-            if core.on_inbound_block(envelope_wire) is .Rejected { reason } {
+        .InboundBlock { envelope_wire, prepared } => {
+            if core.on_prepared_inbound_block_with_leios_vote(envelope_wire, move prepared).0 is .Rejected { reason } {
                 core.logger.warn("chain", "rejected inbound block", [kv_str("reason", reason)])
             }
             (move core, true)
@@ -7385,6 +7545,38 @@ priv fn run_mithril_signer_loop(
     }
 }
 
+priv fn flush_pending_sqlite_batch(
+    mut pending_batch: SqliteReplayBatch,
+    mut pending_last_slot: u64,
+    mut pending_last_bno: u64,
+    mut pending_tx_cnt: u64,
+    mut cached_idx_stats: SqliteIndexStats,
+    active_core: NodeCore,
+) needs { sql.Db, std.sys.Clock, std.sys.Stdio } {
+    if pending_batch.is_empty() {
+        return ()
+    }
+    let committed_cnt: u64 = pending_batch.blocks.len()
+    let batch_to_write = std.mem.replace(mut pending_batch, SqliteReplayBatch.new())
+    let w_res = try { sqlite_index_commit_batch(batch_to_write)? }
+    if w_res is .Err(werr) {
+        active_core.logger.warn("index", "SQLite block batch write failed", [kv_str("error", "${werr}")])
+    } else if cached_idx_stats.blocks == 0u64 || pending_last_bno > cached_idx_stats.tip_height {
+        cached_idx_stats.blocks += committed_cnt
+        cached_idx_stats.tip_height = pending_last_bno
+        cached_idx_stats.tip_slot = pending_last_slot
+        cached_idx_stats.txs += pending_tx_cnt
+    } else {
+        if (try { sqlite_index_stats()? }) is .Ok(st) {
+            cached_idx_stats = st
+        }
+    }
+    pending_last_slot = 0u64
+    pending_last_bno = 0u64
+    pending_tx_cnt = 0u64
+    sync_metrics_from_index_stats(active_core.metrics, cached_idx_stats)
+}
+
 priv fn run_node_active_scope(
     move init_core: NodeCore,
     sig_watcher_opt: Option<std.sys.SignalWatcher>,
@@ -7514,7 +7706,7 @@ priv fn run_node_active_scope(
             let ct = canon_tail.share()
             defer std.sync.Shared.release_mutex(move ct)
             if enable_peer_sync {
-                run_peer_governor_loop(initial_topo, magic, slot_clock, byron_slots_per_epoch, praos_params, byron_pbft_template, local_ps_mode, peras_enabled, experimental_protocols_enabled, allow_loopback_ps, governor_targets_opt, sp, lf, rb, gsg, bfs, ct, s, rs, m, external_shutdown)
+                run_peer_governor_loop(initial_topo, magic, slot_clock, byron_slots_per_epoch, praos_params, byron_pbft_template, local_ps_mode, peras_enabled, experimental_protocols_enabled, expanded_enabled, allow_loopback_ps, governor_targets_opt, sp, lf, rb, gsg, bfs, ct, s, rs, m, external_shutdown)
             }
         }
 
@@ -7552,6 +7744,10 @@ priv fn run_node_active_scope(
                         [kv_str("path", idx_path), kv_u64("blocks", st1.blocks), kv_u64("txs", st1.txs)],
                     )
 
+                    let pending_sql_batch = SqliteReplayBatch.new()
+                    let pending_sql_last_slot: u64 = 0u64
+                    let pending_sql_last_bno: u64 = 0u64
+                    let pending_sql_tx_cnt: u64 = 0u64
                     let keep_loop: bool = true
                     while keep_loop {
                         let (after_sig, sig_keep) = poll_pending_signals(sig_watcher_opt, move active_core, external_shutdown)
@@ -7566,11 +7762,13 @@ priv fn run_node_active_scope(
                                     rpc_drained = true
                                     let (next_core, keep_running) = match move rcmd {
                                         .LocalQuery { query_cbor, query_version, reply } => {
+                                            flush_pending_sqlite_batch(mut pending_sql_batch, mut pending_sql_last_slot, mut pending_sql_last_bno, mut pending_sql_tx_cnt, mut cached_idx_stats, active_core)
                                             let resp = active_core.on_local_query_with_index_for_version(query_cbor.view_of(), query_version)
                                             send_reply_quiet(move reply, move resp)
                                             (move active_core, true)
                                         }
                                         .LsqQueryPin { pin_id, query_cbor, query_version, reply } => {
+                                            flush_pending_sqlite_batch(mut pending_sql_batch, mut pending_sql_last_slot, mut pending_sql_last_bno, mut pending_sql_tx_cnt, mut cached_idx_stats, active_core)
                                             let resp_opt = dispatch_lsq_query_pin_with_index(
                                                 mut active_core,
                                                 pin_id,
@@ -7601,21 +7799,25 @@ priv fn run_node_active_scope(
                         match cmd_ch.try_recv() {
                             .Ok(cmd) => {
                                 let (next_core, keep_running) = match move cmd {
-                                    .InboundBlock { envelope_wire } => {
+                                    .InboundBlock { envelope_wire, prepared } => {
                                         let cur_wire_opt: Option<Vec<u8>> = .Some(envelope_wire)
+                                        let cur_prep_opt: Option<PreparedInboundBlock> = move prepared
                                         while cur_wire_opt is .Some(cur_wire) {
                                             let prev_cseq: u64 = active_core.chain_db.chain_seq().raw
-                                            let (ib_out, maybe_vote) = active_core.on_inbound_block_with_leios_vote(cur_wire)
+                                            let this_prep = std.mem.replace(mut cur_prep_opt, .None)
+                                            let (ib_out, maybe_vote, pre_idx_opt) = active_core.on_prepared_inbound_block_with_leios_vote(cur_wire, move this_prep)
                                             if maybe_vote is .Some(v) {
                                                 leios_feed.with_mutex(|mut f| f.push_vote(v.announcing_rb_hash, v.voter_id, v.vote_signature))
                                             }
                                             match ib_out {
                                                 .Adopted { slot, block_no, header_hash, rolled_back } => {
                                                     mark_block_adopted(shared_recent_blocks, header_hash)
+                                                    genesis_sync_gov.with_mutex(|mut g| g.credit_adopted_blocks(1u64))
                                                     refresh_canon_tail_snapshot(canon_tail, active_core)
                                                     if true {
                                                         let adopted_cseq = active_core.chain_db.chain_seq().raw
                                                         if rolled_back > 0u64 {
+                                                            flush_pending_sqlite_batch(mut pending_sql_batch, mut pending_sql_last_slot, mut pending_sql_last_bno, mut pending_sql_tx_cnt, mut cached_idx_stats, active_core)
                                                             let anc_cseq: u64 = if prev_cseq >= rolled_back {
                                                                 prev_cseq - rolled_back
                                                             } else {
@@ -7685,17 +7887,20 @@ priv fn run_node_active_scope(
                                                                 }
                                                             }
                                                         }
-                                                        let (prev_hex, tx_hashes, exp_opt): (str, Vec<str>, Option<ExpandedBlockPayload>) = match active_core.volatile_envelopes.get_view(header_hash) {
-                                                            .Some(raw_env) => match extract_block_full_index_fields(raw_env.view_of(), expanded_enabled) {
-                                                                .Some((ph, ths, exp)) => (ph, ths, if expanded_enabled { .Some(exp) } else { .None }),
-                                                                .None => ("", Vec.new<str>(), .None),
-                                                            },
-                                                            .None => match (try active_core.chain_db.get_block(header_hash)) {
-                                                                .Ok(.Some(sb)) => match extract_block_full_index_fields(sb.raw_envelope.view_of(), expanded_enabled) {
+                                                        let (prev_hex, tx_hashes, exp_opt): (str, Vec<str>, Option<ExpandedBlockPayload>) = match move pre_idx_opt {
+                                                            .Some(triple) => triple,
+                                                            .None => match active_core.volatile_envelopes.get_view(header_hash) {
+                                                                .Some(raw_env) => match extract_block_full_index_fields(raw_env.view_of(), expanded_enabled) {
                                                                     .Some((ph, ths, exp)) => (ph, ths, if expanded_enabled { .Some(exp) } else { .None }),
                                                                     .None => ("", Vec.new<str>(), .None),
                                                                 },
-                                                                _ => ("", Vec.new<str>(), .None),
+                                                                .None => match (try active_core.chain_db.get_block(header_hash)) {
+                                                                    .Ok(.Some(sb)) => match extract_block_full_index_fields(sb.raw_envelope.view_of(), expanded_enabled) {
+                                                                        .Some((ph, ths, exp)) => (ph, ths, if expanded_enabled { .Some(exp) } else { .None }),
+                                                                        .None => ("", Vec.new<str>(), .None),
+                                                                    },
+                                                                    _ => ("", Vec.new<str>(), .None),
+                                                                },
                                                             },
                                                         }
                                                         let ep: u64 = epoch_no_for_slot(active_core.slot_clock, slot).raw
@@ -7707,8 +7912,7 @@ priv fn run_node_active_scope(
                                                             block_no.raw,
                                                             false,
                                                         )
-                                                        let batch = SqliteReplayBatch.new()
-                                                        batch.push_block(SqliteBatchBlockRow {
+                                                        pending_sql_batch.push_block(SqliteBatchBlockRow {
                                                             chain_seq: cs,
                                                             block_no: bno_opt,
                                                             is_ebb,
@@ -7724,29 +7928,27 @@ priv fn run_node_active_scope(
                                                             block_len: blen,
                                                             expanded_opt: exp_opt,
                                                         })
-                                                        let w_res = try { sqlite_index_commit_batch(batch)? }
-                                                        if ep > last_sqlite_epoch {
-                                                            let _ = (try { sqlite_index_prune_before_slot(active_core.history_mode, slot.raw)? }).ok()
-                                                            let _ = (try { sqlite_index_post_epoch_analyze()? }).ok()
-                                                            last_sqlite_epoch = ep
-                                                        }
-                                                        if w_res is .Err(werr) {
-                                                            active_core.logger.warn("index", "SQLite block write failed", [kv_str("error", "${werr}")])
-                                                        } else if rolled_back > 0u64 {
-                                                            if (try { sqlite_index_stats()? }) is .Ok(st) {
-                                                                cached_idx_stats = st
+                                                        pending_sql_last_slot = slot.raw
+                                                        pending_sql_last_bno = block_no.raw
+                                                        pending_sql_tx_cnt += tx_cnt
+                                                        if !active_core.selector.is_syncing
+                                                            || rolled_back > 0u64
+                                                            || ep > last_sqlite_epoch
+                                                            || pending_sql_batch.blocks.len() >= SQLITE_CATCHUP_BATCH_LIMIT
+                                                        {
+                                                            flush_pending_sqlite_batch(mut pending_sql_batch, mut pending_sql_last_slot, mut pending_sql_last_bno, mut pending_sql_tx_cnt, mut cached_idx_stats, active_core)
+                                                            if ep > last_sqlite_epoch {
+                                                                let _ = (try { sqlite_index_prune_before_slot(active_core.history_mode, slot.raw)? }).ok()
+                                                                let _ = (try { sqlite_index_post_epoch_analyze()? }).ok()
+                                                                last_sqlite_epoch = ep
                                                             }
-                                                        } else if cached_idx_stats.blocks == 0u64 || block_no.raw > cached_idx_stats.tip_height {
-                                                            cached_idx_stats.blocks += 1u64
-                                                            cached_idx_stats.tip_height = block_no.raw
-                                                            cached_idx_stats.tip_slot = slot.raw
-                                                            cached_idx_stats.txs += tx_cnt
-                                                        } else {
-                                                            if (try { sqlite_index_stats()? }) is .Ok(st) {
-                                                                cached_idx_stats = st
+                                                            if rolled_back > 0u64 {
+                                                                if (try { sqlite_index_stats()? }) is .Ok(st) {
+                                                                    cached_idx_stats = st
+                                                                    sync_metrics_from_index_stats(active_core.metrics, cached_idx_stats)
+                                                                }
                                                             }
                                                         }
-                                                        sync_metrics_from_index_stats(active_core.metrics, cached_idx_stats)
                                                     }
                                                     cur_wire_opt = active_core.take_pending_orphan_for_tip()
                                                 }
@@ -7773,6 +7975,7 @@ priv fn run_node_active_scope(
                                             .ForgedAndAdopted { slot: fslot, block_no, header_hash, envelope_wire, .. } => {
                                                 refresh_canon_tail_snapshot(canon_tail, nc)
                                                 if true {
+                                                    flush_pending_sqlite_batch(mut pending_sql_batch, mut pending_sql_last_slot, mut pending_sql_last_bno, mut pending_sql_tx_cnt, mut cached_idx_stats, nc)
                                                     let (prev_hex, tx_hashes, exp_opt): (str, Vec<str>, Option<ExpandedBlockPayload>) = match extract_block_full_index_fields(envelope_wire.view_of(), expanded_enabled) {
                                                         .Some((ph, ths, exp)) => (ph, ths, if expanded_enabled { .Some(exp) } else { .None }),
                                                         .None => ("", Vec.new<str>(), .None),
@@ -7859,11 +8062,13 @@ priv fn run_node_active_scope(
                                         (move nc, true)
                                     }
                                     .LocalQuery { query_cbor, query_version, reply } => {
+                                        flush_pending_sqlite_batch(mut pending_sql_batch, mut pending_sql_last_slot, mut pending_sql_last_bno, mut pending_sql_tx_cnt, mut cached_idx_stats, active_core)
                                         let resp = active_core.on_local_query_with_index_for_version(query_cbor.view_of(), query_version)
                                         send_reply_quiet(move reply, move resp)
                                         (move active_core, true)
                                     }
                                     .LsqQueryPin { pin_id, query_cbor, query_version, reply } => {
+                                        flush_pending_sqlite_batch(mut pending_sql_batch, mut pending_sql_last_slot, mut pending_sql_last_bno, mut pending_sql_tx_cnt, mut cached_idx_stats, active_core)
                                         let resp_opt = dispatch_lsq_query_pin_with_index(
                                             mut active_core,
                                             pin_id,
@@ -7881,6 +8086,7 @@ priv fn run_node_active_scope(
                                 }
                             }
                             .Err(.Empty) => {
+                                flush_pending_sqlite_batch(mut pending_sql_batch, mut pending_sql_last_slot, mut pending_sql_last_bno, mut pending_sql_tx_cnt, mut cached_idx_stats, active_core)
                                 if !rpc_drained {
                                     match rpc_ch.recv_timeout(10_000_000u64) {
                                         .Ok(rcmd) => {
@@ -7915,6 +8121,7 @@ priv fn run_node_active_scope(
                             .Err(.Closed) => break,
                         }
                     }
+                flush_pending_sqlite_batch(mut pending_sql_batch, mut pending_sql_last_slot, mut pending_sql_last_bno, mut pending_sql_tx_cnt, mut cached_idx_stats, active_core)
                 if (try { sqlite_index_checkpoint()? }) is .Err(cerr) {
                     active_core.logger.warn("index", "SQLite WAL checkpoint failed", [kv_str("error", "${cerr}")])
                 }
@@ -7960,16 +8167,19 @@ priv fn run_node_active_scope(
                 match cmd_ch.try_recv() {
                     .Ok(cmd) => {
                         let (next_core, keep_running) = match move cmd {
-                            .InboundBlock { envelope_wire } => {
+                            .InboundBlock { envelope_wire, prepared } => {
                                 let cur_wire_opt: Option<Vec<u8>> = .Some(envelope_wire)
+                                let cur_prep_opt: Option<PreparedInboundBlock> = move prepared
                                 while cur_wire_opt is .Some(cur_wire) {
-                                    let (ib_out, maybe_vote) = active_core.on_inbound_block_with_leios_vote(cur_wire)
+                                    let this_prep = std.mem.replace(mut cur_prep_opt, .None)
+                                    let (ib_out, maybe_vote, _pre_idx_opt) = active_core.on_prepared_inbound_block_with_leios_vote(cur_wire, move this_prep)
                                     if maybe_vote is .Some(v) {
                                         leios_feed.with_mutex(|mut f| f.push_vote(v.announcing_rb_hash, v.voter_id, v.vote_signature))
                                     }
                                     match ib_out {
                                         .Adopted { header_hash, .. } => {
                                             mark_block_adopted(shared_recent_blocks, header_hash)
+                                            genesis_sync_gov.with_mutex(|mut g| g.credit_adopted_blocks(1u64))
                                             refresh_canon_tail_snapshot(canon_tail, active_core)
                                             cur_wire_opt = active_core.take_pending_orphan_for_tip()
                                         }
@@ -8352,7 +8562,7 @@ priv fn run_node_core_with_signer_and_query(
     ntc_fd_ch.close()
     http_fd_ch.close()
 
-    let cmd_ch = std.sync.Channel.new<NodeCommand>(128u64)
+    let cmd_ch = std.sync.Channel.new<NodeCommand>(512u64)
     let root_cmd_sink = cmd_ch.sink()
     let rpc_ch = std.sync.Channel.new<NodeCommand>(64u64)
     let root_rpc_sink = rpc_ch.sink()
