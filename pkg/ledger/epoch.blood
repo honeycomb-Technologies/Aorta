@@ -1,10 +1,42 @@
 namespace aorta_ledger
 
+priv fn resolve_utxo_staking_cred(
+    info: AddressInfo,
+    ptr_map: std.Map<StakingPointer, aorta_codec.Credential>,
+    era: aorta_types.Era,
+) -> Option<aorta_codec.Credential> {
+    match info.staking {
+        .Some(sc) => .Some(sc),
+        .None => {
+            if era != .Conway && era != .Dijkstra && era != .Byron {
+                match info.staking_ptr {
+                    .Some(ptr) => ptr_map.get_cloned(ptr),
+                    .None => .None,
+                }
+            } else {
+                .None
+            }
+        },
+    }
+}
+
 pub fn snapshot_active_stake_with_proposals(
     utxos: std.Map<LedgerUtxoKey, aorta_codec.TxOut>,
     accounts: std.Map<aorta_codec.Credential, StakeAccount>,
     pools: std.Map<aorta_types.PoolId, PoolRecord>,
     proposals: [GovActionState],
+) -> StakeSnapshot {
+    let empty_ptrs: std.Map<StakingPointer, aorta_codec.Credential> = std.Map.new()
+    snapshot_active_stake_with_ptrs(utxos, accounts, pools, proposals, empty_ptrs, .Conway)
+}
+
+pub fn snapshot_active_stake_with_ptrs(
+    utxos: std.Map<LedgerUtxoKey, aorta_codec.TxOut>,
+    accounts: std.Map<aorta_codec.Credential, StakeAccount>,
+    pools: std.Map<aorta_types.PoolId, PoolRecord>,
+    proposals: [GovActionState],
+    ptr_map: std.Map<StakingPointer, aorta_codec.Credential>,
+    era: aorta_types.Era,
 ) -> StakeSnapshot {
     let stake_by_pool: std.Map<aorta_types.PoolId, u64> = std.Map.new()
 
@@ -14,7 +46,7 @@ pub fn snapshot_active_stake_with_proposals(
 
     utxos.for_each(|_k: LedgerUtxoKey, tx_out: aorta_codec.TxOut| {
         if parse_address_opt(tx_out.address.view_of()) is .Some(info) {
-            if info.staking is .Some(sc) {
+            if resolve_utxo_staking_cred(info, ptr_map, era) is .Some(sc) {
                 if accounts.get_view(sc) is .Some(acc) {
                     if acc.registered {
                         if acc.delegated_pool is .Some(pid) {
@@ -54,7 +86,7 @@ pub fn snapshot_active_stake_with_proposals(
         }
     }
 
-    let cred_stakes = compute_stake_by_credential_with_proposals(utxos, accounts, proposals)
+    let cred_stakes = compute_stake_by_credential_with_ptrs(utxos, accounts, proposals, ptr_map, era)
     let members: Vec<SnapshotMemberEntry> = Vec.new()
     accounts.for_each(|cred: aorta_codec.Credential, acc: StakeAccount| {
         if acc.registered {
@@ -341,16 +373,29 @@ pub struct ConwayDiskRewardSummary {
     pub plans: Vec<ConwayPoolRewardPlan>,
 }
 
+priv fn add_reward_payout_mode(
+    mut payouts: std.Map<aorta_codec.Credential, u64>,
+    cred: aorta_codec.Credential,
+    amt: u64,
+    aggregate: bool,
+) {
+    if amt == 0u64 {
+        return
+    }
+    if aggregate {
+        let cur = payouts.get_cloned(cred) ?? 0u64
+        payouts.insert(cred, cur + amt)
+    } else {
+        payouts.insert(cred, amt)
+    }
+}
+
 priv fn add_reward_payout(
     mut payouts: std.Map<aorta_codec.Credential, u64>,
     cred: aorta_codec.Credential,
     amt: u64,
 ) {
-    if amt == 0u64 {
-        return
-    }
-    let cur = payouts.get_cloned(cred) ?? 0u64
-    payouts.insert(cred, cur + amt)
+    add_reward_payout_mode(mut payouts, cred, amt, true)
 }
 
 priv fn resolve_snapshot_pool_params(
@@ -401,17 +446,23 @@ pub fn plan_conway_disk_epoch_rewards_full(
         blocks_total = blocks_total + pair.1
     }
 
-    let expected_blocks: u64 = rat_floor_u64(
-        state.praos_params.active_slots_coeff.mul(
-            rational.Rational.from_u64(state.praos_params.epoch_length),
-        ),
-    )
-    let eta: rational.Rational = if blocks_total == 0u64 {
-        rational.Rational.zero()
-    } else if expected_blocks == 0u64 || blocks_total >= expected_blocks {
+    let d_thresh = rat_from_u64_ratio(4u64, 5u64)
+    let eta: rational.Rational = if state.pparams.d_param.ge(d_thresh) {
         rational.Rational.one()
+    } else if blocks_total == 0u64 {
+        rational.Rational.zero()
     } else {
-        rat_from_u64_ratio(blocks_total, expected_blocks)
+        let one_minus_d = rational.Rational.one().sub(state.pparams.d_param)
+        let expected_blocks: u64 = rat_floor_u64(
+            one_minus_d
+                .mul(state.praos_params.active_slots_coeff)
+                .mul(rational.Rational.from_u64(state.praos_params.epoch_length)),
+        )
+        if expected_blocks == 0u64 || blocks_total >= expected_blocks {
+            rational.Rational.one()
+        } else {
+            rat_from_u64_ratio(blocks_total, expected_blocks)
+        }
     }
 
     let delta_r1: u64 = rat_floor_u64(
@@ -553,19 +604,18 @@ priv fn distribute_conway_disk_epoch_rewards(
     mut state: LedgerState,
     mut rollover: DiskEpochRolloverInput,
 ) {
-    if state.prev_go_snapshot.total_active_stake == 0u64 && state.prev_epoch_fee_pot == 0u64 {
-        return
-    }
-
     let summary = plan_conway_disk_epoch_rewards_full(state, rollover)
     let paid_to_accounts: u64 = 0u64
     let unreg_to_treasury: u64 = 0u64
+
+    let aggregate_rewards = state.pparams.protocol_version.major > 2u64
+    let prefilter_unreg_to_reserves = state.pparams.protocol_version.major <= 6u64
 
     if summary.reward_pot > 0u64 && !summary.plans.is_empty() {
         if rollover.disk_rupd_used_snapshot_plan {
             let target_payouts: std.Map<aorta_codec.Credential, u64> = std.Map.new()
             for pair in rollover.disk_rupd_pool_payouts {
-                add_reward_payout(mut target_payouts, pair.1, pair.2)
+                add_reward_payout_mode(mut target_payouts, pair.1, pair.2, aggregate_rewards)
             }
             for d in rollover.delegator_rewards {
                 if d.reward > 0u64 {
@@ -578,7 +628,7 @@ priv fn distribute_conway_disk_epoch_rewards(
                         }
                         state.accounts.insert(d.cred, state.sanitize_disk_account(d.pre_account.clone()))
                     }
-                    add_reward_payout(mut target_payouts, d.cred, d.reward)
+                    add_reward_payout_mode(mut target_payouts, d.cred, d.reward, aggregate_rewards)
                 }
             }
             let target_creds: Vec<aorta_codec.Credential> = Vec.with_capacity(target_payouts.len())
@@ -605,12 +655,14 @@ priv fn distribute_conway_disk_epoch_rewards(
                         },
                     )
                     paid_to_accounts = paid_to_accounts + amt
-                } else {
+                } else if !prefilter_unreg_to_reserves {
                     unreg_to_treasury = unreg_to_treasury + amt
                 }
             }
             paid_to_accounts = paid_to_accounts + rollover.disk_rupd_base_reward_sum
-            unreg_to_treasury = unreg_to_treasury + rollover.disk_rupd_unreg_to_treasury
+            if !prefilter_unreg_to_reserves {
+                unreg_to_treasury = unreg_to_treasury + rollover.disk_rupd_unreg_to_treasury
+            }
         } else {
             let members_by_pool: std.Map<aorta_types.PoolId, Vec<(aorta_codec.Credential, u64)>> = std.Map.new()
             for m in state.prev_go_snapshot.members {
@@ -624,8 +676,25 @@ priv fn distribute_conway_disk_epoch_rewards(
                 let pool_paid: u64 = 0u64
                 if plan.leader_reward > 0u64 {
                     if parse_reward_account_opt(plan.reward_account.view_of()) is .Some(op_pair) {
-                        add_reward_payout(mut target_payouts, op_pair.1, plan.leader_reward)
-                    } else {
+                        if !prefilter_unreg_to_reserves {
+                            add_reward_payout_mode(
+                                mut target_payouts,
+                                op_pair.1,
+                                plan.leader_reward,
+                                aggregate_rewards,
+                            )
+                        } else {
+                            materialize_disk_account_if_needed(mut state, rollover, op_pair.1)
+                            if state.accounts.get_view(op_pair.1) is .Some(op_acc) && op_acc.registered {
+                                add_reward_payout_mode(
+                                    mut target_payouts,
+                                    op_pair.1,
+                                    plan.leader_reward,
+                                    aggregate_rewards,
+                                )
+                            }
+                        }
+                    } else if !prefilter_unreg_to_reserves {
                         unreg_to_treasury = unreg_to_treasury + plan.leader_reward
                     }
                     pool_paid = pool_paid + plan.leader_reward
@@ -640,7 +709,14 @@ priv fn distribute_conway_disk_epoch_rewards(
                                 let pool_avail: u64 = if plan.pool_r > pool_paid { plan.pool_r - pool_paid } else { 0u64 }
                                 let pay: u64 = if m_raw > pool_avail { pool_avail } else { m_raw }
                                 if pay > 0u64 {
-                                    add_reward_payout(mut target_payouts, del.0, pay)
+                                    if !prefilter_unreg_to_reserves {
+                                        add_reward_payout_mode(mut target_payouts, del.0, pay, aggregate_rewards)
+                                    } else {
+                                        materialize_disk_account_if_needed(mut state, rollover, del.0)
+                                        if state.accounts.get_view(del.0) is .Some(d_acc) && d_acc.registered {
+                                            add_reward_payout_mode(mut target_payouts, del.0, pay, aggregate_rewards)
+                                        }
+                                    }
                                     pool_paid = pool_paid + pay
                                 }
                             }
@@ -672,7 +748,7 @@ priv fn distribute_conway_disk_epoch_rewards(
                         },
                     )
                     paid_to_accounts = paid_to_accounts + amt
-                } else {
+                } else if !prefilter_unreg_to_reserves {
                     unreg_to_treasury = unreg_to_treasury + amt
                 }
             }
@@ -727,6 +803,17 @@ priv fn compute_stake_by_credential_with_proposals(
     accounts: std.Map<aorta_codec.Credential, StakeAccount>,
     proposals: [GovActionState],
 ) -> std.Map<aorta_codec.Credential, u64> {
+    let empty_ptrs: std.Map<StakingPointer, aorta_codec.Credential> = std.Map.new()
+    compute_stake_by_credential_with_ptrs(utxos, accounts, proposals, empty_ptrs, .Conway)
+}
+
+priv fn compute_stake_by_credential_with_ptrs(
+    utxos: std.Map<LedgerUtxoKey, aorta_codec.TxOut>,
+    accounts: std.Map<aorta_codec.Credential, StakeAccount>,
+    proposals: [GovActionState],
+    ptr_map: std.Map<StakingPointer, aorta_codec.Credential>,
+    era: aorta_types.Era,
+) -> std.Map<aorta_codec.Credential, u64> {
     let stakes: std.Map<aorta_codec.Credential, u64> = std.Map.new()
     accounts.for_each(|cred: aorta_codec.Credential, acc: StakeAccount| {
         if acc.registered {
@@ -735,7 +822,7 @@ priv fn compute_stake_by_credential_with_proposals(
     })
     utxos.for_each(|_k: LedgerUtxoKey, tx_out: aorta_codec.TxOut| {
         if parse_address_opt(tx_out.address.view_of()) is .Some(info) {
-            if info.staking is .Some(sc) {
+            if resolve_utxo_staking_cred(info, ptr_map, era) is .Some(sc) {
                 if stakes.get_cloned(sc) is .Some(cur) {
                     stakes.insert(sc, cur + tx_out.value.coin.lovelace)
                 }
@@ -828,7 +915,13 @@ priv fn distribute_epoch_rewards_impl(mut state: LedgerState, delayed: bool) {
                 members_by_pool.insert(m.pool_id, move list)
             }
         } else if state.snapshots.go.pool_params.is_empty() {
-            let cred_stakes = compute_stake_by_credential(state.utxos, state.accounts)
+            let cred_stakes = compute_stake_by_credential_with_ptrs(
+                state.utxos,
+                state.accounts,
+                state.proposals.view_of(),
+                state.ptr_map,
+                state.current_era,
+            )
             state.accounts.for_each(|cred: aorta_codec.Credential, acc: StakeAccount| {
                 if acc.registered && acc.delegated_pool is .Some(pid) {
                     let st = cred_stakes.get_cloned(cred) ?? 0u64
@@ -849,6 +942,8 @@ priv fn distribute_epoch_rewards_impl(mut state: LedgerState, delayed: bool) {
         let r_over_one_plus_a0 = rat_div_or_zero(rational.Rational.from_u64(reward_pot), one_plus_a0)
         let target_payouts: std.Map<aorta_codec.Credential, u64> = std.Map.new()
         let planned_total: u64 = 0u64
+        let aggregate_rewards = state.pparams.protocol_version.major > 2u64
+        let prefilter_unreg_to_reserves = state.pparams.protocol_version.major <= 6u64
 
         for pair in state.snapshots.go.pool_stakes {
             let pid = pair.0
@@ -946,8 +1041,20 @@ priv fn distribute_epoch_rewards_impl(mut state: LedgerState, delayed: bool) {
 
             if leader_reward > 0u64 {
                 if parse_reward_account_opt(pool_params.reward_account.view_of()) is .Some(op_pair) {
-                    add_reward_payout(mut target_payouts, op_pair.1, leader_reward)
-                } else {
+                    let op_registered = if prefilter_unreg_to_reserves {
+                        state.accounts.get_view(op_pair.1) is .Some(op_acc) && op_acc.registered
+                    } else {
+                        true
+                    }
+                    if op_registered {
+                        add_reward_payout_mode(
+                            mut target_payouts,
+                            op_pair.1,
+                            leader_reward,
+                            aggregate_rewards,
+                        )
+                    }
+                } else if !prefilter_unreg_to_reserves {
                     unreg_to_treasury = unreg_to_treasury + leader_reward
                 }
                 pool_paid = pool_paid + leader_reward
@@ -964,7 +1071,19 @@ priv fn distribute_epoch_rewards_impl(mut state: LedgerState, delayed: bool) {
                             let avail = if capped_reward > pool_paid { capped_reward - pool_paid } else { 0u64 }
                             let pay = if d_amt > avail { avail } else { d_amt }
                             if pay > 0u64 {
-                                add_reward_payout(mut target_payouts, del.0, pay)
+                                let del_registered = if prefilter_unreg_to_reserves {
+                                    state.accounts.get_view(del.0) is .Some(d_acc) && d_acc.registered
+                                } else {
+                                    true
+                                }
+                                if del_registered {
+                                    add_reward_payout_mode(
+                                        mut target_payouts,
+                                        del.0,
+                                        pay,
+                                        aggregate_rewards,
+                                    )
+                                }
                                 pool_paid = pool_paid + pay
                             }
                         }
@@ -996,7 +1115,7 @@ priv fn distribute_epoch_rewards_impl(mut state: LedgerState, delayed: bool) {
                     },
                 )
                 paid_to_accounts = paid_to_accounts + amt
-            } else {
+            } else if !prefilter_unreg_to_reserves {
                 unreg_to_treasury = unreg_to_treasury + amt
             }
         }
@@ -2400,6 +2519,172 @@ pub fn LedgerState.translate_to_era(mut state: LedgerState, target: aorta_types.
     state.translate_to_era_at_epoch(target, state.current_epoch)
 }
 
+priv fn append_era_bound(
+    mut state: LedgerState,
+    new_era: aorta_types.Era,
+    bound_slot: aorta_types.SlotNo,
+    bound_ep: aorta_types.EpochNo,
+) {
+    let start_time_ps: aorta_types.U128 = if !state.era_history.is_empty() {
+        let prev = state.era_history[state.era_history.len() - 1u64]
+        let elapsed_slots = if bound_slot.raw > prev.start_slot.raw {
+            bound_slot.raw - prev.start_slot.raw
+        } else {
+            0u64
+        }
+        let slot_ps = aorta_types.U128.mul_u64(
+            aorta_types.U128.from_u64(prev.slot_length_ms),
+            1_000_000_000u64,
+        )
+        aorta_types.U128.add(prev.start_time_ps, aorta_types.U128.mul_u64(slot_ps, elapsed_slots))
+    } else {
+        aorta_types.U128.zero()
+    }
+    let slot_len = if state.slot_length_ms > 0u64 { state.slot_length_ms } else { 1000u64 }
+    let ep_len = state.praos_params.epoch_length
+    let sw = state.praos_params.stability_window()
+    state.era_history.push(aorta_types.EraBound {
+        era: new_era,
+        start_slot: bound_slot,
+        start_epoch: bound_ep,
+        start_time_ps,
+        slot_length_ms: slot_len,
+        epoch_length: ep_len,
+        safe_zone: sw,
+        genesis_window: sw,
+    })
+    state.pending_era_history_changed = true
+}
+
+pub fn adopt_future_gen_delegs(mut state: LedgerState, slot: u64) -> bool {
+    if state.future_gen_delegs.is_empty() {
+        return false
+    }
+    let remaining: Vec<FutureGenDelegEntry> = Vec.new()
+    let ready: Vec<FutureGenDelegEntry> = Vec.new()
+    for entry in move std.mem.take(mut state.future_gen_delegs) {
+        if entry.adopt_slot <= slot {
+            ready.push(move entry)
+        } else {
+            remaining.push(move entry)
+        }
+    }
+    if ready.is_empty() {
+        return false
+    }
+    for entry in ready {
+        state.gen_delegs.insert(entry.genesis_hash, (entry.delegate, entry.vrf))
+    }
+    state.future_gen_delegs = move remaining
+    true
+}
+
+priv fn materialize_staged_mir_accounts(
+    mut state: LedgerState,
+    rollover: DiskEpochRolloverInput,
+) {
+    if state.staged_mir.is_empty() {
+        return
+    }
+    let mir_creds: Vec<aorta_codec.Credential> = Vec.new()
+    state.staged_mir.i_r_reserves.for_each(|cred: aorta_codec.Credential, amt: u64| {
+        if amt > 0u64 {
+            mir_creds.push(cred)
+        }
+    })
+    state.staged_mir.i_r_treasury.for_each(|cred: aorta_codec.Credential, amt: u64| {
+        if amt > 0u64 {
+            mir_creds.push(cred)
+        }
+    })
+    for mc in mir_creds {
+        materialize_disk_account_if_needed(mut state, rollover, mc)
+    }
+}
+
+pub fn mir_transition(mut state: LedgerState) {
+    if state.staged_mir.is_empty() {
+        return
+    }
+    let staged = std.mem.replace(mut state.staged_mir, InstantaneousRewards.empty())
+    let res_credits: Vec<(aorta_codec.Credential, u64)> = Vec.new()
+    let tot_res_out: u64 = 0u64
+    staged.i_r_reserves.for_each(|cred: aorta_codec.Credential, amt: u64| {
+        if amt > 0u64 && state.accounts.get_view(cred) is .Some(acc) && acc.registered {
+            res_credits.push((cred, amt))
+            tot_res_out = tot_res_out + amt
+        }
+    })
+    let tre_credits: Vec<(aorta_codec.Credential, u64)> = Vec.new()
+    let tot_tre_out: u64 = 0u64
+    staged.i_r_treasury.for_each(|cred: aorta_codec.Credential, amt: u64| {
+        if amt > 0u64 && state.accounts.get_view(cred) is .Some(acc) && acc.registered {
+            tre_credits.push((cred, amt))
+            tot_tre_out = tot_tre_out + amt
+        }
+    })
+
+    let res_avail = std.bigint.BigInt.from_u64(state.treasury.reserves.lovelace)
+        .add(std.bigint.BigInt.from_i64(staged.delta_reserves))
+    let tre_avail = std.bigint.BigInt.from_u64(state.treasury.treasury.lovelace)
+        .add(std.bigint.BigInt.from_i64(staged.delta_treasury))
+    let res_need = std.bigint.BigInt.from_u64(tot_res_out)
+    let tre_need = std.bigint.BigInt.from_u64(tot_tre_out)
+    if res_avail < res_need || tre_avail < tre_need {
+        return
+    }
+    let next_res_bi = res_avail.sub(res_need)
+    let next_tre_bi = tre_avail.sub(tre_need)
+    let next_res_opt: Option<u64> = try {
+        .Some(next_res_bi.to_u64_checked()?)
+    } catch {
+        std.Overflow => .None,
+    }
+    let next_tre_opt: Option<u64> = try {
+        .Some(next_tre_bi.to_u64_checked()?)
+    } catch {
+        std.Overflow => .None,
+    }
+    let (.Some(next_res), .Some(next_tre)) = (next_res_opt, next_tre_opt) else {
+        return
+    }
+
+    state.treasury.reserves = aorta_types.Coin { lovelace: next_res }
+    state.treasury.treasury = aorta_types.Coin { lovelace: next_tre }
+    for pair in res_credits {
+        if state.accounts.get_cloned(pair.0) is .Some(acc) {
+            state.accounts.insert(
+                pair.0,
+                StakeAccount {
+                    registered: acc.registered,
+                    deposit: acc.deposit,
+                    reward_balance: aorta_types.Coin {
+                        lovelace: acc.reward_balance.lovelace + pair.1,
+                    },
+                    delegated_pool: acc.delegated_pool,
+                    delegated_drep: acc.delegated_drep,
+                },
+            )
+        }
+    }
+    for pair in tre_credits {
+        if state.accounts.get_cloned(pair.0) is .Some(acc) {
+            state.accounts.insert(
+                pair.0,
+                StakeAccount {
+                    registered: acc.registered,
+                    deposit: acc.deposit,
+                    reward_balance: aorta_types.Coin {
+                        lovelace: acc.reward_balance.lovelace + pair.1,
+                    },
+                    delegated_pool: acc.delegated_pool,
+                    delegated_drep: acc.delegated_drep,
+                },
+            )
+        }
+    }
+}
+
 pub fn LedgerState.translate_to_era_at_epoch(
     mut state: LedgerState,
     target: aorta_types.Era,
@@ -2412,15 +2697,26 @@ pub fn LedgerState.translate_to_era_at_epoch(
                     lovelace: state.treasury.reserves.lovelace + state.treasury.fee_pot.lovelace,
                 }
                 state.treasury.fee_pot = aorta_types.Coin { lovelace: 0u64 }
+                let zero_keys: Vec<LedgerUtxoKey> = Vec.new()
+                state.utxos.for_each(|k: LedgerUtxoKey, tx_out: aorta_codec.TxOut| {
+                    if tx_out.value.coin.lovelace == 0u64 {
+                        zero_keys.push(k)
+                    }
+                })
+                for zk in zero_keys {
+                    let _ = state.utxos.remove(zk)
+                    let _ = state.avvm_utxos.remove(zk)
+                    state.pending_deleted_utxos.push(zk)
+                }
                 let spe = if state.byron_params.slots_per_epoch == 0u64 {
                     21600u64
                 } else {
                     state.byron_params.slots_per_epoch
                 }
-                if state.shelley_start_slot == 0u64 && state.current_epoch.raw > 0u64 {
-                    state.shelley_start_slot = state.current_epoch.raw * spe
+                if state.shelley_start_slot == 0u64 && active_ep.raw > 0u64 {
+                    state.shelley_start_slot = active_ep.raw * spe
                     state.praos_params.shelley_start_slot = state.shelley_start_slot
-                    state.praos_params.shelley_start_epoch = state.current_epoch.raw
+                    state.praos_params.shelley_start_epoch = active_ep.raw
                 }
                 if state.genesis_shelley is .Some(sh) {
                     let sp = sh.protocol_params
@@ -2441,16 +2737,35 @@ pub fn LedgerState.translate_to_era_at_epoch(
                     state.pparams.d_param = sp.decentralisation_param.clone()
                     state.praos_params.max_block_body_size = sp.max_block_body_size
                     state.praos_params.max_header_size = sp.max_block_header_size
-                    let init_nonce = aorta_consensus.Nonce.from_codec(sp.extra_entropy)
-                    state.pparams.extra_entropy = init_nonce
+                    if state.update_quorum == 0u64 {
+                        state.update_quorum = sh.update_quorum
+                    }
+                    let extra_n = aorta_consensus.Nonce.from_codec(sp.extra_entropy)
+                    state.pparams.extra_entropy = extra_n
+                    let init_nonce = match state.shelley_genesis_hash {
+                        .Some(sh_hash) => aorta_consensus.Nonce.combine(
+                            aorta_consensus.Nonce.Hash(sh_hash),
+                            extra_n,
+                        ),
+                        .None => extra_n,
+                    }
                     state.nonce_state = aorta_consensus.EpochNonceState.genesis(init_nonce)
-                    state.nonce_state.epoch = state.current_epoch
+                    state.nonce_state.epoch = active_ep
                     for gd in sh.gen_delegs {
                         state.gen_delegs.insert(gd.genesis_key_hash.hash, (gd.delegate.hash, gd.vrf))
                     }
+                } else if state.shelley_genesis_hash is .Some(sh_hash) {
+                    let init_nonce = aorta_consensus.Nonce.combine(
+                        aorta_consensus.Nonce.Hash(sh_hash),
+                        state.pparams.extra_entropy,
+                    )
+                    state.nonce_state = aorta_consensus.EpochNonceState.genesis(init_nonce)
+                    state.nonce_state.epoch = active_ep
                 }
                 state.pparams.protocol_version = aorta_types.ProtocolVersion { major: 2u64, minor: 0u64 }
                 state.current_era = .Shelley
+                let bound_slot = state.epoch_first_slot(active_ep)
+                append_era_bound(mut state, .Shelley, bound_slot, active_ep)
             },
             .Shelley => {
                 let reclaimed: u64 = 0u64
@@ -2462,6 +2777,7 @@ pub fn LedgerState.translate_to_era_at_epoch(
                     if state.utxos.get_cloned(k) is .Some(tx_out) {
                         reclaimed = reclaimed + tx_out.value.coin.lovelace
                         let _ = state.utxos.remove(k)
+                        state.pending_deleted_utxos.push(k)
                     }
                 }
                 state.avvm_utxos = std.Set.new()
@@ -2470,10 +2786,14 @@ pub fn LedgerState.translate_to_era_at_epoch(
                 }
                 state.pparams.protocol_version = aorta_types.ProtocolVersion { major: 3u64, minor: 0u64 }
                 state.current_era = .Allegra
+                let bound_slot = state.epoch_first_slot(active_ep)
+                append_era_bound(mut state, .Allegra, bound_slot, active_ep)
             },
             .Allegra => {
                 state.pparams.protocol_version = aorta_types.ProtocolVersion { major: 4u64, minor: 0u64 }
                 state.current_era = .Mary
+                let bound_slot = state.epoch_first_slot(active_ep)
+                append_era_bound(mut state, .Mary, bound_slot, active_ep)
             },
             .Mary => {
                 if state.genesis_alonzo is .Some(al) {
@@ -2492,6 +2812,8 @@ pub fn LedgerState.translate_to_era_at_epoch(
                 }
                 state.pparams.protocol_version = aorta_types.ProtocolVersion { major: 5u64, minor: 0u64 }
                 state.current_era = .Alonzo
+                let bound_slot = state.epoch_first_slot(active_ep)
+                append_era_bound(mut state, .Alonzo, bound_slot, active_ep)
             },
             .Alonzo => {
                 if state.pparams.coins_per_utxo_word.lovelace > 0u64 {
@@ -2501,6 +2823,8 @@ pub fn LedgerState.translate_to_era_at_epoch(
                 }
                 state.pparams.protocol_version = aorta_types.ProtocolVersion { major: 7u64, minor: 0u64 }
                 state.current_era = .Babbage
+                let bound_slot = state.epoch_first_slot(active_ep)
+                append_era_bound(mut state, .Babbage, bound_slot, active_ep)
             },
             .Babbage => {
                 if state.genesis_conway is .Some(cw) {
@@ -2529,6 +2853,16 @@ pub fn LedgerState.translate_to_era_at_epoch(
                         state.pparams.cost_model_v3 = cw.plutus_v3_cost_model.clone()
                     }
                 }
+                if !state.ptr_map.is_empty() {
+                    state.ptr_map = std.Map.new()
+                }
+                if !state.cred_ptrs.is_empty() {
+                    state.cred_ptrs = std.Map.new()
+                }
+                if !state.disk_deleted_ptrs.is_empty() {
+                    state.disk_deleted_ptrs = std.Set.new()
+                }
+                state.pending_retire_ptrs = true
                 state.pparams.protocol_version = aorta_types.ProtocolVersion { major: 9u64, minor: 0u64 }
                 state.current_era = .Conway
                 state.pulser_proposals = Vec.new()
@@ -2536,6 +2870,8 @@ pub fn LedgerState.translate_to_era_at_epoch(
                 state.pulser_always_no_conf_stake = 0u64
                 state.pulser_dreps_snapshot = std.Map.new()
                 state.pulser_initialized = false
+                let bound_slot = state.epoch_first_slot(active_ep)
+                append_era_bound(mut state, .Conway, bound_slot, active_ep)
             },
             .Conway => {
                 if state.genesis_dijkstra is .Some(dg) {
@@ -2551,6 +2887,8 @@ pub fn LedgerState.translate_to_era_at_epoch(
                 }
                 state.pparams.protocol_version = aorta_types.ProtocolVersion { major: major_v, minor: 0u64 }
                 state.current_era = .Dijkstra
+                let bound_slot = state.epoch_first_slot(active_ep)
+                append_era_bound(mut state, .Dijkstra, bound_slot, active_ep)
 
                 let pids: Vec<aorta_types.PoolId> = Vec.with_capacity(state.pools.len())
                 state.pools.for_each(|pid: aorta_types.PoolId, _rec: PoolRecord| {
@@ -2615,25 +2953,66 @@ pub fn LedgerState.translate_to_era_at_epoch(
 }
 
 priv fn apply_pending_pp_updates(mut state: LedgerState, ep_no: aorta_types.EpochNo) {
-    if state.pending_pp_updates.is_empty() {
-        return
+    if state.ppup_state.enact_and_rotate(state.update_quorum) is .Some(won_ppu) {
+        state.pparams.apply_update(won_ppu)
+        state.praos_params.max_block_body_size = state.pparams.max_block_body_size
+        state.praos_params.max_header_size = state.pparams.max_block_header_size
     }
-    let kept: Vec<(aorta_types.EpochNo, aorta_codec.GenesisParameterUpdate)> = Vec.new()
-    for item in state.pending_pp_updates {
-        if item.0.raw <= ep_no.raw {
-            state.pparams.apply_update(item.1.update.clone())
-            state.praos_params.max_block_body_size = state.pparams.max_block_body_size
-            state.praos_params.max_header_size = state.pparams.max_block_header_size
-        } else {
-            kept.push((item.0, item.1.clone()))
+    if !state.pending_pp_updates.is_empty() {
+        let kept: Vec<(aorta_types.EpochNo, aorta_codec.GenesisParameterUpdate)> = Vec.new()
+        for item in state.pending_pp_updates {
+            if item.0.raw <= ep_no.raw {
+                state.pparams.apply_update(item.1.update.clone())
+                state.praos_params.max_block_body_size = state.pparams.max_block_body_size
+                state.praos_params.max_header_size = state.pparams.max_block_header_size
+            } else {
+                kept.push((item.0, item.1.clone()))
+            }
         }
+        state.pending_pp_updates = move kept
     }
-    state.pending_pp_updates = move kept
     let hf_era = era_for_protocol_major(state.pparams.protocol_version.major)
     if era_ord(hf_era) > era_ord(state.current_era) {
         state.translate_to_era_at_epoch(hf_era, ep_no)
         refresh_disk_leios_committees(mut state, ep_no)
     }
+}
+
+pub fn LedgerState.will_shelley_hard_fork_by_epoch(
+    state: LedgerState,
+    target_epoch: aorta_types.EpochNo,
+) -> bool {
+    if state.current_era != .Shelley || target_epoch.raw <= state.current_epoch.raw {
+        return false
+    }
+    if era_ord(era_for_protocol_major(state.pparams.protocol_version.major)) > era_ord(.Shelley) {
+        return true
+    }
+    if state.test_dijkstra_hard_fork_at_epoch is .Some(hf_ep) && target_epoch.raw >= hf_ep {
+        return true
+    }
+    let sim_ppup = state.ppup_state.clone()
+    let ep = state.current_epoch.raw + 1u64
+    while ep <= target_epoch.raw {
+        if sim_ppup.enact_and_rotate(state.update_quorum) is .Some(won_ppu) {
+            if won_ppu.protocol_version is .Some(pv) {
+                if era_ord(era_for_protocol_major(pv.major)) > era_ord(.Shelley) {
+                    return true
+                }
+            }
+        }
+        for item in state.pending_pp_updates {
+            if item.0.raw <= ep {
+                if item.1.update.protocol_version is .Some(pv) {
+                    if era_ord(era_for_protocol_major(pv.major)) > era_ord(.Shelley) {
+                        return true
+                    }
+                }
+            }
+        }
+        ep = ep + 1u64
+    }
+    false
 }
 
 pub fn tick_epoch(mut state: LedgerState, new_epoch: aorta_types.EpochNo) {
@@ -2645,6 +3024,21 @@ pub fn tick_epoch(mut state: LedgerState, new_epoch: aorta_types.EpochNo) {
         let ep_no = aorta_types.EpochNo { raw: ep }
 
         if state.current_era == .Byron {
+            let spe = if state.byron_params.slots_per_epoch == 0u64 {
+                21600u64
+            } else {
+                state.byron_params.slots_per_epoch
+            }
+            let ep_first = ep_no.raw * spe
+            if state.byron_gov.try_bump_version(ep_first, ep_no.raw) is .Some(cand) {
+                state.byron_params.max_tx_size = cand.params.max_tx_size
+                state.byron_params.max_block_size = cand.params.max_block_size
+                state.byron_params.fee_summand_nano = cand.params.tx_fee_summand
+                state.byron_params.fee_multiplier_nano = cand.params.tx_fee_multiplier
+                if cand.block_version.major >= 2u64 {
+                    state.byron_params.pending_hf_major = .Some(cand.block_version.major)
+                }
+            }
             state.current_epoch = ep_no
             let hf_trigger = match state.byron_params.shelley_start_epoch {
                 .Some(se) => ep_no.raw >= se,
@@ -2656,11 +3050,13 @@ pub fn tick_epoch(mut state: LedgerState, new_epoch: aorta_types.EpochNo) {
             }
             if hf_trigger || pv_trigger {
                 state.byron_params.pending_hf_major = .None
-                state.translate_to_era(.Shelley)
+                state.translate_to_era_at_epoch(.Shelley, ep_no)
             }
             ep = ep + 1u64
             continue
         }
+
+        let _ = adopt_future_gen_delegs(mut state, state.epoch_first_slot(ep_no).raw)
 
         match state.mode {
             .Full => {
@@ -2681,13 +3077,16 @@ pub fn tick_epoch(mut state: LedgerState, new_epoch: aorta_types.EpochNo) {
 
                     ratify_and_enact_proposals(mut state, ep_no)
                     expire_inactive_dreps(state, ep_no)
+                    mir_transition(mut state)
                     apply_pending_pp_updates(mut state, ep_no)
 
-                    let new_mark = snapshot_active_stake_with_proposals(
+                    let new_mark = snapshot_active_stake_with_ptrs(
                         state.utxos,
                         state.accounts,
                         state.pools,
                         state.proposals.view_of(),
+                        state.ptr_map,
+                        state.current_era,
                     )
                     populate_snapshot_leios_committee(mut new_mark, state, ep_no)
                     let prev_mark = std.mem.replace(mut state.snapshots.mark, move new_mark)
@@ -2698,12 +3097,15 @@ pub fn tick_epoch(mut state: LedgerState, new_epoch: aorta_types.EpochNo) {
                     apply_future_pool_params(mut state, ep_no)
                 } else {
                     distribute_epoch_rewards(mut state)
+                    mir_transition(mut state)
 
-                    let new_mark = snapshot_active_stake_with_proposals(
+                    let new_mark = snapshot_active_stake_with_ptrs(
                         state.utxos,
                         state.accounts,
                         state.pools,
                         state.proposals.view_of(),
+                        state.ptr_map,
+                        state.current_era,
                     )
                     populate_snapshot_leios_committee(mut new_mark, state, ep_no)
                     let prev_mark = std.mem.replace(mut state.snapshots.mark, move new_mark)
@@ -2842,6 +3244,8 @@ pub fn tick_epoch(mut state: LedgerState, new_epoch: aorta_types.EpochNo) {
 
                             ratify_and_enact_proposals_disk(mut state, rollover, ep_no)
                             expire_inactive_dreps(state, ep_no)
+                            materialize_staged_mir_accounts(mut state, rollover)
+                            mir_transition(mut state)
                             apply_pending_pp_updates(mut state, ep_no)
 
                             let fresh_snap = snapshot_active_stake_from_disk_rollover_with_proposals(
@@ -2862,6 +3266,8 @@ pub fn tick_epoch(mut state: LedgerState, new_epoch: aorta_types.EpochNo) {
 
                             apply_future_pool_params(mut state, ep_no)
                         } else {
+                            materialize_staged_mir_accounts(mut state, rollover)
+                            mir_transition(mut state)
                             let fresh_snap = snapshot_active_stake_from_disk_rollover_with_proposals(
                                 rollover,
                                 state.accounts,
@@ -2958,6 +3364,7 @@ pub fn tick_epoch(mut state: LedgerState, new_epoch: aorta_types.EpochNo) {
                             expire_inactive_dreps(state, ep_no)
                         }
 
+                        mir_transition(mut state)
                         apply_future_pool_params(mut state, ep_no)
                         apply_pending_pp_updates(mut state, ep_no)
                         if state.test_dijkstra_hard_fork_at_epoch is .Some(hf_ep)

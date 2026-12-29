@@ -1,0 +1,428 @@
+namespace aorta_consensus
+
+@derive(Eq)
+pub struct ByronDelegationRecord {
+    pub delegator: aorta_types.Hash28,
+    pub delegate: aorta_types.Hash28,
+    pub delegate_xpub: [u8; 64],
+    pub omega: u64,
+}
+
+@derive(Eq, Hash)
+pub struct ByronPbftWindowEntry {
+    pub slot: aorta_types.SlotNo,
+    pub block_no: aorta_types.BlockNo,
+    pub header_hash: aorta_types.Hash32,
+    pub delegator: aorta_types.Hash28,
+}
+
+pub struct ByronPbftState {
+    pub genesis_hash: aorta_types.Hash32,
+    pub k: u64,
+    pub protocol_magic: u64,
+    pub requires_magic: bool,
+    pub slots_per_epoch: u64,
+    pub max_header_size: u64,
+    pub genesis_key_count: u64,
+    priv boot_stakeholders: std.Set<aorta_types.Hash28>,
+    priv delegations: std.Map<aorta_types.Hash28, ByronDelegationRecord>,
+    priv window_history: Vec<ByronPbftWindowEntry>,
+    priv recent_ebb_hashes: Vec<aorta_types.Hash32>,
+}
+
+pub fn ByronPbftState.from_genesis(
+    g: aorta_codec.ByronGenesis,
+    genesis_hash: aorta_types.Hash32,
+) -> ByronPbftState {
+    let slots_per_epoch: u64 = if g.k > 0u64 {
+        g.k * 10u64
+    } else {
+        aorta_codec.DEFAULT_BYRON_SLOTS_PER_EPOCH
+    }
+    let max_header_size: u64 = match g.block_version_data {
+        .Some(bvd) => bvd.max_header_size,
+        .None => 0u64,
+    }
+    let boot_stakeholders: std.Set<aorta_types.Hash28> = std.Set.new()
+    for bs in g.boot_stakeholders {
+        let _ = boot_stakeholders.insert(bs.stakeholder_id)
+    }
+    let delegations: std.Map<aorta_types.Hash28, ByronDelegationRecord> = std.Map.new()
+    for hd in g.heavy_delegation {
+        if g.boot_stakeholders.is_empty() {
+            let _ = boot_stakeholders.insert(hd.stakeholder_id)
+        }
+        let rec = ByronDelegationRecord {
+            delegator: hd.stakeholder_id,
+            delegate: aorta_codec.byron_key_hash(hd.delegate_pk),
+            delegate_xpub: hd.delegate_pk,
+            omega: hd.omega,
+        }
+        let _ = delegations.put(hd.stakeholder_id, move rec)
+    }
+    let genesis_key_count: u64 = if boot_stakeholders.len() > 0u64 {
+        boot_stakeholders.len()
+    } else {
+        1u64
+    }
+    ByronPbftState {
+        genesis_hash,
+        k: g.k,
+        protocol_magic: g.protocol_magic,
+        requires_magic: g.requires_magic,
+        slots_per_epoch,
+        max_header_size,
+        genesis_key_count,
+        boot_stakeholders,
+        delegations,
+        window_history: Vec.new(),
+        recent_ebb_hashes: Vec.new(),
+    }
+}
+
+pub fn ByronPbftState.pbft_threshold(st: ByronPbftState) -> u64 {
+    if st.k == 0u64 {
+        return 0u64
+    }
+    let n: u64 = if st.genesis_key_count > 0u64 { st.genesis_key_count } else { 1u64 }
+    let k_bi = std.bigint.BigInt.from_u64(st.k)
+    let n_bi = std.bigint.BigInt.from_u64(n)
+    let five = std.bigint.BigInt.from_u64(5u64)
+    let num = k_bi.mul(five.add(n_bi))
+    let den = five.mul(n_bi)
+    let q = try {
+        num.div(den)?
+    } catch {
+        std.DivByZero => return 0u64,
+    }
+    try {
+        q.to_u64_checked()?
+    } catch {
+        std.Overflow => 18_446_744_073_709_551_615u64,
+    }
+}
+
+pub fn ByronPbftState.window_len(st: ByronPbftState) -> u64 {
+    if st.k == 0u64 {
+        return 0u64
+    }
+    if st.window_history.len() > st.k {
+        st.k
+    } else {
+        st.window_history.len()
+    }
+}
+
+pub fn ByronPbftState.window_count_for(st: ByronPbftState, delegator: aorta_types.Hash28) -> u64 {
+    if st.k == 0u64 {
+        return 0u64
+    }
+    let start_idx: u64 = if st.window_history.len() > st.k {
+        st.window_history.len() - st.k
+    } else {
+        0u64
+    }
+    let count: u64 = 0u64
+    for i in start_idx..st.window_history.len() {
+        if st.window_history[i].delegator == delegator {
+            count = count + 1u64
+        }
+    }
+    count
+}
+
+pub fn ByronPbftState.active_delegate(
+    st: ByronPbftState,
+    delegator: aorta_types.Hash28,
+) -> Option<ByronDelegationRecord> {
+    st.delegations.lookup(delegator)
+}
+
+priv fn push_recent_ebb(mut st: ByronPbftState, ebb_hash: aorta_types.Hash32) {
+    if st.recent_ebb_hashes.contains(ebb_hash) {
+        return
+    }
+    if st.recent_ebb_hashes.len() >= 64u64 {
+        let trimmed: Vec<aorta_types.Hash32> = Vec.with_capacity(64u64)
+        for i in 1u64..st.recent_ebb_hashes.len() {
+            trimmed.push(st.recent_ebb_hashes[i])
+        }
+        st.recent_ebb_hashes = move trimmed
+    }
+    st.recent_ebb_hashes.push(ebb_hash)
+}
+
+priv fn pbft_history_cap(k: u64) -> u64 {
+    if k == 0u64 {
+        return 0u64
+    }
+    let doubled: u64 = saturating_add_u64(k, k)
+    saturating_add_u64(doubled, 64u64)
+}
+
+priv fn push_window_entry(mut st: ByronPbftState, move entry: ByronPbftWindowEntry) {
+    if st.k == 0u64 {
+        return
+    }
+    let cap = pbft_history_cap(st.k)
+    if st.window_history.len() >= cap {
+        let keep_from: u64 = st.window_history.len() - (cap - 1u64)
+        let trimmed: Vec<ByronPbftWindowEntry> = Vec.with_capacity(cap)
+        for i in keep_from..st.window_history.len() {
+            trimmed.push(st.window_history[i].clone())
+        }
+        st.window_history = move trimmed
+    }
+    st.window_history.push(move entry)
+}
+
+priv fn count_trailing_window_for(
+    st: ByronPbftState,
+    delegator: aorta_types.Hash28,
+) -> u64 {
+    if st.k == 0u64 {
+        return 0u64
+    }
+    let keep_before: u64 = st.k - 1u64
+    let start_idx: u64 = if st.window_history.len() > keep_before {
+        st.window_history.len() - keep_before
+    } else {
+        0u64
+    }
+    let count: u64 = 0u64
+    for i in start_idx..st.window_history.len() {
+        if st.window_history[i].delegator == delegator {
+            count = count + 1u64
+        }
+    }
+    count
+}
+
+priv fn xpub_vk32(xpub: [u8; 64]) -> aorta_crypto.Ed25519PublicKey {
+    let vk: [u8; 32] = [0u8; 32]
+    for i in 0u64..32u64 {
+        vk[i] = xpub[i]
+    }
+    aorta_crypto.Ed25519PublicKey { bytes: vk }
+}
+
+pub fn ByronPbftState.apply_delegation(
+    mut st: ByronPbftState,
+    cert: aorta_codec.ByronDelegationCert,
+) fails { ConsensusError } {
+    let msg = cert.signing_data(st.protocol_magic.to_u32())
+    let issuer_vk = xpub_vk32(cert.issuer_xpub)
+    let sig = aorta_crypto.Ed25519Signature { bytes: cert.signature }
+    if !(aorta_crypto.ed25519_verify(issuer_vk, msg.view_of(), sig) is .Valid) {
+        fail .InvalidDelegationCert
+    }
+    let delegator = aorta_codec.byron_key_hash(cert.issuer_xpub)
+    if !st.boot_stakeholders.is_empty() && !st.boot_stakeholders.contains(delegator) {
+        fail .UnauthorizedByronDelegate
+    }
+    if st.delegations.lookup(delegator) is .Some(prev) {
+        if cert.omega < prev.omega {
+            fail .InvalidDelegationCert
+        }
+    }
+    let rec = ByronDelegationRecord {
+        delegator,
+        delegate: aorta_codec.byron_key_hash(cert.delegate_xpub),
+        delegate_xpub: cert.delegate_xpub,
+        omega: cert.omega,
+    }
+    let _ = st.delegations.put(delegator, move rec)
+}
+
+pub fn ByronPbftState.rollback_window_blocks(mut st: ByronPbftState, pop_count: u64) {
+    let rem: u64 = pop_count
+    loop {
+        if rem == 0u64 || st.window_history.is_empty() {
+            break
+        }
+        let _ = try { st.window_history.pop()? } catch { std.NotFound => break }
+        rem = rem - 1u64
+    }
+}
+
+pub fn ByronPbftState.rollback_window(mut st: ByronPbftState, target: aorta_types.Point) {
+    match target {
+        .Origin => {
+            st.window_history.clear()
+            st.recent_ebb_hashes.clear()
+        },
+        .Block { slot, hash } => {
+            let found_idx: Option<u64> = .None
+            for i in 0u64..st.window_history.len() {
+                if st.window_history[i].header_hash == hash {
+                    found_idx = .Some(i)
+                    break
+                }
+            }
+            if found_idx is .Some(idx) {
+                let keep_n: u64 = idx + 1u64
+                let kept: Vec<ByronPbftWindowEntry> = Vec.with_capacity(keep_n)
+                for i in 0u64..keep_n {
+                    kept.push(st.window_history[i].clone())
+                }
+                st.window_history = move kept
+                return
+            }
+            let target_is_ebb = st.recent_ebb_hashes.contains(hash)
+            loop {
+                if st.window_history.is_empty() {
+                    break
+                }
+                let last = st.window_history[st.window_history.len() - 1u64]
+                if last.slot.raw > slot.raw || (target_is_ebb && last.slot.raw == slot.raw) {
+                    let _ = try { st.window_history.pop()? } catch { std.NotFound => break }
+                } else {
+                    break
+                }
+            }
+        },
+    }
+}
+
+pub fn ByronPbftState.validate_header(
+    mut st: ByronPbftState,
+    hdr: aorta_codec.ByronHeader,
+    parent_tip: aorta_types.Tip,
+) fails { ConsensusError } {
+    if hdr.protocol_magic != st.protocol_magic {
+        fail .InvalidProtocolMagic
+    }
+    if st.max_header_size > 0u64 && hdr.raw_header.len() > st.max_header_size {
+        fail .HeaderTooLarge
+    }
+    let hdr_slot = hdr.absolute_slot(st.slots_per_epoch)
+
+    if hdr.is_ebb() {
+        if !hdr.issuer_pubkey.is_empty() || hdr.block_signature is .Some(_) {
+            fail .InvalidByronEbb
+        }
+        if st.slots_per_epoch == 0u64 || hdr_slot.raw != hdr.epoch * st.slots_per_epoch {
+            fail .InvalidByronEbb
+        }
+        match parent_tip.point {
+            .Origin => {
+                if hdr.epoch != 0u64 {
+                    fail .InvalidByronEbb
+                }
+                if hdr.prev_hash != st.genesis_hash {
+                    fail .InvalidPrevHash
+                }
+                if hdr.difficulty != 0u64 {
+                    fail .InvalidBlockNumber
+                }
+            },
+            .Block { slot: parent_slot, hash: parent_hash } => {
+                if hdr.prev_hash != parent_hash {
+                    fail .InvalidPrevHash
+                }
+                if hdr.difficulty != parent_tip.block_no.raw {
+                    fail .InvalidBlockNumber
+                }
+                let parent_epoch: u64 = parent_slot.raw / st.slots_per_epoch
+                if hdr.epoch <= parent_epoch {
+                    fail .InvalidByronEbb
+                }
+                if hdr_slot.raw <= parent_slot.raw {
+                    fail .SlotNotStrictlyIncreasing
+                }
+            },
+        }
+        push_recent_ebb(mut st, hdr.header_hash)
+        return
+    }
+
+    match parent_tip.point {
+        .Origin => {
+            if hdr.prev_hash != st.genesis_hash {
+                fail .InvalidPrevHash
+            }
+            if hdr.difficulty != 1u64 {
+                fail .InvalidBlockNumber
+            }
+        },
+        .Block { slot: parent_slot, hash: parent_hash } => {
+            if hdr.prev_hash != parent_hash {
+                fail .InvalidPrevHash
+            }
+            if parent_tip.block_no.raw == 18_446_744_073_709_551_615u64
+                || hdr.difficulty != parent_tip.block_no.raw + 1u64
+            {
+                fail .InvalidBlockNumber
+            }
+            let parent_is_ebb = st.recent_ebb_hashes.contains(parent_hash)
+            if parent_is_ebb {
+                if hdr_slot.raw < parent_slot.raw {
+                    fail .SlotNotStrictlyIncreasing
+                }
+            } else {
+                if hdr_slot.raw <= parent_slot.raw {
+                    fail .SlotNotStrictlyIncreasing
+                }
+            }
+        },
+    }
+
+    if hdr.issuer_pubkey.len() != 64u64 {
+        fail .InvalidByronBlockSignature
+    }
+    let .Some(bs) = hdr.block_signature else {
+        fail .InvalidByronBlockSignature
+    }
+    for i in 0u64..64u64 {
+        if bs.cert.issuer_xpub[i] != hdr.issuer_pubkey[i] {
+            fail .InvalidDelegationCert
+        }
+    }
+
+    let cert_msg = bs.cert.signing_data(hdr.protocol_magic.to_u32())
+    let issuer_vk = xpub_vk32(bs.cert.issuer_xpub)
+    let cert_sig = aorta_crypto.Ed25519Signature { bytes: bs.cert.signature }
+    if !(aorta_crypto.ed25519_verify(issuer_vk, cert_msg.view_of(), cert_sig) is .Valid) {
+        fail .InvalidDelegationCert
+    }
+
+    let delegator = aorta_codec.byron_key_hash(bs.cert.issuer_xpub)
+    let delegate = aorta_codec.byron_key_hash(bs.cert.delegate_xpub)
+    let .Some(active_dlg) = st.delegations.lookup(delegator) else {
+        fail .UnauthorizedByronDelegate
+    }
+    if active_dlg.delegate != delegate {
+        fail .UnauthorizedByronDelegate
+    }
+    if bs.cert.omega > hdr.epoch {
+        fail .InvalidDelegationCert
+    }
+
+    let tag_prefix = aorta_codec.byron_sign_tag_prefix(hdr.protocol_magic.to_u32(), .TagBlock)
+    let blk_msg = std.bytes.Bytes.with_capacity(2u64 + 64u64 + tag_prefix.len() + hdr.to_sign_bytes.len())
+    blk_msg.push_byte(0x30u8)
+    blk_msg.push_byte(0x31u8)
+    blk_msg.push_bytes(bs.cert.issuer_xpub)
+    blk_msg.push_bytes(tag_prefix.view_of())
+    blk_msg.push_bytes(hdr.to_sign_bytes.view_of())
+    let delegate_vk = xpub_vk32(bs.cert.delegate_xpub)
+    let blk_sig = aorta_crypto.Ed25519Signature { bytes: bs.sig }
+    if !(aorta_crypto.ed25519_verify(delegate_vk, blk_msg.view_of(), blk_sig) is .Valid) {
+        fail .InvalidByronBlockSignature
+    }
+
+    if st.k > 0u64 {
+        let threshold = st.pbft_threshold()
+        let trailing_count = count_trailing_window_for(st, delegator)
+        if trailing_count + 1u64 > threshold {
+            fail .PbftWindowExceeded
+        }
+    }
+
+    push_window_entry(mut st, ByronPbftWindowEntry {
+        slot: hdr_slot,
+        block_no: hdr.block_number(),
+        header_hash: hdr.header_hash,
+        delegator,
+    })
+}

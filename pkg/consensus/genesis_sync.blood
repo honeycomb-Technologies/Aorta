@@ -1,0 +1,1018 @@
+namespace aorta_consensus
+
+pub const LOP_BUCKET_CAPACITY: u64 = 1000u64
+
+pub const LOP_REFILL_PER_SEC: u64 = 5u64
+
+pub const LOP_HISTORIC_EXTRA_IDLE_SECS: u64 = 3600u64
+
+@derive(Copy, Eq, Hash)
+pub struct GenesisSyncConfig {
+    pub security_param: u64,
+    pub genesis_window_slots: u64,
+    pub slot_length_ms: u64 = 1000u64,
+    pub lop_capacity: u64 = LOP_BUCKET_CAPACITY,
+    pub lop_refill_per_sec: u64 = LOP_REFILL_PER_SEC,
+    pub lop_extra_idle_secs: u64 = LOP_HISTORIC_EXTRA_IDLE_SECS,
+    pub csj_jump_size: u64 = 1u64,
+}
+
+pub fn GenesisSyncConfig.from_praos(params: PraosParams) -> GenesisSyncConfig {
+    let jump: u64 = if params.security_param >= 2u64 {
+        params.security_param / 2u64
+    } else {
+        1u64
+    }
+    GenesisSyncConfig {
+        security_param: params.security_param,
+        genesis_window_slots: params.stability_window(),
+        slot_length_ms: 1000u64,
+        lop_capacity: LOP_BUCKET_CAPACITY,
+        lop_refill_per_sec: LOP_REFILL_PER_SEC,
+        lop_extra_idle_secs: LOP_HISTORIC_EXTRA_IDLE_SECS,
+        csj_jump_size: jump,
+    }
+}
+
+pub fn GenesisSyncConfig.historic_idle_cutoff_secs(config: GenesisSyncConfig) -> u64 {
+    let window_secs: u64 = if config.slot_length_ms == 1000u64 {
+        config.genesis_window_slots
+    } else {
+        (config.genesis_window_slots * config.slot_length_ms) / 1000u64
+    }
+    window_secs + config.lop_extra_idle_secs
+}
+
+@derive(Copy, Eq, Hash)
+pub enum CsjPeerRole {
+    Dynamo,
+    Jumper {
+        last_jump_seq: u64,
+        last_confirmed_seq: u64,
+        pending_target: Option<aorta_types.Point>,
+    },
+    Objector,
+    Disengaged,
+}
+
+@derive(Copy, Eq, Hash)
+pub struct CsjJumpInstruction {
+    pub peer_id: u64,
+    pub target_point: aorta_types.Point,
+    pub target_seq: u64,
+}
+
+@derive(Copy, Eq, Show)
+pub enum LopDisconnectReason {
+    BucketExhausted,
+    HistoricIdleTimeout,
+}
+
+@derive(Copy, Eq)
+pub struct LopDisconnectDecision {
+    pub peer_id: u64,
+    pub reason: LopDisconnectReason,
+}
+
+@derive(Copy, Eq, Show)
+pub enum GddDisconnectReason {
+    LowerDensityInWindow,
+    StalledOnInferiorFork,
+    LostVrfTiebreaker,
+}
+
+@derive(Eq)
+pub struct GddDisconnectDecision {
+    pub peer_id: u64,
+    pub winner_peer_id: u64,
+    pub intersection: aorta_types.Point,
+    pub reason: GddDisconnectReason,
+}
+
+pub struct PeerFragment {
+    pub peer_id: u64,
+    pub headers: Vec<HeaderSummary>,
+    pub anchor: aorta_types.Point,
+    pub peer_tip: aorta_types.Tip,
+    pub idling: bool,
+    pub last_activity_ms: u64,
+    pub last_refill_ms: u64,
+    pub lop_tokens_milli: u64,
+    pub lop_disconnected: bool,
+    pub csj_role: CsjPeerRole,
+}
+
+pub fn PeerFragment.new(
+    peer_id: u64,
+    now_ms: u64,
+    config: GenesisSyncConfig,
+    csj_role: CsjPeerRole,
+) -> PeerFragment {
+    PeerFragment {
+        peer_id,
+        headers: Vec.new(),
+        anchor: .Origin,
+        peer_tip: aorta_types.Tip {
+            point: .Origin,
+            block_no: aorta_types.BlockNo { raw: 0u64 },
+        },
+        idling: false,
+        last_activity_ms: now_ms,
+        last_refill_ms: now_ms,
+        lop_tokens_milli: config.lop_capacity * 1000u64,
+        lop_disconnected: false,
+        csj_role,
+    }
+}
+
+pub fn PeerFragment.tip_point(f: PeerFragment) -> aorta_types.Point {
+    if f.headers.is_empty() {
+        return f.anchor
+    }
+    let last = f.headers[f.headers.len() - 1u64]
+    .Block { slot: last.slot, hash: last.hash }
+}
+
+pub fn PeerFragment.tip_slot(f: PeerFragment) -> aorta_types.SlotNo {
+    match f.tip_point() {
+        .Origin => aorta_types.SlotNo { raw: 0u64 },
+        .Block { slot, .. } => slot,
+    }
+}
+
+pub fn PeerFragment.tip_block_no(f: PeerFragment) -> aorta_types.BlockNo {
+    if f.headers.is_empty() {
+        return f.peer_tip.block_no
+    }
+    f.headers[f.headers.len() - 1u64].block_no
+}
+
+pub fn PeerFragment.refill_lop(
+    mut f: PeerFragment,
+    now_ms: u64,
+    config: GenesisSyncConfig,
+) {
+    if now_ms <= f.last_refill_ms {
+        return
+    }
+    let elapsed_ms: u64 = now_ms - f.last_refill_ms
+    let cap_milli: u64 = config.lop_capacity * 1000u64
+    let add_milli: u64 = if config.lop_refill_per_sec == 0u64 {
+        0u64
+    } else if elapsed_ms > cap_milli / config.lop_refill_per_sec {
+        cap_milli
+    } else {
+        elapsed_ms * config.lop_refill_per_sec
+    }
+    let next: u64 = f.lop_tokens_milli + add_milli
+    f.lop_tokens_milli = if next > cap_milli { cap_milli } else { next }
+    f.last_refill_ms = now_ms
+}
+
+pub fn PeerFragment.consume_lop_header(
+    mut f: PeerFragment,
+    now_ms: u64,
+    config: GenesisSyncConfig,
+) -> bool {
+    f.refill_lop(now_ms, config)
+    if f.lop_tokens_milli < 1000u64 {
+        f.lop_disconnected = true
+        return false
+    }
+    f.lop_tokens_milli = f.lop_tokens_milli - 1000u64
+    true
+}
+
+pub fn PeerFragment.roll_forward(
+    mut f: PeerFragment,
+    hdr: HeaderSummary,
+    peer_tip: aorta_types.Tip,
+    now_ms: u64,
+) {
+    f.headers.push(hdr.clone())
+    f.peer_tip = peer_tip
+    f.idling = false
+    f.last_activity_ms = now_ms
+}
+
+pub fn PeerFragment.roll_backward(
+    mut f: PeerFragment,
+    pt: aorta_types.Point,
+    peer_tip: aorta_types.Tip,
+    now_ms: u64,
+) -> bool {
+    f.peer_tip = peer_tip
+    f.idling = false
+    f.last_activity_ms = now_ms
+    match pt {
+        .Origin => {
+            f.headers.clear()
+            f.anchor = .Origin
+            true
+        },
+        .Block { hash, .. } => {
+            if f.anchor == pt {
+                f.headers.clear()
+                return true
+            }
+            let found_idx: Option<u64> = .None
+            for i in 0u64..f.headers.len() {
+                if f.headers[i].hash == hash {
+                    found_idx = .Some(i)
+                    break
+                }
+            }
+            match found_idx {
+                .Some(idx) => {
+                    let keep_n: u64 = idx + 1u64
+                    let kept: Vec<HeaderSummary> = Vec.with_capacity(keep_n)
+                    for i in 0u64..keep_n {
+                        kept.push(f.headers[i].clone())
+                    }
+                    f.headers = move kept
+                    true
+                },
+                .None => {
+                    f.headers.clear()
+                    f.anchor = pt
+                    false
+                },
+            }
+        },
+    }
+}
+
+pub fn PeerFragment.set_idling(mut f: PeerFragment, idling: bool, now_ms: u64) {
+    f.idling = idling
+    if !idling {
+        f.last_activity_ms = now_ms
+    }
+}
+
+pub fn PeerFragment.trim_to_point(mut f: PeerFragment, pt: aorta_types.Point) -> u64 {
+    let .Block { hash: target_hash, .. } = pt else {
+        return 0u64
+    }
+    if f.anchor == pt {
+        return 0u64
+    }
+    let found_idx: Option<u64> = .None
+    for i in 0u64..f.headers.len() {
+        if f.headers[i].hash == target_hash {
+            found_idx = .Some(i)
+            break
+        }
+    }
+    let .Some(idx) = found_idx else {
+        return 0u64
+    }
+    let drop_n: u64 = idx + 1u64
+    let kept: Vec<HeaderSummary> = Vec.with_capacity(f.headers.len() - drop_n)
+    for i in drop_n..f.headers.len() {
+        kept.push(f.headers[i].clone())
+    }
+    f.anchor = pt
+    f.headers = move kept
+    drop_n
+}
+
+pub fn PeerFragment.trim_oldest_keeping(mut f: PeerFragment, keep_tail: u64) -> u64 {
+    if f.headers.len() <= keep_tail {
+        return 0u64
+    }
+    let drop_n: u64 = f.headers.len() - keep_tail
+    if drop_n == 0u64 {
+        return 0u64
+    }
+    let anc = f.headers[drop_n - 1u64]
+    let kept: Vec<HeaderSummary> = Vec.with_capacity(keep_tail)
+    for i in drop_n..f.headers.len() {
+        kept.push(f.headers[i].clone())
+    }
+    f.anchor = .Block { slot: anc.slot, hash: anc.hash }
+    f.headers = move kept
+    drop_n
+}
+
+pub struct GenesisSyncGovernor {
+    pub config: GenesisSyncConfig,
+    priv peers: Vec<PeerFragment>,
+    priv loe_anchor_pt: aorta_types.Point,
+    priv loe_anchor_seq_val: u64,
+    priv caught_up: bool,
+}
+
+pub fn GenesisSyncGovernor.new(config: GenesisSyncConfig) -> GenesisSyncGovernor {
+    GenesisSyncGovernor {
+        config,
+        peers: Vec.new(),
+        loe_anchor_pt: .Origin,
+        loe_anchor_seq_val: 0u64,
+        caught_up: false,
+    }
+}
+
+pub fn GenesisSyncGovernor.from_praos(params: PraosParams) -> GenesisSyncGovernor {
+    GenesisSyncGovernor.new(GenesisSyncConfig.from_praos(params))
+}
+
+priv fn find_peer_idx(gov: GenesisSyncGovernor, peer_id: u64) -> Option<u64> {
+    for i in 0u64..gov.peers.len() {
+        if gov.peers[i].peer_id == peer_id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn has_active_dynamo(gov: GenesisSyncGovernor) -> bool {
+    for p in gov.peers {
+        if !p.lop_disconnected && (p.csj_role is .Dynamo) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn elect_dynamo_if_missing(mut gov: GenesisSyncGovernor) {
+    if has_active_dynamo(gov) {
+        return
+    }
+    for i in 0u64..gov.peers.len() {
+        if !gov.peers[i].lop_disconnected {
+            gov.peers[i].csj_role = .Dynamo
+            return
+        }
+    }
+}
+
+pub fn GenesisSyncGovernor.register_peer(
+    mut gov: GenesisSyncGovernor,
+    peer_id: u64,
+    now_ms: u64,
+) {
+    if find_peer_idx(gov, peer_id) is .Some(idx) {
+        gov.peers[idx].lop_disconnected = false
+        gov.peers[idx].last_activity_ms = now_ms
+        gov.peers[idx].last_refill_ms = now_ms
+        gov.peers[idx].lop_tokens_milli = gov.config.lop_capacity * 1000u64
+        elect_dynamo_if_missing(mut gov)
+        return
+    }
+    let role: CsjPeerRole = if gov.caught_up {
+        .Disengaged
+    } else if !has_active_dynamo(gov) {
+        .Dynamo
+    } else {
+        .Jumper {
+            last_jump_seq: 0u64,
+            last_confirmed_seq: 0u64,
+            pending_target: .None,
+        }
+    }
+    gov.peers.push(PeerFragment.new(peer_id, now_ms, gov.config, role))
+}
+
+pub fn GenesisSyncGovernor.remove_peer(mut gov: GenesisSyncGovernor, peer_id: u64) {
+    let next: Vec<PeerFragment> = Vec.with_capacity(gov.peers.len())
+    for p in gov.peers {
+        if p.peer_id != peer_id {
+            next.push(p.clone())
+        }
+    }
+    gov.peers = move next
+    elect_dynamo_if_missing(mut gov)
+}
+
+pub fn GenesisSyncGovernor.on_peer_disconnected(mut gov: GenesisSyncGovernor, peer_id: u64) {
+    gov.remove_peer(peer_id)
+}
+
+pub fn GenesisSyncGovernor.active_peer_count(gov: GenesisSyncGovernor) -> u64 {
+    let c: u64 = 0u64
+    for p in gov.peers {
+        if !p.lop_disconnected {
+            c = c + 1u64
+        }
+    }
+    c
+}
+
+pub fn GenesisSyncGovernor.dynamo_peer_id(gov: GenesisSyncGovernor) -> Option<u64> {
+    for p in gov.peers {
+        if !p.lop_disconnected && (p.csj_role is .Dynamo) {
+            return .Some(p.peer_id)
+        }
+    }
+    .None
+}
+
+pub fn GenesisSyncGovernor.peer_role(gov: GenesisSyncGovernor, peer_id: u64) -> Option<CsjPeerRole> {
+    let .Some(idx) = find_peer_idx(gov, peer_id) else {
+        return .None
+    }
+    .Some(gov.peers[idx].csj_role)
+}
+
+pub fn GenesisSyncGovernor.peer_tokens(gov: GenesisSyncGovernor, peer_id: u64) -> Option<u64> {
+    let .Some(idx) = find_peer_idx(gov, peer_id) else {
+        return .None
+    }
+    .Some(gov.peers[idx].lop_tokens_milli / 1000u64)
+}
+
+pub fn GenesisSyncGovernor.peer_fragment(gov: GenesisSyncGovernor, peer_id: u64) -> Option<PeerFragment> {
+    let .Some(idx) = find_peer_idx(gov, peer_id) else {
+        return .None
+    }
+    .Some(gov.peers[idx].clone())
+}
+
+pub fn GenesisSyncGovernor.loe_anchor(gov: GenesisSyncGovernor) -> aorta_types.Point {
+    gov.loe_anchor_pt
+}
+
+pub fn GenesisSyncGovernor.loe_anchor_seq(gov: GenesisSyncGovernor) -> u64 {
+    gov.loe_anchor_seq_val
+}
+
+pub fn GenesisSyncGovernor.is_caught_up(gov: GenesisSyncGovernor) -> bool {
+    gov.caught_up
+}
+
+pub fn GenesisSyncGovernor.set_caught_up(mut gov: GenesisSyncGovernor, caught_up: bool) {
+    gov.caught_up = caught_up
+    if caught_up {
+        for p in mut gov.peers {
+            p.csj_role = .Disengaged
+        }
+    } else {
+        let saw_dynamo: bool = false
+        for p in mut gov.peers {
+            if !p.lop_disconnected {
+                if !saw_dynamo {
+                    p.csj_role = .Dynamo
+                    saw_dynamo = true
+                } else if p.csj_role is .Disengaged {
+                    p.csj_role = .Jumper {
+                        last_jump_seq: 0u64,
+                        last_confirmed_seq: 0u64,
+                        pending_target: .None,
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn GenesisSyncGovernor.on_peer_roll_forward(
+    mut gov: GenesisSyncGovernor,
+    peer_id: u64,
+    hdr: HeaderSummary,
+    peer_tip: aorta_types.Tip,
+    now_ms: u64,
+) -> bool {
+    let .Some(idx) = find_peer_idx(gov, peer_id) else {
+        return false
+    }
+    if gov.peers[idx].lop_disconnected {
+        return false
+    }
+    let cfg = gov.config
+    if !gov.caught_up {
+        let ok = gov.peers[idx].consume_lop_header(now_ms, cfg)
+        if !ok {
+            elect_dynamo_if_missing(mut gov)
+            return false
+        }
+    } else {
+        gov.peers[idx].refill_lop(now_ms, cfg)
+    }
+    gov.peers[idx].roll_forward(hdr, peer_tip, now_ms)
+    if gov.caught_up {
+        let keep_tail: u64 = gov.config.security_param + 64u64
+        if gov.peers[idx].headers.len() > keep_tail {
+            let _ = gov.peers[idx].trim_oldest_keeping(keep_tail)
+        }
+    }
+    true
+}
+
+pub fn GenesisSyncGovernor.on_peer_roll_backward(
+    mut gov: GenesisSyncGovernor,
+    peer_id: u64,
+    pt: aorta_types.Point,
+    peer_tip: aorta_types.Tip,
+    now_ms: u64,
+) -> bool {
+    let .Some(idx) = find_peer_idx(gov, peer_id) else {
+        return false
+    }
+    if gov.peers[idx].lop_disconnected {
+        return false
+    }
+    gov.peers[idx].refill_lop(now_ms, gov.config)
+    gov.peers[idx].roll_backward(pt, peer_tip, now_ms)
+}
+
+pub fn GenesisSyncGovernor.on_peer_await_reply(
+    mut gov: GenesisSyncGovernor,
+    peer_id: u64,
+    now_ms: u64,
+) {
+    let .Some(idx) = find_peer_idx(gov, peer_id) else {
+        return
+    }
+    gov.peers[idx].refill_lop(now_ms, gov.config)
+    gov.peers[idx].set_idling(true, now_ms)
+}
+
+pub fn GenesisSyncGovernor.tick_lop(
+    mut gov: GenesisSyncGovernor,
+    now_ms: u64,
+) -> Vec<LopDisconnectDecision> {
+    let disconnects: Vec<LopDisconnectDecision> = Vec.new()
+    let cfg = gov.config
+    let cutoff_ms: u64 = cfg.historic_idle_cutoff_secs() * 1000u64
+    for i in 0u64..gov.peers.len() {
+        if gov.peers[i].lop_disconnected {
+            continue
+        }
+        gov.peers[i].refill_lop(now_ms, cfg)
+        if !gov.caught_up && cutoff_ms > 0u64 {
+            if now_ms > gov.peers[i].last_activity_ms
+                && (now_ms - gov.peers[i].last_activity_ms) >= cutoff_ms
+            {
+                gov.peers[i].lop_disconnected = true
+                disconnects.push(LopDisconnectDecision {
+                    peer_id: gov.peers[i].peer_id,
+                    reason: .HistoricIdleTimeout,
+                })
+            }
+        }
+    }
+    if !disconnects.is_empty() {
+        elect_dynamo_if_missing(mut gov)
+    }
+    disconnects
+}
+
+priv fn find_pair_intersection(
+    a: PeerFragment,
+    b: PeerFragment,
+) -> Option<(u64, u64, aorta_types.Point, aorta_types.SlotNo)> {
+    let (start_a, start_b, base_pt, base_slot): (u64, u64, aorta_types.Point, aorta_types.SlotNo) =
+        if a.anchor == b.anchor {
+            let s0 = match a.anchor {
+                .Origin => aorta_types.SlotNo { raw: 0u64 },
+                .Block { slot, .. } => slot,
+            }
+            (0u64, 0u64, a.anchor, s0)
+        } else {
+            let matched_ab: Option<(u64, u64, aorta_types.Point, aorta_types.SlotNo)> = .None
+            if a.anchor is .Block { slot: aslot, hash: ah } {
+                for bi in 0u64..b.headers.len() {
+                    if b.headers[bi].hash == ah {
+                        matched_ab = .Some((0u64, bi + 1u64, a.anchor, aslot))
+                        break
+                    }
+                }
+            }
+            if matched_ab is .None {
+                if b.anchor is .Block { slot: bslot, hash: bh } {
+                    for ai in 0u64..a.headers.len() {
+                        if a.headers[ai].hash == bh {
+                            matched_ab = .Some((ai + 1u64, 0u64, b.anchor, bslot))
+                            break
+                        }
+                    }
+                }
+            }
+            if matched_ab is .None && !a.headers.is_empty() && !b.headers.is_empty() {
+                let b0_hash = b.headers[0u64].hash
+                for ai in 0u64..a.headers.len() {
+                    if a.headers[ai].hash == b0_hash {
+                        let base_s = match a.anchor {
+                            .Origin => aorta_types.SlotNo { raw: 0u64 },
+                            .Block { slot, .. } => slot,
+                        }
+                        let (bp, bs): (aorta_types.Point, aorta_types.SlotNo) = if ai == 0u64 {
+                            (a.anchor, base_s)
+                        } else {
+                            let prev_h = a.headers[ai - 1u64]
+                            (.Block { slot: prev_h.slot, hash: prev_h.hash }, prev_h.slot)
+                        }
+                        matched_ab = .Some((ai, 0u64, bp, bs))
+                        break
+                    }
+                }
+            }
+            if matched_ab is .None && !a.headers.is_empty() && !b.headers.is_empty() {
+                let a0_hash = a.headers[0u64].hash
+                for bi in 0u64..b.headers.len() {
+                    if b.headers[bi].hash == a0_hash {
+                        let base_s = match b.anchor {
+                            .Origin => aorta_types.SlotNo { raw: 0u64 },
+                            .Block { slot, .. } => slot,
+                        }
+                        let (bp, bs): (aorta_types.Point, aorta_types.SlotNo) = if bi == 0u64 {
+                            (b.anchor, base_s)
+                        } else {
+                            let prev_h = b.headers[bi - 1u64]
+                            (.Block { slot: prev_h.slot, hash: prev_h.hash }, prev_h.slot)
+                        }
+                        matched_ab = .Some((0u64, bi, bp, bs))
+                        break
+                    }
+                }
+            }
+            let .Some(found) = matched_ab else {
+                return .None
+            }
+            found
+        }
+    let rem_a: u64 = a.headers.len() - start_a
+    let rem_b: u64 = b.headers.len() - start_b
+    let min_rem: u64 = if rem_a < rem_b { rem_a } else { rem_b }
+    let common: u64 = 0u64
+    loop {
+        if common >= min_rem {
+            break
+        }
+        if a.headers[start_a + common].hash != b.headers[start_b + common].hash {
+            break
+        }
+        common = common + 1u64
+    }
+    if common == 0u64 {
+        return .Some((start_a, start_b, base_pt, base_slot))
+    }
+    let anc = a.headers[start_a + common - 1u64]
+    .Some((
+        start_a + common,
+        start_b + common,
+        .Block { slot: anc.slot, hash: anc.hash },
+        anc.slot,
+    ))
+}
+
+priv fn count_headers_in_window(
+    tail: [HeaderSummary],
+    inter_slot: u64,
+    window_slots: u64,
+) -> u64 {
+    let end_slot = saturating_add_u64(inter_slot, window_slots)
+    let c: u64 = 0u64
+    for h in tail {
+        if h.slot.raw > inter_slot && h.slot.raw <= end_slot {
+            c = c + 1u64
+        }
+    }
+    c
+}
+
+priv fn compare_pair_gdd(
+    a: PeerFragment,
+    b: PeerFragment,
+    cfg: GenesisSyncConfig,
+    tiebreaker: VrfTiebreakerFlavor,
+) -> Option<(u64, u64, aorta_types.Point, GddDisconnectReason)> {
+    let .Some((idx_a, idx_b, inter_pt, inter_slot)) = find_pair_intersection(a, b) else {
+        return .None
+    }
+    let tail_a = a.headers.view_of()[idx_a..a.headers.len()]
+    let tail_b = b.headers.view_of()[idx_b..b.headers.len()]
+    if tail_a.is_empty() && tail_b.is_empty() {
+        return .None
+    }
+    let tip_a: u64 = if tail_a.is_empty() { inter_slot.raw } else { tail_a[tail_a.len() - 1u64].slot.raw }
+    let tip_b: u64 = if tail_b.is_empty() { inter_slot.raw } else { tail_b[tail_b.len() - 1u64].slot.raw }
+    let span_a: u64 = if tip_a > inter_slot.raw { tip_a - inter_slot.raw } else { 0u64 }
+    let span_b: u64 = if tip_b > inter_slot.raw { tip_b - inter_slot.raw } else { 0u64 }
+    let w: u64 = cfg.genesis_window_slots
+
+    if w > 0u64 && span_a >= w && span_b >= w {
+        let dens_a = count_headers_in_window(tail_a, inter_slot.raw, w)
+        let dens_b = count_headers_in_window(tail_b, inter_slot.raw, w)
+        if dens_a > dens_b {
+            return .Some((b.peer_id, a.peer_id, inter_pt, .LowerDensityInWindow))
+        }
+        if dens_b > dens_a {
+            return .Some((a.peer_id, b.peer_id, inter_pt, .LowerDensityInWindow))
+        }
+        match compare_chain_tips_for_gdd(tail_a, tail_b, tiebreaker) {
+            .PreferA => return .Some((b.peer_id, a.peer_id, inter_pt, .LostVrfTiebreaker)),
+            .PreferB => return .Some((a.peer_id, b.peer_id, inter_pt, .LostVrfTiebreaker)),
+            .Equal => return .None,
+        }
+    }
+
+    if b.idling && !a.idling && span_b < w {
+        if (w > 0u64 && span_a >= w) || tail_a.len() > cfg.security_param {
+            let dens_a = count_headers_in_window(tail_a, inter_slot.raw, w)
+            let dens_b = tail_b.len()
+            if dens_a > dens_b || tail_b.is_empty() || tail_b.len() <= cfg.security_param {
+                return .Some((b.peer_id, a.peer_id, inter_pt, .StalledOnInferiorFork))
+            }
+        }
+    }
+    if a.idling && !b.idling && span_a < w {
+        if (w > 0u64 && span_b >= w) || tail_b.len() > cfg.security_param {
+            let dens_b = count_headers_in_window(tail_b, inter_slot.raw, w)
+            let dens_a = tail_a.len()
+            if dens_b > dens_a || tail_a.is_empty() || tail_a.len() <= cfg.security_param {
+                return .Some((a.peer_id, b.peer_id, inter_pt, .StalledOnInferiorFork))
+            }
+        }
+    }
+
+    .None
+}
+
+priv fn compare_chain_tips_for_gdd(
+    chain_a: [HeaderSummary],
+    chain_b: [HeaderSummary],
+    flavor: VrfTiebreakerFlavor,
+) -> ChainComparison {
+    if chain_a.is_empty() && chain_b.is_empty() {
+        return .Equal
+    }
+    if chain_a.is_empty() {
+        return .PreferB
+    }
+    if chain_b.is_empty() {
+        return .PreferA
+    }
+    let tip_a = chain_a[chain_a.len() - 1u64]
+    let tip_b = chain_b[chain_b.len() - 1u64]
+    compare_praos_tips_with_flavor(tip_a, tip_b, flavor)
+}
+
+pub fn GenesisSyncGovernor.evaluate_gdd(
+    mut gov: GenesisSyncGovernor,
+    tiebreaker: VrfTiebreakerFlavor,
+) -> Vec<GddDisconnectDecision> {
+    let decisions: Vec<GddDisconnectDecision> = Vec.new()
+    let n = gov.peers.len()
+    for i in 0u64..n {
+        if gov.peers[i].lop_disconnected {
+            continue
+        }
+        for j in (i + 1u64)..n {
+            if gov.peers[j].lop_disconnected {
+                continue
+            }
+            let cmp_opt = compare_pair_gdd(gov.peers[i], gov.peers[j], gov.config, tiebreaker)
+            if cmp_opt is .Some((loser_id, winner_id, inter_pt, reason)) {
+                if find_peer_idx(gov, loser_id) is .Some(lidx) {
+                    if !gov.peers[lidx].lop_disconnected {
+                        gov.peers[lidx].lop_disconnected = true
+                        decisions.push(GddDisconnectDecision {
+                            peer_id: loser_id,
+                            winner_peer_id: winner_id,
+                            intersection: inter_pt,
+                            reason,
+                        })
+                    }
+                }
+            }
+        }
+    }
+    if !decisions.is_empty() {
+        elect_dynamo_if_missing(mut gov)
+    }
+    decisions
+}
+
+priv fn common_prefix_with_peer(
+    local_chain: [HeaderSummary],
+    base_seq: u64,
+    peer: PeerFragment,
+) -> u64 {
+    if local_chain.is_empty() {
+        return 0u64
+    }
+    if peer.csj_role is .Jumper { last_confirmed_seq, .. } {
+        if peer.headers.is_empty() && last_confirmed_seq > base_seq {
+            let rel: u64 = last_confirmed_seq - base_seq
+            return if rel < local_chain.len() { rel } else { local_chain.len() }
+        }
+    }
+    let (local_start, peer_start): (u64, u64) = match peer.anchor {
+        .Origin => {
+            if base_seq == 0u64 {
+                (0u64, 0u64)
+            } else {
+                let first_hash = local_chain[0u64].hash
+                let found_p: Option<u64> = .None
+                for pi in 0u64..peer.headers.len() {
+                    if peer.headers[pi].hash == first_hash {
+                        found_p = .Some(pi)
+                        break
+                    }
+                }
+                match found_p {
+                    .Some(pi) => (0u64, pi),
+                    .None => return 0u64,
+                }
+            }
+        },
+        .Block { hash: a_hash, .. } => {
+            let found_l: Option<u64> = .None
+            for li in 0u64..local_chain.len() {
+                if local_chain[li].hash == a_hash {
+                    found_l = .Some(li)
+                    break
+                }
+            }
+            match found_l {
+                .Some(li) => (li + 1u64, 0u64),
+                .None => {
+                    if local_chain[0u64].prev_hash == .Some(a_hash) {
+                        (0u64, 0u64)
+                    } else {
+                        let first_hash = local_chain[0u64].hash
+                        let found_p: Option<u64> = .None
+                        for pi in 0u64..peer.headers.len() {
+                            if peer.headers[pi].hash == first_hash {
+                                found_p = .Some(pi)
+                                break
+                            }
+                        }
+                        match found_p {
+                            .Some(pi) => (0u64, pi),
+                            .None => return 0u64,
+                        }
+                    }
+                },
+            }
+        },
+    }
+    let matched: u64 = local_start
+    let li: u64 = local_start
+    let pi: u64 = peer_start
+    loop {
+        if li >= local_chain.len() || pi >= peer.headers.len() {
+            break
+        }
+        if local_chain[li].hash != peer.headers[pi].hash {
+            break
+        }
+        matched = matched + 1u64
+        li = li + 1u64
+        pi = pi + 1u64
+    }
+    matched
+}
+
+pub fn GenesisSyncGovernor.trim_finalized_headers(
+    mut gov: GenesisSyncGovernor,
+    finalized_anchor: aorta_types.Point,
+) -> u64 {
+    if finalized_anchor is .Origin {
+        return 0u64
+    }
+    let dropped: u64 = 0u64
+    for p in mut gov.peers {
+        dropped = dropped + p.trim_to_point(finalized_anchor)
+    }
+    dropped
+}
+
+pub fn GenesisSyncGovernor.compute_loe_anchor(
+    mut gov: GenesisSyncGovernor,
+    local_chain: [HeaderSummary],
+    base_seq: u64,
+) -> (aorta_types.Point, u64) {
+    if gov.caught_up {
+        let len = local_chain.len()
+        gov.loe_anchor_seq_val = base_seq + len
+        gov.loe_anchor_pt = if len == 0u64 {
+            .Origin
+        } else {
+            let last = local_chain[len - 1u64]
+            .Block { slot: last.slot, hash: last.hash }
+        }
+        let keep_tail: u64 = gov.config.security_param + 64u64
+        for p in mut gov.peers {
+            let _ = p.trim_oldest_keeping(keep_tail)
+        }
+        return (gov.loe_anchor_pt, gov.loe_anchor_seq_val)
+    }
+
+    let has_active: bool = false
+    let min_common: u64 = local_chain.len()
+    for p in gov.peers {
+        if p.lop_disconnected {
+            continue
+        }
+        has_active = true
+        let c = common_prefix_with_peer(local_chain, base_seq, p)
+        if c < min_common {
+            min_common = c
+        }
+    }
+    if !has_active {
+        return (gov.loe_anchor_pt, gov.loe_anchor_seq_val)
+    }
+    gov.loe_anchor_seq_val = base_seq + min_common
+    gov.loe_anchor_pt = if min_common == 0u64 {
+        .Origin
+    } else {
+        let anc = local_chain[min_common - 1u64]
+        .Block { slot: anc.slot, hash: anc.hash }
+    }
+    let margin: u64 = if gov.config.security_param > 0u64 {
+        gov.config.security_param
+    } else {
+        1u64
+    }
+    if min_common > margin {
+        let trim_hdr = local_chain[min_common - margin - 1u64]
+        let trim_pt = aorta_types.Point.Block { slot: trim_hdr.slot, hash: trim_hdr.hash }
+        let _ = gov.trim_finalized_headers(trim_pt)
+    }
+    (gov.loe_anchor_pt, gov.loe_anchor_seq_val)
+}
+
+pub fn GenesisSyncGovernor.poll_csj_jumps(
+    mut gov: GenesisSyncGovernor,
+    dynamo_chain: [HeaderSummary],
+    base_seq: u64,
+) -> Vec<CsjJumpInstruction> {
+    let instructions: Vec<CsjJumpInstruction> = Vec.new()
+    if gov.caught_up || dynamo_chain.is_empty() {
+        return instructions
+    }
+    let step: u64 = if gov.config.csj_jump_size > 0u64 {
+        gov.config.csj_jump_size
+    } else {
+        1u64
+    }
+    let dynamo_tip_seq: u64 = base_seq + dynamo_chain.len()
+    for i in 0u64..gov.peers.len() {
+        if gov.peers[i].lop_disconnected {
+            continue
+        }
+        if gov.peers[i].csj_role is .Jumper { last_jump_seq, last_confirmed_seq, pending_target } {
+            if pending_target is .None && dynamo_tip_seq >= last_jump_seq + step {
+                let raw_target: u64 = last_jump_seq + step
+                let target_seq: u64 = if raw_target <= base_seq {
+                    dynamo_tip_seq
+                } else {
+                    raw_target
+                }
+                let idx: u64 = target_seq - base_seq - 1u64
+                if idx < dynamo_chain.len() {
+                    let hdr = dynamo_chain[idx]
+                    let target_point = aorta_types.Point.Block { slot: hdr.slot, hash: hdr.hash }
+                    gov.peers[i].csj_role = .Jumper {
+                        last_jump_seq: target_seq,
+                        last_confirmed_seq,
+                        pending_target: .Some(target_point),
+                    }
+                    instructions.push(CsjJumpInstruction {
+                        peer_id: gov.peers[i].peer_id,
+                        target_point,
+                        target_seq,
+                    })
+                }
+            }
+        }
+    }
+    instructions
+}
+
+pub fn GenesisSyncGovernor.on_csj_jump_accepted(
+    mut gov: GenesisSyncGovernor,
+    peer_id: u64,
+    target_seq: u64,
+    target_point: aorta_types.Point,
+    now_ms: u64,
+) {
+    let .Some(idx) = find_peer_idx(gov, peer_id) else {
+        return
+    }
+    if gov.peers[idx].csj_role is .Jumper { last_jump_seq, .. } {
+        gov.peers[idx].csj_role = .Jumper {
+            last_jump_seq: if target_seq > last_jump_seq { target_seq } else { last_jump_seq },
+            last_confirmed_seq: target_seq,
+            pending_target: .None,
+        }
+        gov.peers[idx].anchor = target_point
+        gov.peers[idx].headers.clear()
+        gov.peers[idx].last_activity_ms = now_ms
+    }
+}
+
+pub fn GenesisSyncGovernor.on_csj_jump_rejected(
+    mut gov: GenesisSyncGovernor,
+    peer_id: u64,
+) {
+    let .Some(idx) = find_peer_idx(gov, peer_id) else {
+        return
+    }
+    if gov.peers[idx].csj_role is .Jumper { .. } {
+        gov.peers[idx].csj_role = .Objector
+    }
+}

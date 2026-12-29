@@ -150,3 +150,538 @@ pub fn BlockFetchMsg.decode_cbor(wire: [u8]) -> BlockFetchMsg fails { aorta_type
     expect_cbor_end(dec)?
     msg
 }
+
+pub const BLOCK_FETCH_DEFAULT_MAX_IN_FLIGHT_RANGES: u64 = 16u64
+pub const BLOCK_FETCH_DEFAULT_PEER_BYTE_BUDGET: u64 = 8_388_608u64
+
+@derive(Copy, Eq, Show)
+pub enum BlockFetchScheduleError {
+    ProtocolViolation { err: ProtocolError },
+    TooManyInFlightRanges { in_flight: u64, max_ranges: u64 },
+    ByteBudgetExceeded { used: u64, requested: u64, budget: u64 },
+    NoInFlightRange,
+    DuplicateRangeRequest { request_id: u64 },
+    UnknownPeer { peer_id: u64 },
+}
+
+@derive(Eq, Hash)
+pub struct BlockFetchRangeRequest {
+    pub request_id: u64,
+    pub lower: aorta_types.Point,
+    pub upper: aorta_types.Point,
+    pub block_count: u64,
+    pub estimated_bytes: u64,
+    pub received_blocks: u64 = 0u64,
+    pub received_bytes: u64 = 0u64,
+    pub streaming: bool = false,
+}
+
+pub fn BlockFetchRangeRequest.new(
+    request_id: u64,
+    lower: aorta_types.Point,
+    upper: aorta_types.Point,
+    block_count: u64,
+    estimated_bytes: u64,
+) -> BlockFetchRangeRequest {
+    BlockFetchRangeRequest {
+        request_id,
+        lower,
+        upper,
+        block_count,
+        estimated_bytes,
+    }
+}
+
+pub fn BlockFetchRangeRequest.reserved_bytes(r: BlockFetchRangeRequest) -> u64 {
+    if r.received_bytes > r.estimated_bytes {
+        r.received_bytes
+    } else {
+        r.estimated_bytes
+    }
+}
+
+pub fn BlockFetchRangeRequest.to_msg(r: BlockFetchRangeRequest) -> BlockFetchMsg {
+    BlockFetchMsg.RequestRange {
+        lower: r.lower,
+        upper: r.upper,
+    }
+}
+
+@derive(Eq)
+pub struct BlockFetchPeerQueue {
+    pub peer_id: u64,
+    pub state: BlockFetchState,
+    pub in_flight: Vec<BlockFetchRangeRequest>,
+    pub in_flight_bytes: u64,
+    pub max_in_flight_ranges: u64,
+    pub byte_budget: u64,
+    pub total_blocks_received: u64,
+    pub total_bytes_received: u64,
+}
+
+pub fn BlockFetchPeerQueue.new(
+    peer_id: u64,
+    max_in_flight_ranges: u64,
+    byte_budget: u64,
+) -> BlockFetchPeerQueue {
+    let capped_ranges: u64 = if max_in_flight_ranges == 0u64 { 1u64 } else { max_in_flight_ranges }
+    BlockFetchPeerQueue {
+        peer_id,
+        state: .Idle,
+        in_flight: [],
+        in_flight_bytes: 0u64,
+        max_in_flight_ranges: capped_ranges,
+        byte_budget,
+        total_blocks_received: 0u64,
+        total_bytes_received: 0u64,
+    }
+}
+
+pub fn BlockFetchPeerQueue.remaining_byte_budget(q: BlockFetchPeerQueue) -> u64 {
+    if q.in_flight_bytes >= q.byte_budget {
+        0u64
+    } else {
+        q.byte_budget - q.in_flight_bytes
+    }
+}
+
+pub fn BlockFetchPeerQueue.can_schedule(q: BlockFetchPeerQueue, estimated_bytes: u64) -> bool {
+    if q.state is .Done {
+        return false
+    }
+    if q.in_flight.len() >= q.max_in_flight_ranges {
+        return false
+    }
+    if estimated_bytes > q.byte_budget {
+        return false
+    }
+    q.in_flight_bytes <= q.byte_budget - estimated_bytes
+}
+
+@derive(Eq)
+pub struct BlockFetchScheduler {
+    pub default_max_in_flight_ranges: u64,
+    pub default_byte_budget_per_peer: u64,
+    pub next_request_id: u64,
+    pub peers: Vec<BlockFetchPeerQueue>,
+}
+
+pub fn BlockFetchScheduler.new(
+    max_in_flight_ranges: u64,
+    byte_budget_per_peer: u64,
+) -> BlockFetchScheduler {
+    let capped_ranges: u64 = if max_in_flight_ranges == 0u64 { 1u64 } else { max_in_flight_ranges }
+    BlockFetchScheduler {
+        default_max_in_flight_ranges: capped_ranges,
+        default_byte_budget_per_peer: byte_budget_per_peer,
+        next_request_id: 1u64,
+        peers: [],
+    }
+}
+
+pub fn BlockFetchScheduler.default() -> BlockFetchScheduler {
+    BlockFetchScheduler.new(
+        BLOCK_FETCH_DEFAULT_MAX_IN_FLIGHT_RANGES,
+        BLOCK_FETCH_DEFAULT_PEER_BYTE_BUDGET,
+    )
+}
+
+priv fn BlockFetchScheduler.find_peer_index(sched: BlockFetchScheduler, peer_id: u64) -> Option<u64> {
+    for i in 0u64..sched.peers.len() {
+        if sched.peers[i].peer_id == peer_id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn BlockFetchScheduler.ensure_peer_index(mut sched: BlockFetchScheduler, peer_id: u64) -> u64 {
+    match sched.find_peer_index(peer_id) {
+        .Some(idx) => idx,
+        .None => {
+            let idx: u64 = sched.peers.len()
+            sched.peers.push(BlockFetchPeerQueue.new(
+                peer_id,
+                sched.default_max_in_flight_ranges,
+                sched.default_byte_budget_per_peer,
+            ))
+            idx
+        }
+    }
+}
+
+priv fn step_bf_sched(
+    state: BlockFetchState,
+    msg: BlockFetchMsg,
+) -> BlockFetchState fails { BlockFetchScheduleError } {
+    try {
+        state.step(msg)?
+    } catch {
+        err => fail BlockFetchScheduleError.ProtocolViolation { err },
+    }
+}
+
+priv fn pop_front_range(mut q: BlockFetchPeerQueue) -> BlockFetchRangeRequest fails { BlockFetchScheduleError } {
+    if q.in_flight.is_empty() {
+        fail BlockFetchScheduleError.NoInFlightRange
+    }
+    let front: BlockFetchRangeRequest = q.in_flight[0].clone()
+    let rest: Vec<BlockFetchRangeRequest> = Vec.with_capacity(q.in_flight.len() - 1u64)
+    for i in 1u64..q.in_flight.len() {
+        rest.push(q.in_flight[i].clone())
+    }
+    q.in_flight = move rest
+    let reserved: u64 = front.reserved_bytes()
+    if reserved >= q.in_flight_bytes {
+        q.in_flight_bytes = 0u64
+    } else {
+        q.in_flight_bytes -= reserved
+    }
+    front
+}
+
+priv fn saturating_add_u64_bf(a: u64, b: u64) -> u64 {
+    let max_u64: u64 = 18_446_744_073_709_551_615u64
+    if a > max_u64 - b {
+        max_u64
+    } else {
+        a + b
+    }
+}
+
+pub fn BlockFetchScheduler.set_peer_budget(
+    mut sched: BlockFetchScheduler,
+    peer_id: u64,
+    max_in_flight_ranges: u64,
+    byte_budget: u64,
+) {
+    let capped_ranges: u64 = if max_in_flight_ranges == 0u64 { 1u64 } else { max_in_flight_ranges }
+    let idx: u64 = sched.ensure_peer_index(peer_id)
+    sched.peers[idx].max_in_flight_ranges = capped_ranges
+    sched.peers[idx].byte_budget = byte_budget
+}
+
+pub fn BlockFetchScheduler.remove_peer(mut sched: BlockFetchScheduler, peer_id: u64) -> bool {
+    let .Some(idx) = sched.find_peer_index(peer_id) else {
+        return false
+    }
+    let kept: Vec<BlockFetchPeerQueue> = Vec.with_capacity(sched.peers.len() - 1u64)
+    for i in 0u64..sched.peers.len() {
+        if i != idx {
+            kept.push(sched.peers[i].clone())
+        }
+    }
+    sched.peers = move kept
+    true
+}
+
+pub fn BlockFetchScheduler.can_schedule(
+    sched: BlockFetchScheduler,
+    peer_id: u64,
+    estimated_bytes: u64,
+) -> bool {
+    match sched.find_peer_index(peer_id) {
+        .Some(idx) => sched.peers[idx].can_schedule(estimated_bytes),
+        .None => {
+            let max_ranges: u64 = sched.default_max_in_flight_ranges
+            max_ranges > 0u64 && estimated_bytes <= sched.default_byte_budget_per_peer
+        }
+    }
+}
+
+pub fn BlockFetchScheduler.schedule_request(
+    mut sched: BlockFetchScheduler,
+    peer_id: u64,
+    req: BlockFetchRangeRequest,
+) -> BlockFetchMsg fails { BlockFetchScheduleError } {
+    let idx: u64 = sched.ensure_peer_index(peer_id)
+    if sched.peers[idx].state is .Done {
+        fail BlockFetchScheduleError.ProtocolViolation { err: .ProtocolTerminated }
+    }
+    for existing in sched.peers[idx].in_flight {
+        if existing.request_id == req.request_id {
+            fail BlockFetchScheduleError.DuplicateRangeRequest { request_id: req.request_id }
+        }
+    }
+    let count: u64 = sched.peers[idx].in_flight.len()
+    let max_ranges: u64 = sched.peers[idx].max_in_flight_ranges
+    if count >= max_ranges {
+        fail BlockFetchScheduleError.TooManyInFlightRanges {
+            in_flight: count,
+            max_ranges,
+        }
+    }
+    let used: u64 = sched.peers[idx].in_flight_bytes
+    let budget: u64 = sched.peers[idx].byte_budget
+    if req.estimated_bytes > budget || used > budget - req.estimated_bytes {
+        fail BlockFetchScheduleError.ByteBudgetExceeded {
+            used,
+            requested: req.estimated_bytes,
+            budget,
+        }
+    }
+    let msg: BlockFetchMsg = req.to_msg()
+    if count == 0u64 {
+        sched.peers[idx].state = step_bf_sched(sched.peers[idx].state, msg)?
+    }
+    let clean_req = BlockFetchRangeRequest {
+        request_id: req.request_id,
+        lower: req.lower,
+        upper: req.upper,
+        block_count: req.block_count,
+        estimated_bytes: req.estimated_bytes,
+        received_blocks: 0u64,
+        received_bytes: 0u64,
+        streaming: false,
+    }
+    sched.peers[idx].in_flight.push(move clean_req)
+    sched.peers[idx].in_flight_bytes = used + req.estimated_bytes
+    if req.request_id >= sched.next_request_id {
+        sched.next_request_id = req.request_id + 1u64
+    }
+    msg
+}
+
+pub fn BlockFetchScheduler.schedule_range(
+    mut sched: BlockFetchScheduler,
+    peer_id: u64,
+    lower: aorta_types.Point,
+    upper: aorta_types.Point,
+    block_count: u64,
+    estimated_bytes: u64,
+) -> BlockFetchRangeRequest fails { BlockFetchScheduleError } {
+    let req_id: u64 = sched.next_request_id
+    let req = BlockFetchRangeRequest.new(req_id, lower, upper, block_count, estimated_bytes)
+    let _ = sched.schedule_request(peer_id, req)?
+    req
+}
+
+pub fn BlockFetchScheduler.on_start_batch(
+    mut sched: BlockFetchScheduler,
+    peer_id: u64,
+) fails { BlockFetchScheduleError } {
+    let .Some(idx) = sched.find_peer_index(peer_id) else {
+        fail BlockFetchScheduleError.UnknownPeer { peer_id }
+    }
+    if sched.peers[idx].in_flight.is_empty() {
+        fail BlockFetchScheduleError.NoInFlightRange
+    }
+    if sched.peers[idx].in_flight[0].streaming {
+        fail BlockFetchScheduleError.ProtocolViolation { err: .UnexpectedMessage }
+    }
+    sched.peers[idx].state = step_bf_sched(sched.peers[idx].state, .StartBatch)?
+    sched.peers[idx].in_flight[0].streaming = true
+}
+
+pub fn BlockFetchScheduler.on_block(
+    mut sched: BlockFetchScheduler,
+    peer_id: u64,
+    block_bytes: u64,
+) fails { BlockFetchScheduleError } {
+    let .Some(idx) = sched.find_peer_index(peer_id) else {
+        fail BlockFetchScheduleError.UnknownPeer { peer_id }
+    }
+    if sched.peers[idx].in_flight.is_empty() {
+        fail BlockFetchScheduleError.NoInFlightRange
+    }
+    if !sched.peers[idx].in_flight[0].streaming {
+        fail BlockFetchScheduleError.ProtocolViolation { err: .UnexpectedMessage }
+    }
+    sched.peers[idx].state = step_bf_sched(sched.peers[idx].state, .Block { wrapped_block: [] })?
+    let old_reserved: u64 = sched.peers[idx].in_flight[0].reserved_bytes()
+    sched.peers[idx].in_flight[0].received_blocks += 1u64
+    sched.peers[idx].in_flight[0].received_bytes = saturating_add_u64_bf(
+        sched.peers[idx].in_flight[0].received_bytes,
+        block_bytes,
+    )
+    let new_reserved: u64 = sched.peers[idx].in_flight[0].reserved_bytes()
+    if new_reserved > old_reserved {
+        let delta: u64 = new_reserved - old_reserved
+        sched.peers[idx].in_flight_bytes = saturating_add_u64_bf(
+            sched.peers[idx].in_flight_bytes,
+            delta,
+        )
+    }
+    sched.peers[idx].total_blocks_received += 1u64
+    sched.peers[idx].total_bytes_received = saturating_add_u64_bf(
+        sched.peers[idx].total_bytes_received,
+        block_bytes,
+    )
+}
+
+pub fn BlockFetchScheduler.on_batch_done(
+    mut sched: BlockFetchScheduler,
+    peer_id: u64,
+) -> BlockFetchRangeRequest fails { BlockFetchScheduleError } {
+    let .Some(idx) = sched.find_peer_index(peer_id) else {
+        fail BlockFetchScheduleError.UnknownPeer { peer_id }
+    }
+    if sched.peers[idx].in_flight.is_empty() {
+        fail BlockFetchScheduleError.NoInFlightRange
+    }
+    if !sched.peers[idx].in_flight[0].streaming {
+        fail BlockFetchScheduleError.ProtocolViolation { err: .UnexpectedMessage }
+    }
+    let next_idle: BlockFetchState = step_bf_sched(sched.peers[idx].state, .BatchDone)?
+    let completed: BlockFetchRangeRequest = pop_front_range(mut sched.peers[idx])?
+    sched.peers[idx].state = if sched.peers[idx].in_flight.is_empty() {
+        next_idle
+    } else {
+        .Busy
+    }
+    completed
+}
+
+pub fn BlockFetchScheduler.on_no_blocks(
+    mut sched: BlockFetchScheduler,
+    peer_id: u64,
+) -> BlockFetchRangeRequest fails { BlockFetchScheduleError } {
+    let .Some(idx) = sched.find_peer_index(peer_id) else {
+        fail BlockFetchScheduleError.UnknownPeer { peer_id }
+    }
+    if sched.peers[idx].in_flight.is_empty() {
+        fail BlockFetchScheduleError.NoInFlightRange
+    }
+    if sched.peers[idx].in_flight[0].streaming {
+        fail BlockFetchScheduleError.ProtocolViolation { err: .UnexpectedMessage }
+    }
+    let next_idle: BlockFetchState = step_bf_sched(sched.peers[idx].state, .NoBlocks)?
+    let completed: BlockFetchRangeRequest = pop_front_range(mut sched.peers[idx])?
+    sched.peers[idx].state = if sched.peers[idx].in_flight.is_empty() {
+        next_idle
+    } else {
+        .Busy
+    }
+    completed
+}
+
+pub fn BlockFetchScheduler.apply_server_msg(
+    mut sched: BlockFetchScheduler,
+    peer_id: u64,
+    msg: BlockFetchMsg,
+) -> Option<BlockFetchRangeRequest> fails { BlockFetchScheduleError } {
+    match msg {
+        .StartBatch => {
+            sched.on_start_batch(peer_id)?
+            .None
+        }
+        .Block { wrapped_block } => {
+            sched.on_block(peer_id, wrapped_block.len())?
+            .None
+        }
+        .BatchDone => {
+            .Some(sched.on_batch_done(peer_id)?)
+        }
+        .NoBlocks => {
+            .Some(sched.on_no_blocks(peer_id)?)
+        }
+        _ => fail BlockFetchScheduleError.ProtocolViolation { err: .UnexpectedMessage },
+    }
+}
+
+pub fn BlockFetchScheduler.mark_peer_done(
+    mut sched: BlockFetchScheduler,
+    peer_id: u64,
+) fails { BlockFetchScheduleError } {
+    let idx: u64 = sched.ensure_peer_index(peer_id)
+    if !sched.peers[idx].in_flight.is_empty() {
+        fail BlockFetchScheduleError.ProtocolViolation { err: .UnexpectedMessage }
+    }
+    sched.peers[idx].state = step_bf_sched(sched.peers[idx].state, .ClientDone)?
+}
+
+pub fn BlockFetchScheduler.peer_in_flight_count(sched: BlockFetchScheduler, peer_id: u64) -> u64 {
+    match sched.find_peer_index(peer_id) {
+        .Some(idx) => sched.peers[idx].in_flight.len(),
+        .None => 0u64,
+    }
+}
+
+pub fn BlockFetchScheduler.peer_in_flight_bytes(sched: BlockFetchScheduler, peer_id: u64) -> u64 {
+    match sched.find_peer_index(peer_id) {
+        .Some(idx) => sched.peers[idx].in_flight_bytes,
+        .None => 0u64,
+    }
+}
+
+pub fn BlockFetchScheduler.peer_remaining_byte_budget(sched: BlockFetchScheduler, peer_id: u64) -> u64 {
+    match sched.find_peer_index(peer_id) {
+        .Some(idx) => sched.peers[idx].remaining_byte_budget(),
+        .None => sched.default_byte_budget_per_peer,
+    }
+}
+
+pub fn BlockFetchScheduler.peer_state(sched: BlockFetchScheduler, peer_id: u64) -> BlockFetchState {
+    match sched.find_peer_index(peer_id) {
+        .Some(idx) => sched.peers[idx].state,
+        .None => .Idle,
+    }
+}
+
+pub fn BlockFetchScheduler.peer_front_request(
+    sched: BlockFetchScheduler,
+    peer_id: u64,
+) -> Option<BlockFetchRangeRequest> {
+    let .Some(idx) = sched.find_peer_index(peer_id) else {
+        return .None
+    }
+    if sched.peers[idx].in_flight.is_empty() {
+        return .None
+    }
+    .Some(sched.peers[idx].in_flight[0].clone())
+}
+
+pub fn BlockFetchScheduler.is_peer_drained(sched: BlockFetchScheduler, peer_id: u64) -> bool {
+    match sched.find_peer_index(peer_id) {
+        .Some(idx) => sched.peers[idx].in_flight.is_empty() && (sched.peers[idx].state is .Idle),
+        .None => true,
+    }
+}
+
+pub fn BlockFetchScheduler.total_in_flight_ranges(sched: BlockFetchScheduler) -> u64 {
+    let total: u64 = 0u64
+    for p in sched.peers {
+        total += p.in_flight.len()
+    }
+    total
+}
+
+pub fn BlockFetchScheduler.total_in_flight_bytes(sched: BlockFetchScheduler) -> u64 {
+    let total: u64 = 0u64
+    for p in sched.peers {
+        total = saturating_add_u64_bf(total, p.in_flight_bytes)
+    }
+    total
+}
+
+pub fn BlockFetchScheduler.select_peer_for_bytes(
+    sched: BlockFetchScheduler,
+    peer_ids: [u64],
+    estimated_bytes: u64,
+) -> Option<u64> {
+    let best_peer: Option<u64> = .None
+    let best_bytes: u64 = 0u64
+    let best_ranges: u64 = 0u64
+    for pid in peer_ids {
+        if !sched.can_schedule(pid, estimated_bytes) {
+            continue
+        }
+        let used_bytes: u64 = sched.peer_in_flight_bytes(pid)
+        let used_ranges: u64 = sched.peer_in_flight_count(pid)
+        match best_peer {
+            .None => {
+                best_peer = .Some(pid)
+                best_bytes = used_bytes
+                best_ranges = used_ranges
+            }
+            .Some(_) => {
+                if used_bytes < best_bytes || (used_bytes == best_bytes && used_ranges < best_ranges) {
+                    best_peer = .Some(pid)
+                    best_bytes = used_bytes
+                    best_ranges = used_ranges
+                }
+            }
+        }
+    }
+    best_peer
+}

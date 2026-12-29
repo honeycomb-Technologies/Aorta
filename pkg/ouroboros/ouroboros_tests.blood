@@ -1942,3 +1942,302 @@ test "leios_notify_decodes_live_musashinet_rc2026w51a_frames" {
         _ => assert false,
     }
 }
+
+test "ChainSyncPipelineState supports 128 pipelined requests, AwaitReply, and drain before FindIntersect or Done" {
+    assert CHAIN_SYNC_DEFAULT_MAX_PIPELINE == 128u64
+    let pipe = ChainSyncPipelineState.new()
+    assert pipe.state == .Idle
+    assert pipe.in_flight == 0u64
+    assert pipe.max_pipeline == 128u64
+    assert pipe.is_drained()
+    assert !pipe.needs_drain()
+    assert pipe.can_find_intersect()
+    assert pipe.can_done()
+    assert pipe.can_request_next()
+    assert pipe.available_pipeline_slots() == 128u64
+
+    let tip = aorta_types.Tip {
+        point: aorta_types.Point.Block {
+            slot: aorta_types.SlotNo { raw: 500u64 },
+            hash: fill_hash32(0x11u8),
+        },
+        block_no: aorta_types.BlockNo { raw: 10u64 },
+    }
+
+    for i in 0u64..128u64 {
+        assert pipe.can_request_next()
+        pipe = pipe.step(.RequestNext)?
+        assert pipe.state == .CanAwait
+        assert pipe.in_flight == i + 1u64
+    }
+    assert !pipe.can_request_next()
+    assert pipe.available_pipeline_slots() == 0u64
+    assert pipe.needs_drain()
+    assert !pipe.can_find_intersect()
+    assert !pipe.can_done()
+
+    let over_req: Result<ChainSyncPipelineState, ProtocolError> = try {
+        Result.Ok(pipe.step(.RequestNext)?)
+    } catch {
+        err => Result.Err(err),
+    }
+    assert over_req is .Err(.UnexpectedMessage)
+
+    let early_fi: Result<ChainSyncPipelineState, ProtocolError> = try {
+        Result.Ok(pipe.step(.FindIntersect { points: [.Origin] })?)
+    } catch {
+        err => Result.Err(err),
+    }
+    assert early_fi is .Err(.UnexpectedMessage)
+
+    let early_done: Result<ChainSyncPipelineState, ProtocolError> = try {
+        Result.Ok(pipe.step(.Done)?)
+    } catch {
+        err => Result.Err(err),
+    }
+    assert early_done is .Err(.UnexpectedMessage)
+
+    for i in 0u64..127u64 {
+        if i == 63u64 {
+            pipe = pipe.step(.RollBackward { point: .Origin, tip })?
+        } else {
+            pipe = pipe.step(.RollForward { payload_cbor: [0x80u8], tip })?
+        }
+        assert pipe.state == .CanAwait
+        assert pipe.in_flight == 127u64 - i
+    }
+    assert pipe.in_flight == 1u64
+    assert pipe.state == .CanAwait
+
+    pipe = pipe.step(.AwaitReply)?
+    assert pipe.state == .MustReply
+    assert pipe.in_flight == 1u64
+    assert !pipe.can_request_next()
+
+    let req_in_must_reply: Result<ChainSyncPipelineState, ProtocolError> = try {
+        Result.Ok(pipe.step(.RequestNext)?)
+    } catch {
+        err => Result.Err(err),
+    }
+    assert req_in_must_reply is .Err(.UnexpectedMessage)
+
+    pipe = pipe.step(.RollForward { payload_cbor: [0x81u8], tip })?
+    assert pipe.in_flight == 0u64
+    assert pipe.state == .Idle
+    assert pipe.is_drained()
+    assert pipe.can_find_intersect()
+    assert pipe.can_done()
+
+    pipe = pipe.step(.FindIntersect { points: [.Origin] })?
+    assert pipe.state == .Intersect
+    assert pipe.in_flight == 0u64
+    pipe = pipe.step(.IntersectFound { point: .Origin, tip })?
+    assert pipe.state == .Idle
+
+    let batch_sent = pipe.advance_requests(4u64)?
+    assert batch_sent == 4u64
+    assert pipe.in_flight == 4u64
+    assert pipe.state == .CanAwait
+    pipe = pipe.step(.AwaitReply)?
+    assert pipe.state == .MustReply
+    assert pipe.in_flight == 4u64
+    pipe = pipe.step(.RollForward { payload_cbor: [0x80u8], tip })?
+    assert pipe.state == .CanAwait
+    assert pipe.in_flight == 3u64
+    for _ in 0u64..3u64 {
+        pipe = pipe.step(.RollForward { payload_cbor: [0x80u8], tip })?
+    }
+    assert pipe.is_drained()
+    pipe = pipe.step(.Done)?
+    assert pipe.state == .Done
+
+    let clamped_zero = ChainSyncPipelineState.with_max_pipeline(0u64)
+    assert clamped_zero.max_pipeline == 1u64
+    let clamped_high = ChainSyncPipelineState.with_max_pipeline(500u64)
+    assert clamped_high.max_pipeline == CHAIN_SYNC_DEFAULT_MAX_PIPELINE
+}
+
+test "BlockFetchScheduler tracks pipelined multi-range requests and per-peer byte budgets" {
+    let sched = BlockFetchScheduler.new(3u64, 5_000u64)
+    let p1_lo = aorta_types.Point.Block { slot: aorta_types.SlotNo { raw: 10u64 }, hash: fill_hash32(0x01u8) }
+    let p1_hi = aorta_types.Point.Block { slot: aorta_types.SlotNo { raw: 20u64 }, hash: fill_hash32(0x02u8) }
+    let p2_lo = aorta_types.Point.Block { slot: aorta_types.SlotNo { raw: 21u64 }, hash: fill_hash32(0x03u8) }
+    let p2_hi = aorta_types.Point.Block { slot: aorta_types.SlotNo { raw: 30u64 }, hash: fill_hash32(0x04u8) }
+    let p3_lo = aorta_types.Point.Block { slot: aorta_types.SlotNo { raw: 31u64 }, hash: fill_hash32(0x05u8) }
+    let p3_hi = aorta_types.Point.Block { slot: aorta_types.SlotNo { raw: 40u64 }, hash: fill_hash32(0x06u8) }
+
+    assert sched.can_schedule(1u64, 2_000u64)
+    let r1 = sched.schedule_range(1u64, p1_lo, p1_hi, 5u64, 2_000u64)?
+    assert r1.to_msg() == BlockFetchMsg.RequestRange { lower: p1_lo, upper: p1_hi }
+    assert sched.peer_state(1u64) == .Busy
+    assert sched.peer_in_flight_count(1u64) == 1u64
+    assert sched.peer_in_flight_bytes(1u64) == 2_000u64
+    assert sched.peer_remaining_byte_budget(1u64) == 3_000u64
+
+    let r2 = sched.schedule_range(1u64, p2_lo, p2_hi, 4u64, 2_000u64)?
+    assert sched.peer_in_flight_count(1u64) == 2u64
+    assert sched.peer_in_flight_bytes(1u64) == 4_000u64
+    assert sched.peer_remaining_byte_budget(1u64) == 1_000u64
+
+    assert !sched.can_schedule(1u64, 1_500u64)
+    let over_budget: Result<BlockFetchRangeRequest, BlockFetchScheduleError> = try {
+        Result.Ok(sched.schedule_range(1u64, p3_lo, p3_hi, 3u64, 1_500u64)?)
+    } catch {
+        err => Result.Err(err),
+    }
+    assert over_budget is .Err(.ByteBudgetExceeded { used: 4_000u64, requested: 1_500u64, budget: 5_000u64 })
+
+    let r3 = sched.schedule_range(1u64, p3_lo, p3_hi, 2u64, 1_000u64)?
+    assert sched.peer_in_flight_count(1u64) == 3u64
+    assert sched.peer_in_flight_bytes(1u64) == 5_000u64
+    assert sched.peer_remaining_byte_budget(1u64) == 0u64
+
+    let over_count: Result<BlockFetchRangeRequest, BlockFetchScheduleError> = try {
+        Result.Ok(sched.schedule_range(1u64, p1_lo, p1_hi, 1u64, 0u64)?)
+    } catch {
+        err => Result.Err(err),
+    }
+    assert over_count is .Err(.TooManyInFlightRanges { in_flight: 3u64, max_ranges: 3u64 })
+
+    assert sched.select_peer_for_bytes([1u64, 2u64], 2_500u64) == .Some(2u64)
+    let _ = sched.schedule_range(2u64, p1_lo, p1_hi, 2u64, 2_500u64)?
+    assert sched.total_in_flight_ranges() == 4u64
+    assert sched.total_in_flight_bytes() == 7_500u64
+
+    assert sched.apply_server_msg(1u64, .StartBatch)? is .None
+    assert sched.peer_state(1u64) == .Streaming
+
+    let bad_no_blocks: Result<Option<BlockFetchRangeRequest>, BlockFetchScheduleError> = try {
+        Result.Ok(sched.apply_server_msg(1u64, .NoBlocks)?)
+    } catch {
+        err => Result.Err(err),
+    }
+    assert bad_no_blocks is .Err(.ProtocolViolation { .. })
+
+    let b1 = Vec.with_capacity(1_200u64)
+    for _ in 0u64..1_200u64 { b1.push(0xaau8) }
+    let b2 = Vec.with_capacity(1_100u64)
+    for _ in 0u64..1_100u64 { b2.push(0xbbu8) }
+    assert sched.apply_server_msg(1u64, .Block { wrapped_block: b1 })? is .None
+    assert sched.peer_in_flight_bytes(1u64) == 5_000u64
+    assert sched.apply_server_msg(1u64, .Block { wrapped_block: b2 })? is .None
+    assert sched.peer_in_flight_bytes(1u64) == 5_300u64
+
+    let done1 = sched.apply_server_msg(1u64, .BatchDone)?
+    match done1 {
+        .Some(c) => {
+            assert c.request_id == r1.request_id
+            assert c.received_blocks == 2u64
+            assert c.received_bytes == 2_300u64
+        }
+        .None => assert false,
+    }
+    assert sched.peer_state(1u64) == .Busy
+    assert sched.peer_in_flight_count(1u64) == 2u64
+    assert sched.peer_in_flight_bytes(1u64) == 3_000u64
+
+    let done2 = sched.apply_server_msg(1u64, .NoBlocks)?
+    match done2 {
+        .Some(c) => {
+            assert c.request_id == r2.request_id
+            assert c.received_blocks == 0u64
+        }
+        .None => assert false,
+    }
+    assert sched.peer_state(1u64) == .Busy
+    assert sched.peer_in_flight_count(1u64) == 1u64
+    assert sched.peer_in_flight_bytes(1u64) == 1_000u64
+
+    sched.on_start_batch(1u64)?
+    sched.on_block(1u64, 512u64)?
+    let done3 = sched.on_batch_done(1u64)?
+    assert done3.request_id == r3.request_id
+    assert done3.received_blocks == 1u64
+    assert done3.received_bytes == 512u64
+    assert sched.is_peer_drained(1u64)
+    assert sched.peer_in_flight_bytes(1u64) == 0u64
+    assert sched.peer_remaining_byte_budget(1u64) == 5_000u64
+
+    sched.set_peer_budget(2u64, 4u64, 10_000u64)
+    assert sched.peer_remaining_byte_budget(2u64) == 7_500u64
+    assert sched.remove_peer(2u64)
+    assert !sched.remove_peer(2u64)
+    assert sched.total_in_flight_ranges() == 0u64
+    assert sched.total_in_flight_bytes() == 0u64
+}
+
+test "encode_hfc_era_history_from_bounds converts EraBound list with exact U128 picoseconds" {
+    let empty_cbor = encode_hfc_era_history_from_bounds([], 3u8)
+    assert to_hex(empty_cbor.view_of()) == "9fff"
+
+    let sh_time = aorta_types.U128.from_u64(4_492_800u64)
+        .mul_u64(20_000u64)
+        .mul_u64(1_000_000_000u64)
+    assert sh_time.hi > 0u64
+
+    let bounds: [aorta_types.EraBound; 3] = [
+        aorta_types.EraBound {
+            era: .Byron,
+            start_slot: aorta_types.SlotNo { raw: 0u64 },
+            start_epoch: aorta_types.EpochNo { raw: 0u64 },
+            start_time_ps: aorta_types.U128.zero(),
+            slot_length_ms: 20_000u64,
+            epoch_length: 21_600u64,
+            safe_zone: 4_320u64,
+            genesis_window: 4_320u64,
+        },
+        aorta_types.EraBound {
+            era: .Shelley,
+            start_slot: aorta_types.SlotNo { raw: 4_492_800u64 },
+            start_epoch: aorta_types.EpochNo { raw: 208u64 },
+            start_time_ps: sh_time,
+            slot_length_ms: 1_000u64,
+            epoch_length: 432_000u64,
+            safe_zone: 129_600u64,
+            genesis_window: 129_600u64,
+        },
+        aorta_types.EraBound {
+            era: .Conway,
+            start_slot: aorta_types.SlotNo { raw: 133_660_800u64 },
+            start_epoch: aorta_types.EpochNo { raw: 507u64 },
+            start_time_ps: aorta_types.U128.zero(),
+            slot_length_ms: 1_000u64,
+            epoch_length: 432_000u64,
+            safe_zone: 129_600u64,
+            genesis_window: 129_600u64,
+        },
+    ]
+
+    let summaries = era_bounds_to_hfc_summaries(bounds)
+    assert summaries.len() == 3u64
+    assert summaries[0].start == HfcBound { time_ps: U128.zero(), slot: 0u64, epoch: 0u64 }
+    let expected_sh = HfcBound {
+        time_ps: U128 { hi: sh_time.hi, lo: sh_time.lo },
+        slot: 4_492_800u64,
+        epoch: 208u64,
+    }
+    assert summaries[0].end == .Some(expected_sh)
+    assert summaries[1].start == expected_sh
+    let expected_cw_ps = U128 { hi: sh_time.hi, lo: sh_time.lo }.add(
+        U128.from_u64(133_660_800u64 - 4_492_800u64)
+            .mul_u64(1_000u64)
+            .mul_u64(1_000_000_000u64),
+    )
+    let expected_cw = HfcBound {
+        time_ps: expected_cw_ps,
+        slot: 133_660_800u64,
+        epoch: 507u64,
+    }
+    assert summaries[1].end == .Some(expected_cw)
+    assert summaries[2].start == expected_cw
+    assert summaries[2].end is .None
+
+    let encoded_v3 = encode_hfc_era_history_from_bounds(bounds, 3u8)
+    let direct_v3 = encode_era_history_result(summaries.view_of(), 3u8)
+    assert std.bytes.eq(encoded_v3.view_of(), direct_v3.view_of())
+
+    let encoded_v2 = encode_hfc_era_history_from_bounds(bounds, 2u8)
+    let direct_v2 = encode_era_history_result(summaries.view_of(), 2u8)
+    assert std.bytes.eq(encoded_v2.view_of(), direct_v2.view_of())
+    assert encoded_v3.len() == encoded_v2.len() + 5u64
+}

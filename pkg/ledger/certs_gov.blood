@@ -298,9 +298,172 @@ priv fn bls_hash_opt(bls_key: Option<aorta_codec.BlsKey>) -> Option<aorta_types.
     }
 }
 
+priv fn state_tip_slot_or_zero(state: LedgerState) -> aorta_types.SlotNo {
+    match state.tip.point {
+        .Origin => aorta_types.SlotNo { raw: 0u64 },
+        .Block { slot, .. } => slot,
+    }
+}
+
+priv fn mir_apply_cert_to_staged(
+    mut staged: InstantaneousRewards,
+    mir: aorta_codec.MoveInstantaneousReward,
+    pv_major: u64,
+) fails { LedgerError } {
+    match mir.target {
+        .ToOtherPot { amount } => {
+            if pv_major < 5u64 {
+                fail .CodecFailure
+            }
+            let amt_bi = std.bigint.BigInt.from_u64(amount.lovelace)
+            let dr_bi = std.bigint.BigInt.from_i64(staged.delta_reserves)
+            let dt_bi = std.bigint.BigInt.from_i64(staged.delta_treasury)
+            let (next_dr_bi, next_dt_bi) = match mir.pot {
+                .Reserves => (dr_bi.sub(amt_bi), dt_bi.add(amt_bi)),
+                .Treasury => (dr_bi.add(amt_bi), dt_bi.sub(amt_bi)),
+            }
+            staged.delta_reserves = try { next_dr_bi.to_i64_checked()? } catch {
+                std.Overflow => fail .ValueNotPreserved,
+            }
+            staged.delta_treasury = try { next_dt_bi.to_i64_checked()? } catch {
+                std.Overflow => fail .ValueNotPreserved,
+            }
+        },
+        .ToStakeCredentials { entries } => {
+            for e in entries {
+                let prev = match mir.pot {
+                    .Reserves => staged.i_r_reserves.get_cloned(e.credential) ?? 0u64,
+                    .Treasury => staged.i_r_treasury.get_cloned(e.credential) ?? 0u64,
+                }
+                let next_val: u64 = if pv_major < 5u64 {
+                    if e.delta < 0i64 {
+                        fail .ValueNotPreserved
+                    }
+                    e.delta.to_u64()
+                } else {
+                    let next_bi = std.bigint.BigInt.from_u64(prev).add(std.bigint.BigInt.from_i64(e.delta))
+                    if next_bi < std.bigint.BigInt.zero() {
+                        fail .ValueNotPreserved
+                    }
+                    try { next_bi.to_u64_checked()? } catch {
+                        std.Overflow => fail .ValueNotPreserved,
+                    }
+                }
+                match mir.pot {
+                    .Reserves => staged.i_r_reserves.insert(e.credential, next_val),
+                    .Treasury => staged.i_r_treasury.insert(e.credential, next_val),
+                }
+            }
+        },
+    }
+}
+
+priv fn mir_check_pot_bounds(
+    state: LedgerState,
+    staged: InstantaneousRewards,
+) fails { LedgerError } {
+    let sum_res: u64 = 0u64
+    staged.i_r_reserves.for_each(|_c: aorta_codec.Credential, v: u64| {
+        if checked_add_u64(sum_res, v) is .Some(s) {
+            sum_res = s
+        }
+    })
+    let sum_tre: u64 = 0u64
+    staged.i_r_treasury.for_each(|_c: aorta_codec.Credential, v: u64| {
+        if checked_add_u64(sum_tre, v) is .Some(s) {
+            sum_tre = s
+        }
+    })
+    let res_avail = std.bigint.BigInt.from_u64(state.treasury.reserves.lovelace)
+        .add(std.bigint.BigInt.from_i64(staged.delta_reserves))
+    let tre_avail = std.bigint.BigInt.from_u64(state.treasury.treasury.lovelace)
+        .add(std.bigint.BigInt.from_i64(staged.delta_treasury))
+    if res_avail < std.bigint.BigInt.from_u64(sum_res)
+        || tre_avail < std.bigint.BigInt.from_u64(sum_tre)
+    {
+        fail .ValueNotPreserved
+    }
+}
+
+priv fn era_uses_stake_ptrs(era: aorta_types.Era) -> bool {
+    match era {
+        .Shelley | .Allegra | .Mary | .Alonzo | .Babbage => true,
+        .Byron | .Conway | .Dijkstra => false,
+    }
+}
+
+priv fn record_undo_ptr(
+    mut prev_ptrs: Vec<(StakingPointer, Option<aorta_codec.Credential>)>,
+    ptr: StakingPointer,
+    prev_opt: Option<aorta_codec.Credential>,
+) {
+    for pair in prev_ptrs {
+        if pair.0 == ptr {
+            return
+        }
+    }
+    prev_ptrs.push((ptr, prev_opt))
+}
+
+priv fn record_ptr_reg(
+    mut state: LedgerState,
+    slot: aorta_types.SlotNo,
+    tx_ix: u64,
+    cert_ix: u64,
+    cred: aorta_codec.Credential,
+    record_undo: bool,
+    mut undo: LedgerUndo,
+) {
+    if !era_uses_stake_ptrs(state.current_era) {
+        return
+    }
+    let ptr = StakingPointer { slot: slot.raw, tx_ix, cert_ix }
+    if record_undo {
+        record_undo_ptr(mut undo.prev_ptrs, ptr, state.ptr_map.get_cloned(ptr))
+    }
+    state_put_ptr(mut state, ptr, cred)
+    let k16 = encode_staking_pointer_key16(ptr)
+    let k29 = encode_credential_key29(cred)
+    let v29: Vec<u8> = Vec.with_capacity(29u64)
+    for b in k29 {
+        v29.push(b)
+    }
+    undo.ptr_updates.push((move k16, .Some(move v29)))
+}
+
+priv fn record_ptr_unreg(
+    mut state: LedgerState,
+    cred: aorta_codec.Credential,
+    record_undo: bool,
+    mut undo: LedgerUndo,
+) {
+    if !era_uses_stake_ptrs(state.current_era) {
+        return
+    }
+    let to_remove: Vec<StakingPointer> = state.cred_ptrs.get_cloned(cred) ?? Vec.new()
+    if to_remove.is_empty() {
+        return
+    }
+    for ptr in to_remove {
+        if record_undo {
+            record_undo_ptr(mut undo.prev_ptrs, ptr, .Some(cred))
+        }
+        state_remove_ptr(mut state, ptr)
+        undo.ptr_updates.push((encode_staking_pointer_key16(ptr), .None))
+    }
+}
+
 pub fn validate_certs_withdrawals_gov(
     state: LedgerState,
     body: aorta_codec.TxBody,
+) -> CertGovSummary fails { LedgerError } {
+    validate_certs_withdrawals_gov_at(state, body, state_tip_slot_or_zero(state))?
+}
+
+pub fn validate_certs_withdrawals_gov_at(
+    state: LedgerState,
+    body: aorta_codec.TxBody,
+    slot: aorta_types.SlotNo,
 ) -> CertGovSummary fails { LedgerError } {
     let expected_net = network_id_byte(state.network_id)
     let acct_ov: std.Map<aorta_codec.Credential, Option<StakeAccount>> = std.Map.new()
@@ -309,6 +472,8 @@ pub fn validate_certs_withdrawals_gov(
     let bls_hash_ov: std.Set<aorta_types.Hash32> = state.bls_key_hashes.clone()
     let drep_ov: std.Map<aorta_codec.Credential, Option<DRepRecord>> = std.Map.new()
     let comm_ov = state.committee.clone()
+    let future_gen_ov = state.future_gen_delegs.clone()
+    let mir_ov = state.staged_mir.clone()
 
     let total_deposits: u64 = 0u64
     let total_refunds: u64 = 0u64
@@ -534,37 +699,54 @@ pub fn validate_certs_withdrawals_gov(
                     }),
                 )
             },
-            .GenesisDelegation { .. } => {
+            .GenesisDelegation { genesis_hash, genesis_delegate_hash, vrf_keyhash } => {
                 if state.current_era == .Conway || state.current_era == .Dijkstra || state.current_era == .Byron {
                     fail .CodecFailure
                 }
+                if !state.gen_delegs.contains(genesis_hash) {
+                    fail .MissingVKeyWitness
+                }
+                let collision = false
+                state.gen_delegs.for_each(|gk: aorta_types.Hash28, pair: (aorta_types.Hash28, aorta_types.VrfKeyHash)| {
+                    if gk != genesis_hash && (pair.0 == genesis_delegate_hash || pair.1 == vrf_keyhash) {
+                        collision = true
+                    }
+                })
+                for fg in future_gen_ov {
+                    if fg.genesis_hash != genesis_hash
+                        && (fg.delegate == genesis_delegate_hash || fg.vrf == vrf_keyhash)
+                    {
+                        collision = true
+                    }
+                }
+                if collision {
+                    fail .DuplicatePoolOrAccount
+                }
+                let adopt_slot = slot.raw + state.praos_params.stability_window()
+                future_gen_ov.push(FutureGenDelegEntry {
+                    adopt_slot,
+                    genesis_hash,
+                    delegate: genesis_delegate_hash,
+                    vrf: vrf_keyhash,
+                })
             },
             .MoveInstantaneousRewards { mir } => {
                 if state.current_era == .Conway || state.current_era == .Dijkstra || state.current_era == .Byron {
                     fail .CodecFailure
                 }
-                let pot_avail: u64 = match mir.pot {
-                    .Reserves => state.treasury.reserves.lovelace,
-                    .Treasury => state.treasury.treasury.lovelace,
+                let next_ep = aorta_types.EpochNo { raw: state.current_epoch.raw + 1u64 }
+                let first_slot_next = state.epoch_first_slot(next_ep)
+                let sw = state.praos_params.stability_window()
+                let cutoff = if first_slot_next.raw > sw { first_slot_next.raw - sw } else { 0u64 }
+                if slot.raw >= cutoff {
+                    fail .ConsensusFailure
                 }
-                match mir.target {
-                    .ToOtherPot { amount } => {
-                        if amount.lovelace > pot_avail {
-                            fail .ValueNotPreserved
-                        }
-                    },
-                    .ToStakeCredentials { entries } => {
-                        let sum_pos: u64 = 0u64
-                        for e in entries {
-                            if e.delta > 0i64 {
-                                sum_pos = add_u64_checked(sum_pos, e.delta.to_u64())?
-                            }
-                        }
-                        if sum_pos > pot_avail {
-                            fail .ValueNotPreserved
-                        }
-                    },
-                }
+                mir_apply_cert_to_staged(
+                    mut mir_ov,
+                    mir,
+                    state.pparams.protocol_version.major,
+                )?
+                mir_check_pot_bounds(state, mir_ov)?
             },
             .AccountRegistrationDeposit { credential, deposit } => {
                 if overlay_get_account(state, acct_ov, credential) is .Some(a) && a.registered {
@@ -1113,6 +1295,28 @@ priv fn apply_certs_withdrawals_gov_inner(
     mut undo: LedgerUndo,
     mut touched_pools: Vec<aorta_types.PoolId>,
 ) fails { LedgerError } {
+    apply_certs_withdrawals_gov_inner_at(
+        mut state,
+        tx_id,
+        body,
+        state_tip_slot_or_zero(state),
+        0u64,
+        record_undo,
+        mut undo,
+        mut touched_pools,
+    )?
+}
+
+priv fn apply_certs_withdrawals_gov_inner_at(
+    mut state: LedgerState,
+    tx_id: aorta_types.TxId,
+    body: aorta_codec.TxBody,
+    slot: aorta_types.SlotNo,
+    tx_ix: u64,
+    record_undo: bool,
+    mut undo: LedgerUndo,
+    mut touched_pools: Vec<aorta_types.PoolId>,
+) fails { LedgerError } {
     let expected_net = network_id_byte(state.network_id)
 
     for w in body.withdrawals {
@@ -1142,7 +1346,8 @@ priv fn apply_certs_withdrawals_gov_inner(
         )
     }
 
-    for cert in body.certs {
+    for ci in 0u64..body.certs.len() {
+        let cert = body.certs[ci]
         match cert {
             .AccountRegistration { credential } => {
                 if state.current_era == .Dijkstra {
@@ -1162,6 +1367,7 @@ priv fn apply_certs_withdrawals_gov_inner(
                         delegated_drep: .None,
                     },
                 )
+                record_ptr_reg(mut state, slot, tx_ix, ci, credential, record_undo, mut undo)
             },
             .AccountUnregistration { credential } => {
                 if state.current_era == .Dijkstra {
@@ -1171,6 +1377,7 @@ priv fn apply_certs_withdrawals_gov_inner(
                     record_undo_account(mut undo, state.accounts, credential)
                 }
                 state_remove_account(mut state, credential)
+                record_ptr_unreg(mut state, credential, record_undo, mut undo)
             },
             .StakeDelegation { credential, pool_id } => {
                 let .Some(acc) = state.accounts.get_cloned(credential) else {
@@ -1276,81 +1483,39 @@ priv fn apply_certs_withdrawals_gov_inner(
                 push_unique_pool(mut touched_pools, pool_id)
             },
             .GenesisDelegation { genesis_hash, genesis_delegate_hash, vrf_keyhash } => {
-                if record_undo && undo.prev_gen_delegs is .None {
-                    undo.prev_gen_delegs = .Some(state.gen_delegs.clone())
+                if record_undo && undo.prev_future_gen_delegs is .None {
+                    undo.prev_future_gen_delegs = .Some(state.future_gen_delegs.clone())
                 }
-                state.gen_delegs.insert(genesis_hash, (genesis_delegate_hash, vrf_keyhash))
+                let adopt_slot = slot.raw + state.praos_params.stability_window()
+                let updated = FutureGenDelegEntry {
+                    adopt_slot,
+                    genesis_hash,
+                    delegate: genesis_delegate_hash,
+                    vrf: vrf_keyhash,
+                }
+                let replaced = for i in 0u64..state.future_gen_delegs.len() {
+                    if state.future_gen_delegs[i].genesis_hash == genesis_hash
+                        && state.future_gen_delegs[i].adopt_slot == adopt_slot
+                    {
+                        state.future_gen_delegs[i] = updated.clone()
+                        break true
+                    }
+                } else {
+                    false
+                }
+                if !replaced {
+                    state.future_gen_delegs.push(updated)
+                }
             },
             .MoveInstantaneousRewards { mir } => {
-                match mir.target {
-                    .ToOtherPot { amount } => {
-                        match mir.pot {
-                            .Reserves => {
-                                if state.treasury.reserves.lovelace >= amount.lovelace {
-                                    state.treasury.reserves = aorta_types.Coin {
-                                        lovelace: state.treasury.reserves.lovelace - amount.lovelace,
-                                    }
-                                    state.treasury.treasury = aorta_types.Coin {
-                                        lovelace: state.treasury.treasury.lovelace + amount.lovelace,
-                                    }
-                                }
-                            },
-                            .Treasury => {
-                                if state.treasury.treasury.lovelace >= amount.lovelace {
-                                    state.treasury.treasury = aorta_types.Coin {
-                                        lovelace: state.treasury.treasury.lovelace - amount.lovelace,
-                                    }
-                                    state.treasury.reserves = aorta_types.Coin {
-                                        lovelace: state.treasury.reserves.lovelace + amount.lovelace,
-                                    }
-                                }
-                            },
-                        }
-                    },
-                    .ToStakeCredentials { entries } => {
-                        for e in entries {
-                            if e.delta > 0i64 {
-                                let d = e.delta.to_u64()
-                                if state.accounts.get_cloned(e.credential) is .Some(acc) && acc.registered {
-                                    let pot_ok = match mir.pot {
-                                        .Reserves => state.treasury.reserves.lovelace >= d,
-                                        .Treasury => state.treasury.treasury.lovelace >= d,
-                                    }
-                                    if pot_ok {
-                                        if record_undo {
-                                            record_undo_account(mut undo, state.accounts, e.credential)
-                                        }
-                                        match mir.pot {
-                                            .Reserves => {
-                                                state.treasury.reserves = aorta_types.Coin {
-                                                    lovelace: state.treasury.reserves.lovelace - d,
-                                                }
-                                            },
-                                            .Treasury => {
-                                                state.treasury.treasury = aorta_types.Coin {
-                                                    lovelace: state.treasury.treasury.lovelace - d,
-                                                }
-                                            },
-                                        }
-                                        state_put_account(
-                                            mut state,
-                                            e.credential,
-                                            StakeAccount {
-                                                registered: acc.registered,
-                                                deposit: acc.deposit,
-                                                reward_balance: aorta_types.Coin {
-                                                    lovelace: acc.reward_balance.lovelace + d,
-                                                },
-                                                delegated_pool: acc.delegated_pool,
-                                                delegated_drep: acc.delegated_drep,
-                                            },
-                                        )
-                                    }
-                                }
-                            }
-                        }
-                    },
+                if record_undo && undo.prev_staged_mir is .None {
+                    undo.prev_staged_mir = .Some(state.staged_mir.clone())
                 }
+                mir_apply_cert_to_staged(
+                    mut state.staged_mir,
+                    mir,
+                    state.pparams.protocol_version.major,
+                )?
             },
             .AccountRegistrationDeposit { credential, deposit } => {
                 if record_undo {
@@ -1367,12 +1532,14 @@ priv fn apply_certs_withdrawals_gov_inner(
                         delegated_drep: .None,
                     },
                 )
+                record_ptr_reg(mut state, slot, tx_ix, ci, credential, record_undo, mut undo)
             },
             .AccountUnregistrationDeposit { credential, .. } => {
                 if record_undo {
                     record_undo_account(mut undo, state.accounts, credential)
                 }
                 state_remove_account(mut state, credential)
+                record_ptr_unreg(mut state, credential, record_undo, mut undo)
             },
             .VoteDelegation { credential, drep } => {
                 let .Some(acc) = state.accounts.get_cloned(credential) else {
@@ -1427,6 +1594,7 @@ priv fn apply_certs_withdrawals_gov_inner(
                         delegated_drep: .None,
                     },
                 )
+                record_ptr_reg(mut state, slot, tx_ix, ci, credential, record_undo, mut undo)
             },
             .AccountRegVoteDelegation { credential, drep, deposit } => {
                 if record_undo {
@@ -1443,6 +1611,7 @@ priv fn apply_certs_withdrawals_gov_inner(
                         delegated_drep: .Some(drep),
                     },
                 )
+                record_ptr_reg(mut state, slot, tx_ix, ci, credential, record_undo, mut undo)
             },
             .AccountRegStakeVoteDelegation { credential, pool_id, drep, deposit } => {
                 if record_undo {
@@ -1459,6 +1628,7 @@ priv fn apply_certs_withdrawals_gov_inner(
                         delegated_drep: .Some(drep),
                     },
                 )
+                record_ptr_reg(mut state, slot, tx_ix, ci, credential, record_undo, mut undo)
             },
             .CommitteeAuthorization { cold_credential, hot_credential } => {
                 if record_undo && undo.prev_committee is .None {
