@@ -447,6 +447,7 @@ pub linear struct NodeCore {
     pub overlay_deltas_since_compact: u64 = 0u64,
     pub blocks_since_durable_sync: u64 = 0u64,
     pub last_checkpoint_imm_seq: u64 = 0u64,
+    pub last_checkpoint_imm_slot: u64 = 0u64,
     pub last_compacted_imm_epoch: u64 = 0u64,
     pub loe_anchor_seq: u64 = 0u64,
     pub pending_orphans: Vec<(aorta_types.Hash32, Vec<u8>)> = Vec.new(),
@@ -2085,6 +2086,170 @@ priv fn prefill_block_for_apply(
         base_only,
         mode,
     )
+}
+
+priv fn record_tx_bodies_utxo_diff(
+    tx_bodies: [aorta_codec.TxBody],
+    invalid_txs: [u64],
+    mut gap_utxos: std.Map<aorta_ledger.LedgerUtxoKey, aorta_codec.TxOut>,
+    mut gap_spent: std.Set<aorta_ledger.LedgerUtxoKey>,
+) {
+    for ti in 0u64..tx_bodies.len() {
+        let tb = tx_bodies[ti]
+        let raw_tx: Vec<u8> = if tb.raw_bytes.is_empty() { tb.encode() } else { tb.raw_bytes.clone() }
+        let tx_id = aorta_types.TxId { hash: aorta_crypto.blake2b_256(raw_tx.view_of()) }
+        if tx_index_is_invalid(ti, invalid_txs) {
+            for inp in tb.collateral_inputs {
+                let uk = aorta_ledger.LedgerUtxoKey { tx_id: inp.tx_id, output_index: inp.index }
+                let _ = gap_utxos.remove(uk)
+                let _ = gap_spent.insert(uk)
+            }
+            if tb.collateral_return is .Some(ret_o) {
+                let uk = aorta_ledger.LedgerUtxoKey { tx_id, output_index: tb.outputs.len() }
+                gap_utxos.insert(uk, ret_o.clone())
+                let _ = gap_spent.remove(uk)
+            }
+        } else {
+            for inp in tb.inputs {
+                let uk = aorta_ledger.LedgerUtxoKey { tx_id: inp.tx_id, output_index: inp.index }
+                let _ = gap_utxos.remove(uk)
+                let _ = gap_spent.insert(uk)
+            }
+            for oi in 0u64..tb.outputs.len() {
+                let uk = aorta_ledger.LedgerUtxoKey { tx_id, output_index: oi }
+                gap_utxos.insert(uk, tb.outputs[oi].clone())
+                let _ = gap_spent.remove(uk)
+            }
+        }
+    }
+}
+
+priv fn record_era_block_utxo_diff(
+    eblk: aorta_codec.EraBlock,
+    mut gap_utxos: std.Map<aorta_ledger.LedgerUtxoKey, aorta_codec.TxOut>,
+    mut gap_spent: std.Set<aorta_ledger.LedgerUtxoKey>,
+) {
+    match eblk {
+        .ByronEbb(_) => {},
+        .ByronMain(mb) => {
+            for aux in mb.txs {
+                let tx_id = aux.tx.tx_id()
+                for inp in aux.tx.inputs {
+                    let uk = aorta_ledger.LedgerUtxoKey { tx_id: inp.tx_id, output_index: inp.index }
+                    let _ = gap_utxos.remove(uk)
+                    let _ = gap_spent.insert(uk)
+                }
+                for oi in 0u64..aux.tx.outputs.len() {
+                    let bo = aux.tx.outputs[oi]
+                    let uk = aorta_ledger.LedgerUtxoKey { tx_id, output_index: oi }
+                    gap_utxos.insert(
+                        uk,
+                        aorta_codec.TxOut {
+                            address: bo.address.clone(),
+                            value: aorta_codec.Value.lovelace(bo.coin.lovelace),
+                            datum: .None,
+                            script_ref: .None,
+                            format: .Legacy,
+                        },
+                    )
+                    let _ = gap_spent.remove(uk)
+                }
+            }
+        },
+        .PostByron { block, .. } => {
+            record_tx_bodies_utxo_diff(block.tx_bodies.view_of(), block.invalid_txs.view_of(), mut gap_utxos, mut gap_spent)
+        },
+        .PqDijkstra(pq) => {
+            record_tx_bodies_utxo_diff(pq.tx_bodies.view_of(), pq.invalid_txs.view_of(), mut gap_utxos, mut gap_spent)
+        },
+    }
+}
+
+priv fn prefill_committed_replay_utxos(
+    mut ledger: aorta_ledger.LedgerState,
+    mut chain_db: aorta_storage.ChainDb,
+    utxo_keys: [aorta_ledger.LedgerUtxoKey],
+    gap_utxos: std.Map<aorta_ledger.LedgerUtxoKey, aorta_codec.TxOut>,
+    gap_spent: std.Set<aorta_ledger.LedgerUtxoKey>,
+) needs { std.sys.Fs } {
+    for k in utxo_keys {
+        if ledger.needs_disk_utxo(k) {
+            match gap_utxos.get_view(k) {
+                .Some(tx_out) => ledger.prefill_disk_utxo(k, tx_out),
+                .None => {
+                    if !gap_spent.contains(k) {
+                        let sk = aorta_storage.UtxoKey { tx_id: k.tx_id, output_index: k.output_index }
+                        if (try chain_db.get_base_utxo_decoded(sk)) is .Ok(.Some(tx_out)) {
+                            ledger.prefill_disk_utxo(k, tx_out)
+                        }
+                    }
+                },
+            }
+        }
+    }
+}
+
+priv fn prefill_era_block_committed_replay(
+    mut ledger: aorta_ledger.LedgerState,
+    mut chain_db: aorta_storage.ChainDb,
+    eblk: aorta_codec.EraBlock,
+    gap_utxos: std.Map<aorta_ledger.LedgerUtxoKey, aorta_codec.TxOut>,
+    gap_spent: std.Set<aorta_ledger.LedgerUtxoKey>,
+) needs { std.sys.Fs } {
+    if ledger.mode != .DiskBackedFull {
+        return ()
+    }
+    match eblk {
+        .ByronEbb(_) => {},
+        .ByronMain(mb) => {
+            if !mb.txs.is_empty() {
+                let utxo_keys: Vec<aorta_ledger.LedgerUtxoKey> = Vec.new()
+                for aux in mb.txs {
+                    for inp in aux.tx.inputs {
+                        utxo_keys.push(aorta_ledger.LedgerUtxoKey {
+                            tx_id: inp.tx_id,
+                            output_index: inp.index,
+                        })
+                    }
+                }
+                if !utxo_keys.is_empty() {
+                    prefill_committed_replay_utxos(mut ledger, mut chain_db, utxo_keys.view_of(), gap_utxos, gap_spent)
+                }
+            }
+        },
+        .PostByron { block, .. } => {
+            let keys = aorta_ledger.collect_tx_bodies_disk_keys(block.tx_bodies.view_of())
+            prefill_committed_replay_utxos(mut ledger, mut chain_db, keys.utxos.view_of(), gap_utxos, gap_spent)
+            prefill_ledger_keys_from_db(
+                mut ledger,
+                mut chain_db,
+                aorta_ledger.ReferencedDiskKeys {
+                    utxos: Vec.new(),
+                    accounts: keys.accounts,
+                    dreps: keys.dreps,
+                    unreg_ptr_creds: keys.unreg_ptr_creds,
+                },
+                false,
+            )
+            prefill_epoch_crossing_from_db(mut ledger, mut chain_db, block.header.body.slot, false, .Speculative)
+        },
+        .PqDijkstra(pq) => {
+            let keys = aorta_ledger.collect_tx_bodies_disk_keys(pq.tx_bodies.view_of())
+            prefill_committed_replay_utxos(mut ledger, mut chain_db, keys.utxos.view_of(), gap_utxos, gap_spent)
+            prefill_ledger_keys_from_db(
+                mut ledger,
+                mut chain_db,
+                aorta_ledger.ReferencedDiskKeys {
+                    utxos: Vec.new(),
+                    accounts: keys.accounts,
+                    dreps: keys.dreps,
+                    unreg_ptr_creds: keys.unreg_ptr_creds,
+                },
+                false,
+            )
+            prefill_epoch_crossing_from_db(mut ledger, mut chain_db, pq.header.body.slot, false, .Speculative)
+        },
+    }
 }
 
 priv fn prefill_era_block_for_apply(
@@ -7059,6 +7224,7 @@ pub fn NodeCore.open(
         u64,
         u64,
         u64,
+        u64,
         Vec<(aorta_types.Point, Vec<(aorta_types.PoolId, Option<aorta_ledger.PoolRecord>)>)>,
     ), NodeError> = try {
         if args.validate_db {
@@ -7081,7 +7247,10 @@ pub fn NodeCore.open(
         let imm_tip = chain_db.immutable_tip()
         let imm_count: u64 = 0u64
         let cp_imm_seq: u64 = 0u64
+        let cp_imm_slot: u64 = 0u64
         let cp_imm_epoch: u64 = 0u64
+        let orig_db_tip = chain_db.ledger_tip()
+        let rolled_back_to_cp: bool = false
         let fast_tip_cp: bool = false
         let fast_vol_path_opt: Option<Vec<aorta_types.Hash32>> = .None
         let vol_pool_undos: Vec<(aorta_types.Point, Vec<(aorta_types.PoolId, Option<aorta_ledger.PoolRecord>)>)> = Vec.new()
@@ -7138,6 +7307,7 @@ pub fn NodeCore.open(
                             }
                             if imm_tip.point is .Block { slot: islot, .. } {
                                 cp_imm_epoch = epoch_no_for_slot(slot_clock, islot).raw
+                                cp_imm_slot = islot.raw
                             }
                             fast_tip_cp = true
                         }
@@ -7756,8 +7926,22 @@ pub fn NodeCore.open(
                     }
                     if decoded_pt is .Block { slot: cs, .. } {
                         cp_imm_epoch = epoch_no_for_slot(slot_clock, cs).raw
+                        cp_imm_slot = cs.raw
                     }
                     have_cp = true
+                }
+                if !fast_tip_cp
+                    && ledger.mode == .DiskBackedFull
+                    && have_cp
+                    && !(cp_point is .Origin)
+                    && orig_db_tip.point != cp_point
+                    && !(orig_db_tip.point is .Origin)
+                {
+                    if (try chain_db.rollback_to(cp_point)) is .Ok(_) {
+                        rolled_back_to_cp = true
+                        ledger.wal_seq = chain_db.wal_seq()
+                        ledger.evict_disk_cache(committed_utxo_count_or(chain_db, ledger.disk_utxo_count))
+                    }
                 }
                 let db_tip = chain_db.ledger_tip()
                 let replaying_committed: bool = if fast_tip_cp {
@@ -7795,6 +7979,56 @@ pub fn NodeCore.open(
                     match cp_idx_opt {
                         .Some(cp_idx) => if cp_idx < tail_start { cp_idx } else { tail_start },
                         .None => imm_start,
+                    }
+                }
+                let gap_utxos: std.Map<aorta_ledger.LedgerUtxoKey, aorta_codec.TxOut> = std.Map.new()
+                let gap_spent: std.Set<aorta_ledger.LedgerUtxoKey> = std.Set.new()
+                if replaying_committed && ledger.mode == .DiskBackedFull {
+                    if cp_idx_opt is .Some(cp_idx) {
+                        let ub_slot: u64 = match chain_db.utxo_base_meta() {
+                            .Some(um) => um.snapshot_slot,
+                            .None => 0u64,
+                        }
+                        let cp_slot: u64 = match cp_point {
+                            .Block { slot, .. } => slot.raw,
+                            .Origin => 0u64,
+                        }
+                        if cp_slot > ub_slot {
+                            let scan_start: u64 = cp_idx
+                            while scan_start > imm_start {
+                                let prev_meta_res = try {
+                                    chain_db.get_immutable_meta_at_index(scan_start - 1u64)?
+                                } catch {
+                                    err => fail NodeError.Storage { err },
+                                }
+                                let prev_slot: u64 = match prev_meta_res.point {
+                                    .Block { slot, .. } => slot.raw,
+                                    .Origin => 0u64,
+                                }
+                                if prev_slot <= ub_slot {
+                                    break
+                                }
+                                scan_start -= 1u64
+                            }
+                            for g_idx in scan_start..(cp_idx + 1u64) {
+                                let g_sb = try {
+                                    chain_db.get_immutable_at_index(g_idx)?
+                                } catch {
+                                    err => fail NodeError.Storage { err },
+                                }
+                                let g_env = try {
+                                    aorta_codec.EraBlockEnvelope.decode(g_sb.raw_envelope.view_of())?
+                                } catch {
+                                    err => fail NodeError.Codec { err },
+                                }
+                                let g_eblk = try {
+                                    aorta_codec.EraBlock.decode_from_envelope(g_env)?
+                                } catch {
+                                    err => fail NodeError.Codec { err },
+                                }
+                                record_era_block_utxo_diff(g_eblk, mut gap_utxos, mut gap_spent)
+                            }
+                        }
                     }
                 }
                 let pre_cp_summaries: Vec<aorta_consensus.HeaderSummary> = Vec.new()
@@ -7898,12 +8132,12 @@ pub fn NodeCore.open(
                     } else {
                         if replaying_committed {
                             if ledger.mode == .DiskBackedFull {
-                                prefill_era_block_for_apply(
+                                prefill_era_block_committed_replay(
                                     mut ledger,
                                     mut chain_db,
                                     eblk,
-                                    true,
-                                    .Speculative,
+                                    gap_utxos,
+                                    gap_spent,
                                 )
                             }
                             let _applied = try {
@@ -8093,7 +8327,7 @@ pub fn NodeCore.open(
                 err => fail NodeError.Storage { err },
             }
             if existing_cp_opt is .Some(cp_raw) {
-                let (_cp_pt, decoded_seq) = try {
+                let (decoded_pt, decoded_seq) = try {
                     decode_ledger_checkpoint_into_ledger(cp_raw.view_of(), mut ledger, slot_clock)?
                 } catch {
                     err => fail NodeError.Codec { err },
@@ -8101,6 +8335,9 @@ pub fn NodeCore.open(
                 if !args.system_start_now && args.slot_length_ms.is_none() && !ledger.era_history.is_empty() {
                     slot_clock = slot_clock.with_era_bounds(ledger.era_history.view_of())
                     sync_ledger_slot_clock(mut ledger, slot_clock)
+                }
+                if decoded_pt is .Block { slot: cs, .. } {
+                    cp_imm_slot = cs.raw
                 }
                 cp_imm_seq = decoded_seq
             } else if chain_db.ledger_tip().point is .Origin {
@@ -8132,15 +8369,25 @@ pub fn NodeCore.open(
             }
         }
 
-        let led_tip = chain_db.ledger_tip()
+        let cur_led_tip = chain_db.ledger_tip()
+        let led_tip = if rolled_back_to_cp && orig_db_tip.point != imm_tip.point && !(orig_db_tip.point is .Origin) {
+            orig_db_tip
+        } else {
+            cur_led_tip
+        }
         if led_tip.point != imm_tip.point {
             let vol_reapplying_to_db: bool = if !fast_tip_cp && ledger.mode == .DiskBackedFull {
-                (try chain_db.rollback_to(imm_tip.point)) is .Ok(_)
+                if cur_led_tip.point == imm_tip.point {
+                    true
+                } else {
+                    (try chain_db.rollback_to(imm_tip.point)) is .Ok(_)
+                }
             } else {
                 false
             }
             if vol_reapplying_to_db {
                 ledger.wal_seq = chain_db.wal_seq()
+                ledger.evict_disk_cache(committed_utxo_count_or(chain_db, ledger.disk_utxo_count))
             }
             let vol_rew_transitions = if fast_tip_cp || vol_reapplying_to_db {
                 Vec.new()
@@ -8445,7 +8692,7 @@ pub fn NodeCore.open(
             }
         }
 
-        Result.Ok((ledger, selector, next_slot_clock, state_mode, canonical_chain, volatile_envelopes, imm_count, cp_imm_seq, cp_imm_epoch, vol_pool_undos))
+        Result.Ok((ledger, selector, next_slot_clock, state_mode, canonical_chain, volatile_envelopes, imm_count, cp_imm_seq, cp_imm_slot, cp_imm_epoch, vol_pool_undos))
     } catch {
         err => Result.Err(err),
     }
@@ -8459,6 +8706,7 @@ pub fn NodeCore.open(
         volatile_envelopes,
         imm_count,
         cp_imm_seq,
+        cp_imm_slot,
         cp_imm_epoch,
         vol_pool_undos,
     ) =
@@ -8736,6 +8984,7 @@ pub fn NodeCore.open(
         schedule_inc_scan: .None,
         overlay_deltas_since_compact: 0u64,
         last_checkpoint_imm_seq: cp_imm_seq,
+        last_checkpoint_imm_slot: cp_imm_slot,
         last_compacted_imm_epoch: cp_imm_epoch,
         loe_anchor_seq: 0u64,
         bls_sk,
@@ -9479,8 +9728,13 @@ priv fn write_immutable_checkpoint_at_tip(mut core: NodeCore) needs { std.sys.Fs
             imm_tip.point,
             imm_seq,
         )
+        let _ = (try core.chain_db.sync_durable()).ok()
+        core.blocks_since_durable_sync = 0u64
         if (try core.chain_db.write_ledger_checkpoint(cp_bytes.view_of())) is .Ok(()) {
             core.last_checkpoint_imm_seq = imm_seq
+            if imm_tip.point is .Block { slot: islot, .. } {
+                core.last_checkpoint_imm_slot = islot.raw
+            }
         }
     }
 }
@@ -9547,6 +9801,45 @@ priv fn maybe_compact_finalized_ledger(
         .Some(rm) => rm.snapshot_slot <= imm_slot,
         .None => false,
     }
+    let imm_seq: u64 = core.chain_db.immutable_block_count()
+    let imm_ledger_opt: Option<aorta_ledger.LedgerState> = if can_rollback_exact {
+        let imm_ledger = clone_ledger_without_undo(mut core.ledger)
+        let have_imm_ledger: bool = if exact_same {
+            true
+        } else {
+            let rb_res: Result<u64, aorta_ledger.LedgerError> = try {
+                Result.Ok(rollback_ledger_metadata_for_checkpoint(mut imm_ledger, core.ledger.undo_stack.view_of(), core.vol_pool_undos.view_of(), imm_tip.point)?)
+            } catch {
+                err => Result.Err(err),
+            }
+            imm_ledger.undo_stack = Vec.new()
+            (rb_res is .Ok(_)) && imm_ledger.tip.point == imm_tip.point
+        }
+        if have_imm_ledger {
+            let cp_bytes = encode_ledger_checkpoint_cbor(
+                imm_ledger,
+                core.chain_db,
+                imm_tip.point,
+                imm_seq,
+            )
+            let _ = (try core.chain_db.sync_durable()).ok()
+            core.blocks_since_durable_sync = 0u64
+            match (try core.chain_db.write_ledger_checkpoint(cp_bytes.view_of())) {
+                .Ok(()) => {
+                    core.last_checkpoint_imm_seq = imm_seq
+                    core.last_checkpoint_imm_slot = imm_slot
+                    let gc_cutoff = aorta_types.SlotNo { raw: imm_slot + 1u64 }
+                    let _ = (try core.chain_db.prune_ledger_undo_older_than(gc_cutoff)).ok()
+                    .Some(imm_ledger)
+                },
+                .Err(_) => return (),
+            }
+        } else {
+            .None
+        }
+    } else {
+        .None
+    }
     let cmp_res: Result<u64, aorta_storage.StorageError> = try {
         Result.Ok(core.chain_db.compact_overlay(fold_rew)?)
     } catch {
@@ -9555,45 +9848,12 @@ priv fn maybe_compact_finalized_ledger(
     if cmp_res is .Ok(folded_ops) {
         core.overlay_deltas_since_compact = 0u64
         core.last_compacted_imm_epoch = epoch_no_for_slot(core.slot_clock, aorta_types.SlotNo { raw: imm_slot }).raw
-        let imm_seq: u64 = core.chain_db.immutable_block_count()
-        let cp_bytes_opt: Option<Vec<u8>> = if can_rollback_exact {
-            let imm_ledger = clone_ledger_without_undo(mut core.ledger)
-            let have_imm_ledger: bool = if exact_same {
-                true
-            } else {
-                let rb_res: Result<u64, aorta_ledger.LedgerError> = try {
-                    Result.Ok(rollback_ledger_metadata_for_checkpoint(mut imm_ledger, core.ledger.undo_stack.view_of(), core.vol_pool_undos.view_of(), imm_tip.point)?)
-                } catch {
-                    err => Result.Err(err),
+        if move imm_ledger_opt is .Some(imm_ledger) {
+            if (core.state_mode is .MithrilFullLedger { .. }) && folded_ops > 0u64 {
+                if (try aorta_mithril.load_full_snapshot(core.db_path)) is .Ok(.Some(prev_fsnap)) {
+                    let updated_fsnap = ledger_to_full_snapshot(imm_ledger, core.chain_db, prev_fsnap)
+                    let _ = (try aorta_mithril.save_full_snapshot(core.db_path, updated_fsnap)).ok()
                 }
-                imm_ledger.undo_stack = Vec.new()
-                (rb_res is .Ok(_)) && imm_ledger.tip.point == imm_tip.point
-            }
-            if have_imm_ledger {
-                let cp_bytes = encode_ledger_checkpoint_cbor(
-                    imm_ledger,
-                    core.chain_db,
-                    imm_tip.point,
-                    imm_seq,
-                )
-                if (core.state_mode is .MithrilFullLedger { .. }) && folded_ops > 0u64 {
-                    if (try aorta_mithril.load_full_snapshot(core.db_path)) is .Ok(.Some(prev_fsnap)) {
-                        let updated_fsnap = ledger_to_full_snapshot(imm_ledger, core.chain_db, prev_fsnap)
-                        let _ = (try aorta_mithril.save_full_snapshot(core.db_path, updated_fsnap)).ok()
-                    }
-                }
-                .Some(move cp_bytes)
-            } else {
-                .None
-            }
-        } else {
-            .None
-        }
-        if move cp_bytes_opt is .Some(cp_bytes) {
-            let _ = (try core.chain_db.sync_durable()).ok()
-            core.blocks_since_durable_sync = 0u64
-            if (try core.chain_db.write_ledger_checkpoint(cp_bytes.view_of())) is .Ok(()) {
-                core.last_checkpoint_imm_seq = imm_seq
             }
         }
         refresh_live_overlay_mirror_from_db(core.live_overlay_mirror, core.ledger, mut core.chain_db)
@@ -9753,8 +10013,15 @@ priv fn promote_finalized_prefix(mut core: NodeCore) needs { std.sys.Fs } {
             write_immutable_checkpoint_at_tip(mut core)
         }
         if core.chain_db.immutable_tip().point is .Block { slot: imm_slot, .. } {
-            let gc_cutoff = aorta_types.SlotNo { raw: imm_slot.raw + 1u64 }
-            let _ = (try core.chain_db.prune_ledger_undo_older_than(gc_cutoff)).ok()
+            if core.last_checkpoint_imm_slot > 0u64 {
+                let safe_slot = if core.last_checkpoint_imm_slot < imm_slot.raw {
+                    core.last_checkpoint_imm_slot
+                } else {
+                    imm_slot.raw
+                }
+                let gc_cutoff = aorta_types.SlotNo { raw: safe_slot + 1u64 }
+                let _ = (try core.chain_db.prune_ledger_undo_older_than(gc_cutoff)).ok()
+            }
             let finalized_seq = aorta_types.ChainSeq { raw: core.chain_db.immutable_block_count() }
             let _ = (try core.chain_db.evict_volatile_up_to(finalized_seq, imm_slot)).ok()
         }
@@ -9944,6 +10211,7 @@ pub fn NodeCore.on_slot_tick(
         overlay_deltas_since_compact,
         blocks_since_durable_sync,
         last_checkpoint_imm_seq,
+        last_checkpoint_imm_slot,
         last_compacted_imm_epoch,
         loe_anchor_seq,
         bls_sk,
@@ -10311,6 +10579,7 @@ pub fn NodeCore.on_slot_tick(
         overlay_deltas_since_compact,
         blocks_since_durable_sync,
         last_checkpoint_imm_seq,
+        last_checkpoint_imm_slot,
         last_compacted_imm_epoch,
         loe_anchor_seq,
         bls_sk,
@@ -15673,6 +15942,7 @@ pub fn NodeCore.on_hot_reload(
         overlay_deltas_since_compact,
         blocks_since_durable_sync,
         last_checkpoint_imm_seq,
+        last_checkpoint_imm_slot,
         last_compacted_imm_epoch,
         loe_anchor_seq,
         bls_sk,
@@ -15961,6 +16231,7 @@ pub fn NodeCore.sign_mithril_registration(
         overlay_deltas_since_compact,
         blocks_since_durable_sync,
         last_checkpoint_imm_seq,
+        last_checkpoint_imm_slot,
         last_compacted_imm_epoch,
         loe_anchor_seq,
         bls_sk,
@@ -16070,6 +16341,7 @@ pub fn NodeCore.sign_mithril_registration(
         overlay_deltas_since_compact,
         blocks_since_durable_sync,
         last_checkpoint_imm_seq,
+        last_checkpoint_imm_slot,
         last_compacted_imm_epoch,
         loe_anchor_seq,
         bls_sk,
