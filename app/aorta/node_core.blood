@@ -5988,6 +5988,81 @@ pub fn header_summary_from_header_for_era(
     }
 }
 
+priv fn ensure_post_byron_slot_clock(
+    clk: SlotClock,
+    config: NodeConfig,
+    loaded: LoadedGeneses,
+    anchor_slot: u64,
+    anchor_epoch: u64,
+) -> SlotClock {
+    if clk.shelley_start_slot > 0u64 || config.shelley_start_epoch is .Some(_) {
+        return clk
+    }
+    let .Some(byron) = loaded.byron else {
+        return clk
+    }
+    let byron_slot_ms: u64 = if byron.slot_duration_ms > 0u64 {
+        byron.slot_duration_ms
+    } else {
+        20_000u64
+    }
+    let byron_k_val: u64 = if byron.k > 0u64 { byron.k } else { 2_160u64 }
+    let byron_ep_len: u64 = byron_k_val * 10u64
+    let sh_ep_len: u64 = loaded.shelley.epoch_length
+    let se: u64 = match loaded.shelley.network_magic.raw {
+        764_824_073u32 => 208u64,
+        1u32 => 4u64,
+        2u32 => 0u64,
+        _ => {
+            if sh_ep_len > byron_ep_len && anchor_epoch * sh_ep_len > anchor_slot {
+                let num: u64 = anchor_epoch * sh_ep_len - anchor_slot
+                let den: u64 = sh_ep_len - byron_ep_len
+                let est: u64 = (num + den - 1u64) / den
+                if est <= anchor_epoch { est } else { 0u64 }
+            } else {
+                0u64
+            }
+        },
+    }
+    if se == 0u64 {
+        return clk
+    }
+    let sh_slot: u64 = se * byron_ep_len
+    let sh_time_ps: aorta_types.U128 = aorta_types.U128.from_u64(sh_slot)
+        .mul_u64(byron_slot_ms)
+        .mul_u64(1_000_000_000u64)
+    let sh_slot_ms: u64 = if clk.slot_length_ns >= 1_000_000u64 {
+        clk.slot_length_ns / 1_000_000u64
+    } else {
+        1_000u64
+    }
+    let byron_sz: u64 = 2u64 * byron_k_val
+    let sh_sw: u64 = aorta_consensus.PraosParams.from_shelley_genesis(loaded.shelley).stability_window()
+    let bounds: [aorta_types.EraBound; 2] = [
+        aorta_types.EraBound {
+            era: .Byron,
+            start_slot: aorta_types.SlotNo { raw: 0u64 },
+            start_epoch: aorta_types.EpochNo { raw: 0u64 },
+            start_time_ps: aorta_types.U128.zero(),
+            slot_length_ms: byron_slot_ms,
+            epoch_length: byron_ep_len,
+            safe_zone: byron_sz,
+            genesis_window: byron_sz,
+        },
+        aorta_types.EraBound {
+            era: .Shelley,
+            start_slot: aorta_types.SlotNo { raw: sh_slot },
+            start_epoch: aorta_types.EpochNo { raw: se },
+            start_time_ps: sh_time_ps,
+            slot_length_ms: sh_slot_ms,
+            epoch_length: sh_ep_len,
+            safe_zone: sh_sw,
+            genesis_window: sh_sw,
+        },
+    ]
+    clk.with_era_bounds(bounds)
+}
+
 priv fn sync_ledger_slot_clock(mut st: aorta_ledger.LedgerState, clk: SlotClock) {
     st.system_start_ms = clk.system_start_ns / 1_000_000i64
     st.slot_length_ms = if clk.slot_length_ns >= 1_000_000u64 {
@@ -6954,8 +7029,16 @@ pub fn NodeCore.open(
         let fast_vol_path_opt: Option<Vec<aorta_types.Hash32>> = .None
         let vol_pool_undos: Vec<(aorta_types.Point, Vec<(aorta_types.PoolId, Option<aorta_ledger.PoolRecord>)>)> = Vec.new()
 
+        let legacy_in_memory_db: bool = origin_disk_mode
+            && !(chain_db.ledger_tip().point is .Origin)
+            && chain_db.utxo_base_meta() is .None
+            && !((try chain_db.read_ledger_checkpoint()) is .Ok(.Some(_)))
+        if legacy_in_memory_db {
+            ledger.mode = .Full
+        }
+
         let sd_raw_opt = take_and_delete_shutdown_tip_checkpoint(args.database_path)
-        if origin_disk_mode && !has_mithril_snap && full_snap_opt is .None && consensus_snap_opt is .None {
+        if origin_disk_mode && !legacy_in_memory_db && !has_mithril_snap && full_snap_opt is .None && consensus_snap_opt is .None {
             if move sd_raw_opt is .Some(sd_raw) {
                 let sd_ledger = clone_ledger_without_undo(mut ledger)
                 let sd_res: Result<(aorta_types.Point, u64, Vec<aorta_ledger.LedgerUndo>, Vec<(aorta_types.Point, Vec<(aorta_types.PoolId, Option<aorta_ledger.PoolRecord>)>)>), aorta_types.CodecError> = try {
@@ -7116,6 +7199,15 @@ pub fn NodeCore.open(
                 for fp in fsnap.future_pool_params {
                     ledger.future_pool_params.insert(fp.0, fp.1.clone())
                 }
+                if !args.system_start_now && args.slot_length_ms.is_none() {
+                    slot_clock = ensure_post_byron_slot_clock(
+                        slot_clock,
+                        config,
+                        loaded,
+                        fsnap.consensus.tip_slot,
+                        fsnap.consensus.epoch,
+                    )
+                }
                 sync_ledger_slot_clock(mut ledger, slot_clock)
                 let rew_transitions = try {
                     chain_db.replay_rew_transitions()?
@@ -7224,6 +7316,15 @@ pub fn NodeCore.open(
                                 aorta_ledger.apply_era_block(mut ledger, eblk, true)?
                             } catch {
                                 err => {
+                                    let diag: str = if err == .Phase2ScriptFailed {
+                                        if eblk is .PostByron { block: pblk, .. } {
+                                            aorta_ledger.diagnose_block_phase2_failure(ledger, pblk)
+                                        } else {
+                                            ""
+                                        }
+                                    } else {
+                                        ""
+                                    }
                                     logger.warn(
                                         "recovery",
                                         "Mithril full-snapshot committed block replay failed",
@@ -7232,6 +7333,7 @@ pub fn NodeCore.open(
                                             kv_u64("block_no", summary.block_no.raw),
                                             kv_str("hash", summary.hash.hex()),
                                             kv_str("error", "${err}"),
+                                            kv_str("detail", diag),
                                         ],
                                     )
                                     fail NodeError.Ledger { err }
@@ -7381,6 +7483,15 @@ pub fn NodeCore.open(
             } else if consensus_snap_opt is .Some(csnap) {
                 let seed: aorta_ledger.ConsensusSnapshotSeed = consensus_snapshot_to_ledger_seed(csnap)
                 ledger.hydrate_consensus_snapshot(seed)
+                if !args.system_start_now && args.slot_length_ms.is_none() {
+                    slot_clock = ensure_post_byron_slot_clock(
+                        slot_clock,
+                        config,
+                        loaded,
+                        csnap.tip_slot,
+                        csnap.epoch,
+                    )
+                }
                 sync_ledger_slot_clock(mut ledger, slot_clock)
                 state_mode = .MithrilConsensusSnapshot {
                     snapshot_hash: csnap.snapshot_hash.clone(),
@@ -7488,6 +7599,16 @@ pub fn NodeCore.open(
                     snapshot_hash: mstate.snapshot_hash.clone(),
                     anchor_slot: imm_tip_slot.raw,
                     anchor_epoch: mstate.epoch,
+                }
+                if !args.system_start_now && args.slot_length_ms.is_none() {
+                    slot_clock = ensure_post_byron_slot_clock(
+                        slot_clock,
+                        config,
+                        loaded,
+                        imm_tip_slot.raw,
+                        mstate.epoch,
+                    )
+                    sync_ledger_slot_clock(mut ledger, slot_clock)
                 }
                 let imm_summaries: Vec<aorta_consensus.HeaderSummary> =
                     Vec.with_capacity(imm_total)
@@ -7799,18 +7920,20 @@ pub fn NodeCore.open(
                                     fail NodeError.Ledger { err }
                                 }
                             }
-                            if ledger.mode == .DiskBackedFull {
+                            if ledger.mode == .DiskBackedFull || ledger.mode == .Full {
                                 try {
                                     chain_db.apply_ledger_delta(bridge_ledger_storage_delta(applied.storage_delta))?
                                 } catch {
                                     err => fail NodeError.Storage { err },
                                 }
-                                persist_era_transition_disk_cleanups(
-                                    mut ledger,
-                                    mut chain_db,
-                                    prev_era,
-                                    applied.storage_delta.deleted_utxos.view_of(),
-                                )
+                                if ledger.mode == .DiskBackedFull {
+                                    persist_era_transition_disk_cleanups(
+                                        mut ledger,
+                                        mut chain_db,
+                                        prev_era,
+                                        applied.storage_delta.deleted_utxos.view_of(),
+                                    )
+                                }
                             }
                             if ledger.current_era != prev_era
                                 && !args.system_start_now
@@ -7906,7 +8029,7 @@ pub fn NodeCore.open(
                 }
                 sync_ledger_slot_clock(mut ledger, slot_clock)
             }
-        } else if origin_disk_mode && !has_mithril_snap && !fast_tip_cp {
+        } else if origin_disk_mode && !legacy_in_memory_db && !has_mithril_snap && !fast_tip_cp {
             let existing_cp_opt: Option<Vec<u8>> = try {
                 chain_db.read_ledger_checkpoint()?
             } catch {
