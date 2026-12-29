@@ -1,0 +1,1242 @@
+namespace aorta_api_minikupo
+
+priv fn fs_exists_quiet(path: str) -> bool needs { std.sys.Fs } {
+    (try std.sys.Fs.exists(path)).ok() ?? false
+}
+
+priv fn trim_trailing_slashes(s: str) -> str {
+    let end = s.len()
+    while end > 1u64 && s.byte(end - 1u64) == 47u8 {
+        end -= 1u64
+    }
+    if end == s.len() { s.clone() } else { s[0u64..end].clone() }
+}
+
+priv fn split_kupo_segments(path: str) -> Option<Vec<str>> {
+    let p = if path.is_empty() { "/" } else { trim_trailing_slashes(path) }
+    if !p.starts_with("/") {
+        return .None
+    }
+    if p == "/" {
+        return .Some(Vec.new())
+    }
+    let body = p[1u64..p.len()].clone()
+    let parts = body.split("/")
+    for seg in parts {
+        if seg.is_empty() || seg == "." || seg == ".." {
+            return .None
+        }
+    }
+    .Some(parts)
+}
+
+priv fn decode_ref_script_info(raw: [u8]) -> Option<(aorta_types.ScriptHash, str, Vec<u8>)> {
+    if raw.is_empty() {
+        return .None
+    }
+    let dec = match (try cbor.Decoder.new(raw, cbor.Options.standard())) {
+        .Ok(d) => d,
+        .Err(_) => return .None,
+    }
+    if (try dec.array(raw)) is .Err(_) {
+        return .None
+    }
+    let .Ok(tag) = (try dec.u64(raw)) else { return .None }
+    let pre = std.bytes.Bytes.new()
+    let lang: str = ""
+    let payload: Vec<u8> = Vec.new()
+    if tag == 0u64 {
+        let start = dec.at()
+        if (try dec.skip(raw)) is .Err(_) {
+            return .None
+        }
+        let end = dec.at()
+        pre.push_byte(0u8)
+        pre.push_bytes(raw[start..end])
+        payload.push_bytes(raw[start..end])
+        lang = "native"
+    } else if tag >= 1u64 && tag <= 4u64 {
+        let .Ok(bs) = (try dec.bytes(raw)) else { return .None }
+        pre.push_byte(tag.to_u8())
+        pre.push_bytes(bs.view_of())
+        payload = move bs
+        lang = match tag {
+            1u64 => "plutus:v1",
+            2u64 => "plutus:v2",
+            3u64 => "plutus:v3",
+            _ => "plutus:v4",
+        }
+    } else {
+        return .None
+    }
+    let pre_vec = pre.into_vec()
+    let sh = aorta_types.ScriptHash { hash: aorta_crypto.blake2b_224(pre_vec.view_of()) }
+    .Some((sh, lang, move payload))
+}
+
+priv fn map_sql_script_lang(st: str) -> str {
+    match st {
+        "Timelock" | "timelock" | "native" => "native",
+        "PlutusV1" | "plutusV1" | "plutus:v1" => "plutus:v1",
+        "PlutusV2" | "plutusV2" | "plutus:v2" => "plutus:v2",
+        "PlutusV3" | "plutusV3" | "plutus:v3" => "plutus:v3",
+        "PlutusV4" | "plutusV4" | "plutus:v4" => "plutus:v4",
+        _ => st.clone(),
+    }
+}
+
+@derive(Eq, Show, sql.Row)
+priv struct KupoSqlCheckpointRow {
+    pub slot: i64,
+    pub hash: str,
+}
+
+@derive(Eq, Show, sql.Row)
+priv struct KupoSqlDatumRow {
+    pub datum_hash: str,
+    pub datum_cbor: str,
+}
+
+@derive(Eq, Show, sql.Row)
+priv struct KupoSqlScriptRow {
+    pub script_hash: str,
+    pub script_type: str,
+    pub script_bytes: str,
+}
+
+@derive(Eq, Show, sql.Row)
+priv struct KupoSqlMetaRow {
+    pub label: i64,
+    pub tx_hash: str,
+    pub slot: i64,
+    pub metadata_cbor: Vec<u8>,
+    pub metadata_json: str,
+}
+
+@derive(Eq, Show, sql.Row)
+priv struct KupoSqlUtxoMetaRow {
+    pub tx_id: str,
+    pub tx_ix: i64,
+    pub address: str,
+    pub coin: i64,
+    pub created_slot: i64,
+    pub created_hash: str,
+    pub spent_slot: Option<i64>,
+    pub spent_hash: Option<str>,
+}
+
+priv fn sql_query_checkpoints(
+    facade: aorta_query.QueryFacade,
+    limit: u64,
+) -> Vec<KupoSqlCheckpointRow> needs { std.sys.Fs, std.sys.Clock } fails { aorta_query.QueryError } {
+    let spath = facade.config().sqlite_path
+    if !fs_exists_quiet(spath) {
+        return Vec.new()
+    }
+    let res: Result<Vec<KupoSqlCheckpointRow>, sql.Error> = try {
+        provide {
+            sql.sqlite.Open(spath, .{ readers: 1u64, busy_ms: 5_000u64 }),
+            sql.ReadOnly,
+        } {
+            Result.Ok(sql.query_as<KupoSqlCheckpointRow>(
+                "SELECT slot, hash FROM blocks ORDER BY chain_seq DESC LIMIT ?",
+                [sql.int(limit.to_i64())],
+            )?)
+        }
+    } catch {
+        cause => Result.Err(cause),
+    }
+    match move res {
+        .Ok(v) => v,
+        .Err(cause) => fail .Sql { cause },
+    }
+}
+
+priv fn sql_query_checkpoint_by_slot(
+    facade: aorta_query.QueryFacade,
+    slot: u64,
+) -> Option<KupoSqlCheckpointRow> needs { std.sys.Fs, std.sys.Clock } fails { aorta_query.QueryError } {
+    let spath = facade.config().sqlite_path
+    if !fs_exists_quiet(spath) {
+        return .None
+    }
+    let res: Result<Option<KupoSqlCheckpointRow>, sql.Error> = try {
+        provide {
+            sql.sqlite.Open(spath, .{ readers: 1u64, busy_ms: 5_000u64 }),
+            sql.ReadOnly,
+        } {
+            Result.Ok(sql.query_opt<KupoSqlCheckpointRow>(
+                "SELECT slot, hash FROM blocks WHERE slot <= ? ORDER BY slot DESC LIMIT 1",
+                [sql.int(slot.to_i64())],
+            )?)
+        }
+    } catch {
+        cause => Result.Err(cause),
+    }
+    match move res {
+        .Ok(v) => v,
+        .Err(cause) => fail .Sql { cause },
+    }
+}
+
+priv fn sql_query_all_datums(
+    facade: aorta_query.QueryFacade,
+    limit: u64,
+) -> Vec<KupoSqlDatumRow> needs { std.sys.Fs, std.sys.Clock } fails { aorta_query.QueryError } {
+    let spath = facade.config().sqlite_path
+    if !fs_exists_quiet(spath) {
+        return Vec.new()
+    }
+    let res: Result<Vec<KupoSqlDatumRow>, sql.Error> = try {
+        provide {
+            sql.sqlite.Open(spath, .{ readers: 1u64, busy_ms: 5_000u64 }),
+            sql.ReadOnly,
+        } {
+            Result.Ok(sql.query_as<KupoSqlDatumRow>(
+                "SELECT datum_hash, datum_cbor FROM datums ORDER BY created_chain_seq DESC LIMIT ?",
+                [sql.int(limit.to_i64())],
+            )?)
+        }
+    } catch {
+        cause => Result.Err(cause),
+    }
+    match move res {
+        .Ok(v) => v,
+        .Err(cause) => fail .Sql { cause },
+    }
+}
+
+priv fn sql_query_all_scripts(
+    facade: aorta_query.QueryFacade,
+    limit: u64,
+) -> Vec<KupoSqlScriptRow> needs { std.sys.Fs, std.sys.Clock } fails { aorta_query.QueryError } {
+    let spath = facade.config().sqlite_path
+    if !fs_exists_quiet(spath) {
+        return Vec.new()
+    }
+    let res: Result<Vec<KupoSqlScriptRow>, sql.Error> = try {
+        provide {
+            sql.sqlite.Open(spath, .{ readers: 1u64, busy_ms: 5_000u64 }),
+            sql.ReadOnly,
+        } {
+            Result.Ok(sql.query_as<KupoSqlScriptRow>(
+                "SELECT script_hash, script_type, script_bytes FROM scripts ORDER BY created_chain_seq DESC LIMIT ?",
+                [sql.int(limit.to_i64())],
+            )?)
+        }
+    } catch {
+        cause => Result.Err(cause),
+    }
+    match move res {
+        .Ok(v) => v,
+        .Err(cause) => fail .Sql { cause },
+    }
+}
+
+priv fn sql_query_metadata(
+    facade: aorta_query.QueryFacade,
+    slot_opt: Option<u64>,
+    tx_id_opt: Option<str>,
+    limit: u64,
+) -> Vec<KupoSqlMetaRow> needs { std.sys.Fs, std.sys.Clock } fails { aorta_query.QueryError } {
+    let spath = facade.config().sqlite_path
+    if !fs_exists_quiet(spath) {
+        return Vec.new()
+    }
+    let res: Result<Vec<KupoSqlMetaRow>, sql.Error> = try {
+        provide {
+            sql.sqlite.Open(spath, .{ readers: 1u64, busy_ms: 5_000u64 }),
+            sql.ReadOnly,
+        } {
+            match (slot_opt, tx_id_opt) {
+                (.Some(sl), .Some(th)) => Result.Ok(sql.query_as<KupoSqlMetaRow>(
+                    "SELECT label, tx_hash, slot, metadata_cbor, metadata_json FROM tx_metadata WHERE slot = ? AND tx_hash = ? ORDER BY tx_index ASC, label ASC LIMIT ?",
+                    [sql.int(sl.to_i64()), sql.text(th), sql.int(limit.to_i64())],
+                )?),
+                (.Some(sl), .None) => Result.Ok(sql.query_as<KupoSqlMetaRow>(
+                    "SELECT label, tx_hash, slot, metadata_cbor, metadata_json FROM tx_metadata WHERE slot = ? ORDER BY tx_index ASC, label ASC LIMIT ?",
+                    [sql.int(sl.to_i64()), sql.int(limit.to_i64())],
+                )?),
+                (.None, .Some(th)) => Result.Ok(sql.query_as<KupoSqlMetaRow>(
+                    "SELECT label, tx_hash, slot, metadata_cbor, metadata_json FROM tx_metadata WHERE tx_hash = ? ORDER BY chain_seq DESC, tx_index ASC, label ASC LIMIT ?",
+                    [sql.text(th), sql.int(limit.to_i64())],
+                )?),
+                (.None, .None) => Result.Ok(sql.query_as<KupoSqlMetaRow>(
+                    "SELECT label, tx_hash, slot, metadata_cbor, metadata_json FROM tx_metadata ORDER BY chain_seq DESC, tx_index ASC, label ASC LIMIT ?",
+                    [sql.int(limit.to_i64())],
+                )?),
+            }
+        }
+    } catch {
+        cause => Result.Err(cause),
+    }
+    match move res {
+        .Ok(v) => v,
+        .Err(cause) => fail .Sql { cause },
+    }
+}
+
+priv fn sql_query_utxo_lifecycle(
+    facade: aorta_query.QueryFacade,
+    tx_id_hex: str,
+    tx_ix: u64,
+) -> Option<KupoSqlUtxoMetaRow> needs { std.sys.Fs, std.sys.Clock } fails { aorta_query.QueryError } {
+    let spath = facade.config().sqlite_path
+    if !fs_exists_quiet(spath) {
+        return .None
+    }
+    let res: Result<Option<KupoSqlUtxoMetaRow>, sql.Error> = try {
+        provide {
+            sql.sqlite.Open(spath, .{ readers: 1u64, busy_ms: 5_000u64 }),
+            sql.ReadOnly,
+        } {
+            Result.Ok(sql.query_opt<KupoSqlUtxoMetaRow>(
+                "SELECT u.tx_id, u.tx_ix, u.address, u.coin, COALESCE(cb.slot, 0) AS created_slot, COALESCE(cb.hash, '') AS created_hash, sb.slot AS spent_slot, sb.hash AS spent_hash FROM utxos u LEFT JOIN blocks cb ON cb.chain_seq = u.created_chain_seq LEFT JOIN blocks sb ON sb.chain_seq = u.spent_chain_seq WHERE u.tx_id = ? AND u.tx_ix = ? LIMIT 1",
+                [sql.text(tx_id_hex), sql.int(tx_ix.to_i64())],
+            )?)
+        }
+    } catch {
+        cause => Result.Err(cause),
+    }
+    match move res {
+        .Ok(v) => v,
+        .Err(cause) => fail .Sql { cause },
+    }
+}
+
+priv fn sql_query_spent_utxos(
+    facade: aorta_query.QueryFacade,
+    limit: u64,
+) -> Vec<KupoSqlUtxoMetaRow> needs { std.sys.Fs, std.sys.Clock } fails { aorta_query.QueryError } {
+    let spath = facade.config().sqlite_path
+    if !fs_exists_quiet(spath) {
+        return Vec.new()
+    }
+    let res: Result<Vec<KupoSqlUtxoMetaRow>, sql.Error> = try {
+        provide {
+            sql.sqlite.Open(spath, .{ readers: 1u64, busy_ms: 5_000u64 }),
+            sql.ReadOnly,
+        } {
+            Result.Ok(sql.query_as<KupoSqlUtxoMetaRow>(
+                "SELECT u.tx_id, u.tx_ix, u.address, u.coin, COALESCE(cb.slot, 0) AS created_slot, COALESCE(cb.hash, '') AS created_hash, sb.slot AS spent_slot, sb.hash AS spent_hash FROM utxos u LEFT JOIN blocks cb ON cb.chain_seq = u.created_chain_seq LEFT JOIN blocks sb ON sb.chain_seq = u.spent_chain_seq WHERE u.spent_height IS NOT NULL ORDER BY u.spent_chain_seq DESC LIMIT ?",
+                [sql.int(limit.to_i64())],
+            )?)
+        }
+    } catch {
+        cause => Result.Err(cause),
+    }
+    match move res {
+        .Ok(v) => v,
+        .Err(cause) => fail .Sql { cause },
+    }
+}
+
+priv struct KupoMatchEntry {
+    pub tx_id_hex: str,
+    pub tx_index: u64,
+    pub output_index: u64,
+    pub address_str: str,
+    pub raw_address: Vec<u8>,
+    pub value: aorta_codec.Value,
+    pub datum_hash: Option<str>,
+    pub datum_type: Option<str>,
+    pub inline_datum_hex: Option<str>,
+    pub script_hash: Option<str>,
+    pub script_lang: Option<str>,
+    pub script_hex: Option<str>,
+    pub created_slot: u64,
+    pub created_hash: str,
+    pub spent_slot: Option<u64>,
+    pub spent_hash: Option<str>,
+}
+
+priv fn entry_matches_pattern(entry: KupoMatchEntry, pat: KupoPattern) -> bool {
+    match pat {
+        .All => true,
+        .Address { raw_bytes } => entry.raw_address == raw_bytes,
+        .OutputRef { tx_id, output_index } => {
+            entry.tx_id_hex == tx_id.hash.hex() && entry.output_index == output_index
+        }
+        .PaymentCred { has_tag, tag, hash } => {
+            let addr = entry.raw_address.view_of()
+            if addr.is_empty() {
+                return false
+            }
+            let addr_type = addr[0u64] >> 4u8
+            let pay_tag: u8 = if (addr_type & 1u8) == 0u8 { 0u8 } else { 1u8 }
+            if addr_type <= 7u8 && addr.len() >= 29u64 {
+                if has_tag && pay_tag != tag {
+                    return false
+                }
+                for i in 0u64..28u64 {
+                    if addr[i + 1u64] != hash[i] {
+                        return false
+                    }
+                }
+                return true
+            }
+            false
+        }
+        .StakeCred { has_tag, tag, hash } => {
+            let addr = entry.raw_address.view_of()
+            if addr.is_empty() {
+                return false
+            }
+            let addr_type = addr[0u64] >> 4u8
+            if addr_type <= 3u8 && addr.len() == 57u64 {
+                let stk_tag: u8 = if (addr_type & 2u8) == 0u8 { 0u8 } else { 1u8 }
+                if has_tag && stk_tag != tag {
+                    return false
+                }
+                for i in 0u64..28u64 {
+                    if addr[i + 29u64] != hash[i] {
+                        return false
+                    }
+                }
+                return true
+            }
+            if (addr_type == 14u8 || addr_type == 15u8) && addr.len() == 29u64 {
+                let stk_tag: u8 = if addr_type == 14u8 { 0u8 } else { 1u8 }
+                if has_tag && stk_tag != tag {
+                    return false
+                }
+                for i in 0u64..28u64 {
+                    if addr[i + 1u64] != hash[i] {
+                        return false
+                    }
+                }
+                return true
+            }
+            false
+        }
+        .Policy { policy_id } => {
+            for pa in entry.value.multi_asset {
+                if pa.policy_id == policy_id {
+                    return true
+                }
+            }
+            false
+        }
+        .Asset { policy_id, asset_name } => {
+            for pa in entry.value.multi_asset {
+                if pa.policy_id == policy_id {
+                    for a in pa.assets {
+                        if a.name == asset_name {
+                            return true
+                        }
+                    }
+                }
+            }
+            false
+        }
+    }
+}
+
+priv fn entry_matches_query(entry: KupoMatchEntry, mq: KupoMatchQuery) -> bool {
+    if mq.unspent_only && entry.spent_slot.is_some() {
+        return false
+    }
+    if mq.spent_only && entry.spent_slot.is_none() {
+        return false
+    }
+    if mq.created_after is .Some(ca) && entry.created_slot <= ca {
+        return false
+    }
+    if mq.created_before is .Some(cb) && entry.created_slot >= cb {
+        return false
+    }
+    if mq.spent_after is .Some(sa) {
+        let .Some(ss) = entry.spent_slot else { return false }
+        if ss <= sa {
+            return false
+        }
+    }
+    if mq.spent_before is .Some(sb) {
+        let .Some(ss) = entry.spent_slot else { return false }
+        if ss >= sb {
+            return false
+        }
+    }
+    true
+}
+
+priv fn build_match_entry_from_txout(
+    k: aorta_ledger.LedgerUtxoKey,
+    tx_out: aorta_codec.TxOut,
+    tip_slot: u64,
+    tip_hash: str,
+    life_opt: Option<KupoSqlUtxoMetaRow>,
+) -> KupoMatchEntry {
+    let (dh_opt, dt_opt, id_opt): (Option<str>, Option<str>, Option<str>) = match tx_out.datum {
+        .None => (.None, .None, .None),
+        .Some(.Hash(h)) => (.Some(h.hex()), .Some("hash"), .None),
+        .Some(.Inline(raw)) => (
+            .Some(aorta_crypto.blake2b_256(raw.view_of()).hex()),
+            .Some("inline"),
+            .Some(std.enc.hex_str(raw.view_of())),
+        ),
+    }
+    let (sh_opt, sl_opt, sx_opt): (Option<str>, Option<str>, Option<str>) = match tx_out.script_ref {
+        .None => (.None, .None, .None),
+        .Some(sr) => match decode_ref_script_info(sr.view_of()) {
+            .Some((sh, lang, payload)) => (
+                .Some(sh.hash.hex()),
+                .Some(lang),
+                .Some(std.enc.hex_str(payload.view_of())),
+            ),
+            .None => (.None, .None, .None),
+        },
+    }
+    let (c_slot, c_hash, s_slot, s_hash): (u64, str, Option<u64>, Option<str>) = match life_opt {
+        .Some(r) => (
+            if r.created_slot >= 0i64 { r.created_slot.to_u64() } else { tip_slot },
+            if r.created_hash.is_empty() { tip_hash.clone() } else { r.created_hash.clone() },
+            match r.spent_slot {
+                .Some(sv) if sv >= 0i64 => .Some(sv.to_u64()),
+                _ => .None,
+            },
+            r.spent_hash.clone(),
+        ),
+        .None => (tip_slot, tip_hash.clone(), .None, .None),
+    }
+    KupoMatchEntry {
+        tx_id_hex: k.tx_id.hash.hex(),
+        tx_index: 0u64,
+        output_index: k.output_index,
+        address_str: encode_cardano_address(tx_out.address.view_of()),
+        raw_address: tx_out.address.clone(),
+        value: tx_out.value.clone(),
+        datum_hash: dh_opt,
+        datum_type: dt_opt,
+        inline_datum_hex: id_opt,
+        script_hash: sh_opt,
+        script_lang: sl_opt,
+        script_hex: sx_opt,
+        created_slot: c_slot,
+        created_hash: c_hash,
+        spent_slot: s_slot,
+        spent_hash: s_hash,
+    }
+}
+
+priv fn write_kupo_match_json(
+    mut w: std.json.Writer,
+    e: KupoMatchEntry,
+    resolve_hashes: bool,
+) {
+    w.begin_object()
+    w.field_u64("transaction_index", e.tx_index)
+    w.field_str("transaction_id", e.tx_id_hex)
+    w.field_u64("output_index", e.output_index)
+    w.field_str("address", e.address_str)
+    w.key("value")
+    w.begin_object()
+    w.field_u64("coins", e.value.coin.lovelace)
+    w.key("assets")
+    w.begin_object()
+    for pa in e.value.multi_asset {
+        let pol_hex = pa.policy_id.hash.hex()
+        for a in pa.assets {
+            if a.name.is_empty() {
+                w.field_u64(pol_hex, a.quantity)
+            } else {
+                w.field_u64("${pol_hex}.${std.enc.hex_str(a.name.view_of())}", a.quantity)
+            }
+        }
+    }
+    w.end_object()
+    w.end_object()
+    match e.datum_hash {
+        .Some(dh) => w.field_str("datum_hash", dh),
+        .None => w.field_null("datum_hash"),
+    }
+    match e.datum_type {
+        .Some(dt) => w.field_str("datum_type", dt),
+        .None => w.field_null("datum_type"),
+    }
+    if resolve_hashes {
+        if e.inline_datum_hex is .Some(dhex) {
+            w.field_str("datum", dhex)
+        }
+    }
+    match e.script_hash {
+        .Some(sh) => w.field_str("script_hash", sh),
+        .None => w.field_null("script_hash"),
+    }
+    if resolve_hashes {
+        if (e.script_lang is .Some(lang)) && (e.script_hex is .Some(shex)) {
+            w.key("script")
+            w.begin_object()
+            w.field_str("language", lang)
+            w.field_str("script", shex)
+            w.end_object()
+        }
+    }
+    w.key("created_at")
+    w.begin_object()
+    w.field_u64("slot_no", e.created_slot)
+    w.field_str("header_hash", e.created_hash)
+    w.end_object()
+    match e.spent_slot {
+        .Some(ss) => {
+            w.key("spent_at")
+            w.begin_object()
+            w.field_u64("slot_no", ss)
+            w.field_str("header_hash", e.spent_hash ?? "")
+            w.end_object()
+        }
+        .None => w.field_null("spent_at"),
+    }
+    w.end_object()
+}
+
+priv fn query_matches_utxos(
+    facade: aorta_query.QueryFacade,
+    pat: KupoPattern,
+    mq: KupoMatchQuery,
+) -> Vec<KupoMatchEntry> needs { std.sys.Fs, std.sys.Clock } fails { aorta_query.QueryError } {
+    let tv = facade.tip()
+    let (tip_slot, tip_hash): (u64, str) = match tv.tip.point {
+        .Origin => (0u64, "0000000000000000000000000000000000000000000000000000000000000000"),
+        .Block { slot, hash } => (slot.raw, hash.hex()),
+    }
+    let lim = facade.limiter()
+    let max_items = lim.max_scan_items()
+    lim.release()
+
+    let results: Vec<KupoMatchEntry> = Vec.new()
+    let seen = std.SecureMap.with_key<str, bool>(facade.sip_key())
+
+    if !mq.spent_only {
+        let live_pairs: Vec<(aorta_ledger.LedgerUtxoKey, aorta_codec.TxOut)> = match pat {
+            .All => facade.scan_utxos_whole(max_items)?,
+            .Address { raw_bytes } => facade.search_utxos_by_address(raw_bytes.view_of(), max_items)?,
+            .PaymentCred { has_tag, tag, hash } => {
+                if has_tag {
+                    let k29: [u8; 29] = [0u8; 29]
+                    k29[0u64] = tag
+                    for i in 0u64..28u64 { k29[i + 1u64] = hash[i] }
+                    facade.search_utxos_by_state_tag(aorta_storage.STATE_TAG_PAYMENT, k29, max_items)?
+                } else {
+                    let k0: [u8; 29] = [0u8; 29]
+                    let k1: [u8; 29] = [0u8; 29]
+                    k1[0u64] = 1u8
+                    for i in 0u64..28u64 {
+                        k0[i + 1u64] = hash[i]
+                        k1[i + 1u64] = hash[i]
+                    }
+                    let out = facade.search_utxos_by_state_tag(aorta_storage.STATE_TAG_PAYMENT, k0, max_items)?
+                    let rem = if max_items > out.len() { max_items - out.len() } else { 0u64 }
+                    if rem > 0u64 {
+                        for p in facade.search_utxos_by_state_tag(aorta_storage.STATE_TAG_PAYMENT, k1, rem)? {
+                            out.push(p.clone())
+                        }
+                    }
+                    out
+                }
+            }
+            .StakeCred { has_tag, tag, hash } => {
+                if has_tag {
+                    let k29: [u8; 29] = [0u8; 29]
+                    k29[0u64] = tag
+                    for i in 0u64..28u64 { k29[i + 1u64] = hash[i] }
+                    facade.search_utxos_by_state_tag(aorta_storage.STATE_TAG_STAKE, k29, max_items)?
+                } else {
+                    let k0: [u8; 29] = [0u8; 29]
+                    let k1: [u8; 29] = [0u8; 29]
+                    k1[0u64] = 1u8
+                    for i in 0u64..28u64 {
+                        k0[i + 1u64] = hash[i]
+                        k1[i + 1u64] = hash[i]
+                    }
+                    let out = facade.search_utxos_by_state_tag(aorta_storage.STATE_TAG_STAKE, k0, max_items)?
+                    let rem = if max_items > out.len() { max_items - out.len() } else { 0u64 }
+                    if rem > 0u64 {
+                        for p in facade.search_utxos_by_state_tag(aorta_storage.STATE_TAG_STAKE, k1, rem)? {
+                            out.push(p.clone())
+                        }
+                    }
+                    out
+                }
+            }
+            .Policy { policy_id } => {
+                facade.search_utxos_by_state_tag(aorta_storage.STATE_TAG_POLICY, policy_id.hash.bytes, max_items)?
+            }
+            .Asset { policy_id, asset_name } => {
+                let tag_key: Vec<u8> = Vec.with_capacity(28u64 + asset_name.len())
+                tag_key.push_bytes(policy_id.hash.bytes)
+                tag_key.push_bytes(asset_name.view_of())
+                facade.search_utxos_by_state_tag(aorta_storage.STATE_TAG_ASSET, tag_key.view_of(), max_items)?
+            }
+            .OutputRef { tx_id, output_index } => {
+                let k = aorta_ledger.LedgerUtxoKey { tx_id, output_index }
+                facade.get_utxos_by_keys([k])?
+            }
+        }
+        let has_sqlite = fs_exists_quiet(facade.config().sqlite_path)
+        for pair in live_pairs {
+            if results.len() >= max_items {
+                break
+            }
+            let id_key = "${pair.0.tx_id.hash.hex()}#${pair.0.output_index}"
+            if seen.index_of_str_opt(id_key[..]).is_some() {
+                continue
+            }
+            seen.insert(id_key, true)
+            let life: Option<KupoSqlUtxoMetaRow> = if has_sqlite {
+                sql_query_utxo_lifecycle(facade, pair.0.tx_id.hash.hex(), pair.0.output_index)?
+            } else {
+                Option<KupoSqlUtxoMetaRow>.None
+            }
+            let entry = build_match_entry_from_txout(pair.0, pair.1, tip_slot, tip_hash, life)
+            if entry_matches_query(entry, mq) {
+                results.push(entry)
+            }
+        }
+    }
+
+    if !mq.unspent_only && fs_exists_quiet(facade.config().sqlite_path) && results.len() < max_items {
+        let lim2 = facade.limiter()
+        let permit = try {
+            lim2.acquire()?
+        } catch {
+            cause => {
+                lim2.release()
+                fail .Scan { cause }
+            }
+        }
+        defer permit.release()
+        lim2.release()
+
+        let spent_rows = sql_query_spent_utxos(facade, max_items)?
+        for r in spent_rows {
+            if results.len() >= max_items {
+                break
+            }
+            let id_key = "${r.tx_id}#${r.tx_ix}"
+            if seen.index_of_str_opt(id_key[..]).is_some() {
+                continue
+            }
+            let addr_bytes = parse_hex_bytes(r.address) ?? Vec.new()
+            let c_slot = if r.created_slot >= 0i64 { r.created_slot.to_u64() } else { 0u64 }
+            let s_slot: Option<u64> = match r.spent_slot {
+                .Some(sv) if sv >= 0i64 => .Some(sv.to_u64()),
+                _ => .None,
+            }
+            let entry = KupoMatchEntry {
+                tx_id_hex: r.tx_id.clone(),
+                tx_index: 0u64,
+                output_index: if r.tx_ix >= 0i64 { r.tx_ix.to_u64() } else { 0u64 },
+                address_str: encode_cardano_address(addr_bytes.view_of()),
+                raw_address: addr_bytes,
+                value: aorta_codec.Value.lovelace(if r.coin >= 0i64 { r.coin.to_u64() } else { 0u64 }),
+                datum_hash: .None,
+                datum_type: .None,
+                inline_datum_hex: .None,
+                script_hash: .None,
+                script_lang: .None,
+                script_hex: .None,
+                created_slot: c_slot,
+                created_hash: r.created_hash.clone(),
+                spent_slot: s_slot,
+                spent_hash: r.spent_hash.clone(),
+            }
+            if entry_matches_pattern(entry, pat) && entry_matches_query(entry, mq) {
+                seen.insert(id_key, true)
+                results.push(entry)
+            }
+        }
+    }
+
+    if mq.most_recent_first && results.len() > 1u64 {
+        let rev: Vec<KupoMatchEntry> = Vec.with_capacity(results.len())
+        let i = results.len()
+        while i > 0u64 {
+            i -= 1u64
+            rev.push(results[i].clone())
+        }
+        return rev
+    }
+    results
+}
+
+priv fn dispatch_minikupo_inner(
+    facade: aorta_query.QueryFacade,
+    method: str,
+    path: str,
+    query: str,
+) -> MiniKupoResponse needs { std.sys.Fs, std.sys.Clock } fails { MiniKupoApiError } {
+    if method != "GET" && method != "HEAD" {
+        fail .MethodNotAllowed { allow: "GET, HEAD" }
+    }
+    let .Some(segs) = split_kupo_segments(path) else {
+        fail .NotFound { message: "route not found" }
+    }
+    if segs.is_empty() {
+        fail .NotFound { message: "route not found" }
+    }
+    let sip = facade.sip_key()
+    let qmap = parse_query_params(query, sip)
+    let sv = segs.view_of()
+
+    match sv[0u64] {
+        "health" => {
+            if sv.len() != 1u64 {
+                fail .NotFound { message: "route not found" }
+            }
+            let tv = facade.tip()
+            let tip_slot: u64 = match tv.tip.point {
+                .Origin => 0u64,
+                .Block { slot, .. } => slot.raw,
+            }
+            let w = std.json.Writer.new()
+            w.begin_object()
+            w.field_str("connection_status", "connected")
+            w.field_u64("most_recent_checkpoint", tip_slot)
+            w.field_u64("most_recent_node_tip", tip_slot)
+            w.key("configuration")
+            w.begin_object()
+            w.field_str("indexes", "deferred")
+            w.end_object()
+            w.end_object()
+            kupo_json_response(200u16, std.bytes.Bytes.into_vec(w.finish_bytes()))
+        }
+        "checkpoints" => {
+            if sv.len() == 1u64 {
+                let lim = facade.limiter()
+                let permit = match (try lim.acquire()) {
+                    .Ok(p) => p,
+                    .Err(cause) => {
+                        lim.release()
+                        return kupo_query_error_to_response(.Scan { cause })
+                    }
+                }
+                defer permit.release()
+                lim.release()
+
+                let rows = match (try sql_query_checkpoints(facade, 32u64)) {
+                    .Ok(v) => v,
+                    .Err(err) => return kupo_query_error_to_response(err),
+                }
+                let w = std.json.Writer.new()
+                w.begin_array()
+                if rows.is_empty() {
+                    let tv = facade.tip()
+                    if tv.tip.point is .Block { slot, hash } {
+                        w.begin_object()
+                        w.field_u64("slot_no", slot.raw)
+                        w.field_str("header_hash", hash.hex())
+                        w.end_object()
+                    }
+                } else {
+                    for r in rows {
+                        w.begin_object()
+                        w.field_i64("slot_no", r.slot)
+                        w.field_str("header_hash", r.hash)
+                        w.end_object()
+                    }
+                }
+                w.end_array()
+                kupo_json_response(200u16, std.bytes.Bytes.into_vec(w.finish_bytes()))
+            } else if sv.len() == 2u64 {
+                let slot_no = try {
+                    std.text.parse_u64(sv[1u64])?
+                } catch {
+                    _ => fail .BadRequest { message: "invalid checkpoint slot_no" },
+                }
+                let row_opt = match (try sql_query_checkpoint_by_slot(facade, slot_no)) {
+                    .Ok(v) => v,
+                    .Err(err) => return kupo_query_error_to_response(err),
+                }
+                let w = std.json.Writer.new()
+                match row_opt {
+                    .Some(r) => {
+                        w.begin_object()
+                        w.field_i64("slot_no", r.slot)
+                        w.field_str("header_hash", r.hash)
+                        w.end_object()
+                    }
+                    .None => {
+                        let tv = facade.tip()
+                        if tv.tip.point is .Block { slot, hash } {
+                            if slot.raw <= slot_no {
+                                w.begin_object()
+                                w.field_u64("slot_no", slot.raw)
+                                w.field_str("header_hash", hash.hex())
+                                w.end_object()
+                            } else {
+                                fail .NotFound { message: "checkpoint not found" }
+                            }
+                        } else {
+                            fail .NotFound { message: "checkpoint not found" }
+                        }
+                    }
+                }
+                kupo_json_response(200u16, std.bytes.Bytes.into_vec(w.finish_bytes()))
+            } else {
+                fail .NotFound { message: "route not found" }
+            }
+        }
+        "datums" => {
+            if sv.len() == 1u64 {
+                let lim = facade.limiter()
+                let permit = match (try lim.acquire()) {
+                    .Ok(p) => p,
+                    .Err(cause) => {
+                        lim.release()
+                        return kupo_query_error_to_response(.Scan { cause })
+                    }
+                }
+                defer permit.release()
+                let max_items = lim.max_scan_items()
+                lim.release()
+
+                let sql_rows = match (try sql_query_all_datums(facade, max_items)) {
+                    .Ok(v) => v,
+                    .Err(err) => return kupo_query_error_to_response(err),
+                }
+                let seen = std.SecureMap.with_key<str, bool>(sip)
+                let w = std.json.Writer.new()
+                w.begin_array()
+                for r in sql_rows {
+                    if seen.len() >= max_items {
+                        break
+                    }
+                    seen.insert(r.datum_hash.clone(), true)
+                    w.begin_object()
+                    w.field_str("datum_hash", r.datum_hash)
+                    w.field_str("datum", r.datum_cbor)
+                    w.end_object()
+                }
+                let ov = facade.read_overlay()
+                ov.utxos.for_each(|_, tx_out: aorta_codec.TxOut| {
+                    if seen.len() < max_items && tx_out.datum is .Some(.Inline(raw)) {
+                        let dh = aorta_crypto.blake2b_256(raw.view_of()).hex()
+                        if seen.index_of_str_opt(dh[..]).is_none() {
+                            seen.insert(dh.clone(), true)
+                            w.begin_object()
+                            w.field_str("datum_hash", dh)
+                            w.field_str("datum", std.enc.hex_str(raw.view_of()))
+                            w.end_object()
+                        }
+                    }
+                })
+                w.end_array()
+                kupo_json_response(200u16, std.bytes.Bytes.into_vec(w.finish_bytes()))
+            } else if sv.len() == 2u64 {
+                let .Some(dh) = parse_hash32_hex(sv[1u64]) else {
+                    fail .BadRequest { message: "invalid datum_hash" }
+                }
+                let norm = dh.hex()
+                if fs_exists_quiet(facade.config().sqlite_path) {
+                    let row_res = try facade.sql_find_datum(norm)
+                    if row_res is .Err(err) {
+                        return kupo_query_error_to_response(err)
+                    }
+                    if row_res is .Ok(.Some(r)) {
+                        let w = std.json.Writer.new()
+                        w.begin_object()
+                        w.field_str("datum", r.datum_cbor)
+                        w.end_object()
+                        return kupo_json_response(200u16, std.bytes.Bytes.into_vec(w.finish_bytes()))
+                    }
+                }
+                let ov = facade.read_overlay()
+                let found_hex: Option<str> = .None
+                ov.utxos.for_each(|_, tx_out: aorta_codec.TxOut| {
+                    if found_hex.is_none() && tx_out.datum is .Some(.Inline(raw)) {
+                        if aorta_crypto.blake2b_256(raw.view_of()) == dh {
+                            found_hex = .Some(std.enc.hex_str(raw.view_of()))
+                        }
+                    }
+                })
+                let .Some(dhex) = found_hex else {
+                    fail .NotFound { message: "datum not found" }
+                }
+                let w = std.json.Writer.new()
+                w.begin_object()
+                w.field_str("datum", dhex)
+                w.end_object()
+                kupo_json_response(200u16, std.bytes.Bytes.into_vec(w.finish_bytes()))
+            } else {
+                fail .NotFound { message: "route not found" }
+            }
+        }
+        "scripts" => {
+            if sv.len() == 1u64 {
+                let lim = facade.limiter()
+                let permit = match (try lim.acquire()) {
+                    .Ok(p) => p,
+                    .Err(cause) => {
+                        lim.release()
+                        return kupo_query_error_to_response(.Scan { cause })
+                    }
+                }
+                defer permit.release()
+                let max_items = lim.max_scan_items()
+                lim.release()
+
+                let sql_rows = match (try sql_query_all_scripts(facade, max_items)) {
+                    .Ok(v) => v,
+                    .Err(err) => return kupo_query_error_to_response(err),
+                }
+                let seen = std.SecureMap.with_key<str, bool>(sip)
+                let w = std.json.Writer.new()
+                w.begin_array()
+                for r in sql_rows {
+                    if seen.len() >= max_items {
+                        break
+                    }
+                    seen.insert(r.script_hash.clone(), true)
+                    w.begin_object()
+                    w.field_str("script_hash", r.script_hash)
+                    w.field_str("language", map_sql_script_lang(r.script_type))
+                    w.field_str("script", r.script_bytes)
+                    w.end_object()
+                }
+                let ov = facade.read_overlay()
+                ov.utxos.for_each(|_, tx_out: aorta_codec.TxOut| {
+                    if seen.len() < max_items && tx_out.script_ref is .Some(sr) {
+                        if decode_ref_script_info(sr.view_of()) is .Some((sh, lang, payload)) {
+                            let sh_hex = sh.hash.hex()
+                            if seen.index_of_str_opt(sh_hex[..]).is_none() {
+                                seen.insert(sh_hex.clone(), true)
+                                w.begin_object()
+                                w.field_str("script_hash", sh_hex)
+                                w.field_str("language", lang)
+                                w.field_str("script", std.enc.hex_str(payload.view_of()))
+                                w.end_object()
+                            }
+                        }
+                    }
+                })
+                w.end_array()
+                kupo_json_response(200u16, std.bytes.Bytes.into_vec(w.finish_bytes()))
+            } else if sv.len() == 2u64 {
+                let .Some(sh) = parse_hash28_hex(sv[1u64]) else {
+                    fail .BadRequest { message: "invalid script_hash" }
+                }
+                let norm = sh.hex()
+                if fs_exists_quiet(facade.config().sqlite_path) {
+                    let row_res = try facade.sql_find_script(norm)
+                    if row_res is .Err(err) {
+                        return kupo_query_error_to_response(err)
+                    }
+                    if row_res is .Ok(.Some(r)) {
+                        let w = std.json.Writer.new()
+                        w.begin_object()
+                        w.field_str("language", map_sql_script_lang(r.script_type))
+                        w.field_str("script", r.script_bytes)
+                        w.end_object()
+                        return kupo_json_response(200u16, std.bytes.Bytes.into_vec(w.finish_bytes()))
+                    }
+                }
+                let ov = facade.read_overlay()
+                let found: Option<(str, str)> = .None
+                let target_sh = aorta_types.ScriptHash { hash: sh }
+                ov.utxos.for_each(|_, tx_out: aorta_codec.TxOut| {
+                    if found.is_none() && tx_out.script_ref is .Some(sr) {
+                        if decode_ref_script_info(sr.view_of()) is .Some((got_sh, lang, payload)) {
+                            if got_sh == target_sh {
+                                found = .Some((lang, std.enc.hex_str(payload.view_of())))
+                            }
+                        }
+                    }
+                })
+                let .Some((lang, shex)) = found else {
+                    fail .NotFound { message: "script not found" }
+                }
+                let w = std.json.Writer.new()
+                w.begin_object()
+                w.field_str("language", lang)
+                w.field_str("script", shex)
+                w.end_object()
+                kupo_json_response(200u16, std.bytes.Bytes.into_vec(w.finish_bytes()))
+            } else {
+                fail .NotFound { message: "route not found" }
+            }
+        }
+        "metadata" => {
+            let slot_opt: Option<u64> = if sv.len() == 1u64 {
+                .None
+            } else if sv.len() == 2u64 {
+                let sl = try {
+                    std.text.parse_u64(sv[1u64])?
+                } catch {
+                    _ => fail .BadRequest { message: "invalid slot_no" },
+                }
+                .Some(sl)
+            } else {
+                fail .NotFound { message: "route not found" }
+            }
+            let tx_id_opt: Option<str> = match qmap.get_cloned_str("transaction_id") {
+                .Some(raw_tid) => {
+                    let .Some(th) = parse_hash32_hex(raw_tid) else {
+                        fail .BadRequest { message: "invalid transaction_id query parameter" }
+                    }
+                    .Some(th.hex())
+                }
+                .None => .None,
+            }
+            let lim = facade.limiter()
+            let permit = match (try lim.acquire()) {
+                .Ok(p) => p,
+                .Err(cause) => {
+                    lim.release()
+                    return kupo_query_error_to_response(.Scan { cause })
+                }
+            }
+            defer permit.release()
+            let max_items = lim.max_scan_items()
+            lim.release()
+
+            let rows = match (try sql_query_metadata(facade, slot_opt, tx_id_opt, max_items)) {
+                .Ok(v) => v,
+                .Err(err) => return kupo_query_error_to_response(err),
+            }
+            let w = std.json.Writer.new()
+            w.begin_array()
+            for r in rows {
+                let meta_hash = aorta_crypto.blake2b_256(r.metadata_cbor.view_of()).hex()
+                w.begin_object()
+                w.field_str("hash", meta_hash)
+                w.field_str("raw", std.enc.hex_str(r.metadata_cbor.view_of()))
+                w.field_str("transaction_id", r.tx_hash)
+                w.field_i64("slot_no", r.slot)
+                w.key("schema")
+                w.begin_object()
+                let js = if r.metadata_json.is_empty() { "null" } else { r.metadata_json.clone() }
+                let _ = try w.field_raw("${r.label}", js)
+                w.end_object()
+                w.end_object()
+            }
+            w.end_array()
+            kupo_json_response(200u16, std.bytes.Bytes.into_vec(w.finish_bytes()))
+        }
+        "matches" => {
+            let pat_segs: Vec<str> = Vec.new()
+            for i in 1u64..sv.len() {
+                pat_segs.push(sv[i].clone())
+            }
+            let pat = parse_kupo_pattern(pat_segs.view_of())?
+            let mq = parse_kupo_match_query(qmap)?
+            let entries = match (try query_matches_utxos(facade, pat, mq)) {
+                .Ok(v) => v,
+                .Err(err) => return kupo_query_error_to_response(err),
+            }
+            let w = std.json.Writer.new()
+            w.begin_array()
+            for e in entries {
+                write_kupo_match_json(mut w, e, mq.resolve_hashes)
+            }
+            w.end_array()
+            kupo_json_response(200u16, std.bytes.Bytes.into_vec(w.finish_bytes()))
+        }
+        _ => fail .NotFound { message: "route not found" },
+    }
+}
+
+pub fn handle_minikupo_request(
+    facade: aorta_query.QueryFacade,
+    cfg: MiniKupoConfig,
+    method: str,
+    path: str,
+    query: str,
+    body: [u8],
+) -> MiniKupoResponse needs { std.sys.Fs, std.sys.Clock } {
+    if body.len() > cfg.max_body_bytes {
+        return kupo_error_response(413u16, "request body exceeds max_body_bytes")
+    }
+    let res: Result<MiniKupoResponse, MiniKupoApiError> = try {
+        Result.Ok(dispatch_minikupo_inner(facade, method, path, query)?)
+    } catch {
+        err => Result.Err(err),
+    }
+    match move res {
+        .Ok(resp) => resp,
+        .Err(err) => kupo_api_error_to_response(err),
+    }
+}
+
+priv layer MiniKupoExchange(
+    facade: aorta_query.QueryFacade,
+    cfg: MiniKupoConfig,
+): http.Exchange needs { std.sys.Fs, std.sys.Clock } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/", 1u32)?
+        b.add(.Get, "/*rest", 2u32)?
+        b.add(.Options, "/", 3u32)?
+        b.add(.Options, "/*rest", 4u32)?
+    }
+
+    fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        let method = http.method_name(req.method())
+        let path = match (try std.text.from_utf8_slice(req.path())) {
+            .Ok(s) => s,
+            .Err(_) => return .Reply(http.Response.bytes(400u16, std.bytes.of_str("{\"hint\":\"invalid UTF-8 path\"}")).with_content_type("application/json")),
+        }
+        let query = match (try std.text.from_utf8_slice(req.query())) {
+            .Ok(s) => s,
+            .Err(_) => "",
+        }
+        let resp = handle_minikupo_request(facade, cfg, method, path, query, req.body_bytes())
+        let http_resp = http.Response.bytes(resp.status, move resp.body).with_content_type(resp.content_type)
+        .Reply(move http_resp)
+    }
+}
+
+priv layer MiniKupoShutdownTicker(
+    shutdown: std.sync.Shared<std.sync.Atomic<u64>>,
+): http.Ticker {
+    fn on_tick(_now_ms: u64) -> http.TickAction {
+        let stop = shutdown.with(|a| a.load(.Acquire)) != 0u64
+        if stop { .Stop } else { .Continue }
+    }
+}
+
+pub fn run_minikupo_server(
+    facade: aorta_query.QueryFacade,
+    cfg: MiniKupoConfig,
+    shutdown: std.sync.Shared<std.sync.Atomic<u64>>,
+    bound_port_out: Option<std.sync.Shared<std.sync.Atomic<u64>>>,
+) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let (ip_u32, port_u16) = parse_bind_addr(cfg.bind_addr)?
+    let srv_cfg = http.ServerConfig {
+        addr: ip_u32,
+        port: port_u16,
+        config: http.Config { max_body: cfg.max_body_bytes },
+        tick_ms: .Some(50u64),
+        drain_ms: 500u64,
+    }
+    let (srv, handle) = http.BoundServer.bind(move srv_cfg)?
+    defer handle.release()
+    if bound_port_out is .Some(out_atomic) {
+        let bound_p = srv.port().to_u64()
+        out_atomic.with(|a| a.store(bound_p, .Release))
+    }
+    let route_conflict: bool = false
+    try {
+        provide {
+            MiniKupoExchange(facade, cfg),
+            MiniKupoShutdownTicker(shutdown),
+            http.SseHub.None,
+            http.WorkerLane.None,
+            http.PipeLane.None,
+        } {
+            srv.run()?
+        }
+    } catch {
+        http.RouteConflict.Duplicate { .. }
+        | http.RouteConflict.AmbiguousParam { .. }
+        | http.RouteConflict.AmbiguousAffix { .. }
+        | http.RouteConflict.DuplicateRouteId { .. }
+        | http.RouteConflict.InvalidPattern { .. }
+        | http.RouteConflict.BacktrackLimitExceeded { .. } => {
+            route_conflict = true
+        }
+        _ => ?
+    }
+    if route_conflict {
+        fail std.sys.io(std.sys.IoKind.Invalid, "minikupo route compilation conflict")
+    }
+}

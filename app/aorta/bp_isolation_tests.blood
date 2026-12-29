@@ -1,0 +1,352 @@
+namespace aorta
+
+priv fn bp_sleep_ms(ms: u64) {
+    let f = std.sync.WaitFlag.new()
+    let _ = f.wait_timeout(ms * 1_000_000u64)
+    f.close()
+}
+
+priv fn bp_encode_utxo_by_addr_query(addr: [u8]) -> Vec<u8> {
+    let enc = cbor.Encoder.new()
+    enc.array(2u64)
+    enc.u64(6u64)
+    enc.array(1u64)
+    enc.bytes(addr)
+    let inner = enc.finish()
+    aorta_ouroboros.encode_hfc_era_block_query(5u64, inner.view_of())
+}
+
+priv fn bp_run_heavy_scan_worker(
+    lim_box: std.sync.Shared<std.sync.Mutex<aorta_query.HeavyScanLimiter>>,
+    ntc_sock: str,
+    addr: [u8],
+    use_by_addr: bool,
+    ok_count: std.sync.Shared<std.sync.Atomic<u64>>,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Unix } {
+    let lim = lim_box.with_mutex(|mut l| l.share())
+    defer lim.release()
+    let permit_opt: Option<aorta_query.HeavyScanPermit> = (try lim.acquire()).ok()
+    let .Some(permit) = move permit_opt else {
+        return ()
+    }
+    defer permit.release()
+
+    let offers = aorta_ouroboros.server_ntc_offers(aorta_ouroboros.NtcVersionData {
+        network_magic: aorta_types.NetworkMagic { raw: 42u32 },
+        query: false,
+    })
+    let q_cbor = if use_by_addr {
+        bp_encode_utxo_by_addr_query(addr)
+    } else {
+        aorta_ouroboros.encode_hfc_era_block_query(5u64, b"\x81\x07")
+    }
+
+    let ok: bool = match (try aorta_net.MuxBearer.connect_unix(ntc_sock)) {
+        .Err(_) => false,
+        .Ok(bearer) => {
+            let lsq = aorta_net.LocalStateQueryClientSession.new().with_timeout(.Some(5_000_000_000u64))
+            let inner: bool = match (try aorta_net.ntc_handshake_client(mut bearer, offers.view_of(), .Some(5_000_000_000u64))) {
+                .Err(_) => false,
+                .Ok(_) => {
+                    let r: Result<bool, aorta_net.NetError> = try {
+                        let acq = lsq.acquire_volatile_tip(mut bearer)?
+                        let resp = lsq.query(mut bearer, move q_cbor)?
+                        lsq.release(mut bearer)?
+                        lsq.done(mut bearer)?
+                        Result.Ok(acq is .Acquired && !resp.is_empty())
+                    } catch {
+                        err => Result.Err(err),
+                    }
+                    match r {
+                        .Ok(v) => v,
+                        .Err(_) => false,
+                    }
+                }
+            }
+            aorta_net.MuxBearer.close_quiet(move bearer)
+            inner
+        }
+    }
+    if ok {
+        ok_count.with(|a| {
+            let _ = a.fetch_add(1u64, .AcqRel)
+        })
+    }
+}
+
+priv fn bp_launch_node_worker(
+    args: RunArgs,
+    ext_stop: std.sync.Atomic<u64>,
+    metrics_port: std.sync.Atomic<u64>,
+    q_cfg: QueryServerLaunchConfig,
+    handles_ch: std.sync.Channel<NodeQueryHandles>,
+) -> Result<NodeRunSummary, NodeError> needs {
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Unix,
+    std.sys.Dns,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Signals,
+    std.sys.Stdio,
+    std.sys.Random,
+    std.tasks.Tasks,
+    aorta_mithril.MithrilHttp,
+} {
+    let hs = handles_ch.sink()
+    let r: Result<NodeRunSummary, NodeError> = try {
+        Result.Ok(run_node_with_shutdown_and_port_and_query(
+            args,
+            ext_stop,
+            metrics_port,
+            q_cfg,
+            .Some(move hs),
+        )?)
+    } catch {
+        err => Result.Err(err),
+    }
+    r
+}
+
+test "bp_isolation CLI defaults BP to --history-mode=none and isolates external query servers" {
+    let bp_argv: Vec<str> = [
+        "run",
+        "--config", "config.json",
+        "--topology", "topology.json",
+        "--database-path", "db",
+        "--socket-path", "node.sock",
+        "--shelley-kes-key", "kes.skey",
+        "--shelley-vrf-key", "vrf.skey",
+        "--shelley-operational-certificate", "node.cert",
+    ]
+    let .Ok(.Run { args: bp_args }) = (try parse_cli_args(bp_argv.view_of())) else {
+        assert false
+        return ()
+    }
+    assert bp_args.history_mode == .Some(.None)
+    assert bp_args.minibf_addr is .None
+    assert bp_args.minikupo_addr is .None
+    assert bp_args.utxorpc_addr is .None
+    assert bp_args.trp_addr is .None
+
+    let cfg_with_servers = NodeConfig.from_json_bytes(
+        b"{\"ShelleyGenesisFile\":\"s.json\",\"AlonzoGenesisFile\":\"a.json\",\"ConwayGenesisFile\":\"c.json\",\"RequiresNetworkMagic\":\"RequiresNoMagic\"}",
+        ".",
+    )?
+    cfg_with_servers.minibf_addr = .Some("127.0.0.1:3000")
+    cfg_with_servers.minikupo_addr = .Some("127.0.0.1:1442")
+    cfg_with_servers.utxorpc_addr = .Some("127.0.0.1:50051")
+    cfg_with_servers.trp_addr = .Some("127.0.0.1:8164")
+    cfg_with_servers.history_mode = .Some(.Full)
+    let bp_launch = resolve_query_server_launch_config(bp_args, .Some(cfg_with_servers))
+    assert !bp_launch.enable_minibf
+    assert !bp_launch.enable_minikupo
+    assert !bp_launch.enable_utxorpc
+    assert !bp_launch.enable_trp
+    assert !query_server_launch_has_enabled(bp_launch)
+
+    let bad_bf = try parse_cli_args([
+        "run",
+        "--config", "config.json",
+        "--topology", "topology.json",
+        "--database-path", "db",
+        "--shelley-kes-key", "kes.skey",
+        "--shelley-vrf-key", "vrf.skey",
+        "--shelley-operational-certificate", "node.cert",
+        "--minibf-addr", "127.0.0.1:3000",
+    ])
+    assert bad_bf is .Err(.ConflictingFlags { .. })
+
+    let bad_ku = try parse_cli_args([
+        "run",
+        "--config", "config.json",
+        "--topology", "topology.json",
+        "--database-path", "db",
+        "--shelley-kes-key", "kes.skey",
+        "--shelley-vrf-key", "vrf.skey",
+        "--shelley-operational-certificate", "node.cert",
+        "--minikupo-addr=127.0.0.1:1442",
+    ])
+    assert bad_ku is .Err(.ConflictingFlags { .. })
+
+    let bad_ur = try parse_cli_args([
+        "run",
+        "--config", "config.json",
+        "--topology", "topology.json",
+        "--database-path", "db",
+        "--shelley-kes-key", "kes.skey",
+        "--shelley-vrf-key", "vrf.skey",
+        "--shelley-operational-certificate", "node.cert",
+        "--utxorpc-addr", "127.0.0.1:50051",
+    ])
+    assert bad_ur is .Err(.ConflictingFlags { .. })
+
+    let bad_trp = try parse_cli_args([
+        "run",
+        "--config", "config.json",
+        "--topology", "topology.json",
+        "--database-path", "db",
+        "--shelley-kes-key", "kes.skey",
+        "--shelley-vrf-key", "vrf.skey",
+        "--shelley-operational-certificate", "node.cert",
+        "--trp-addr", "127.0.0.1:8164",
+    ])
+    assert bad_trp is .Err(.ConflictingFlags { .. })
+
+    let relay_argv: Vec<str> = [
+        "run",
+        "--config", "config.json",
+        "--topology", "topology.json",
+        "--database-path", "db",
+        "--history-mode=rolling",
+        "--minibf-addr", "127.0.0.1:3001",
+        "--minikupo-addr=127.0.0.1:1443",
+        "--utxorpc-addr", "127.0.0.1:50052",
+        "--trp-addr=127.0.0.1:8165",
+    ]
+    let .Ok(.Run { args: relay_args }) = (try parse_cli_args(relay_argv.view_of())) else {
+        assert false
+        return ()
+    }
+    assert relay_args.history_mode is .Some(.Rolling { .. })
+    let relay_launch = resolve_query_server_launch_config(relay_args, .None)
+    assert relay_launch.enable_minibf && relay_launch.minibf_addr == "127.0.0.1:3001"
+    assert relay_launch.enable_minikupo && relay_launch.minikupo_addr == "127.0.0.1:1443"
+    assert relay_launch.enable_utxorpc && relay_launch.utxorpc_addr == "127.0.0.1:50052"
+    assert relay_launch.enable_trp && relay_launch.trp_addr == "127.0.0.1:8165"
+}
+
+test "bp_isolation live BP executes 32 concurrent NtC heavy scans with zero missed leadership checks" {
+    provide {
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        aorta_mithril.LiveMithrilHttp,
+    } {
+        let td = std.r#test.TempDir.with_prefix("bpisol")?
+        defer std.r#test.TempDir.close_quiet(move td)
+
+        let dev = run_devnet_init(DevnetInitArgs {
+            out_dir: td.path(),
+            pools: 1u64,
+            magic: aorta_types.NetworkMagic { raw: 42u32 },
+            slot_length_ms: 80u64,
+            epoch_length: 20u64,
+            slots_per_kes_period: 500u64,
+            base_port: 40440u16,
+        })?
+        let p0 = dev.pools[0].clone()
+        let ntc_sock = std.r#test.TempDir.join(td, "bp_ntc.sock")?
+
+        let handles_ch = std.sync.Channel.new<NodeQueryHandles>(1u64)
+        let ext_stop = std.sync.Atomic.new(0u64)
+        let metrics_port = std.sync.Atomic.new(0u64)
+        let q_cfg = QueryServerLaunchConfig {
+            max_concurrent_heavy_scans: 32u64,
+            heavy_scan_limit: 3000u64,
+        }
+        let run_args = RunArgs {
+            config_path: p0.config_path.clone(),
+            topology_path: p0.topology_path.clone(),
+            database_path: p0.db_path.clone(),
+            socket_path: .Some(ntc_sock.clone()),
+            host_addr: "127.0.0.1",
+            port: 0u16,
+            credentials: .LocalFiles {
+                paths: aorta_keys.KeyPaths {
+                    vrf_skey_path: p0.vrf_skey_path.clone(),
+                    kes_skey_path: p0.kes_skey_path.clone(),
+                    opcert_path: p0.opcert_path.clone(),
+                },
+            },
+            metrics_addr: .Some("127.0.0.1:0"),
+            log_level: .Error,
+            log_format: .Json,
+            validate_db: false,
+            max_slots: .None,
+            slot_length_ms: .Some(80u64),
+            system_start_now: true,
+            disable_peer_sync: true,
+        }
+
+        let probe_addr: Vec<u8> = Vec.with_capacity(29u64)
+        probe_addr.push_bytes([0x60u8; 29])
+        let test_res: Result<(bool, u64, NodeRunSummary), NodeError> = scope {
+            let node_task = fork {
+                bp_launch_node_worker(run_args, ext_stop, metrics_port, q_cfg, handles_ch)
+            }
+
+            let h_opt: Option<NodeQueryHandles> = match handles_ch.recv_timeout(15_000_000_000u64) {
+                .Ok(h) => .Some(move h),
+                .Err(_) => .None,
+            }
+            let scan_tuple: (bool, u64) = match move h_opt {
+                .None => {
+                    ext_stop.store(1u64, .Release)
+                    (false, 0u64)
+                }
+                .Some(qh) => {
+                    defer qh.release()
+                    let isolation_ok = qh.is_block_producer
+                        && !qh.enable_live_tags
+                        && qh.history_mode == .None
+                        && qh.max_concurrent_heavy_scans == 32u64
+                    let sock_ready = wait_for_socket_ready(ntc_sock, 15_000u64)
+                    let ok_count = std.sync.Shared.new_atomic(0u64)
+                    defer ok_count.release()
+                    if sock_ready && isolation_ok {
+                        let lim = aorta_query.HeavyScanLimiter.from_atomic(
+                            qh.heavy_scan_inflight.share(),
+                            32u64,
+                            5_000u64,
+                            3_000u64,
+                        )
+                        let lim_box = std.sync.Shared.new_mutex(move lim)
+                        defer std.sync.Shared.release_mutex_with(move lim_box, |move l| l.release())
+                        scope {
+                            let workers: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
+                            for idx in 0u64..32u64 {
+                                let by_addr = (idx % 2u64) == 0u64
+                                let w = fork {
+                                    bp_run_heavy_scan_worker(
+                                        lim_box,
+                                        ntc_sock,
+                                        probe_addr.view_of(),
+                                        by_addr,
+                                        ok_count,
+                                    )
+                                }
+                                workers.push_linear(move w)
+                            }
+                            std.Vec.drain_with(move workers, |move w| std.tasks.Task.join_ok(move w))
+                        }
+                        let waited_blocks: u64 = 0u64
+                        while waited_blocks < 8_000u64 {
+                            let bn = qh.tip_view.with_mutex(|tv| tv.tip.block_no.raw)
+                            if bn >= 2u64 {
+                                break
+                            }
+                            bp_sleep_ms(40u64)
+                            waited_blocks += 40u64
+                        }
+                    }
+                    let done_scans = ok_count.with(|a| a.load(.Acquire))
+                    ext_stop.store(1u64, .Release)
+                    (isolation_ok && sock_ready, done_scans)
+                }
+            }
+            let nr = std.tasks.Task.join_ok(move node_task)
+            match nr {
+                .Ok(sum) => .Ok((scan_tuple.0, scan_tuple.1, sum)),
+                .Err(e) => .Err(e),
+            }
+        }
+        std.sync.Channel.close_drain(move handles_ch, |move h| h.release())
+        let (iso_ok, completed_scans, summary) = test_res?
+        assert iso_ok
+        assert completed_scans == 32u64
+        assert summary.metrics.forge_forged >= 2u64
+        assert summary.metrics.forge_is_leader >= 2u64
+        assert summary.metrics.forge_skipped == 0u64
+        assert summary.metrics.forge_didnt_adopt == 0u64
+    }
+}
