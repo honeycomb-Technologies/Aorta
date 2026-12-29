@@ -2682,3 +2682,177 @@ test "ChainDb bulk sync mode sync_durable persists immutable blocks ledger tip a
         assert reopened.get_utxo(u2)? == .Some(v2)
     }
 }
+
+priv fn downgrade_kv_dir_v4_to_v3_zero_bloom(dir: str) needs { std.sys.Fs } fails { StorageError } {
+    let .Some(m) = mig_load_manifest_opt(dir)? else {
+        fail .IntegrityError
+    }
+    let count: u64 = 0u64
+    for l in 0u64..m.levels.len() {
+        for i in 0u64..m.levels[l].len() {
+            let id = m.levels[l][i].id
+            let path = mig_sst_path(dir, id)
+            let raw = try { std.sys.Fs.read(path)? } catch { _ => fail StorageError.IoError }
+            let buf = clone_u8_vec(raw.view_of())
+            let s = buf.view_of_mut()
+            let file_len = s.len()
+            let footer_off = file_len - KV_SST_FOOTER_LEN
+            let filter_off = std.bytes.load_u64_le(s, footer_off + 16u64)
+            let filter_blocks = std.bytes.load_u32_le(s, footer_off + 48u64)
+            let filter_bytes = filter_blocks.to_u64() * KV_BLOOM_BLOCK_BYTES
+            for k in 0u64..filter_bytes {
+                s[filter_off + k] = 0u8
+            }
+            std.bytes.store_u32_le_slice(mut s, footer_off + 8u64, KV_SST_VERSION_V3)
+            let meta_crc = std.hash.xxh64(s[filter_off..footer_off], 0u64)
+            std.bytes.store_u64_le_slice(mut s, footer_off + 56u64, meta_crc)
+            let f_crc = std.hash.xxh64(s[footer_off..footer_off + KV_SST_FOOTER_CRC_AT], 0u64)
+            std.bytes.store_u64_le_slice(mut s, footer_off + KV_SST_FOOTER_CRC_AT, f_crc)
+            let seal = std.hash.blake3_derive_key(KV_SST_SEAL_DOMAIN, s[0u64..footer_off + KV_SST_FOOTER_SEAL_AT])
+            for k in 0u64..32u64 {
+                s[footer_off + KV_SST_FOOTER_SEAL_AT + k] = seal[k]
+            }
+            fs_write_durable(path, buf.view_of())?
+            m.levels[l][i].seal = seal
+            count += 1u64
+        }
+    }
+    assert count > 0u64
+    let m_bytes = mig_encode_manifest(m)
+    fs_write_durable(mig_manifest_path(dir, m.version_id), m_bytes.view_of())?
+}
+
+priv fn assert_all_ssts_v4(dir: str) needs { std.sys.Fs } fails { StorageError } {
+    let .Some(m) = mig_load_manifest_opt(dir)? else {
+        fail .IntegrityError
+    }
+    let count: u64 = 0u64
+    for l in 0u64..m.levels.len() {
+        for i in 0u64..m.levels[l].len() {
+            assert mig_sst_version_opt(dir, m.levels[l][i])? == .Some(KV_SST_VERSION_V4)
+            count += 1u64
+        }
+    }
+    assert count > 0u64
+}
+
+test "migrate_kv_v3_to_v4_if_needed upgrades v3 xxh64 and blake3 SSTs and rebuilds bloom filters" {
+    provide {
+        std.sys.Host,
+    } {
+        let td = std.r#test.TempDir.with_prefix("aorta_kv_v3_mig_")?
+        defer { let _ = try td.close() }
+
+        let dir_xxh = std.r#test.TempDir.join(td, "xxh")?
+        let cfg_xxh = kv.Config {
+            memtable_bytes: 1024u64,
+            l0_trigger: 100u32,
+            bits_per_key: 10u32,
+            checksum: .Xxh64,
+            durability: .Stable,
+            verify_on_open: .Full,
+            auto_compact: false,
+        }
+        {
+            let kdb = try { kv.KvDb.open_with(dir_xxh, cfg_xxh)? } catch { cause => fail StorageError.KvError { cause } }
+            defer kv.KvDb.close_quiet(move kdb)
+            for i in 0u64..220u64 {
+                let k = std.bytes.Bytes.new()
+                k.push_str("k_var_")
+                k.push_u64(i)
+                let v = std.bytes.Bytes.new()
+                v.push_str("val_")
+                v.push_u64(i * 17u64)
+                try { kdb.put(k.view_of(), v.view_of())? } catch { cause => fail StorageError.KvError { cause } }
+            }
+            for i in 0u64..20u64 {
+                let k = std.bytes.Bytes.new()
+                k.push_str("k_var_")
+                k.push_u64(i * 10u64)
+                try { kdb.delete(k.view_of())? } catch { cause => fail StorageError.KvError { cause } }
+            }
+            let k_dup = std.bytes.of_str("k_var_15")
+            try { kdb.put(k_dup.view_of(), std.bytes.of_str("updated_v1").view_of())? } catch { cause => fail StorageError.KvError { cause } }
+            try { kdb.put(k_dup.view_of(), std.bytes.of_str("updated_v2").view_of())? } catch { cause => fail StorageError.KvError { cause } }
+            try { kdb.flush()? } catch { cause => fail StorageError.KvError { cause } }
+        }
+        downgrade_kv_dir_v4_to_v3_zero_bloom(dir_xxh)?
+        let raw_failed_xxh: bool = match (try kv.KvDb.open(dir_xxh)) {
+            .Ok(k) => { kv.KvDb.close_quiet(move k); false },
+            .Err(.Corrupt) => true,
+            .Err(_) => false,
+        }
+        assert raw_failed_xxh
+        let ldb_xxh = LedgerDb.open_with(dir_xxh, cfg_xxh)?
+        LedgerDb.close(move ldb_xxh)?
+        assert_all_ssts_v4(dir_xxh)?
+        let .Some(m_before) = mig_load_manifest_opt(dir_xxh)? else { fail StorageError.IntegrityError }
+        migrate_kv_v3_to_v4_if_needed(dir_xxh)?
+        let .Some(m_after) = mig_load_manifest_opt(dir_xxh)? else { fail StorageError.IntegrityError }
+        assert m_after.version_id == m_before.version_id
+        {
+            let kdb2 = try { kv.KvDb.open_with(dir_xxh, cfg_xxh)? } catch { cause => fail StorageError.KvError { cause } }
+            defer kv.KvDb.close_quiet(move kdb2)
+            for i in 0u64..220u64 {
+                let k = std.bytes.Bytes.new()
+                k.push_str("k_var_")
+                k.push_u64(i)
+                let got = try { kdb2.get(k.view_of())? } catch { cause => fail StorageError.KvError { cause } }
+                if i % 10u64 == 0u64 && i < 200u64 {
+                    assert got is .None
+                } else if i == 15u64 {
+                    assert got == .Some(std.bytes.of_str("updated_v2"))
+                } else {
+                    let want = std.bytes.Bytes.new()
+                    want.push_str("val_")
+                    want.push_u64(i * 17u64)
+                    assert got == .Some(want.into_vec())
+                }
+            }
+        }
+
+        let dir_b3 = std.r#test.TempDir.join(td, "blake3")?
+        let cfg_b3 = kv.Config {
+            memtable_bytes: 1024u64,
+            l0_trigger: 100u32,
+            bits_per_key: 10u32,
+            checksum: .Blake3,
+            durability: .Stable,
+            verify_on_open: .Full,
+            auto_compact: false,
+        }
+        {
+            let kdb = try { kv.KvDb.open_with(dir_b3, cfg_b3)? } catch { cause => fail StorageError.KvError { cause } }
+            defer kv.KvDb.close_quiet(move kdb)
+            for i in 0u64..160u64 {
+                let k = std.bytes.Bytes.new()
+                k.push_u64_be(i)
+                let v = std.bytes.Bytes.new()
+                v.push_u64_le(i * 99u64)
+                try { kdb.put(k.view_of(), v.view_of())? } catch { cause => fail StorageError.KvError { cause } }
+            }
+            try { kdb.flush()? } catch { cause => fail StorageError.KvError { cause } }
+        }
+        downgrade_kv_dir_v4_to_v3_zero_bloom(dir_b3)?
+        let raw_failed_b3: bool = match (try kv.KvDb.open(dir_b3)) {
+            .Ok(k) => { kv.KvDb.close_quiet(move k); false },
+            .Err(.Corrupt) => true,
+            .Err(_) => false,
+        }
+        assert raw_failed_b3
+        migrate_kv_v3_to_v4_if_needed(dir_b3)?
+        assert_all_ssts_v4(dir_b3)?
+        {
+            let kdb2 = try { kv.KvDb.open_with(dir_b3, cfg_b3)? } catch { cause => fail StorageError.KvError { cause } }
+            defer kv.KvDb.close_quiet(move kdb2)
+            for i in 0u64..160u64 {
+                let k = std.bytes.Bytes.new()
+                k.push_u64_be(i)
+                let want = std.bytes.Bytes.new()
+                want.push_u64_le(i * 99u64)
+                let got = try { kdb2.get(k.view_of())? } catch { cause => fail StorageError.KvError { cause } }
+                assert got == .Some(want.into_vec())
+            }
+        }
+    }
+}

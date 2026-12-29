@@ -12,7 +12,7 @@ This folder packages the Aorta Cardano node as an ARM64 Android APK (`org.aorta.
 
 ## Build the APK
 
-Run the isolated build script. It compiles clean git `HEAD` with `android/overlay/` for `android-arm64` using Blood 0.0.21 and Android NDK `28.2.13676358`, bundles verified config and genesis files from `.local-preview/cfg`, `.local-preprod/cfg`, and `.local-mainnet/cfg`, aligns native libraries to 16 KiB pages, and signs `android/AortaNode.apk`.
+Run the isolated build script. It compiles clean git `HEAD` with `android/overlay/` for `android-arm64` using Blood 0.0.26 and Android NDK `28.2.13676358`, bundles verified config and genesis files from `.local-preview/cfg`, `.local-preprod/cfg`, and `.local-mainnet/cfg`, aligns native libraries to 16 KiB pages, and signs `android/AortaNode.apk`.
 
 ```bash
 bash android/build-apk.sh

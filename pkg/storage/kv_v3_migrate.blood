@@ -1,0 +1,701 @@
+namespace aorta_storage
+
+priv const KV_CURRENT_MAGIC: u64 = 0x3130_3052_5543_3242u64
+priv const KV_MANIFEST_MAGIC: u64 = 0x3130_304e_414d_3242u64
+priv const KV_MANIFEST_VERSION: u32 = 1u32
+priv const KV_CURRENT_LEN: u64 = 24u64
+priv const KV_NUM_LEVELS: u64 = 5u64
+priv const KV_MANIFEST_SEAL_DOMAIN: str = "blood.kv.manifest.v1"
+
+priv const KV_SST_MAGIC: u64 = 0x0031_3054_5353_3242u64
+priv const KV_SST_VERSION_V3: u32 = 3u32
+priv const KV_SST_VERSION_V4: u32 = 4u32
+priv const KV_SST_SEAL_LEN: u64 = 32u64
+priv const KV_SST_FOOTER_CRC_AT: u64 = 64u64
+priv const KV_SST_FOOTER_SEAL_AT: u64 = 72u64
+priv const KV_SST_FOOTER_LEN: u64 = 104u64
+priv const KV_SST_SEAL_DOMAIN: str = "blood.kv.sst.v1"
+priv const KV_SST_BLOCK_DOMAIN: str = "blood.kv.blk.v1"
+
+priv const KV_FLAG_CHECKSUM_BLAKE3: u32 = 1u32
+priv const KV_FLAG_COMP_ZSTD: u32 = 2u32
+priv const KV_FANOUT_BYTES: u64 = 1024u64
+priv const KV_INDEX_ROW_LEN: u64 = 24u64
+priv const KV_BLOCK_TRAILER_LEN: u64 = 9u64
+priv const KV_BLK_HDR_LEN: u64 = 16u64
+priv const KV_BLK_FLAG_FIXED_KREM: u64 = 1u64
+priv const KV_BLK_FLAG_FIXED_VLEN: u64 = 2u64
+priv const KV_BLK_FLAG_FIXED_BOTH: u64 = 3u64
+priv const KV_BLK_FLAG_WIDE_OFF: u64 = 8u64
+priv const KV_BLK_FLAGS_KNOWN: u64 = 15u64
+priv const KV_COMP_TAG_NONE: u8 = 0u8
+priv const KV_COMP_TAG_ZSTD: u8 = 1u8
+priv const KV_MAX_DECOMPRESS_BYTES: u64 = 16_777_216u64
+priv const KV_MAX_KEY_LEN: u64 = 65_535u64
+priv const KV_MAX_MANIFEST_BYTES: u64 = 67_108_864u64
+
+priv const KV_BLOOM_BLOCK_BYTES: u64 = 64u64
+priv const KV_KEY_HASH_SEED: u64 = 0x9e37_79b9_7f4a_7c15u64
+priv const KV_BLOOM_SEED2: u64 = 0x517c_c1b7_2722_0a95u64
+priv const KV_BLOOM_SALTS: [u64; 8] = [
+    0x9e37_79b9_7f4a_7c15u64,
+    0xbf58_476d_1ce4_e5b9u64,
+    0x94d0_49bb_1331_11ebu64,
+    0xd6e8_feb8_6659_fd93u64,
+    0xa24b_aed4_963e_e407u64,
+    0x9fb2_1c65_1e98_df25u64,
+    0xc2b2_ae3d_27d4_eb4fu64,
+    0x1656_67b1_9e37_79f9u64,
+]
+
+priv struct MigSstEntry {
+    id: u32,
+    level: u8,
+    file_size: u64,
+    entries: u64,
+    min_seq: u64,
+    max_seq: u64,
+    min_key: Vec<u8>,
+    max_key: Vec<u8>,
+    seal: [u8; 32],
+}
+
+priv struct MigManifest {
+    version_id: u32,
+    next_seq: u64,
+    flushed_seq: u64,
+    wal_id: u32,
+    next_file_id: u32,
+    levels: Vec<Vec<MigSstEntry>>,
+    blobs_tail: Vec<u8>,
+}
+
+priv fn mig_fits(end: u64, at: u64, n: u64) -> bool {
+    at <= end && n <= end - at
+}
+
+priv fn mig_hex_digit(v: u32) -> u8 {
+    let n = v & 0xfu32
+    if n < 10u32 { (48u32 + n).to_u8() } else { (87u32 + n).to_u8() }
+}
+
+priv fn mig_format_u32_hex8(v: u32) -> str {
+    let b = std.bytes.Bytes.with_capacity(8u64)
+    for shift_i in 0u64..8u64 {
+        let shift: u32 = ((7u64 - shift_i) * 4u64).to_u32()
+        b.push_byte(mig_hex_digit(v >> shift))
+    }
+    try { b.to_str()? } catch { std.Malformed { .. } => "00000000" }
+}
+
+priv fn mig_sst_path(dir: str, id: u32) -> str {
+    std.path.join(dir, "sst-${mig_format_u32_hex8(id)}.sst")
+}
+
+priv fn mig_manifest_path(dir: str, id: u32) -> str {
+    std.path.join(dir, "MANIFEST-${mig_format_u32_hex8(id)}")
+}
+
+priv fn mig_current_path(dir: str) -> str {
+    std.path.join(dir, "CURRENT")
+}
+
+priv fn mig_lock_path(dir: str) -> str {
+    std.path.join(dir, "LOCK")
+}
+
+priv fn mig_read_seal32(src: [u8], at: u64) -> [u8; 32] {
+    let out: [u8; 32] = [0u8; 32]
+    for i in 0u64..32u64 {
+        out[i] = src[at + i]
+    }
+    out
+}
+
+priv fn mig_eq_seal32(a: [u8; 32], b: [u8; 32]) -> bool {
+    std.crypto.ct_eq(a, b)
+}
+
+priv fn mig_bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    std.bytes.eq(a, b)
+}
+
+priv fn mig_decode_current_opt(src: [u8]) -> Option<u32> {
+    if src.len() != KV_CURRENT_LEN {
+        return .None
+    }
+    if std.bytes.load_u64_le(src, 0u64) != KV_CURRENT_MAGIC {
+        return .None
+    }
+    if std.bytes.load_u32_le(src, 8u64) != KV_MANIFEST_VERSION {
+        return .None
+    }
+    if std.hash.xxh64(src[0u64..16u64], 0u64) != std.bytes.load_u64_le(src, 16u64) {
+        return .None
+    }
+    .Some(std.bytes.load_u32_le(src, 12u64))
+}
+
+priv fn mig_encode_current(manifest_id: u32) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(KV_CURRENT_LEN)
+    out.push_u64_le(KV_CURRENT_MAGIC)
+    out.push_u32_le(KV_MANIFEST_VERSION)
+    out.push_u32_le(manifest_id)
+    let crc = std.hash.xxh64(out.view_of(), 0u64)
+    out.push_u64_le(crc)
+    out.into_vec()
+}
+
+priv fn mig_decode_manifest_opt(src: [u8], expected_id: u32) -> Option<MigManifest> {
+    if src.len() < 40u64 + KV_SST_SEAL_LEN || src.len() > KV_MAX_MANIFEST_BYTES {
+        return .None
+    }
+    let body_end = src.len() - KV_SST_SEAL_LEN
+    let got_seal = std.hash.blake3_derive_key(KV_MANIFEST_SEAL_DOMAIN, src[0u64..body_end])
+    if !mig_eq_seal32(got_seal, mig_read_seal32(src, body_end)) {
+        return .None
+    }
+    if std.bytes.load_u64_le(src, 0u64) != KV_MANIFEST_MAGIC {
+        return .None
+    }
+    if std.bytes.load_u32_le(src, 8u64) != KV_MANIFEST_VERSION {
+        return .None
+    }
+    let version_id = std.bytes.load_u32_le(src, 12u64)
+    if version_id != expected_id || version_id == 0u32 {
+        return .None
+    }
+    let next_seq = std.bytes.load_u64_le(src, 16u64)
+    let flushed_seq = std.bytes.load_u64_le(src, 24u64)
+    let wal_id = std.bytes.load_u32_le(src, 32u64)
+    let next_file_id = std.bytes.load_u32_le(src, 36u64)
+    if next_file_id <= wal_id || next_file_id <= version_id {
+        return .None
+    }
+    let at: u64 = 40u64
+    let levels: Vec<Vec<MigSstEntry>> = Vec.with_capacity(KV_NUM_LEVELS)
+    for l in 0u64..KV_NUM_LEVELS {
+        if !mig_fits(body_end, at, 4u64) {
+            return .None
+        }
+        let count = std.bytes.load_u32_le(src, at).to_u64()
+        at += 4u64
+        let row: Vec<MigSstEntry> = Vec.with_capacity(if count > 64u64 { 64u64 } else { count })
+        for _i in 0u64..count {
+            if !mig_fits(body_end, at, 41u64) {
+                return .None
+            }
+            let id = std.bytes.load_u32_le(src, at)
+            let level = src[at + 4u64]
+            if id == 0u32 || id >= next_file_id || level.to_u64() != l {
+                return .None
+            }
+            let file_size = std.bytes.load_u64_le(src, at + 5u64)
+            let entries = std.bytes.load_u64_le(src, at + 13u64)
+            let min_seq = std.bytes.load_u64_le(src, at + 21u64)
+            let max_seq = std.bytes.load_u64_le(src, at + 29u64)
+            let min_klen = std.bytes.load_u32_le(src, at + 37u64).to_u64()
+            at += 41u64
+            if file_size < KV_SST_FOOTER_LEN || min_klen > KV_MAX_KEY_LEN || !mig_fits(body_end, at, min_klen) {
+                return .None
+            }
+            let min_key = clone_u8_vec(src[at..at + min_klen])
+            at += min_klen
+            if !mig_fits(body_end, at, 4u64) {
+                return .None
+            }
+            let max_klen = std.bytes.load_u32_le(src, at).to_u64()
+            at += 4u64
+            if max_klen > KV_MAX_KEY_LEN || !mig_fits(body_end, at, max_klen) {
+                return .None
+            }
+            let max_key = clone_u8_vec(src[at..at + max_klen])
+            at += max_klen
+            if !mig_fits(body_end, at, 32u64) {
+                return .None
+            }
+            let seal = mig_read_seal32(src, at)
+            at += 32u64
+            row.push(MigSstEntry {
+                id,
+                level,
+                file_size,
+                entries,
+                min_seq,
+                max_seq,
+                min_key,
+                max_key,
+                seal,
+            })
+        }
+        levels.push(row)
+    }
+    if !mig_fits(body_end, at, 4u64) {
+        return .None
+    }
+    let blobs_tail = clone_u8_vec(src[at..body_end])
+    .Some(MigManifest {
+        version_id,
+        next_seq,
+        flushed_seq,
+        wal_id,
+        next_file_id,
+        levels,
+        blobs_tail,
+    })
+}
+
+priv fn mig_encode_manifest(m: MigManifest) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_u64_le(KV_MANIFEST_MAGIC)
+    out.push_u32_le(KV_MANIFEST_VERSION)
+    out.push_u32_le(m.version_id)
+    out.push_u64_le(m.next_seq)
+    out.push_u64_le(m.flushed_seq)
+    out.push_u32_le(m.wal_id)
+    out.push_u32_le(m.next_file_id)
+    for l in 0u64..KV_NUM_LEVELS {
+        let count = m.levels[l].len()
+        out.push_u32_le(count.to_u32())
+        for i in 0u64..count {
+            let e = m.levels[l][i]
+            out.push_u32_le(e.id)
+            out.push_byte(e.level)
+            out.push_u64_le(e.file_size)
+            out.push_u64_le(e.entries)
+            out.push_u64_le(e.min_seq)
+            out.push_u64_le(e.max_seq)
+            let mk = e.min_key.view_of()
+            let xk = e.max_key.view_of()
+            out.push_u32_le(mk.len().to_u32())
+            if !mk.is_empty() {
+                out.push_bytes(mk)
+            }
+            out.push_u32_le(xk.len().to_u32())
+            if !xk.is_empty() {
+                out.push_bytes(xk)
+            }
+            out.push_bytes(e.seal)
+        }
+    }
+    if !m.blobs_tail.is_empty() {
+        out.push_bytes(m.blobs_tail.view_of())
+    }
+    let seal = std.hash.blake3_derive_key(KV_MANIFEST_SEAL_DOMAIN, out.view_of())
+    out.push_bytes(seal)
+    out.into_vec()
+}
+
+priv fn mig_read_file_opt(path: str) -> Option<Vec<u8>> needs { std.sys.Fs } fails { StorageError } {
+    fs_read_file_opt(path)?
+}
+
+priv fn mig_load_manifest_opt(dir: str) -> Option<MigManifest> needs { std.sys.Fs } fails { StorageError } {
+    let .Some(c_bytes) = mig_read_file_opt(mig_current_path(dir))? else {
+        return .None
+    }
+    let .Some(man_id) = mig_decode_current_opt(c_bytes.view_of()) else {
+        return .None
+    }
+    let .Some(m_bytes) = mig_read_file_opt(mig_manifest_path(dir, man_id))? else {
+        return .None
+    }
+    mig_decode_manifest_opt(m_bytes.view_of(), man_id)
+}
+
+priv fn mig_sst_version_opt(dir: str, entry: MigSstEntry) -> Option<u32> needs { std.sys.Fs } fails { StorageError } {
+    if entry.file_size < KV_SST_FOOTER_LEN {
+        return .None
+    }
+    let path = mig_sst_path(dir, entry.id)
+    let .Some(len) = fs_file_len_opt(path)? else {
+        return .None
+    }
+    if len != entry.file_size || len < KV_SST_FOOTER_LEN {
+        return .None
+    }
+    let footer = fs_read_exact_at(path, len - KV_SST_FOOTER_LEN, KV_SST_FOOTER_LEN)?
+    let fs = footer.view_of()
+    if std.bytes.load_u64_le(fs, 0u64) != KV_SST_MAGIC {
+        return .None
+    }
+    .Some(std.bytes.load_u32_le(fs, 8u64))
+}
+
+priv fn mig_has_v3_sst(dir: str, m: MigManifest) -> bool needs { std.sys.Fs } fails { StorageError } {
+    for l in 0u64..m.levels.len() {
+        for i in 0u64..m.levels[l].len() {
+            if mig_sst_version_opt(dir, m.levels[l][i])? == .Some(KV_SST_VERSION_V3) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn mig_block_checksum(flags: u32, covered: [u8]) -> u64 {
+    if (flags & KV_FLAG_CHECKSUM_BLAKE3) != 0u32 {
+        let digest = std.hash.blake3_derive_key(KV_SST_BLOCK_DOMAIN, covered)
+        std.bytes.load_u64_le(digest, 0u64)
+    } else {
+        std.hash.xxh64(covered, 0u64)
+    }
+}
+
+priv fn mig_read_rec_end(payload: [u8], ends_off: u64, wide: bool, idx: u64) -> u64 {
+    if wide {
+        std.bytes.load_u32_le(payload, ends_off + (idx << 2u64)).to_u64()
+    } else {
+        std.bytes.load_u16_le(payload, ends_off + (idx << 1u64)).to_u64()
+    }
+}
+
+@overflow(wrap)
+priv fn mig_bloom_insert(mut words: Vec<u64>, num_blocks: u64, user_key: [u8]) {
+    let h = std.hash.wyhash(user_key, KV_KEY_HASH_SEED)
+    let base = h.mul_wide(num_blocks).hi * 8u64
+    let h2 = std.hash.mix64(h ^ KV_BLOOM_SEED2)
+    for lane in 0u64..8u64 {
+        let idx = base + lane
+        let mask = 1u64 << ((h2 * KV_BLOOM_SALTS[lane]) >> 58u64)
+        words[idx] = words[idx] | mask
+    }
+}
+
+priv fn mig_feed_block_keys(
+    payload: [u8],
+    num_blocks: u64,
+    mut words: Vec<u64>,
+    mut key_buf: std.bytes.Bytes,
+    mut prev_key: std.bytes.Bytes,
+    mut has_prev: bool,
+) fails { StorageError } {
+    if payload.len() < KV_BLK_HDR_LEN {
+        fail .KvError { cause: .Corrupt }
+    }
+    let w0 = std.bytes.load_u64_le(payload, 0u64)
+    let w1 = std.bytes.load_u64_le(payload, 8u64)
+    let count = w0 & 0xffff_ffffu64
+    let flags = (w0 >> 32u64) & 0xffffu64
+    let common_len = w0 >> 48u64
+    let fixed_krem = w1 & 0xffffu64
+    let reserved = (w1 >> 16u64) & 0xffffu64
+    let fixed_vlen = w1 >> 32u64
+    if count == 0u64 || (flags & (0u64.wrapping_sub(KV_BLK_FLAGS_KNOWN + 1u64))) != 0u64 || reserved != 0u64 {
+        fail .KvError { cause: .Corrupt }
+    }
+    let fixed_k = (flags & KV_BLK_FLAG_FIXED_KREM) != 0u64
+    let fixed_v = (flags & KV_BLK_FLAG_FIXED_VLEN) != 0u64
+    let wide = (flags & KV_BLK_FLAG_WIDE_OFF) != 0u64
+    if (!fixed_k && fixed_krem != 0u64) || (!fixed_v && fixed_vlen != 0u64) {
+        fail .KvError { cause: .Corrupt }
+    }
+    if fixed_k && common_len + fixed_krem > KV_MAX_KEY_LEN {
+        fail .KvError { cause: .Corrupt }
+    }
+    let tags_off = KV_BLK_HDR_LEN + common_len
+    let tags_bytes = count << 2u64
+    if !mig_fits(payload.len(), tags_off, tags_bytes) {
+        fail .KvError { cause: .Corrupt }
+    }
+    let after_tags = tags_off + tags_bytes
+    let fixed_both = (flags & KV_BLK_FLAG_FIXED_BOTH) == KV_BLK_FLAG_FIXED_BOTH
+    let fixed_tail = if fixed_krem > 4u64 { fixed_krem - 4u64 } else { 0u64 }
+    let fixed_stride = 8u64 + fixed_tail + fixed_vlen
+    let ends_off = after_tags
+    let recs_off = after_tags
+    let recs_len = payload.len() - after_tags
+    if fixed_both {
+        if wide {
+            fail .KvError { cause: .Corrupt }
+        }
+        let prod = count.mul_wide(fixed_stride)
+        if prod.hi != 0u64 || prod.lo != recs_len {
+            fail .KvError { cause: .Corrupt }
+        }
+    } else {
+        let ew: u64 = if wide { 4u64 } else { 2u64 }
+        let ends_bytes = count * ew
+        if !mig_fits(payload.len(), after_tags, ends_bytes) {
+            fail .KvError { cause: .Corrupt }
+        }
+        recs_off = after_tags + ends_bytes
+        recs_len = payload.len() - recs_off
+        if mig_read_rec_end(payload, ends_off, wide, count - 1u64) != recs_len {
+            fail .KvError { cause: .Corrupt }
+        }
+    }
+    for i in 0u64..count {
+        let krem: u64 = 0u64
+        let tail_off: u64 = 0u64
+        let tail_len: u64 = 0u64
+        if fixed_both {
+            let ro = recs_off + i * fixed_stride
+            krem = fixed_krem
+            tail_off = ro + 8u64
+            tail_len = fixed_tail
+        } else {
+            let r_start: u64 = if i == 0u64 { 0u64 } else { mig_read_rec_end(payload, ends_off, wide, i - 1u64) }
+            let r_end = mig_read_rec_end(payload, ends_off, wide, i)
+            if r_end < r_start || r_end > recs_len {
+                fail .KvError { cause: .Corrupt }
+            }
+            let r_len = r_end - r_start
+            if r_len < 10u64 {
+                fail .KvError { cause: .Corrupt }
+            }
+            let ro = recs_off + r_start
+            krem = std.bytes.load_u16_le(payload, ro).to_u64()
+            if common_len + krem > KV_MAX_KEY_LEN {
+                fail .KvError { cause: .Corrupt }
+            }
+            if fixed_k && krem != fixed_krem {
+                fail .KvError { cause: .Corrupt }
+            }
+            tail_len = if krem > 4u64 { krem - 4u64 } else { 0u64 }
+            if 10u64 + tail_len > r_len {
+                fail .KvError { cause: .Corrupt }
+            }
+            tail_off = ro + 10u64
+        }
+        key_buf.clear()
+        if common_len > 0u64 {
+            key_buf.push_bytes(payload[KV_BLK_HDR_LEN..KV_BLK_HDR_LEN + common_len])
+        }
+        if krem > 0u64 {
+            let tag = std.bytes.load_u32_le(payload, tags_off + (i << 2u64))
+            key_buf.push_byte(((tag >> 24u32) & 0xffu32).to_u8())
+            if krem >= 2u64 {
+                key_buf.push_byte(((tag >> 16u32) & 0xffu32).to_u8())
+            }
+            if krem >= 3u64 {
+                key_buf.push_byte(((tag >> 8u32) & 0xffu32).to_u8())
+            }
+            if krem >= 4u64 {
+                key_buf.push_byte((tag & 0xffu32).to_u8())
+            }
+        }
+        if tail_len > 0u64 {
+            key_buf.push_bytes(payload[tail_off..tail_off + tail_len])
+        }
+        let cur_key = key_buf.view_of()
+        if !has_prev || !mig_bytes_eq(prev_key.view_of(), cur_key) {
+            mig_bloom_insert(mut words, num_blocks, cur_key)
+            prev_key.clear()
+            if !cur_key.is_empty() {
+                prev_key.push_bytes(cur_key)
+            }
+            has_prev = true
+        }
+    }
+}
+
+priv fn mig_rewrite_sst_v3_to_v4(src: [u8], expected_seal: [u8; 32]) -> (Vec<u8>, [u8; 32]) fails { StorageError } {
+    let file_len = src.len()
+    if file_len < KV_SST_FOOTER_LEN {
+        fail .KvError { cause: .Corrupt }
+    }
+    let footer_off = file_len - KV_SST_FOOTER_LEN
+    let footer = src[footer_off..file_len]
+    if std.bytes.load_u64_le(footer, 0u64) != KV_SST_MAGIC {
+        fail .KvError { cause: .Corrupt }
+    }
+    if std.bytes.load_u32_le(footer, 8u64) != KV_SST_VERSION_V3 {
+        fail .KvError { cause: .Corrupt }
+    }
+    let flags = std.bytes.load_u32_le(footer, 12u64)
+    let filter_off = std.bytes.load_u64_le(footer, 16u64)
+    let filter_blocks = std.bytes.load_u32_le(footer, 48u64)
+    let block_count = std.bytes.load_u32_le(footer, 52u64)
+    let meta_crc = std.bytes.load_u64_le(footer, 56u64)
+    let f_crc = std.bytes.load_u64_le(footer, KV_SST_FOOTER_CRC_AT)
+    let old_seal = mig_read_seal32(footer, KV_SST_FOOTER_SEAL_AT)
+    if !mig_eq_seal32(old_seal, expected_seal) {
+        fail .KvError { cause: .Corrupt }
+    }
+    if std.hash.xxh64(footer[0u64..KV_SST_FOOTER_CRC_AT], 0u64) != f_crc {
+        fail .KvError { cause: .Corrupt }
+    }
+    if filter_off > footer_off {
+        fail .KvError { cause: .Corrupt }
+    }
+    if std.hash.xxh64(src[filter_off..footer_off], 0u64) != meta_crc {
+        fail .KvError { cause: .Corrupt }
+    }
+    let got_seal = std.hash.blake3_derive_key(KV_SST_SEAL_DOMAIN, src[0u64..file_len - KV_SST_SEAL_LEN])
+    if !mig_eq_seal32(got_seal, old_seal) {
+        fail .KvError { cause: .Corrupt }
+    }
+    let filter_bytes = filter_blocks.to_u64() * KV_BLOOM_BLOCK_BYTES
+    if !mig_fits(footer_off, filter_off, filter_bytes) {
+        fail .KvError { cause: .Corrupt }
+    }
+    let index_off = filter_off + filter_bytes
+    let out_vec = clone_u8_vec(src)
+    let out_s = out_vec.view_of_mut()
+    if filter_blocks > 0u32 && block_count > 0u32 {
+        let rows_off = index_off + KV_FANOUT_BYTES
+        let rows_bytes = block_count.to_u64() * KV_INDEX_ROW_LEN
+        if !mig_fits(footer_off, index_off, KV_FANOUT_BYTES) || !mig_fits(footer_off, rows_off, rows_bytes) {
+            fail .KvError { cause: .Corrupt }
+        }
+        let nb = filter_blocks.to_u64()
+        let total_words = nb * 8u64
+        let words: Vec<u64> = Vec.with_capacity(total_words)
+        for _w in 0u64..total_words {
+            words.push(0u64)
+        }
+        let dscratch = std.compress.zstd.DecompressScratch.new()
+        let decoded: Vec<u8> = Vec.new()
+        let key_buf = std.bytes.Bytes.new()
+        let prev_key = std.bytes.Bytes.new()
+        let has_prev = false
+        for bi in 0u64..block_count.to_u64() {
+            let ro = rows_off + bi * KV_INDEX_ROW_LEN
+            let blk_off = std.bytes.load_u64_le(src, ro + 8u64)
+            let blk_len = std.bytes.load_u32_le(src, ro + 16u64).to_u64()
+            if blk_len < KV_BLOCK_TRAILER_LEN + KV_BLK_HDR_LEN || !mig_fits(filter_off, blk_off, blk_len) {
+                fail .KvError { cause: .Corrupt }
+            }
+            let frame = src[blk_off..blk_off + blk_len]
+            let payload_len = blk_len - KV_BLOCK_TRAILER_LEN
+            let tag = frame[payload_len]
+            let want_crc = std.bytes.load_u64_le(frame, payload_len + 1u64)
+            let got_crc = mig_block_checksum(flags, frame[0u64..payload_len + 1u64])
+            if got_crc != want_crc {
+                fail .KvError { cause: .Corrupt }
+            }
+            if tag == KV_COMP_TAG_NONE {
+                mig_feed_block_keys(frame[0u64..payload_len], nb, mut words, mut key_buf, mut prev_key, mut has_prev)?
+            } else if tag == KV_COMP_TAG_ZSTD && (flags & KV_FLAG_COMP_ZSTD) != 0u32 {
+                decoded.clear()
+                let _ = try {
+                    std.compress.zstd.decompress_with_scratch_into(
+                        frame[0u64..payload_len],
+                        KV_MAX_DECOMPRESS_BYTES,
+                        mut dscratch,
+                        mut decoded,
+                    )?
+                } catch {
+                    _ => fail StorageError.KvError { cause: .Corrupt },
+                }
+                mig_feed_block_keys(decoded.view_of(), nb, mut words, mut key_buf, mut prev_key, mut has_prev)?
+            } else {
+                fail .KvError { cause: .Corrupt }
+            }
+        }
+        for w in 0u64..total_words {
+            std.bytes.store_u64_le_slice(mut out_s, filter_off + w * 8u64, words[w])
+        }
+    }
+    std.bytes.store_u32_le_slice(mut out_s, footer_off + 8u64, KV_SST_VERSION_V4)
+    let new_meta_crc = std.hash.xxh64(out_s[filter_off..footer_off], 0u64)
+    std.bytes.store_u64_le_slice(mut out_s, footer_off + 56u64, new_meta_crc)
+    let new_f_crc = std.hash.xxh64(out_s[footer_off..footer_off + KV_SST_FOOTER_CRC_AT], 0u64)
+    std.bytes.store_u64_le_slice(mut out_s, footer_off + KV_SST_FOOTER_CRC_AT, new_f_crc)
+    let new_seal = std.hash.blake3_derive_key(KV_SST_SEAL_DOMAIN, out_s[0u64..footer_off + KV_SST_FOOTER_SEAL_AT])
+    for k in 0u64..32u64 {
+        out_s[footer_off + KV_SST_FOOTER_SEAL_AT + k] = new_seal[k]
+    }
+    (out_vec, new_seal)
+}
+
+priv fn mig_alloc_id(mut m: MigManifest) -> u32 fails { StorageError } {
+    if m.next_file_id == 0xffff_ffffu32 {
+        fail .KvError { cause: .Exhausted }
+    }
+    let id = m.next_file_id
+    m.next_file_id = id + 1u32
+    id
+}
+
+priv fn mig_run_locked(dir: str) needs { std.sys.Fs } fails { StorageError } {
+    let .Some(m) = mig_load_manifest_opt(dir)? else {
+        return
+    }
+    if !mig_has_v3_sst(dir, m)? {
+        return
+    }
+    let changed = false
+    for l in 0u64..m.levels.len() {
+        for i in 0u64..m.levels[l].len() {
+            let ver = mig_sst_version_opt(dir, m.levels[l][i])?
+            if ver == .Some(KV_SST_VERSION_V3) {
+                let old_id = m.levels[l][i].id
+                let old_seal = m.levels[l][i].seal
+                let old_path = mig_sst_path(dir, old_id)
+                let src = try {
+                    std.sys.Fs.read(old_path)?
+                } catch {
+                    _ => fail StorageError.IoError,
+                }
+                let (new_bytes, new_seal) = mig_rewrite_sst_v3_to_v4(src.view_of(), old_seal)?
+                let new_id = mig_alloc_id(mut m)?
+                let new_path = mig_sst_path(dir, new_id)
+                fs_write_durable(new_path, new_bytes.view_of())?
+                m.levels[l][i].id = new_id
+                m.levels[l][i].seal = new_seal
+                changed = true
+            }
+        }
+    }
+    if !changed {
+        return
+    }
+    let new_man_id = mig_alloc_id(mut m)?
+    m.version_id = new_man_id
+    let m_bytes = mig_encode_manifest(m)
+    let m_path = mig_manifest_path(dir, new_man_id)
+    fs_write_durable(m_path, m_bytes.view_of())?
+    let c_bytes = mig_encode_current(new_man_id)
+    fs_write_durable(mig_current_path(dir), c_bytes.view_of())?
+    fs_sync_dir(dir)?
+}
+
+priv fn mig_exists(path: str) -> bool needs { std.sys.Fs } fails { StorageError } {
+    try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        _ => fail .IoError,
+    }
+}
+
+pub fn migrate_kv_v3_to_v4_if_needed(dir: str) needs { std.sys.Fs } fails { StorageError } {
+    if !mig_exists(dir)? || !mig_exists(mig_current_path(dir))? {
+        return
+    }
+    let .Some(m) = mig_load_manifest_opt(dir)? else {
+        return
+    }
+    if !mig_has_v3_sst(dir, m)? {
+        return
+    }
+    let lock_path = mig_lock_path(dir)
+    let lock_fd: std.os.Fd = try {
+        std.sys.Fs.open(lock_path, std.sys.OpenHow.ReadWriteCreateNoFollow)?
+    } catch {
+        _ => fail StorageError.IoError,
+    }
+    let lock_err: Option<StorageError> = try {
+        std.sys.Fs.lock(lock_fd, std.os.FlockMode.ExclusiveNonBlocking)?
+        .None
+    } catch {
+        std.sys.IoError { kind: std.sys.IoKind.WouldBlock, .. } => .Some(.KvError { cause: .Locked }),
+        std.sys.IoError { .. } => .Some(.IoError),
+    }
+    if lock_err is .Some(err) {
+        let _ = (try std.sys.Fs.close(move lock_fd)).ok()
+        fail err
+    }
+    let res: Result<(), StorageError> = try {
+        mig_run_locked(dir)?
+        Result.Ok(())
+    } catch {
+        err => Result.Err(err),
+    }
+    let _ = (try std.sys.Fs.close(move lock_fd)).ok()
+    res?
+}
