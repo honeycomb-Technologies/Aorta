@@ -20,32 +20,17 @@ blood build aorta.main --release -o ./aorta
 
 ## Running on Preview
 
-Keep runtime state, keys, databases, and sockets inside a gitignored directory like `.local-preview/`.
-
-First, bootstrap a database and UTxO-HD tables from Mithril.
+Start a relay with one command. Aorta fetches the official config, topology, and genesis files into `.aorta-preview/`, verifies the pinned genesis hashes, bootstraps the latest verified Mithril snapshot and UTxO-HD tables on first boot, and starts syncing. Restarts skip network bootstrap when the database already holds a chain or snapshot.
 
 ```sh
-./aorta mithril bootstrap \
-  --database-path .local-preview/db \
-  --aggregator-url https://aggregator.pre-release-preview.api.mithril.network/aggregator \
-  --network preview \
-  --utxo-tables
+./aorta run --network preview --port 0 --metrics-addr 127.0.0.1:9120
 ```
 
-Then run as a relay.
+Use `--state-dir <DIR>` to choose a different state directory. Preprod and Mainnet work the same way with `--network preprod` or `--network mainnet`. Pass `--no-mithril-bootstrap` to disable automatic first-boot snapshot bootstrap.
 
-```sh
-./aorta run \
-  --config .local-preview/cfg/config.json \
-  --topology .local-preview/cfg/topology.json \
-  --database-path .local-preview/db \
-  --socket-path .local-preview/node.socket \
-  --port 0 \
-  --metrics-addr 127.0.0.1:9120 \
-  --validate-db
-```
+For explicit paths, keep runtime state, keys, databases, and sockets inside a gitignored directory like `.local-preview/` and pass `--config`, `--topology`, `--database-path`, and `--socket-path`.
 
-To run as a block producer, set `--port 3001` and pass `0o600` pool credentials with `--shelley-kes-key`, `--shelley-vrf-key`, and `--shelley-operational-certificate`. To keep the KES signing key out of the main node process, start `aorta kes-agent` on a Unix socket and pass `--kes-agent-socket` and `--pool-cold-vkey` to `aorta run` instead of `--shelley-kes-key`. Sending `SIGHUP` reloads keys and `topology.json` without a restart.
+To run as a block producer, set `--port 3001` and pass `0o600` pool credentials with `--shelley-kes-key`, `--shelley-vrf-key`, and `--shelley-operational-certificate`. To keep the KES signing key out of the main node process, start `aorta kes-agent` on a Unix socket and pass `--kes-agent-socket` and `--pool-cold-vkey` to `aorta run` instead of `--shelley-kes-key`. When block-producer credentials are loaded on a verified public network, Aorta automatically registers STM keys and signs Mithril epochs in the background. Pass `--no-mithril-signer` to turn that off or `--mithril-signer-aggregator-url` to target a different aggregator. Sending `SIGHUP` reloads keys and `topology.json` without a restart.
 
 ## Dashboard, index, and CLI
 
