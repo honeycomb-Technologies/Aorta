@@ -23,6 +23,118 @@ pub enum ConsensusError {
     InvalidPrevHash,
     HeaderFromFuture,
     CryptoFailure,
+    NonActiveOverlaySlot,
+    InvalidProtocolMagic,
+    InvalidByronEbb,
+    InvalidDelegationCert,
+    UnauthorizedByronDelegate,
+    InvalidByronBlockSignature,
+    PbftWindowExceeded,
+}
+
+@derive(Copy, Eq)
+pub enum OverlaySlotClassification {
+    NonOverlay,
+    NonActiveOverlay,
+    ActiveOverlay {
+        gen_key: aorta_types.Hash28,
+    },
+}
+
+priv fn cmp_hash28(a: aorta_types.Hash28, b: aorta_types.Hash28) -> std.Ordering {
+    for i in 0u64..28u64 {
+        if a.bytes[i] < b.bytes[i] {
+            return .Less
+        }
+        if a.bytes[i] > b.bytes[i] {
+            return .Greater
+        }
+    }
+    .Equal
+}
+
+priv fn ceil_mul_rational(x: std.bigint.BigInt, r: rational.Rational) -> std.bigint.BigInt {
+    let p = r.num()
+    let q = r.den()
+    if x.is_zero() || !p.is_pos() || !q.is_pos() {
+        return std.bigint.BigInt.zero()
+    }
+    let prod = x.mul(p)
+    let adj = prod.add(q.sub(std.bigint.BigInt.one()))
+    try {
+        adj.div(q)?
+    } catch {
+        std.DivByZero => std.bigint.BigInt.zero(),
+    }
+}
+
+pub fn is_overlay_slot(
+    first_slot_of_epoch: aorta_types.SlotNo,
+    slot: aorta_types.SlotNo,
+    d: rational.Rational,
+) -> bool {
+    if slot.raw < first_slot_of_epoch.raw || !d.is_pos() {
+        return false
+    }
+    let s_raw: u64 = slot.raw - first_slot_of_epoch.raw
+    let s = std.bigint.BigInt.from_u64(s_raw)
+    let s_next = s.add(std.bigint.BigInt.one())
+    ceil_mul_rational(s, d) < ceil_mul_rational(s_next, d)
+}
+
+pub fn classify_overlay_slot(
+    first_slot_of_epoch: aorta_types.SlotNo,
+    slot: aorta_types.SlotNo,
+    d: rational.Rational,
+    active_slots_coeff: rational.Rational,
+    gen_delegs: [(aorta_types.Hash28, aorta_types.Hash28, aorta_types.VrfKeyHash)],
+) -> OverlaySlotClassification {
+    if !is_overlay_slot(first_slot_of_epoch, slot, d) {
+        return .NonOverlay
+    }
+    if gen_delegs.is_empty() || !active_slots_coeff.is_pos() {
+        return .NonActiveOverlay
+    }
+    let s_raw: u64 = slot.raw - first_slot_of_epoch.raw
+    let s = std.bigint.BigInt.from_u64(s_raw)
+    let pos = ceil_mul_rational(s, d)
+    let pos_next = pos.add(std.bigint.BigInt.one())
+    let a0 = ceil_mul_rational(pos, active_slots_coeff)
+    let a1 = ceil_mul_rational(pos_next, active_slots_coeff)
+    if a0 >= a1 {
+        return .NonActiveOverlay
+    }
+    let sorted: Vec<(aorta_types.Hash28, aorta_types.Hash28, aorta_types.VrfKeyHash)> = Vec.with_capacity(gen_delegs.len())
+    for g in gen_delegs {
+        sorted.push(g)
+    }
+    sorted.sort_by(|x: (aorta_types.Hash28, aorta_types.Hash28, aorta_types.VrfKeyHash), y: (aorta_types.Hash28, aorta_types.Hash28, aorta_types.VrfKeyHash)| -> std.Ordering {
+        cmp_hash28(x.0, y.0)
+    })
+    let n = std.bigint.BigInt.from_u64(sorted.len())
+    let (_, rem) = try {
+        a0.div_rem(n)?
+    } catch {
+        std.DivByZero => return .NonActiveOverlay,
+    }
+    let idx: u64 = try {
+        rem.to_u64_checked()?
+    } catch {
+        std.Overflow => 0u64,
+    }
+    .ActiveOverlay { gen_key: sorted[idx].0 }
+}
+
+priv fn lookup_gen_deleg(
+    gen_delegs: [(aorta_types.Hash28, aorta_types.Hash28, aorta_types.VrfKeyHash)],
+    gen_key: aorta_types.Hash28,
+) -> Option<(aorta_types.Hash28, aorta_types.Hash28, aorta_types.VrfKeyHash)> {
+    for g in gen_delegs {
+        if g.0 == gen_key {
+            return .Some(g)
+        }
+    }
+    .None
 }
 
 @derive(Eq)
@@ -43,6 +155,9 @@ pub struct HeaderValidationContext {
     pub max_clock_skew_ns: u64 = DEFAULT_MAX_CLOCK_SKEW_NS,
     pub current_wall_ns: Option<i64> = .None,
     pub header_slot_start_ns: Option<i64> = .None,
+    pub decentralisation: rational.Rational = rational.Rational.zero(),
+    pub epoch_first_slot: aorta_types.SlotNo = aorta_types.SlotNo { raw: 0u64 },
+    pub gen_delegs: Vec<(aorta_types.Hash28, aorta_types.Hash28, aorta_types.VrfKeyHash)> = Vec.new(),
 }
 
 @derive(Eq)
@@ -296,23 +411,24 @@ pub fn validate_header(
     validate_praos_header_for_era(.Conway, header, ctx)?
 }
 
-priv fn mk_tpraos_seed(slot: aorta_types.SlotNo, epoch_nonce: Nonce, tag_u64: u64) -> aorta_types.Hash32 {
-    let nonce_hash = match epoch_nonce {
-        .Neutral => aorta_types.Hash32 { bytes: [0u8; 32] },
-        .Hash(h) => h,
-    }
+pub fn mk_tpraos_seed(slot: aorta_types.SlotNo, epoch_nonce: Nonce, tag_u64: u64) -> aorta_types.Hash32 {
     let slot_hash_buf: [u8; 8] = [0u8; 8]
     write_u64_be(mut slot_hash_buf, 0u64, slot.raw)
+    let seed_pre = match epoch_nonce {
+        .Neutral => aorta_crypto.blake2b_256(slot_hash_buf),
+        .Hash(h) => {
+            let combined: [u8; 40] = [0u8; 40]
+            for i in 0u64..8u64 {
+                combined[i] = slot_hash_buf[i]
+            }
+            for i in 0u64..32u64 {
+                combined[i + 8u64] = h.bytes[i]
+            }
+            aorta_crypto.blake2b_256(combined)
+        },
+    }
     let tag_buf: [u8; 8] = [0u8; 8]
     write_u64_be(mut tag_buf, 0u64, tag_u64)
-    let combined: [u8; 40] = [0u8; 40]
-    for i in 0u64..8u64 {
-        combined[i] = slot_hash_buf[i]
-    }
-    for i in 0u64..32u64 {
-        combined[i + 8u64] = nonce_hash.bytes[i]
-    }
-    let seed_pre = aorta_crypto.blake2b_256(combined)
     let xor_buf: [u8; 32] = [0u8; 32]
     let tag_hash = aorta_crypto.blake2b_256(tag_buf)
     for i in 0u64..32u64 {
@@ -372,22 +488,58 @@ pub fn validate_header_for_era(
         fail .BodyTooLarge
     }
 
+    let overlay_class = classify_overlay_slot(
+        ctx.epoch_first_slot,
+        body.slot,
+        ctx.decentralisation,
+        ctx.params.active_slots_coeff,
+        ctx.gen_delegs.view_of(),
+    )
+    if overlay_class is .NonActiveOverlay {
+        fail .NonActiveOverlaySlot
+    }
+
     let cold_vk = aorta_crypto.Ed25519PublicKey { bytes: body.issuer_vkey }
     let pool_id = aorta_crypto.pool_id_from_vkey(cold_vk)
-    let .Some(pool_info) = ctx.pool_info else {
-        fail .UnknownPool
-    }
-    if pool_info.pool_id != pool_id {
-        fail .UnknownPool
+    let vrf_pk = aorta_crypto.VrfPublicKey { bytes: body.vrf_vkey }
+    let actual_vrf_kh = aorta_crypto.vrf_key_hash(vrf_pk)
+
+    let (expected_vrf_kh, last_ocert_counter, is_overlay_active, pool_stake): (
+        aorta_types.VrfKeyHash,
+        Option<u64>,
+        bool,
+        u64,
+    ) = match overlay_class {
+        .ActiveOverlay { gen_key } => {
+            let .Some((_, delegate_cold_hash, delegate_vrf_hash)) = lookup_gen_deleg(ctx.gen_delegs.view_of(), gen_key) else {
+                fail .UnknownPool
+            }
+            if pool_id.hash != delegate_cold_hash {
+                fail .UnknownPool
+            }
+            let prev_ctr: Option<u64> = match ctx.pool_info {
+                .Some(pi) if pi.pool_id == pool_id => pi.last_ocert_counter,
+                _ => .None,
+            }
+            (delegate_vrf_hash, prev_ctr, true, 0u64)
+        },
+        .NonOverlay => {
+            let .Some(pool_info) = ctx.pool_info else {
+                fail .UnknownPool
+            }
+            if pool_info.pool_id != pool_id {
+                fail .UnknownPool
+            }
+            (pool_info.vrf_key_hash, pool_info.last_ocert_counter, false, pool_info.stake)
+        },
+        .NonActiveOverlay => fail .NonActiveOverlaySlot,
     }
 
     let kes_rel_period: u64 = validate_header_opcert_and_kes_for_era(era, header, ctx.params)?
 
-    check_ocert_counter(pool_info.last_ocert_counter, body.operational_cert.sequence_number)?
+    check_ocert_counter(last_ocert_counter, body.operational_cert.sequence_number)?
 
-    let vrf_pk = aorta_crypto.VrfPublicKey { bytes: body.vrf_vkey }
-    let actual_vrf_kh = aorta_crypto.vrf_key_hash(vrf_pk)
-    if actual_vrf_kh != pool_info.vrf_key_hash {
+    if actual_vrf_kh != expected_vrf_kh {
         fail .InvalidVrfKeyHash
     }
 
@@ -418,12 +570,14 @@ pub fn validate_header_for_era(
         fail .VrfOutputMismatch
     }
 
-    if ctx.total_active_stake == 0u64 {
-        fail .ZeroActiveStake
-    }
     let leader_val = aorta_crypto.blake2b_256(verified_leader.bytes)
-    if !check_leader_value_64(verified_leader.bytes, pool_info.stake, ctx.total_active_stake, ctx.params.active_slots_coeff) {
-        fail .NotSlotLeader
+    if !is_overlay_active {
+        if ctx.total_active_stake == 0u64 {
+            fail .ZeroActiveStake
+        }
+        if !check_leader_value_64(verified_leader.bytes, pool_stake, ctx.total_active_stake, ctx.params.active_slots_coeff) {
+            fail .NotSlotLeader
+        }
     }
 
     let nonce_val = aorta_crypto.blake2b_256(verified_nonce.bytes)

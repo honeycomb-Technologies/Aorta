@@ -161,10 +161,204 @@ pub struct ImmutableDb {
     priv slots_per_chunk: u64,
     priv entries: Vec<ImmutableIndexEntry>,
     priv by_hash: std.Map<aorta_types.Hash32, u64>,
-    priv by_slot: std.Map<u64, u64>,
     priv chunk_sizes: std.Map<u64, u64>,
     priv index_sizes: std.Map<u64, u64>,
     priv chunk_ids: Vec<u64>,
+}
+
+priv fn imm_entry_pair_monotonic(
+    prev: ImmutableIndexEntry,
+    next: ImmutableIndexEntry,
+) -> bool {
+    let allow_ebb: bool = next.is_ebb || prev.is_ebb
+    if next.slot.raw < prev.slot.raw {
+        return false
+    }
+    if !allow_ebb && next.slot.raw == prev.slot.raw {
+        return false
+    }
+    if (!allow_ebb && next.block_no.raw <= prev.block_no.raw)
+        || (allow_ebb && next.block_no.raw < prev.block_no.raw)
+    {
+        return false
+    }
+    true
+}
+
+priv fn try_load_tail_from_index(
+    entries: Vec<ImmutableIndexEntry>,
+    by_hash: std.Map<aorta_types.Hash32, u64>,
+    ipath: str,
+    cid: u64,
+    slots_per_chunk: u64,
+    chunk_len: u64,
+) -> Option<(Vec<ImmutableIndexEntry>, u64)> needs { std.sys.Fs } fails { StorageError } {
+    if chunk_len == 0u64 {
+        return .None
+    }
+    let .Some(idx_bytes) = fs_read_file_opt(ipath)? else { return .None }
+    if idx_bytes.is_empty() || idx_bytes.len() % IMM_INDEX_ENTRY_LEN != 0u64 {
+        return .None
+    }
+    let idx_slice: [u8] = idx_bytes.view_of()
+    let count: u64 = idx_slice.len / IMM_INDEX_ENTRY_LEN
+    let tail_entries: Vec<ImmutableIndexEntry> = Vec.with_capacity(count)
+    let tail_hashes: std.Set<aorta_types.Hash32> = std.Set.new()
+    let prev_opt: Option<ImmutableIndexEntry> = if entries.is_empty() {
+        .None
+    } else {
+        .Some(entries[entries.len() - 1u64])
+    }
+    let expected_off: u64 = 0u64
+    for j in 0u64..count {
+        let dec_res: Result<ImmutableIndexEntry, StorageError> = try {
+            Result.Ok(decode_index_entry_at(idx_slice, j * IMM_INDEX_ENTRY_LEN)?)
+        } catch {
+            err => Result.Err(err),
+        }
+        let entry: ImmutableIndexEntry = match dec_res {
+            .Ok(e) => e,
+            .Err(_) => return .None,
+        }
+        if entry.chunk_id != cid || entry.slot.raw / slots_per_chunk != cid {
+            return .None
+        }
+        if entry.offset != expected_off {
+            return .None
+        }
+        let rec_len: u64 = entry.len.to_u64()
+        if rec_len < RECORD_HEADER_LEN || entry.offset > chunk_len || chunk_len - entry.offset < rec_len {
+            return .None
+        }
+        if by_hash.contains(entry.hash) || !tail_hashes.insert(entry.hash) {
+            return .None
+        }
+        if prev_opt is .Some(prev) {
+            if !imm_entry_pair_monotonic(prev, entry) {
+                return .None
+            }
+        }
+        prev_opt = .Some(entry.clone())
+        tail_entries.push(entry)
+        expected_off = expected_off + rec_len
+    }
+    if expected_off != chunk_len {
+        return .None
+    }
+    .Some((move tail_entries, idx_bytes.len()))
+}
+
+priv fn imm_scan_tail_chunk_streaming(
+    cpath: str,
+    cid: u64,
+    slots_per_chunk: u64,
+    chunk_len: u64,
+    mut entries: Vec<ImmutableIndexEntry>,
+    mut by_hash: std.Map<aorta_types.Hash32, u64>,
+) -> (Vec<ImmutableIndexEntry>, u64) needs { std.sys.Fs } fails { StorageError } {
+    let tail_entries: Vec<ImmutableIndexEntry> = Vec.new<ImmutableIndexEntry>()
+    if chunk_len < RECORD_HEADER_LEN {
+        return (move tail_entries, 0u64)
+    }
+    let fd: std.os.Fd = try {
+        std.sys.Fs.open(cpath, std.sys.OpenHow.ReadNonBlockNoFollow)?
+    } catch {
+        _ => fail .IoError,
+    }
+    let valid_end: u64 = 0u64
+    let scan_res: Result<(), StorageError> = try {
+        while valid_end + RECORD_HEADER_LEN <= chunk_len {
+            let hdr_res: Result<Vec<u8>, StorageError> = try {
+                Result.Ok(std.sys.Fs.read_exact_at(fd, valid_end, RECORD_HEADER_LEN)?)
+            } catch {
+                std.sys.IoError { kind: std.sys.IoKind.UnexpectedEof, .. } => Result.Err(StorageError.CorruptChunk),
+                _ => Result.Err(StorageError.IoError),
+            }
+            let hdr: Vec<u8> = match move hdr_res {
+                .Ok(h) => h,
+                .Err(.CorruptChunk) => break,
+                .Err(e) => fail e,
+            }
+            let hs: [u8] = hdr.view_of()
+            let magic_ok: bool = hs[0u64] == IMM_CHUNK_MAGIC[0u64]
+                && hs[1u64] == IMM_CHUNK_MAGIC[1u64]
+                && hs[2u64] == IMM_CHUNK_MAGIC[2u64]
+                && hs[3u64] == IMM_CHUNK_MAGIC[3u64]
+            if !magic_ok {
+                break
+            }
+            let record_len: u64 = std.bytes.load_u32_le(hs, 4u64).to_u64()
+            if record_len < 4u64 || record_len > 0xffff_ffffu64 - RECORD_HEADER_LEN {
+                break
+            }
+            let total_len: u64 = RECORD_HEADER_LEN + record_len
+            if total_len > chunk_len - valid_end {
+                break
+            }
+            let rec_res: Result<Vec<u8>, StorageError> = try {
+                Result.Ok(std.sys.Fs.read_exact_at(fd, valid_end, total_len)?)
+            } catch {
+                std.sys.IoError { kind: std.sys.IoKind.UnexpectedEof, .. } => Result.Err(StorageError.CorruptChunk),
+                _ => Result.Err(StorageError.IoError),
+            }
+            let rec_bytes: Vec<u8> = match move rec_res {
+                .Ok(b) => b,
+                .Err(.CorruptChunk) => break,
+                .Err(e) => fail e,
+            }
+            let dec_r: Result<DecodedRecord, StorageError> = try {
+                Result.Ok(decode_block_record_at(rec_bytes.view_of(), 0u64, IMM_CHUNK_MAGIC)?)
+            } catch {
+                e => Result.Err(e),
+            }
+            let rec: DecodedRecord = match dec_r {
+                .Ok(r) => r,
+                .Err(_) => break,
+            }
+            let .Block { slot, hash } = rec.block.meta.point else { break }
+            if slot.raw / slots_per_chunk != cid {
+                break
+            }
+            let mono_res: Result<(), StorageError> = try {
+                imm_check_monotonic(entries, by_hash, slot, rec.block.meta.block_no, hash, rec.block.meta.is_ebb)?
+                Result.Ok(())
+            } catch {
+                e => Result.Err(e),
+            }
+            if mono_res is .Err(_) {
+                break
+            }
+            if rec.total_len > 0xffff_ffffu64 {
+                break
+            }
+            let entry = ImmutableIndexEntry {
+                slot,
+                block_no: rec.block.meta.block_no,
+                hash,
+                chunk_id: cid,
+                offset: valid_end,
+                len: rec.total_len.to_u32(),
+                prev_hash: rec.block.meta.prev_hash,
+                era: rec.block.meta.era,
+                is_ebb: rec.block.meta.is_ebb,
+                body_size: rec.block.meta.body_size,
+            }
+            let pos: u64 = entries.len()
+            entries.push(entry.clone())
+            by_hash.insert(hash, pos)
+            tail_entries.push(entry)
+            valid_end += rec.total_len
+        }
+        Result.Ok(())
+    } catch {
+        err => Result.Err(err),
+    }
+    let close_ok: bool = (try std.sys.Fs.close(move fd)).is_ok()
+    scan_res?
+    if !close_ok {
+        fail .IoError
+    }
+    (move tail_entries, valid_end)
 }
 
 priv fn imm_check_monotonic(
@@ -222,7 +416,6 @@ pub fn ImmutableDb.open(dir: str, slots_per_chunk: u64) -> ImmutableDb needs { s
 
     let entries: Vec<ImmutableIndexEntry> = Vec.new<ImmutableIndexEntry>()
     let by_hash: std.Map<aorta_types.Hash32, u64> = std.Map.new<aorta_types.Hash32, u64>()
-    let by_slot: std.Map<u64, u64> = std.Map.new<u64, u64>()
     let chunk_sizes: std.Map<u64, u64> = std.Map.new<u64, u64>()
     let index_sizes: std.Map<u64, u64> = std.Map.new<u64, u64>()
     let active_chunk_ids: Vec<u64> = Vec.new<u64>()
@@ -258,11 +451,9 @@ pub fn ImmutableDb.open(dir: str, slots_per_chunk: u64) -> ImmutableDb needs { s
                 imm_check_monotonic(entries, by_hash, entry.slot, entry.block_no, entry.hash, entry.is_ebb)?
                 let pos: u64 = entries.len()
                 let entry_hash: aorta_types.Hash32 = entry.hash
-                let entry_slot_raw: u64 = entry.slot.raw
                 let next_off: u64 = entry.offset + rec_len
                 entries.push(entry)
                 by_hash.insert(entry_hash, pos)
-                by_slot.insert(entry_slot_raw, pos)
                 expected_off = next_off
             }
             if expected_off != chunk_len {
@@ -272,84 +463,67 @@ pub fn ImmutableDb.open(dir: str, slots_per_chunk: u64) -> ImmutableDb needs { s
             index_sizes.insert(cid, idx_bytes.len())
             active_chunk_ids.push(cid)
         } else {
-            let chunk_opt: Option<Vec<u8>> = fs_read_file_opt(cpath)?
-            match chunk_opt {
+            let chunk_len_opt: Option<u64> = fs_file_len_opt(cpath)?
+            match chunk_len_opt {
                 .None => {
                     fs_remove_durable(ipath, chunks_dir)?
                 }
-                .Some(chunk_bytes) => {
-                    let cslice: [u8] = chunk_bytes.view_of()
-                    let tail_entries: Vec<ImmutableIndexEntry> = Vec.new<ImmutableIndexEntry>()
-                    let valid_end: u64 = 0u64
-                    while valid_end < cslice.len {
-                        let dec_r: Result<DecodedRecord, StorageError> = try {
-                            Result.Ok(decode_block_record_at(cslice, valid_end, IMM_CHUNK_MAGIC)?)
-                        } catch {
-                            e => Result.Err(e)
+                .Some(chunk_len) => {
+                    let fast_opt: Option<(Vec<ImmutableIndexEntry>, u64)> = try_load_tail_from_index(
+                        entries,
+                        by_hash,
+                        ipath,
+                        cid,
+                        slots_per_chunk,
+                        chunk_len,
+                    )?
+                    match move fast_opt {
+                        .Some((tail_entries, idx_len)) => {
+                            for entry in tail_entries {
+                                let pos: u64 = entries.len()
+                                let entry_hash: aorta_types.Hash32 = entry.hash
+                                entries.push(entry.clone())
+                                by_hash.insert(entry_hash, pos)
+                            }
+                            chunk_sizes.insert(cid, chunk_len)
+                            index_sizes.insert(cid, idx_len)
+                            active_chunk_ids.push(cid)
                         }
-                        let rec: DecodedRecord = match dec_r {
-                            .Ok(r) => r,
-                            .Err(_) => break,
-                        }
-                        let .Block { slot, hash } = rec.block.meta.point else { break }
-                        if slot.raw / slots_per_chunk != cid {
-                            break
-                        }
-                        let mono_res: Result<(), StorageError> = try {
-                            imm_check_monotonic(entries, by_hash, slot, rec.block.meta.block_no, hash, rec.block.meta.is_ebb)?
-                            Result.Ok(())
-                        } catch {
-                            e => Result.Err(e)
-                        }
-                        if mono_res is .Err(_) {
-                            break
-                        }
-                        if rec.total_len > 0xffff_ffffu64 {
-                            break
-                        }
-                        let entry = ImmutableIndexEntry {
-                            slot,
-                            block_no: rec.block.meta.block_no,
-                            hash,
-                            chunk_id: cid,
-                            offset: valid_end,
-                            len: rec.total_len.to_u32(),
-                            prev_hash: rec.block.meta.prev_hash,
-                            era: rec.block.meta.era,
-                            is_ebb: rec.block.meta.is_ebb,
-                            body_size: rec.block.meta.body_size,
-                        }
-                        let pos: u64 = entries.len()
-                        entries.push(entry.clone())
-                        by_hash.insert(hash, pos)
-                        by_slot.insert(slot.raw, pos)
-                        tail_entries.push(entry)
-                        valid_end += rec.total_len
-                    }
+                        .None => {
+                            let (tail_entries, valid_end) = imm_scan_tail_chunk_streaming(
+                                cpath,
+                                cid,
+                                slots_per_chunk,
+                                chunk_len,
+                                mut entries,
+                                mut by_hash,
+                            )?
 
-                    if valid_end < cslice.len {
-                        fs_truncate_durable(cpath, valid_end)?
-                    }
+                            if valid_end < chunk_len {
+                                fs_truncate_durable(cpath, valid_end)?
+                            }
 
-                    if tail_entries.is_empty() && valid_end == 0u64 {
-                        fs_remove_durable(cpath, chunks_dir)?
-                        fs_remove_durable(ipath, chunks_dir)?
-                    } else {
-                        let rebuilt: std.bytes.Bytes = std.bytes.Bytes.with_capacity(tail_entries.len() * IMM_INDEX_ENTRY_LEN)
-                        for j in 0u64..tail_entries.len() {
-                            encode_index_entry_into(tail_entries[j], mut rebuilt)
+                            if tail_entries.is_empty() && valid_end == 0u64 {
+                                fs_remove_durable(cpath, chunks_dir)?
+                                fs_remove_durable(ipath, chunks_dir)?
+                            } else {
+                                let rebuilt: std.bytes.Bytes = std.bytes.Bytes.with_capacity(tail_entries.len() * IMM_INDEX_ENTRY_LEN)
+                                for j in 0u64..tail_entries.len() {
+                                    encode_index_entry_into(tail_entries[j], mut rebuilt)
+                                }
+                                let rebuilt_view: [u8] = rebuilt.view_of()
+                                let needs_rebuild: bool = match fs_read_file_opt(ipath)? {
+                                    .None => true,
+                                    .Some(existing) => !std.bytes.eq(existing.view_of(), rebuilt_view),
+                                }
+                                if needs_rebuild {
+                                    fs_write_durable(ipath, rebuilt_view)?
+                                }
+                                chunk_sizes.insert(cid, valid_end)
+                                index_sizes.insert(cid, rebuilt_view.len)
+                                active_chunk_ids.push(cid)
+                            }
                         }
-                        let rebuilt_view: [u8] = rebuilt.view_of()
-                        let needs_rebuild: bool = match fs_read_file_opt(ipath)? {
-                            .None => true,
-                            .Some(existing) => !std.bytes.eq(existing.view_of(), rebuilt_view),
-                        }
-                        if needs_rebuild {
-                            fs_write_durable(ipath, rebuilt_view)?
-                        }
-                        chunk_sizes.insert(cid, valid_end)
-                        index_sizes.insert(cid, rebuilt_view.len)
-                        active_chunk_ids.push(cid)
                     }
                 }
             }
@@ -362,7 +536,6 @@ pub fn ImmutableDb.open(dir: str, slots_per_chunk: u64) -> ImmutableDb needs { s
         slots_per_chunk,
         entries,
         by_hash,
-        by_slot,
         chunk_sizes,
         index_sizes,
         chunk_ids: active_chunk_ids,
@@ -412,7 +585,6 @@ pub fn ImmutableDb.append_block(mut db: ImmutableDb, block: StoredBlock) needs {
     let pos: u64 = db.entries.len()
     db.entries.push(entry)
     db.by_hash.insert(hash, pos)
-    db.by_slot.insert(slot.raw, pos)
     db.chunk_sizes.insert(chunk_id, chunk_off + rec_bytes.len())
     db.index_sizes.insert(chunk_id, idx_off + idx_bytes.len())
     if is_new_chunk {
@@ -446,8 +618,23 @@ pub fn ImmutableDb.get_by_point(db: ImmutableDb, point: aorta_types.Point) -> Op
 }
 
 pub fn ImmutableDb.get_by_slot(db: ImmutableDb, slot: aorta_types.SlotNo) -> Option<StoredBlock> needs { std.sys.Fs } fails { StorageError } {
-    let .Some(idx) = db.by_slot.get_cloned(slot.raw) else { return .None }
-    .Some(imm_read_entry(db, db.entries[idx])?)
+    if db.entries.is_empty() {
+        return .None
+    }
+    let lo: u64 = 0u64
+    let hi: u64 = db.entries.len() - 1u64
+    while lo < hi {
+        let mid: u64 = lo + (hi - lo + 1u64) / 2u64
+        if db.entries[mid].slot.raw <= slot.raw {
+            lo = mid
+        } else {
+            hi = mid - 1u64
+        }
+    }
+    if db.entries[lo].slot.raw != slot.raw {
+        return .None
+    }
+    .Some(imm_read_entry(db, db.entries[lo])?)
 }
 
 pub fn ImmutableDb.has_hash(db: ImmutableDb, hash: aorta_types.Hash32) -> bool {
