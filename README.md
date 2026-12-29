@@ -26,7 +26,7 @@ The same release publishes `AortaNode-v0.1.0-android-arm64.apk` for ARM64 Androi
 
 ## Build from source
 
-You need Blood `v0.0.21`, `clang`, and `lld`. On Debian or Ubuntu, `bash .agents/setup` installs the toolchain and fetches the locked Blood dependencies.
+You need Blood `v0.0.26`, `clang`, and `lld`. On Debian or Ubuntu, `bash .agents/setup` installs the toolchain and fetches the locked Blood dependencies.
 
 ```sh
 bash .agents/setup
@@ -223,7 +223,28 @@ When block-producer credentials are loaded on a verified public network, Aorta r
 
 ## Post-quantum and QuantumDingo
 
-Aorta supports pure-Blood post-quantum wallets, pool credentials, pool registration, and block forging on `QuantumDingo` (network magic `165`) and Dijkstra devnets.
+Aorta implements pure-Blood post-quantum cryptography with zero C FFI across wallet keys, pool credentials, consensus headers, ledger validation, Plutus V4 built-ins, live block forging, and API projection on `QuantumDingo` (network magic `165`) and Dijkstra devnets.
+
+### Cryptographic suite in `pkg/pq/`
+
+- CIP-0206 v1 framing (`pkg/pq/object.blood`) encodes public keys, signatures, and VRF proofs as `0x01 || alg_id_u16 || kind_u8 || body` with strict length and algorithm-family checks.
+- FIPS 204 `ML-DSA-44` (`0x0001`), `ML-DSA-65` (`0x0002`), and `ML-DSA-87` (`0x0003`) (`pkg/pq/ml_dsa.blood`) provide key generation, deterministic and hedged signing, and verification.
+- FIPS 205 `SLH-DSA-SHA2-128s` (`0x0004`) (`pkg/pq/slh_dsa.blood`) verifies stateless hash-based FORS and 7-layer XMSS hypertree signatures.
+- `FN-DSA-512` (`0xF001`) (`pkg/pq/fn_dsa.blood`, `pkg/pq/fn_dsa_kgen.blood`, `pkg/pq/fn_dsa_sign.blood`) provides NTRU tower key generation from 32-byte seeds, Gaussian signing, verification, and `FnDsa512VoteList` (`0xF301`) framing.
+- Depth-6 forward-secure KES `HashedCompactSum6KesFnDsa512` (`0xF102`) (`pkg/pq/kes.blood`) provides 64 periods with a 608-byte linear secret key that volatile-zeroes on evolution and wipe, a 32-byte Merkle root verification key, and 1,755-byte signatures, alongside `Sum6KesFnDsa512` (`0xF101`), `Sum6KesMlDsa44` (`0xF103`), and `HashedCompactSum6KesMlDsa44` (`0xF104`) tags.
+- Ring-lattice VRF `LaV-128-FS` (`0xF202`) (`pkg/pq/lav.blood`) runs with secret rank `40`, public rank `48`, CRT and NTT arithmetic, 6,144-byte public keys, and 128-byte VRF outputs for post-quantum Praos leader election and epoch nonce evolution.
+
+### Plutus V4, consensus, ledger, forging, and APIs
+
+- `pkg/plutus/cek.blood` adds `verifyMlDsaSignature` (built-in tag `106`) and `verifySlhDsaSignature` (built-in tag `107`), gated to Plutus V4 at major protocol version `13` and newer.
+- `pkg/codec/pq_header.blood` and `pkg/codec/genesis.blood` decode and encode `PqDijkstra` blocks (`PqEraBlock`), `PqVrfCert`, `PqOperationalCert` (direct cold signatures and stateful `opcertReuse` cold-key introduction), `pq_vkey_witnesses`, and Shelley `pqCrypto` genesis parameters (`vrfParamsSeed`, `leiosVotes`, `kes`, `opcertReuse`).
+- `pkg/consensus/header_verify.blood` verifies post-quantum headers (`validate_pq_header`), enforcing `opcertReuse` state via `introduced_opcerts`.
+- `pkg/ledger/apply.blood`, `pkg/ledger/state.blood`, and `pkg/ledger/tx_validate.blood` seed `LaV-128-FS` public parameters from genesis, apply `PqDijkstra` blocks (`apply_pq_dijkstra_block`), and validate `pq_vkey_witnesses` against Blake2b-224 hashes of CIP-0206 public-key objects.
+- `pkg/forger/forge.blood` mints post-quantum blocks (`forge_pq_block_from_context_local`), and `pkg/query/`, `pkg/api_minibf/`, and `pkg/api_utxorpc/` project `PqDijkstra` blocks across NtC queries, MiniBF HTTP endpoints, and UTxO RPC `v1beta`.
+
+### Run post-quantum commands on QuantumDingo
+
+`pq-wallet-keygen` accepts `--network <quantum-dingo|preview|preprod|mainnet>` or `--magic <U32>` with optional `--network-id <0|1>`. `pq-pool-keygen` accepts `--vrf-params-seed <64-HEX>`, either `--kes-period <N>` or `--socket-path <PATH>`, and optional `--magic <U32>` (default `165`), `--slots-per-kes-period <N>` (default `129600`), and `--timeout-ms <MS>`.
 
 ```sh
 ./aorta pq-wallet-keygen --keys-dir .local-quantum-dingo/wallet --network quantum-dingo

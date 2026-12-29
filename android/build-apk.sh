@@ -26,15 +26,18 @@ if [[ ! -f "${CACHED_SO}" ]]; then
     fi
     STAGE="$(mktemp -d "${STAGE_BASE}/aorta-android-build.XXXXXX")"
     trap 'rm -rf "${STAGE}"' EXIT
-    mkdir -p "${STAGE}/src/.blood" "${STAGE}/db"
+    mkdir -p "${STAGE}/src"
     git -C "${REPO_ROOT}" archive HEAD | tar -x -C "${STAGE}/src"
     cp -r "${OVERLAY_DIR}/." "${STAGE}/src/"
-    cp -al "${REPO_ROOT}/.blood/pkgs" "${STAGE}/src/.blood/pkgs"
+    if [[ -d "${REPO_ROOT}/.blood/pkgs" ]]; then
+        mkdir -p "${STAGE}/src/.blood"
+        cp -al "${REPO_ROOT}/.blood/pkgs" "${STAGE}/src/.blood/pkgs"
+    fi
     (
         cd "${STAGE}/src"
         ANDROID_HOME="${SDK_DIR}" \
         ANDROID_NDK_HOME="${NDK_DIR}" \
-        blood --db "${STAGE}/db" build aorta.main --release --target android-arm64 -o "${CACHED_SO}"
+        blood --slot android-apk build aorta.main --release --target android-arm64 -o "${CACHED_SO}"
     )
     rm -rf "${STAGE}"
     trap - EXIT
