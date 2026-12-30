@@ -1,0 +1,904 @@
+namespace aorta_api_trp
+
+priv fn attach_witnesses_from_json(
+    mut tx: aorta_codec.ConwayTx,
+    wit_node: std.json.DocNode,
+) fails { jsonrpc.RpcError } {
+    if wit_node.is_null() {
+        return ()
+    }
+    if wit_node.is_object() {
+        let w_bytes = parse_bytes_envelope_node(wit_node, "witnesses")?
+        let decoded_ws = try {
+            aorta_codec.TxWitnessSet.decode(w_bytes.view_of())?
+        } catch {
+            _ => fail jsonrpc.RpcError.invalid_params("invalid CBOR TxWitnessSet"),
+        }
+        for vk in decoded_ws.vkey_witnesses {
+            tx.witness_set.vkey_witnesses.push(vk.clone())
+        }
+        for ns in decoded_ws.native_scripts {
+            tx.witness_set.native_scripts.push(ns.clone())
+        }
+        for bw in decoded_ws.bootstrap_witnesses {
+            tx.witness_set.bootstrap_witnesses.push(bw.clone())
+        }
+        for d in decoded_ws.plutus_data {
+            tx.witness_set.plutus_data.push(d.clone())
+        }
+        for r in decoded_ws.redeemers {
+            tx.witness_set.redeemers.push(r.clone())
+        }
+        tx.witness_set.raw_bytes = Vec.new()
+        return ()
+    }
+    if !wit_node.is_array() {
+        fail jsonrpc.RpcError.invalid_params("witnesses must be an array or witness-set envelope")
+    }
+    for wi in 0u64..wit_node.len() {
+        let .Some(el) = wit_node.at(wi) else {
+            fail jsonrpc.RpcError.invalid_params("each witness entry must be an object")
+        }
+        if !el.is_object() {
+            fail jsonrpc.RpcError.invalid_params("each witness entry must be an object")
+        }
+        let vk_bytes: Vec<u8> = match el.get("vkey") {
+            .Some(v) => parse_bytes_envelope_node(v, "witness.vkey")?,
+            .None => match el.get("key") {
+                .Some(v) => parse_bytes_envelope_node(v, "witness.key")?,
+                .None => fail jsonrpc.RpcError.invalid_params("witness missing key/vkey"),
+            },
+        }
+        if vk_bytes.len() != 32u64 {
+            fail jsonrpc.RpcError.invalid_params("witness vkey must be 32 bytes")
+        }
+        let sig_node = match el.get("signature") {
+            .Some(v) => v,
+            .None => fail jsonrpc.RpcError.invalid_params("witness missing signature"),
+        }
+        let sig_bytes = parse_bytes_envelope_node(sig_node, "witness.signature")?
+        if sig_bytes.len() != 64u64 {
+            fail jsonrpc.RpcError.invalid_params("witness signature must be 64 bytes")
+        }
+        let vk_arr: [u8; 32] = [0u8; 32]
+        for i in 0u64..32u64 { vk_arr[i] = vk_bytes[i] }
+        let sig_arr: [u8; 64] = [0u8; 64]
+        for i in 0u64..64u64 { sig_arr[i] = sig_bytes[i] }
+        tx.witness_set.vkey_witnesses.push(aorta_codec.VkeyWitness {
+            vkey: vk_arr,
+            signature: sig_arr,
+        })
+    }
+    tx.witness_set.raw_bytes = Vec.new()
+}
+
+priv fn handle_trp_submit(
+    facade: aorta_query.QueryFacade,
+    state_mut: std.sync.Shared<std.sync.Mutex<TrpState>>,
+    params_raw: [u8],
+    has_params: bool,
+) -> str needs { std.sys.Clock } fails { jsonrpc.RpcError } {
+    if !has_params || params_raw.is_empty() {
+        fail jsonrpc.RpcError.invalid_params("trp.submit requires params")
+    }
+    let doc = try {
+        std.json.Doc.parse_bytes(params_raw)?
+    } catch {
+        std.json.Bad { .. } => fail jsonrpc.RpcError.invalid_params("invalid JSON params"),
+    }
+    let root = doc.root()
+    if !root.is_object() {
+        fail jsonrpc.RpcError.invalid_params("params must be a JSON object")
+    }
+    let tx_node = match root.get("tx") {
+        .Some(v) => v,
+        .None => fail jsonrpc.RpcError.invalid_params("missing required 'tx' field"),
+    }
+    let tx_bytes = parse_bytes_envelope_node(tx_node, "tx")?
+    let tip = facade.tip()
+    let decoded_tx = match decode_tx_bytes_any(tip.current_era, tx_bytes.view_of()) {
+        .Some(t) => t,
+        .None => fail jsonrpc.RpcError.invalid_params("malformed transaction CBOR"),
+    }
+    let has_witnesses: bool = match root.get("witnesses") {
+        .Some(wn) if !wn.is_null() => {
+            if wn.is_array() { wn.len() > 0u64 } else { true }
+        }
+        _ => false,
+    }
+    let final_tx = decoded_tx
+    if root.get("witnesses") is .Some(wn) {
+        attach_witnesses_from_json(mut final_tx, wn)?
+    }
+    let final_bytes = if has_witnesses {
+        final_tx.encode_for_era(tip.current_era)
+    } else {
+        tx_bytes
+    }
+    let era_id = tip.current_era.hfc_index().to_u16()
+    let sub_res = facade.submit_tx(era_id, final_bytes)
+    let tx_id = match sub_res {
+        .Ok(id) => id,
+        .Err(reason) => {
+            let fallback_hash = aorta_ledger.compute_tx_id(final_tx.body).hash.hex()
+            let ts_ms = now_unix_ms()
+            state_mut.with_mutex(|mut st| {
+                let _ = st.append_log(TrpLogInput {
+                    timestamp_ms: ts_ms,
+                    method: "trp.submit",
+                    tx_hash: fallback_hash,
+                    status: "rejected",
+                    message: reason.clone(),
+                })
+            })
+            fail jsonrpc.RpcError.new(TRP_ERR_SUBMIT_FAILED, reason)
+        }
+    }
+    let hash_hex = tx_id.hash.hex()
+    let cur_slot: u64 = match tip.tip.point {
+        .Origin => 0u64,
+        .Block { slot, .. } => slot.raw,
+    }
+    let ts_ms = now_unix_ms()
+    let tx_len = final_bytes.len()
+    let fee_lov = final_tx.body.fee.lovelace
+    state_mut.with_mutex(|mut st| {
+        st.track_tx(TrpTrackedTx {
+            tx_hash: hash_hex.clone(),
+            stage: .Pending,
+            tx_cbor: final_bytes,
+            submitted_at_ms: ts_ms,
+            submitted_slot: cur_slot,
+            fee_lovelace: fee_lov,
+            size_bytes: tx_len,
+        })
+        let _ = st.append_log(TrpLogInput {
+            timestamp_ms: ts_ms,
+            method: "trp.submit",
+            tx_hash: hash_hex.clone(),
+            status: "pending",
+            message: "submitted tx (${tx_len} bytes)",
+        })
+    })
+
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("hash", hash_hex)
+    w.end_object()
+    w.finish()
+}
+
+priv struct ResolvedStatus {
+    pub tx_hash: str,
+    pub stage_str: str,
+    pub block_hash: Option<str>,
+    pub block_height: Option<u64>,
+    pub slot: Option<u64>,
+}
+
+priv fn collect_active_adopted_tx_map(
+    events: [aorta_query.TipStreamEvent],
+    sip_key: std.crypto.SipKey,
+) -> std.SecureMap<str, (str, u64, u64)> {
+    let out = std.SecureMap.with_key<str, (str, u64, u64)>(sip_key)
+    for ev in events {
+        match ev.kind {
+            .Adopted => {
+                let (bh, sl): (str, u64) = match ev.point {
+                    .Origin => ("", 0u64),
+                    .Block { slot, hash } => (hash.hex(), slot.raw),
+                }
+                for tid in ev.tx_ids {
+                    out.insert(tid.hash.hex(), (bh.clone(), ev.block_no.raw, sl))
+                }
+            }
+            .RolledBack => {
+                let rb_slot: u64 = match ev.rolled_back_to {
+                    .Some(.Block { slot, .. }) => slot.raw,
+                    _ => 0u64,
+                }
+                let is_origin = ev.rolled_back_to == .Some(.Origin) || ev.rolled_back_to is .None
+                let to_remove: Vec<str> = Vec.new()
+                out.for_each(|k: str, info: (str, u64, u64)| {
+                    if is_origin || info.2 > rb_slot {
+                        to_remove.push(k.clone())
+                    }
+                })
+                for k in to_remove {
+                    let _ = out.remove(k)
+                }
+                for tid in ev.tx_ids {
+                    let _ = out.remove(tid.hash.hex())
+                }
+            }
+            .Compacted => {},
+        }
+    }
+    out
+}
+
+priv fn handle_trp_check_status(
+    facade: aorta_query.QueryFacade,
+    state_mut: std.sync.Shared<std.sync.Mutex<TrpState>>,
+    params_raw: [u8],
+    has_params: bool,
+) -> str needs { std.sys.Fs, std.sys.Clock } fails { jsonrpc.RpcError } {
+    if !has_params || params_raw.is_empty() {
+        fail jsonrpc.RpcError.invalid_params("trp.checkStatus requires params")
+    }
+    let doc = try {
+        std.json.Doc.parse_bytes(params_raw)?
+    } catch {
+        std.json.Bad { .. } => fail jsonrpc.RpcError.invalid_params("invalid JSON params"),
+    }
+    let root = doc.root()
+    if !root.is_object() {
+        fail jsonrpc.RpcError.invalid_params("params must be a JSON object")
+    }
+    let hashes: Vec<str> = Vec.new()
+    if root.get("hashes") is .Some(h_arr) {
+        if !h_arr.is_array() {
+            fail jsonrpc.RpcError.invalid_params("hashes must be an array")
+        }
+        for hi in 0u64..h_arr.len() {
+            let .Some(el) = h_arr.at(hi) else {
+                fail jsonrpc.RpcError.invalid_params("each hash must be a string")
+            }
+            let .Some(hs) = el.as_str() else {
+                fail jsonrpc.RpcError.invalid_params("each hash must be a string")
+            }
+            let .Some((_, norm)) = normalize_hash32_hex(hs) else {
+                fail jsonrpc.RpcError.invalid_params("invalid 32-byte hex hash '${hs}'")
+            }
+            hashes.push(norm)
+        }
+    } else if root.get("hash") is .Some(h_one) {
+        let .Some(hs) = h_one.as_str() else {
+            fail jsonrpc.RpcError.invalid_params("hash must be a string")
+        }
+        let .Some((_, norm)) = normalize_hash32_hex(hs) else {
+            fail jsonrpc.RpcError.invalid_params("invalid 32-byte hex hash '${hs}'")
+        }
+        hashes.push(norm)
+    } else {
+        fail jsonrpc.RpcError.invalid_params("missing 'hashes' or 'hash' parameter")
+    }
+
+    let sip_key = facade.sip_key()
+    let mp = facade.read_mempool()
+    let mp_map = std.SecureMap.with_key<str, u64>(sip_key)
+    for mentry in mp.txs {
+        mp_map.insert(mentry.tx_id.hash.hex(), mp.slot.raw)
+    }
+    let (_, _, tip_events) = facade.poll_tip_events(0u64)
+    let adopted_map = collect_active_adopted_tx_map(tip_events.view_of(), sip_key)
+
+    let results: Vec<ResolvedStatus> = Vec.with_capacity(hashes.len())
+    let seen_req = std.SecureMap.with_key<str, bool>(sip_key)
+    for h_hex in hashes {
+        if seen_req.contains_str(h_hex) {
+            continue
+        }
+        seen_req.insert(h_hex.clone(), true)
+
+        let sql_hit: Option<aorta_query.SqlTxRow> = match (try facade.sql_find_tx(h_hex)) {
+            .Ok(row_opt) => row_opt,
+            .Err(_) => .None,
+        }
+        if sql_hit is .Some(row) {
+            let b_row_opt: Option<aorta_query.SqlBlockRow> = match (try facade.sql_find_block_at_height(row.block_height.to_u64())) {
+                .Ok(br) => br,
+                .Err(_) => .None,
+            }
+            let block_hash: Option<str> = match b_row_opt {
+                .Some(br) => Option.Some(br.hash),
+                .None => .None,
+            }
+            let blk_h = row.block_height.to_u64()
+            let blk_s = row.slot.to_u64()
+            state_mut.with_mutex(|mut st| {
+                if st.tracked.index_of_str_opt(h_hex) is .Some(idx) {
+                    st.tracked.with_value_mut(idx, |mut tr| {
+                        tr.stage = .Confirmed
+                        tr.block_hash = block_hash.clone()
+                        tr.block_height = .Some(blk_h)
+                        tr.confirmed_slot = .Some(blk_s)
+                    })
+                }
+            })
+            results.push(ResolvedStatus {
+                tx_hash: h_hex.clone(),
+                stage_str: "confirmed",
+                block_hash,
+                block_height: .Some(blk_h),
+                slot: .Some(blk_s),
+            })
+            continue
+        }
+
+        if adopted_map.get_cloned_str(h_hex) is .Some((bh, bno, sl)) {
+            state_mut.with_mutex(|mut st| {
+                if st.tracked.index_of_str_opt(h_hex) is .Some(idx) {
+                    st.tracked.with_value_mut(idx, |mut tr| {
+                        tr.stage = .Confirmed
+                        tr.block_hash = if bh.is_empty() { .None } else { .Some(bh.clone()) }
+                        tr.block_height = .Some(bno)
+                        tr.confirmed_slot = .Some(sl)
+                    })
+                }
+            })
+            results.push(ResolvedStatus {
+                tx_hash: h_hex.clone(),
+                stage_str: "confirmed",
+                block_hash: if bh.is_empty() { .None } else { .Some(bh) },
+                block_height: .Some(bno),
+                slot: .Some(sl),
+            })
+            continue
+        }
+
+        if mp_map.get_cloned_str(h_hex) is .Some(mslot) {
+            state_mut.with_mutex(|mut st| {
+                if st.tracked.index_of_str_opt(h_hex) is .Some(idx) {
+                    st.tracked.with_value_mut(idx, |mut tr| {
+                        tr.stage = .Inflight
+                    })
+                }
+            })
+            results.push(ResolvedStatus {
+                tx_hash: h_hex.clone(),
+                stage_str: "inflight",
+                block_hash: .None,
+                block_height: .None,
+                slot: .Some(mslot),
+            })
+            continue
+        }
+
+        let tracked_res: Option<(TrpTxStage, Option<str>, Option<u64>, Option<u64>)> = state_mut.with_mutex(|mut st| {
+            match st.tracked.index_of_str_opt(h_hex) {
+                .None => .None,
+                .Some(idx) => {
+                    let cur_stage = st.tracked.values_view()[idx].stage
+                    let next_stage: TrpTxStage = match cur_stage {
+                        .Pending => .Pending,
+                        .Inflight => .Dropped,
+                        .Confirmed => .Dropped,
+                        .Dropped => .Dropped,
+                    }
+                    if next_stage != cur_stage {
+                        st.tracked.with_value_mut(idx, |mut tr| {
+                            tr.stage = next_stage
+                            tr.block_hash = .None
+                            tr.block_height = .None
+                            tr.confirmed_slot = .None
+                        })
+                    }
+                    let v = st.tracked.values_view()[idx]
+                    .Some((next_stage, v.block_hash.clone(), v.block_height, v.confirmed_slot))
+                }
+            }
+        })
+        match tracked_res {
+            .Some((st_stage, bh, bno, sl)) => {
+                results.push(ResolvedStatus {
+                    tx_hash: h_hex.clone(),
+                    stage_str: st_stage.as_str(),
+                    block_hash: bh,
+                    block_height: bno,
+                    slot: sl,
+                })
+            }
+            .None => {
+                results.push(ResolvedStatus {
+                    tx_hash: h_hex.clone(),
+                    stage_str: "unknown",
+                    block_hash: .None,
+                    block_height: .None,
+                    slot: .None,
+                })
+            }
+        }
+    }
+
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("statuses")
+    w.begin_object()
+    for r in results {
+        w.key(r.tx_hash)
+        w.begin_object()
+        w.field_str("txHash", r.tx_hash)
+        w.field_str("status", r.stage_str)
+        if r.block_hash is .Some(bh) {
+            w.field_str("blockHash", bh)
+        }
+        if r.block_height is .Some(bno) {
+            w.field_u64("blockHeight", bno)
+        }
+        if r.slot is .Some(sl) {
+            w.field_u64("slot", sl)
+        }
+        w.end_object()
+    }
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+priv fn handle_trp_dump_logs(
+    state_mut: std.sync.Shared<std.sync.Mutex<TrpState>>,
+    params_raw: [u8],
+    has_params: bool,
+) -> str fails { jsonrpc.RpcError } {
+    let cursor: u64 = 0u64
+    let limit: u64 = 100u64
+    let hash_filter: Option<str> = .None
+    if has_params && !params_raw.is_empty() {
+        let doc = try {
+            std.json.Doc.parse_bytes(params_raw)?
+        } catch {
+            std.json.Bad { .. } => fail jsonrpc.RpcError.invalid_params("invalid JSON params"),
+        }
+        let root = doc.root()
+        if !root.is_object() {
+            fail jsonrpc.RpcError.invalid_params("params must be a JSON object")
+        }
+        if root.get("cursor") is .Some(cv) && !cv.is_null() {
+            let .Some(c) = cv.as_u64() else {
+                fail jsonrpc.RpcError.invalid_params("cursor must be unsigned integer")
+            }
+            cursor = c
+        }
+        if root.get("limit") is .Some(lv) && !lv.is_null() {
+            let .Some(l) = lv.as_u64() else {
+                fail jsonrpc.RpcError.invalid_params("limit must be unsigned integer")
+            }
+            if l == 0u64 {
+                fail jsonrpc.RpcError.invalid_params("limit must be > 0")
+            }
+            limit = if l > TRP_MAX_LOG_LIMIT { TRP_MAX_LOG_LIMIT } else { l }
+        }
+        if root.get("hash") is .Some(hv) && !hv.is_null() {
+            let .Some(hs) = hv.as_str() else {
+                fail jsonrpc.RpcError.invalid_params("hash filter must be a string")
+            }
+            let .Some((_, norm)) = normalize_hash32_hex(hs) else {
+                fail jsonrpc.RpcError.invalid_params("invalid hex hash filter")
+            }
+            hash_filter = .Some(norm)
+        }
+    }
+
+    let (entries, next_cursor): (Vec<TrpLogEntry>, u64) = state_mut.with_mutex(|st| {
+        let out: Vec<TrpLogEntry> = Vec.new()
+        let last_c = cursor
+        for entry in st.logs {
+            if entry.cursor <= cursor {
+                continue
+            }
+            if hash_filter is .Some(hf) && entry.tx_hash != hf {
+                continue
+            }
+            out.push(entry.clone())
+            last_c = entry.cursor
+            if out.len() >= limit {
+                break
+            }
+        }
+        (out, last_c)
+    })
+
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("entries")
+    w.begin_array()
+    for e in entries {
+        w.begin_object()
+        w.field_u64("cursor", e.cursor)
+        w.field_i64("timestampMs", e.timestamp_ms)
+        w.field_str("method", e.method)
+        w.field_str("txHash", e.tx_hash)
+        w.field_str("status", e.status)
+        w.field_str("message", e.message)
+        w.end_object()
+    }
+    w.end_array()
+    w.field_u64("nextCursor", next_cursor)
+    w.end_object()
+    w.finish()
+}
+
+priv fn parse_optional_limit(params_raw: [u8], has_params: bool) -> u64 fails { jsonrpc.RpcError } {
+    if !has_params || params_raw.is_empty() {
+        return TRP_MAX_PEEK_LIMIT
+    }
+    let doc = try {
+        std.json.Doc.parse_bytes(params_raw)?
+    } catch {
+        std.json.Bad { .. } => fail jsonrpc.RpcError.invalid_params("invalid JSON params"),
+    }
+    let root = doc.root()
+    if !root.is_object() {
+        fail jsonrpc.RpcError.invalid_params("params must be a JSON object")
+    }
+    if root.get("limit") is .Some(lv) && !lv.is_null() {
+        let .Some(l) = lv.as_u64() else {
+            fail jsonrpc.RpcError.invalid_params("limit must be unsigned integer")
+        }
+        if l == 0u64 {
+            fail jsonrpc.RpcError.invalid_params("limit must be > 0")
+        }
+        return if l > TRP_MAX_PEEK_LIMIT { TRP_MAX_PEEK_LIMIT } else { l }
+    }
+    TRP_MAX_PEEK_LIMIT
+}
+
+priv struct PeekEntry {
+    pub tx_hash: str,
+    pub status: str,
+    pub size_bytes: u64,
+    pub fee_lovelace: u64,
+    pub slot: u64,
+    pub tx_hex: Option<str>,
+    pub block_hash: Option<str>,
+}
+
+priv fn handle_trp_peek_pending(
+    facade: aorta_query.QueryFacade,
+    state_mut: std.sync.Shared<std.sync.Mutex<TrpState>>,
+    params_raw: [u8],
+    has_params: bool,
+) -> str fails { jsonrpc.RpcError } {
+    let limit = parse_optional_limit(params_raw, has_params)?
+    let sip_key = facade.sip_key()
+    let seen = std.SecureMap.with_key<str, bool>(sip_key)
+    let entries: Vec<PeekEntry> = Vec.new()
+    let has_more: bool = false
+
+    let pending_tracked: Vec<TrpTrackedTx> = state_mut.with_mutex(|st| {
+        let out: Vec<TrpTrackedTx> = Vec.new()
+        for tr in st.tracked.values_view() {
+            if tr.stage == .Pending {
+                out.push(tr.clone())
+            }
+        }
+        out
+    })
+    for tr in pending_tracked {
+        if entries.len() >= limit {
+            has_more = true
+            break
+        }
+        if !seen.contains_str(tr.tx_hash) {
+            seen.insert(tr.tx_hash.clone(), true)
+            entries.push(PeekEntry {
+                tx_hash: tr.tx_hash.clone(),
+                status: "pending",
+                size_bytes: tr.size_bytes,
+                fee_lovelace: tr.fee_lovelace,
+                slot: tr.submitted_slot,
+                tx_hex: if tr.tx_cbor.is_empty() { .None } else { .Some(std.enc.hex_str(tr.tx_cbor.view_of())) },
+                block_hash: .None,
+            })
+        }
+    }
+
+    let mp = facade.read_mempool()
+    for mentry in mp.txs {
+        let h_hex = mentry.tx_id.hash.hex()
+        if seen.contains_str(h_hex) {
+            continue
+        }
+        if entries.len() >= limit {
+            has_more = true
+            break
+        }
+        seen.insert(h_hex.clone(), true)
+        entries.push(PeekEntry {
+            tx_hash: h_hex,
+            status: "pending",
+            size_bytes: mentry.size_bytes,
+            fee_lovelace: mentry.fee.lovelace,
+            slot: mp.slot.raw,
+            tx_hex: if mentry.raw_cbor.is_empty() { .None } else { .Some(std.enc.hex_str(mentry.raw_cbor.view_of())) },
+            block_hash: .None,
+        })
+    }
+
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("entries")
+    w.begin_array()
+    for e in entries {
+        w.begin_object()
+        w.field_str("hash", e.tx_hash)
+        w.field_str("status", e.status)
+        w.field_u64("sizeBytes", e.size_bytes)
+        w.field_u64("fee", e.fee_lovelace)
+        w.field_u64("slot", e.slot)
+        if e.tx_hex is .Some(hx) {
+            w.field_str("tx", hx)
+        }
+        w.end_object()
+    }
+    w.end_array()
+    w.field_bool("hasMore", has_more)
+    w.end_object()
+    w.finish()
+}
+
+priv fn handle_trp_peek_inflight(
+    facade: aorta_query.QueryFacade,
+    state_mut: std.sync.Shared<std.sync.Mutex<TrpState>>,
+    params_raw: [u8],
+    has_params: bool,
+) -> str fails { jsonrpc.RpcError } {
+    let limit = parse_optional_limit(params_raw, has_params)?
+    let sip_key = facade.sip_key()
+    let seen = std.SecureMap.with_key<str, bool>(sip_key)
+    let entries: Vec<PeekEntry> = Vec.new()
+    let has_more: bool = false
+
+    let mp = facade.read_mempool()
+    for mentry in mp.txs {
+        if entries.len() >= limit {
+            has_more = true
+            break
+        }
+        let h_hex = mentry.tx_id.hash.hex()
+        if !seen.contains_str(h_hex) {
+            seen.insert(h_hex.clone(), true)
+            entries.push(PeekEntry {
+                tx_hash: h_hex,
+                status: "inflight",
+                size_bytes: mentry.size_bytes,
+                fee_lovelace: mentry.fee.lovelace,
+                slot: mp.slot.raw,
+                tx_hex: if mentry.raw_cbor.is_empty() { .None } else { .Some(std.enc.hex_str(mentry.raw_cbor.view_of())) },
+                block_hash: .None,
+            })
+        }
+    }
+
+    let tip = facade.tip()
+    let imm_slot: u64 = match tip.immutable_tip.point {
+        .Origin => 0u64,
+        .Block { slot, .. } => slot.raw,
+    }
+    let has_imm = tip.immutable_tip.point != .Origin
+    let (_, _, tip_events) = facade.poll_tip_events(0u64)
+    let adopted_map = collect_active_adopted_tx_map(tip_events.view_of(), sip_key)
+    adopted_map.for_each(|h_hex: str, info: (str, u64, u64)| {
+        let is_unfinalized = !has_imm || info.2 > imm_slot
+        if is_unfinalized && !seen.contains_str(h_hex) {
+            if entries.len() >= limit {
+                has_more = true
+            } else {
+                seen.insert(h_hex.clone(), true)
+                entries.push(PeekEntry {
+                    tx_hash: h_hex.clone(),
+                    status: "inflight",
+                    size_bytes: 0u64,
+                    fee_lovelace: 0u64,
+                    slot: info.2,
+                    tx_hex: .None,
+                    block_hash: if info.0.is_empty() { Option.None } else { Option.Some(info.0.clone()) },
+                })
+            }
+        }
+    })
+
+    let inflight_tracked: Vec<TrpTrackedTx> = state_mut.with_mutex(|st| {
+        let out: Vec<TrpTrackedTx> = Vec.new()
+        for tr in st.tracked.values_view() {
+            if tr.stage == .Inflight {
+                out.push(tr.clone())
+            }
+        }
+        out
+    })
+    for tr in inflight_tracked {
+        if seen.contains_str(tr.tx_hash) {
+            continue
+        }
+        if entries.len() >= limit {
+            has_more = true
+            break
+        }
+        seen.insert(tr.tx_hash.clone(), true)
+        entries.push(PeekEntry {
+            tx_hash: tr.tx_hash.clone(),
+            status: "inflight",
+            size_bytes: tr.size_bytes,
+            fee_lovelace: tr.fee_lovelace,
+            slot: tr.submitted_slot,
+            tx_hex: if tr.tx_cbor.is_empty() { .None } else { .Some(std.enc.hex_str(tr.tx_cbor.view_of())) },
+            block_hash: tr.block_hash.clone(),
+        })
+    }
+
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("entries")
+    w.begin_array()
+    for e in entries {
+        w.begin_object()
+        w.field_str("hash", e.tx_hash)
+        w.field_str("status", e.status)
+        w.field_u64("sizeBytes", e.size_bytes)
+        w.field_u64("fee", e.fee_lovelace)
+        w.field_u64("slot", e.slot)
+        if e.tx_hex is .Some(hx) {
+            w.field_str("tx", hx)
+        }
+        if e.block_hash is .Some(bh) {
+            w.field_str("blockHash", bh)
+        }
+        w.end_object()
+    }
+    w.end_array()
+    w.field_bool("hasMore", has_more)
+    w.end_object()
+    w.finish()
+}
+
+priv fn dispatch_trp_method(
+    facade: aorta_query.QueryFacade,
+    state_mut: std.sync.Shared<std.sync.Mutex<TrpState>>,
+    method: str,
+    params_raw: [u8],
+    has_params: bool,
+) -> jsonrpc.Outcome needs { std.sys.Fs, std.sys.Clock } {
+    let res: Result<str, jsonrpc.RpcError> = try {
+        if method == "trp.resolve" {
+            Result.Ok(handle_trp_resolve(facade, state_mut, params_raw, has_params)?)
+        } else if method == "trp.submit" {
+            Result.Ok(handle_trp_submit(facade, state_mut, params_raw, has_params)?)
+        } else if method == "trp.checkStatus" {
+            Result.Ok(handle_trp_check_status(facade, state_mut, params_raw, has_params)?)
+        } else if method == "trp.dumpLogs" {
+            Result.Ok(handle_trp_dump_logs(state_mut, params_raw, has_params)?)
+        } else if method == "trp.peekPending" {
+            Result.Ok(handle_trp_peek_pending(facade, state_mut, params_raw, has_params)?)
+        } else if method == "trp.peekInflight" {
+            Result.Ok(handle_trp_peek_inflight(facade, state_mut, params_raw, has_params)?)
+        } else {
+            Result.Err(jsonrpc.RpcError.method_not_found_name(method))
+        }
+    } catch {
+        err => Result.Err(err),
+    }
+    match res {
+        .Ok(raw) => .Result { raw },
+        .Err(error) => .Error { error },
+    }
+}
+
+priv fn process_incoming_item(
+    facade: aorta_query.QueryFacade,
+    state_mut: std.sync.Shared<std.sync.Mutex<TrpState>>,
+    item: jsonrpc.IncomingItem,
+) -> Option<jsonrpc.Response> needs { std.sys.Fs, std.sys.Clock } {
+    match item {
+        .Invalid { id, error } => .Some(jsonrpc.Response.err(id.clone(), error.clone())),
+        .Notification { notification } => {
+            let p_bytes: [u8] = match notification.params {
+                .Some(p) => std.bytes.of_str(p).view_of(),
+                .None => b"",
+            }
+            let _ = dispatch_trp_method(
+                facade,
+                state_mut,
+                notification.method,
+                p_bytes,
+                notification.params.is_some(),
+            )
+            .None
+        }
+        .Request { request } => {
+            let p_bytes: [u8] = match request.params {
+                .Some(p) => std.bytes.of_str(p).view_of(),
+                .None => b"",
+            }
+            let outcome = dispatch_trp_method(
+                facade,
+                state_mut,
+                request.method,
+                p_bytes,
+                request.params.is_some(),
+            )
+            .Some(jsonrpc.Response { id: request.id.clone(), outcome })
+        }
+    }
+}
+
+pub fn handle_trp_jsonrpc_with_state_bytes(
+    facade: aorta_query.QueryFacade,
+    state_mut: std.sync.Shared<std.sync.Mutex<TrpState>>,
+    payload: [u8],
+    max_body_bytes: u64 = TRP_DEFAULT_MAX_BODY_BYTES,
+) -> Option<Vec<u8>> needs { std.sys.Fs, std.sys.Clock } {
+    let eff_max = if max_body_bytes == 0u64 { TRP_DEFAULT_MAX_BODY_BYTES } else { max_body_bytes }
+    let opts = jsonrpc.Options.default().with_max_payload_bytes(eff_max)
+    let parsed: Result<jsonrpc.Incoming, jsonrpc.Error> = try {
+        Result.Ok(jsonrpc.parse_incoming_bytes_with(payload, opts)?)
+    } catch {
+        err => Result.Err(err),
+    }
+    let out = std.bytes.Bytes.new()
+    match parsed {
+        .Err(err) => {
+            let rpc_err = match err.kind {
+                .ParseError => jsonrpc.RpcError.parse_error(),
+                .PayloadTooLarge => jsonrpc.RpcError.invalid_request_msg("payload exceeds maximum size"),
+                .BatchTooLarge => jsonrpc.RpcError.invalid_request_msg("batch exceeds maximum length"),
+                _ => jsonrpc.RpcError.invalid_request(),
+            }
+            jsonrpc.encode_error_into(jsonrpc.Id.Null, rpc_err, mut out)
+            .Some(out.into_vec())
+        }
+        .Ok(.Single { item }) => {
+            match process_incoming_item(facade, state_mut, item) {
+                .None => .None,
+                .Some(resp) => {
+                    match (try jsonrpc.encode_response_into(resp, mut out)) {
+                        .Ok(()) => .Some(out.into_vec()),
+                        .Err(_) => {
+                            let err_out = std.bytes.Bytes.new()
+                            jsonrpc.encode_error_into(jsonrpc.Id.Null, jsonrpc.RpcError.internal_error("response encode failed"), mut err_out)
+                            .Some(err_out.into_vec())
+                        }
+                    }
+                }
+            }
+        }
+        .Ok(.Batch { items }) => {
+            let responses: Vec<jsonrpc.Response> = Vec.new()
+            for item in items {
+                if process_incoming_item(facade, state_mut, item) is .Some(resp) {
+                    responses.push(resp)
+                }
+            }
+            if responses.is_empty() {
+                return .None
+            }
+            match (try jsonrpc.encode_response_batch_into(responses.view_of(), mut out)) {
+                .Ok(()) => .Some(out.into_vec()),
+                .Err(_) => {
+                    let err_out = std.bytes.Bytes.new()
+                    jsonrpc.encode_error_into(jsonrpc.Id.Null, jsonrpc.RpcError.internal_error("batch response encode failed"), mut err_out)
+                    .Some(err_out.into_vec())
+                }
+            }
+        }
+    }
+}
+
+pub fn handle_trp_jsonrpc_with_state(
+    facade: aorta_query.QueryFacade,
+    state_mut: std.sync.Shared<std.sync.Mutex<TrpState>>,
+    json_req: str,
+) -> str needs { std.sys.Fs, std.sys.Clock } {
+    match handle_trp_jsonrpc_with_state_bytes(
+        facade,
+        state_mut,
+        std.bytes.of_str(json_req).view_of(),
+        TRP_DEFAULT_MAX_BODY_BYTES,
+    ) {
+        .None => "",
+        .Some(bytes) => match (try std.text.from_utf8(bytes)) {
+            .Ok(s) => s,
+            .Err(_) => "",
+        },
+    }
+}
+
+pub fn handle_trp_jsonrpc(
+    facade: aorta_query.QueryFacade,
+    json_req: str,
+) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let st = std.sync.Shared.new_mutex(TrpState.new(facade.sip_key()))
+    defer std.sync.Shared.release_mutex(move st)
+    handle_trp_jsonrpc_with_state(facade, st, json_req)
+}

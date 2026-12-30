@@ -1,0 +1,265 @@
+namespace aorta_api_trp
+
+pub const TRP_DEFAULT_BIND_ADDR: str = "127.0.0.1:8164"
+pub const TRP_DEFAULT_MAX_BODY_BYTES: u64 = 1_048_576u64
+pub const TRP_DEFAULT_MAX_LOGS: u64 = 1_024u64
+pub const TRP_DEFAULT_MAX_TRACKED: u64 = 1_024u64
+pub const TRP_MAX_LOG_LIMIT: u64 = 200u64
+pub const TRP_MAX_PEEK_LIMIT: u64 = 500u64
+pub const TRP_DEFAULT_TTL_OFFSET_SLOTS: u64 = 3_600u64
+
+pub const TRP_ERR_RESOLUTION_FAILED: i32 = -32001i32
+pub const TRP_ERR_SUBMIT_FAILED: i32 = -32002i32
+pub const TRP_ERR_EVAL_FAILED: i32 = -32003i32
+
+pub struct TrpConfig {
+    pub bind_addr: str = TRP_DEFAULT_BIND_ADDR,
+    pub max_body_bytes: u64 = TRP_DEFAULT_MAX_BODY_BYTES,
+}
+
+@derive(Eq, Show)
+pub enum TrpError {
+    InvalidBindAddr { addr: str, reason: str },
+    Io { cause: std.sys.IoError },
+    Http { message: str },
+    Query { message: str },
+}
+
+priv fn format_query_error(err: aorta_query.QueryError) -> str {
+    match err {
+        .Storage { .. } => "storage error",
+        .Sql { cause } => "sql error: ${cause}",
+        .Codec { cause } => "codec error: ${cause}",
+        .Ledger { cause } => "${cause}",
+        .Scan { cause } => "scan limit error: ${cause}",
+        .InvalidInput { message } => message.clone(),
+        .NotFound { message } => message.clone(),
+        .Unavailable { message } => message.clone(),
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum TrpTxStage {
+    Pending,
+    Inflight,
+    Confirmed,
+    Dropped,
+}
+
+pub fn TrpTxStage.as_str(s: TrpTxStage) -> str {
+    match s {
+        .Pending => "pending",
+        .Inflight => "inflight",
+        .Confirmed => "confirmed",
+        .Dropped => "dropped",
+    }
+}
+
+@derive(Eq)
+pub struct TrpTrackedTx {
+    pub tx_hash: str,
+    pub stage: TrpTxStage,
+    pub tx_cbor: Vec<u8>,
+    pub submitted_at_ms: i64,
+    pub submitted_slot: u64,
+    pub block_hash: Option<str> = .None,
+    pub block_height: Option<u64> = .None,
+    pub confirmed_slot: Option<u64> = .None,
+    pub fee_lovelace: u64 = 0u64,
+    pub size_bytes: u64 = 0u64,
+}
+
+@derive(Eq, Show)
+pub struct TrpLogEntry {
+    pub cursor: u64,
+    pub timestamp_ms: i64,
+    pub method: str,
+    pub tx_hash: str,
+    pub status: str,
+    pub message: str,
+}
+
+pub struct TrpState {
+    pub tracked: std.SecureMap<str, TrpTrackedTx>,
+    pub tracked_order: Vec<str>,
+    pub logs: Vec<TrpLogEntry>,
+    pub next_cursor: u64,
+    pub max_logs: u64,
+    pub max_tracked: u64,
+}
+
+pub fn TrpState.new(
+    sip_key: std.crypto.SipKey,
+    max_logs: u64 = TRP_DEFAULT_MAX_LOGS,
+    max_tracked: u64 = TRP_DEFAULT_MAX_TRACKED,
+) -> TrpState {
+    let eff_max = if max_logs == 0u64 { TRP_DEFAULT_MAX_LOGS } else { max_logs }
+    let eff_tracked = if max_tracked == 0u64 { TRP_DEFAULT_MAX_TRACKED } else { max_tracked }
+    TrpState {
+        tracked: std.SecureMap.with_key(sip_key),
+        tracked_order: Vec.new(),
+        logs: Vec.new(),
+        next_cursor: 1u64,
+        max_logs: eff_max,
+        max_tracked: eff_tracked,
+    }
+}
+
+pub fn TrpState.track_tx(
+    mut st: TrpState,
+    move entry: TrpTrackedTx,
+) {
+    if st.tracked.index_of_str_opt(entry.tx_hash) is .Some(_) {
+        st.tracked.insert(entry.tx_hash.clone(), move entry)
+        return ()
+    }
+    while st.tracked.len() >= st.max_tracked && !st.tracked_order.is_empty() {
+        let evict_idx: u64 = 0u64
+        for i in 0u64..st.tracked_order.len() {
+            if st.tracked.index_of_str_opt(st.tracked_order[i]) is .Some(map_idx) {
+                let stg = st.tracked.values_view()[map_idx].stage
+                if stg is .Confirmed || stg is .Dropped {
+                    evict_idx = i
+                    break
+                }
+            } else {
+                evict_idx = i
+                break
+            }
+        }
+        let evict_key = st.tracked_order[evict_idx].clone()
+        let _ = st.tracked.remove(evict_key)
+        let kept_order: Vec<str> = Vec.with_capacity(st.tracked_order.len() - 1u64)
+        for i in 0u64..st.tracked_order.len() {
+            if i != evict_idx {
+                kept_order.push(st.tracked_order[i].clone())
+            }
+        }
+        st.tracked_order = move kept_order
+    }
+    let key = entry.tx_hash.clone()
+    st.tracked.insert(key.clone(), move entry)
+    st.tracked_order.push(key)
+}
+
+pub struct TrpLogInput {
+    pub timestamp_ms: i64,
+    pub method: str,
+    pub tx_hash: str,
+    pub status: str,
+    pub message: str,
+}
+
+pub fn TrpState.append_log(
+    mut st: TrpState,
+    input: TrpLogInput,
+) -> u64 {
+    let cursor = st.next_cursor
+    st.next_cursor += 1u64
+    st.logs.push(TrpLogEntry {
+        cursor,
+        timestamp_ms: input.timestamp_ms,
+        method: input.method.clone(),
+        tx_hash: input.tx_hash.clone(),
+        status: input.status.clone(),
+        message: input.message.clone(),
+    })
+    if st.logs.len() > st.max_logs {
+        let drop_n = st.logs.len() - st.max_logs
+        let kept: Vec<TrpLogEntry> = Vec.with_capacity(st.max_logs)
+        for i in drop_n..st.logs.len() {
+            kept.push(st.logs[i].clone())
+        }
+        st.logs = move kept
+    }
+    cursor
+}
+
+priv fn now_unix_ms() -> i64 needs { std.sys.Clock } {
+    std.sys.Clock.wall().ns / 1_000_000i64
+}
+
+priv fn normalize_hash32_hex(raw: str) -> Option<(aorta_types.Hash32, str)> {
+    let .Some(h) = aorta_codec.parse_hash32_hex(raw.trim()) else { return .None }
+    .Some((h, h.hex()))
+}
+
+priv fn decode_envelope_bytes(content: str, encoding: str) -> Option<Vec<u8>> {
+    let enc_l = encoding.trim()
+    if enc_l == "hex" || enc_l == "cbor" || enc_l == "cborHex" || enc_l == "cbor_hex" {
+        return aorta_codec.parse_hex_bytes(content.trim())
+    }
+    if enc_l == "base64" || enc_l == "b64" {
+        let trimmed = content.trim()
+        let raw: [u8] = std.bytes.of_str(trimmed).view_of()
+        if (try std.enc.base64_decode_vec(raw, .Standard)) is .Ok(v) {
+            return .Some(v)
+        }
+        if (try std.enc.base64_decode_vec(raw, .StandardNoPad)) is .Ok(v) {
+            return .Some(v)
+        }
+        if (try std.enc.base64_decode_vec(raw, .Url)) is .Ok(v) {
+            return .Some(v)
+        }
+        if (try std.enc.base64_decode_vec(raw, .UrlNoPad)) is .Ok(v) {
+            return .Some(v)
+        }
+        return .None
+    }
+    .None
+}
+
+priv fn parse_address_bytes(raw: str) -> Option<Vec<u8>> {
+    (try aorta_codec.parse_addr_bech32_or_hex(raw.trim())).ok()
+}
+
+priv fn decode_tx_bytes_any(
+    era: aorta_types.Era,
+    bytes: [u8],
+) -> Option<aorta_codec.ConwayTx> {
+    if (try aorta_codec.ConwayTx.decode_mempool_for_era(era, bytes)) is .Ok(tx) {
+        return .Some(tx)
+    }
+    if (try aorta_codec.ConwayTx.decode(bytes)) is .Ok(tx) {
+        return .Some(tx)
+    }
+    if (try aorta_codec.TxBody.decode(bytes)) is .Ok(body) {
+        return .Some(aorta_codec.ConwayTx {
+            body,
+            witness_set: aorta_codec.TxWitnessSet.empty(),
+            is_valid: true,
+            auxiliary_data: .None,
+        })
+    }
+    .None
+}
+
+priv fn parse_bytes_envelope_node(node: std.json.DocNode, field: str) -> Vec<u8> fails { jsonrpc.RpcError } {
+    if node.as_str() is .Some(hex_s) {
+        let .Some(bs) = aorta_codec.parse_hex_bytes(hex_s.trim()) else {
+            fail jsonrpc.RpcError.invalid_params("invalid hex string for ${field}")
+        }
+        return bs
+    }
+    if !node.is_object() {
+        fail jsonrpc.RpcError.invalid_params("${field} must be an object or hex string")
+    }
+    let content = match node.get("content") {
+        .Some(v) => match v.as_str() {
+            .Some(s) => s,
+            .None => fail jsonrpc.RpcError.invalid_params("${field}.content must be a string"),
+        },
+        .None => fail jsonrpc.RpcError.invalid_params("${field}.content is required"),
+    }
+    let encoding = match node.get("encoding") {
+        .Some(v) => match v.as_str() {
+            .Some(s) => s,
+            .None => fail jsonrpc.RpcError.invalid_params("${field}.encoding must be a string"),
+        },
+        .None => "hex",
+    }
+    let .Some(bytes) = decode_envelope_bytes(content, encoding) else {
+        fail jsonrpc.RpcError.invalid_params("failed to decode ${field} with encoding '${encoding}'")
+    }
+    bytes
+}
