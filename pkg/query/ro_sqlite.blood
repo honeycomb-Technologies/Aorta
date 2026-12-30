@@ -1,0 +1,366 @@
+namespace aorta_query
+
+priv const DEFAULT_RO_SQLITE_READERS: u64 = 4u64
+priv const DEFAULT_RO_SQLITE_BUSY_MS: u64 = 5_000u64
+
+priv fn map_bsqlite_err(e: bsqlite.Error) -> sql.Error {
+    match e {
+        .Io | .BrokenPipe => .Connection,
+        .Busy => .Busy,
+        .Constraint => .Constraint,
+        .Sql { at } => .Syntax { at },
+        .NotFound => .Usage,
+        .Mismatch | .IntegerOverflow => .Decode,
+        .Transaction => .Transaction,
+        .Usage | .Unsupported | .Ambiguous => .Usage,
+        .Truncated | .Corrupt | .InvalidHeader | .ResourceLimit | .Full => .Internal,
+    }
+}
+
+priv fn sql_val_to_bsqlite(v: sql.Val) -> bsqlite.OwnedVal fails { sql.Error } {
+    match v {
+        sql.Val.Null => bsqlite.OwnedVal.Null,
+        sql.Val.Bool(b) => bsqlite.OwnedVal.bool(b),
+        sql.Val.Int(i) => bsqlite.OwnedVal.Int(i),
+        sql.Val.Real(f) => bsqlite.OwnedVal.Real(f),
+        sql.Val.Text(s) => bsqlite.OwnedVal.text(s),
+        sql.Val.Bytes(b) => bsqlite.OwnedVal.blob(b.view_of()),
+        sql.Val.Ext { .. } => fail sql.Error.Usage,
+    }
+}
+
+priv fn bsqlite_val_to_sql(v: bsqlite.OwnedVal) -> sql.Val fails { sql.Error } {
+    match v {
+        bsqlite.OwnedVal.Null => sql.Val.Null,
+        bsqlite.OwnedVal.Int(i) => sql.Val.Int(i),
+        bsqlite.OwnedVal.Real(f) => sql.Val.Real(f),
+        bsqlite.OwnedVal.Text(b) => {
+            let s = try {
+                std.bytes.to_str(b.view_of())?
+            } catch {
+                std.Malformed { .. } => fail sql.Error.Decode,
+            }
+            sql.Val.Text(move s)
+        }
+        bsqlite.OwnedVal.Blob(b) => sql.Val.Bytes(b.clone()),
+    }
+}
+
+priv fn read_bsqlite_columns(st: bsqlite.Statement, ncols: u32) -> Vec<str> fails { sql.Error } {
+    let cols: Vec<str> = Vec.with_capacity(ncols.to_u64())
+    for c in 0u32..ncols {
+        let raw = try { st.column_name(c)? } catch { e => fail map_bsqlite_err(e) }
+        let name = try {
+            std.bytes.to_str(raw)?
+        } catch {
+            std.Malformed { .. } => fail sql.Error.Decode,
+        }
+        cols.push(move name)
+    }
+    cols
+}
+
+priv fn read_bsqlite_record(st: bsqlite.Statement, ncols: u32) -> sql.Record fails { sql.Error } {
+    let vals: Vec<sql.Val> = Vec.with_capacity(ncols.to_u64())
+    for c in 0u32..ncols {
+        let cell = try { st.column(c)? } catch { e => fail map_bsqlite_err(e) }
+        vals.push(bsqlite_val_to_sql(cell)?)
+    }
+    sql.Record { vals }
+}
+
+priv fn exec_stmt_on_ro_conn(
+    mut db: bsqlite.Database,
+    stmt: str,
+    params: [sql.Val],
+    busy_ms: u64,
+) -> sql.BatchOut needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    db.set_busy_timeout(std.time.millis(busy_ms.to_i64()))
+    db.set_clock_wall_ns(std.sys.Clock.wall().ns)
+    let st = try { db.prepare(stmt)? } catch { e => fail map_bsqlite_err(e) }
+    let res: Result<sql.BatchOut, sql.Error> = try {
+        let pcount = st.parameter_count()
+        if pcount.to_u64() != params.len() {
+            fail sql.Error.Usage
+        }
+        for i in 0u64..params.len() {
+            let owned = sql_val_to_bsqlite(params[i])?
+            try {
+                st.bind((i + 1u64).to_u32(), owned)?
+            } catch {
+                e => fail map_bsqlite_err(e),
+            }
+        }
+        let ncols = st.column_count()
+        let cols = read_bsqlite_columns(st, ncols)?
+        let items: Vec<sql.Record> = Vec.new()
+        loop {
+            let step_res = try {
+                st.step(mut db)?
+            } catch {
+                e => fail map_bsqlite_err(e),
+            }
+            match step_res {
+                .Row => {
+                    items.push(read_bsqlite_record(st, ncols)?)
+                }
+                .Done => break,
+            }
+        }
+        Result.Ok(sql.BatchOut.Rows { rows: sql.Rows { columns: cols, items } })
+    } catch {
+        err => Result.Err(err),
+    }
+    match move bsqlite.Statement.finish(move st, mut db) {
+        .Closed | .Failed(_) => {},
+        .WrongOwner(rem) => {
+            loop (cur: bsqlite.Statement = move rem) {
+                match move bsqlite.Statement.release_closed(move cur) {
+                    .None => break,
+                    .Some(still) => continue(move still),
+                }
+            }
+        }
+    }
+    res?
+}
+
+priv fn open_ro_bsqlite_conn(
+    path: str,
+    sip_key: std.crypto.SipKey,
+    busy_ms: u64,
+) -> bsqlite.Database needs { std.sys.Fs } fails { sql.Error } {
+    let db = try {
+        bsqlite.Database.open_with_key(path, sip_key)?
+    } catch {
+        e => fail map_bsqlite_err(e),
+    }
+    db.set_busy_timeout(std.time.millis(busy_ms.to_i64()))
+    move db
+}
+
+priv fn stat_file_id_opt(path: str) -> Option<std.sys.FileId> needs { std.sys.Fs } {
+    match (try std.sys.Fs.stat(path)) {
+        .Ok(st) => st.file_id(),
+        .Err(_) => .None,
+    }
+}
+
+priv linear struct RoPoolState {
+    pub path: str,
+    pub file_id: Option<std.sys.FileId>,
+    pub idle: Vec<bsqlite.Database>,
+    pub open_count: u64,
+}
+
+priv fn drain_idle_conns(move idle: Vec<bsqlite.Database>) needs { std.sys.Fs } {
+    std.Vec.drain_with(move idle, |move db| bsqlite.Database.close(move db))
+}
+
+priv fn close_ro_pool_state(move st: RoPoolState) needs { std.sys.Fs } {
+    let RoPoolState { idle, .. } = move st
+    drain_idle_conns(move idle)
+}
+
+priv fn wait_ro_slot(busy_ms: u64) {
+    let flag = std.sync.WaitFlag.new()
+    defer std.sync.WaitFlag.close(move flag)
+    let nap_ns: u64 = if busy_ms == 0u64 { 1_000_000u64 } else { 2_000_000u64 }
+    let _ = flag.wait_timeout(nap_ns)
+}
+
+pub linear struct RoSqlitePool {
+    priv state: std.sync.Shared<std.sync.Mutex<RoPoolState>>,
+    priv max_readers: u64,
+    priv busy_ms: u64,
+}
+
+pub fn RoSqlitePool.new(
+    max_readers: u64 = DEFAULT_RO_SQLITE_READERS,
+    busy_ms: u64 = DEFAULT_RO_SQLITE_BUSY_MS,
+) -> RoSqlitePool {
+    RoSqlitePool {
+        state: std.sync.Shared.new_mutex(RoPoolState {
+            path: "",
+            file_id: .None,
+            idle: Vec.new_linear<bsqlite.Database>(),
+            open_count: 0u64,
+        }),
+        max_readers: if max_readers == 0u64 { 1u64 } else { max_readers },
+        busy_ms,
+    }
+}
+
+pub fn RoSqlitePool.share(p: RoSqlitePool) -> RoSqlitePool {
+    RoSqlitePool {
+        state: p.state.share(),
+        max_readers: p.max_readers,
+        busy_ms: p.busy_ms,
+    }
+}
+
+pub fn RoSqlitePool.close_idle(pool: RoSqlitePool) needs { std.sys.Fs } {
+    let to_close: Vec<bsqlite.Database> = Vec.new_linear<bsqlite.Database>()
+    pool.state.with_mutex(|mut st| {
+        let old_idle = std.mem.replace(mut st.idle, Vec.new_linear<bsqlite.Database>())
+        std.Vec.drain_with(move old_idle, |move db| to_close.push_linear(move db))
+        st.open_count = 0u64
+    })
+    drain_idle_conns(move to_close)
+}
+
+pub fn RoSqlitePool.release(move p: RoSqlitePool) needs { std.sys.Fs } {
+    let RoSqlitePool { state, .. } = move p
+    std.sync.Shared.release_mutex_with(move state, |move st| close_ro_pool_state(move st))
+}
+
+pub fn RoSqlitePool.release_quiet(move p: RoSqlitePool) {
+    provide { std.sys.Fs.Empty } {
+        let RoSqlitePool { state, .. } = move p
+        std.sync.Shared.release_mutex_with(move state, |move st| {
+            let RoPoolState { idle, .. } = move st
+            std.Vec.drain_with(move idle, |move db| {
+                bsqlite.Database.close(move db)
+            })
+        })
+    }
+}
+
+priv fn pooled_ro_checkout(
+    pool: RoSqlitePool,
+    path: str,
+    sip_key: std.crypto.SipKey,
+) -> (bsqlite.Database, Option<std.sys.FileId>) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    let deadline_ns: u64 = std.perf.now_ns().saturating_add(pool.busy_ms.saturating_mul(1_000_000u64))
+    loop {
+        let cur_fid = stat_file_id_opt(path)
+        let stale_to_close: Vec<bsqlite.Database> = Vec.new_linear<bsqlite.Database>()
+        let popped_vec: Vec<bsqlite.Database> = Vec.new_linear<bsqlite.Database>()
+        let should_open: bool = false
+        pool.state.with_mutex(|mut st| {
+            if st.path != path || st.file_id != cur_fid {
+                let old_idle = std.mem.replace(mut st.idle, Vec.new_linear<bsqlite.Database>())
+                std.Vec.drain_with(move old_idle, |move db| stale_to_close.push_linear(move db))
+                st.open_count = 0u64
+                st.path = path.clone()
+                st.file_id = cur_fid
+            }
+            if st.idle.len() > 0u64 {
+                if (try st.idle.pop_linear()) is .Ok(db) {
+                    popped_vec.push_linear(move db)
+                }
+            } else if st.open_count < pool.max_readers {
+                st.open_count += 1u64
+                should_open = true
+            }
+        })
+        drain_idle_conns(move stale_to_close)
+        if (try popped_vec.pop_linear()) is .Ok(db) {
+            drain_idle_conns(move popped_vec)
+            return (move db, cur_fid)
+        }
+        drain_idle_conns(move popped_vec)
+        if should_open {
+            let open_res: Result<bsqlite.Database, sql.Error> = try {
+                Result.Ok(open_ro_bsqlite_conn(path, sip_key, pool.busy_ms)?)
+            } catch {
+                e => Result.Err(e),
+            }
+            match move open_res {
+                .Ok(db) => return (move db, cur_fid),
+                .Err(err) => {
+                    pool.state.with_mutex(|mut st| {
+                        if st.path == path && st.file_id == cur_fid && st.open_count > 0u64 {
+                            st.open_count -= 1u64
+                        }
+                    })
+                    fail err
+                }
+            }
+        }
+        if std.perf.now_ns() >= deadline_ns {
+            fail sql.Error.Busy
+        }
+        wait_ro_slot(pool.busy_ms)
+    }
+}
+
+priv fn pooled_ro_checkin(
+    pool: RoSqlitePool,
+    path: str,
+    move db: bsqlite.Database,
+    conn_fid: Option<std.sys.FileId>,
+    healthy: bool,
+) needs { std.sys.Fs } {
+    if !healthy || db.is_poisoned() {
+        bsqlite.Database.close(move db)
+        pool.state.with_mutex(|mut st| {
+            if st.path == path && st.file_id == conn_fid && st.open_count > 0u64 {
+                st.open_count -= 1u64
+            }
+        })
+        return ()
+    }
+    let stale_out: Vec<bsqlite.Database> = Vec.new_linear<bsqlite.Database>()
+    pool.state.with_mutex(|mut st| {
+        if st.path == path && st.file_id == conn_fid {
+            st.idle.push_linear(move db)
+        } else {
+            stale_out.push_linear(move db)
+        }
+    })
+    drain_idle_conns(move stale_out)
+}
+
+pub fn RoSqlitePool.query_rows(
+    pool: RoSqlitePool,
+    path: str,
+    sip_key: std.crypto.SipKey,
+    stmt: str,
+    params: [sql.Val],
+) -> sql.BatchOut needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    let (db, fid) = pooled_ro_checkout(pool, path, sip_key)?
+    let res: Result<sql.BatchOut, sql.Error> = try {
+        Result.Ok(exec_stmt_on_ro_conn(mut db, stmt, params, pool.busy_ms)?)
+    } catch {
+        e => Result.Err(e),
+    }
+    let healthy = res is .Ok(_) && !db.is_poisoned()
+    pooled_ro_checkin(pool, path, move db, fid, healthy)
+    res?
+}
+
+priv layer RoBsqliteDb(
+    pool: RoSqlitePool,
+    sqlite_path: str,
+    sip_key: std.crypto.SipKey,
+): sql.Db needs { std.sys.Fs, std.sys.Clock } {
+    fn dialect() -> sql.Dialect { .Sqlite }
+    fn run(
+        tx: sql.TxScope,
+        kind: sql.BatchKind,
+        s: str,
+        params: [sql.Val],
+        _stmt_id: u64,
+    ) -> sql.BatchOut fails { sql.Error } {
+        if !(tx is .Auto) {
+            fail sql.Error.Usage
+        }
+        match kind {
+            .Query => pool.query_rows(sqlite_path, sip_key, s, params)?,
+            .Exec | .Returning => fail sql.Error.Usage,
+        }
+    }
+    fn exec_script(_s: str) fails { sql.Error } {
+        fail sql.Error.Usage
+    }
+    fn begin(_mode: sql.TxMode) -> u64 fails { sql.Error } {
+        fail sql.Error.Usage
+    }
+    fn commit(_tx_id: u64) fails { sql.Error } {
+        fail sql.Error.Usage
+    }
+    fn rollback(_tx_id: u64) fails { sql.Error } {
+        fail sql.Error.Usage
+    }
+}

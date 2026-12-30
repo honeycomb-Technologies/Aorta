@@ -1,0 +1,162 @@
+namespace aorta
+
+test "index backfill verifies checkpoint parity, populates all 18 tables, swaps atomically, and aborts on mismatch" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("idx_bf_e2e")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = td.path()
+        let dev = run_devnet_init(DevnetInitArgs {
+            out_dir: root.clone(),
+            pools: 1u64,
+            magic: aorta_types.NetworkMagic { raw: 42u32 },
+            slot_length_ms: 1_000u64,
+            epoch_length: 20u64,
+            slots_per_kes_period: 120u64,
+            base_port: 41_200u16,
+        })?
+        let cfg = NodeConfig.load_file(dev.relay_config_path)?
+        let loaded = load_geneses(cfg)?
+        let slot_clock = SlotClock.from_config_and_geneses_with_overrides(cfg, loaded, .None, .None)?
+
+        let db_dir = "${root}/db"
+        let imm_dir = "${db_dir}/immutable"
+        let vol_dir = "${db_dir}/volatile"
+        let ledger_dir = "${db_dir}/ledger"
+        std.sys.Fs.make_dir_all(imm_dir)?
+        std.sys.Fs.make_dir_all(vol_dir)?
+        std.sys.Fs.make_dir_all(ledger_dir)?
+
+        let ref_led = backfill_init_origin_ledger(cfg.clone(), loaded.clone())?.0
+        let bf_led = backfill_init_origin_ledger(cfg.clone(), loaded.clone())?.0
+        let imm_db = aorta_storage.ImmutableDb.open(imm_dir, aorta_storage.DEFAULT_SLOTS_PER_CHUNK)?
+        let vol_db = aorta_storage.VolatileDb.open(vol_dir, 256u64)?
+        let cdb_opt = aorta_storage.ChainDb.open(db_dir.clone(), aorta_storage.ChainDbConfig.default_config())?
+        defer aorta_storage.ChainDb.close_quiet(move cdb_opt)
+        let pool_id = aorta_types.PoolId { hash: aorta_types.Hash28 { bytes: [0x11u8; 28] } }
+
+        let era = ref_led.current_era
+        let pv = ref_led.pparams.protocol_version
+        let prev_hash: Option<aorta_types.Hash32> = .None
+        let last_pt: aorta_types.Point = .Origin
+        let slots: [u64; 3] = [1u64, 21u64, 41u64]
+        for idx in 0u64..3u64 {
+            let sl = aorta_types.SlotNo { raw: slots[idx] }
+            let bno = aorta_types.BlockNo { raw: idx }
+            let hdr_body = aorta_codec.HeaderBody {
+                block_number: bno,
+                slot: sl,
+                prev_hash,
+                issuer_vkey: [0x22u8; 32],
+                vrf_vkey: [0x33u8; 32],
+                vrf_result: aorta_codec.VrfCert { output: [(idx + 1u64).to_u8(); 64], proof: [0u8; 80] },
+                block_body_size: 0u64,
+                block_body_hash: aorta_crypto.blake2b_256([]),
+                operational_cert: aorta_codec.OperationalCert {
+                    hot_vkey: [0x44u8; 32],
+                    sequence_number: idx,
+                    kes_period: aorta_types.KesPeriod { raw: 0u64 },
+                    cold_signature: [0u8; 64],
+                },
+                protocol_version: pv,
+            }
+            let cblk = aorta_codec.ConwayBlock {
+                header: aorta_codec.Header.from_signed(move hdr_body, [0u8; 448]),
+                tx_bodies: Vec.new(),
+                tx_witnesses: Vec.new(),
+                aux_data: Vec.new(),
+                invalid_txs: Vec.new(),
+            }
+            let (bhash, bsz) = aorta_ledger.compute_block_body_hash_and_size_for_era(era, cblk)
+            cblk.header.body.block_body_hash = bhash
+            cblk.header.body.block_body_size = bsz
+            let h = cblk.header.hash_for_era(era)
+            let env = aorta_codec.EraBlockEnvelope {
+                era,
+                is_ebb: false,
+                block_bytes: aorta_codec.ConwayBlock.encode_for_era(era, cblk.clone()),
+            }
+            let env_wire = env.encode()?
+            let sblk = aorta_storage.StoredBlock.new(
+                aorta_storage.StoredBlockMeta {
+                    point: .Block { slot: sl, hash: h },
+                    prev_hash,
+                    block_no: bno,
+                    era,
+                    is_ebb: false,
+                    body_size: env.block_bytes.len(),
+                },
+                env_wire,
+            )
+            if idx < 2u64 {
+                imm_db.append_block(sblk)?
+            } else {
+                vol_db.put_block(sblk)?
+            }
+            let _ = aorta_ledger.apply_era_block(mut ref_led, .PostByron { era, block: cblk.clone() }, false)?
+            let _ = aorta_ledger.apply_era_block_local_backfill(mut bf_led, .PostByron { era, block: cblk })?
+            assert bf_led.current_epoch == ref_led.current_epoch
+            assert bf_led.treasury == ref_led.treasury
+            assert bf_led.prev_epoch_fee_pot == ref_led.prev_epoch_fee_pot
+            assert bf_led.nonce_state == ref_led.nonce_state
+            assert bf_led.snapshots.mark.total_active_stake == ref_led.snapshots.mark.total_active_stake
+            assert bf_led.snapshots.set.total_active_stake == ref_led.snapshots.set.total_active_stake
+            assert bf_led.snapshots.go.total_active_stake == ref_led.snapshots.go.total_active_stake
+            assert bf_led.pools.len() == ref_led.pools.len()
+            assert bf_led.utxos.len() == ref_led.utxos.len()
+            prev_hash = .Some(h)
+            last_pt = .Block { slot: sl, hash: h }
+            if idx == 1u64 {
+                let cp_bytes = encode_ledger_checkpoint_cbor(ref_led, cdb_opt, last_pt, 2u64)
+                std.sys.Fs.write("${ledger_dir}/ledger_checkpoint.cbor", cp_bytes)?
+            }
+        }
+        let sd_tip_cp = encode_ledger_checkpoint_cbor(ref_led, cdb_opt, last_pt, 2u64)
+        let sd_bytes = aorta_ledger.encode_shutdown_tip_checkpoint_cbor(sd_tip_cp.view_of(), [], [], [])
+        std.sys.Fs.write("${ledger_dir}/shutdown_tip_checkpoint.cbor", sd_bytes)?
+        let _ = pool_id
+        let _ = slot_clock
+
+        let out_json = run_index_backfill(IndexArgs {
+            config_path: dev.relay_config_path.clone(),
+            database_path: db_dir.clone(),
+            verify_tip: true,
+            batch_blocks: 2u64,
+        })?
+        assert std.text.contains(out_json, "\"verified_checkpoint\":true")
+        assert std.text.contains(out_json, "\"verified_shutdown\":true")
+        assert std.text.contains(out_json, "\"blocks\":3")
+
+        let idx_path = "${db_dir}/index.sqlite"
+        assert (try std.sys.Fs.exists(idx_path)).ok() == .Some(true)
+        provide { sql.sqlite.Open(idx_path, .{ readers: 1u64, busy_ms: 5_000u64, trusted: true }) } {
+            let tbls: i64 = sql.scalar<i64>(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'",
+                [],
+            )?
+            assert tbls >= 18i64
+            assert sql.scalar<i64>("SELECT COUNT(*) FROM blocks", [])? == 3i64
+            assert sql.scalar<i64>("SELECT COUNT(*) FROM epoch_pots", [])? >= 3i64
+            assert sql.scalar<i64>("SELECT COUNT(*) FROM epoch_params", [])? >= 3i64
+            assert sql.scalar<str>("SELECT v FROM meta WHERE k='expanded_from_height'", [])? == "0"
+        }
+
+        let bad_led = ref_led.clone()
+        bad_led.treasury.reserves = aorta_types.Coin { lovelace: bad_led.treasury.reserves.lovelace + 999u64 }
+        let bad_cp = encode_ledger_checkpoint_cbor(bad_led, cdb_opt, last_pt, 2u64)
+        std.sys.Fs.write("${ledger_dir}/ledger_checkpoint.cbor", bad_cp)?
+        let bad_res: Result<str, NodeError> = try {
+            .Ok(run_index_backfill(IndexArgs {
+                config_path: dev.relay_config_path,
+                database_path: db_dir.clone(),
+                verify_tip: true,
+                batch_blocks: 2u64,
+            })?)
+        } catch {
+            err => .Err(err),
+        }
+        assert bad_res is .Err(_)
+        provide { sql.sqlite.Open(idx_path, .{ readers: 1u64, busy_ms: 5_000u64, trusted: true }) } {
+            assert sql.scalar<i64>("SELECT COUNT(*) FROM blocks", [])? == 3i64
+        }
+    }
+}

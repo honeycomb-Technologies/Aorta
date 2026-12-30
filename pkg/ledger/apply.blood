@@ -1472,3 +1472,406 @@ pub fn total_lovelace_in_ledger(state: LedgerState) -> u64 {
         + state.utxos_donation.lovelace
     total
 }
+
+@derive(Eq)
+pub struct LocalBackfillBlockResult {
+    pub header_hash: aorta_types.Hash32,
+    pub slot: aorta_types.SlotNo,
+    pub block_no: aorta_types.BlockNo,
+    pub is_ebb: bool,
+    pub issuer_pool_id: Option<aorta_types.PoolId>,
+    pub spent_tx_outs: Vec<(LedgerUtxoKey, aorta_codec.TxOut)>,
+    pub byron_fee_lovelace: u64,
+    pub tx_output_lovelace: u64,
+}
+
+priv fn apply_post_byron_local_backfill(
+    mut state: LedgerState,
+    header_hash: aorta_types.Hash32,
+    block_slot: aorta_types.SlotNo,
+    block_number: aorta_types.BlockNo,
+    issuer_pool_id: aorta_types.PoolId,
+    opcert_seq_no: u64,
+    tx_bodies: [aorta_codec.TxBody],
+    tx_witnesses: [aorta_codec.TxWitnessSet],
+    invalid_txs: [u64],
+    envelope: HeaderEnvelopeKind,
+) -> LocalBackfillBlockResult fails { LedgerError } {
+    let target_epoch = state.slot_to_epoch(block_slot)
+    if target_epoch.raw > state.current_epoch.raw {
+        tick_epoch(mut state, target_epoch)
+    }
+    let _ = adopt_future_gen_delegs(mut state, block_slot.raw)
+
+    let spent_tx_outs: Vec<(LedgerUtxoKey, aorta_codec.TxOut)> = Vec.new()
+    let tx_output_lovelace: u64 = 0u64
+    let dummy_undo = empty_ledger_undo(state)
+    let touched_pools: Vec<aorta_types.PoolId> = Vec.new()
+
+    for i in 0u64..tx_bodies.len() {
+        let tx_b = tx_bodies[i]
+        let is_valid = !u64_in_slice(i, invalid_txs)
+        let raw_tx: Vec<u8> = if tx_b.raw_bytes.is_empty() { tx_b.encode() } else { tx_b.raw_bytes.clone() }
+        let tx_id = aorta_types.TxId { hash: aorta_crypto.blake2b_256(raw_tx.view_of()) }
+        if !is_valid {
+            let coll_in: u64 = 0u64
+            for inp in tx_b.collateral_inputs {
+                let k = LedgerUtxoKey.from_input(inp)
+                let .Some(prev) = state.utxos.get_cloned(k) else { fail .CollateralInputNotFound }
+                coll_in = coll_in + prev.value.coin.lovelace
+                spent_tx_outs.push((k, prev))
+                state_remove_utxo(mut state, k)
+            }
+            let coll_ret: u64 = 0u64
+            if tx_b.collateral_return is .Some(ret_o) {
+                coll_ret = ret_o.value.coin.lovelace
+                state_put_utxo(
+                    mut state,
+                    LedgerUtxoKey { tx_id, output_index: tx_b.outputs.len() },
+                    ret_o.clone(),
+                )
+            }
+            let coll_fee: u64 = match tx_b.total_collateral {
+                .Some(tc) => tc.lovelace,
+                .None => if coll_in > coll_ret { coll_in - coll_ret } else { 0u64 },
+            }
+            state.treasury.fee_pot = aorta_types.Coin {
+                lovelace: state.treasury.fee_pot.lovelace + coll_fee,
+            }
+        } else {
+            for sub in tx_b.sub_transactions {
+                let s_raw: Vec<u8> = if sub.body.raw_bytes.is_empty() { sub.body.encode() } else { sub.body.raw_bytes.clone() }
+                let s_id = aorta_types.TxId { hash: aorta_crypto.blake2b_256(s_raw.view_of()) }
+                for sinp in sub.body.inputs {
+                    let sk = LedgerUtxoKey.from_input(sinp)
+                    if state.utxos.get_cloned(sk) is .Some(sprev) {
+                        spent_tx_outs.push((sk, sprev))
+                    }
+                    state_remove_utxo(mut state, sk)
+                }
+                for soi in 0u64..sub.body.outputs.len() {
+                    let so = sub.body.outputs[soi]
+                    tx_output_lovelace = tx_output_lovelace + so.value.coin.lovelace
+                    state_put_utxo(mut state, LedgerUtxoKey { tx_id: s_id, output_index: soi }, so.clone())
+                }
+                apply_certs_withdrawals_gov_inner_at(
+                    mut state,
+                    s_id,
+                    sub.body,
+                    block_slot,
+                    i,
+                    false,
+                    mut dummy_undo,
+                    mut touched_pools,
+                )?
+            }
+            for inp in tx_b.inputs {
+                let k = LedgerUtxoKey.from_input(inp)
+                let .Some(prev) = state.utxos.get_cloned(k) else { fail .InputNotFound }
+                spent_tx_outs.push((k, prev))
+                state_remove_utxo(mut state, k)
+            }
+            for oi in 0u64..tx_b.outputs.len() {
+                let o = tx_b.outputs[oi]
+                tx_output_lovelace = tx_output_lovelace + o.value.coin.lovelace
+                state_put_utxo(mut state, LedgerUtxoKey { tx_id, output_index: oi }, o.clone())
+            }
+            state.treasury.fee_pot = aorta_types.Coin {
+                lovelace: state.treasury.fee_pot.lovelace + tx_b.fee.lovelace,
+            }
+            let needs_apply_certs_gov = !tx_b.withdrawals.is_empty()
+                || !tx_b.certs.is_empty()
+                || !tx_b.proposal_procedures.is_empty()
+                || !tx_b.voting_procedures.is_empty()
+                || (state.current_era == .Dijkstra && !tx_b.direct_deposits.is_empty())
+                || tx_b.treasury_donation.is_some()
+            if needs_apply_certs_gov {
+                apply_certs_withdrawals_gov_inner_at(
+                    mut state,
+                    tx_id,
+                    tx_b,
+                    block_slot,
+                    i,
+                    false,
+                    mut dummy_undo,
+                    mut touched_pools,
+                )?
+            }
+            if tx_b.update is .Some(upd) && i < tx_witnesses.len() {
+                let next_ep = aorta_types.EpochNo { raw: state.current_epoch.raw + 1u64 }
+                let first_slot_next = state.epoch_first_slot(next_ep)
+                state.ppup_state.apply_tx_update(
+                    upd,
+                    tx_id,
+                    tx_witnesses[i].vkey_witnesses,
+                    state.gen_delegs,
+                    state.pparams,
+                    state.current_epoch,
+                    block_slot,
+                    first_slot_next,
+                    state.praos_params.stability_window(),
+                    state.current_era,
+                )?
+            }
+        }
+    }
+
+    let is_obft_overlay: bool = state.current_era.to_u8() < aorta_types.Era.Babbage.to_u8()
+        && !state.gen_delegs.is_empty()
+        && aorta_consensus.is_overlay_slot(
+            state.epoch_first_slot(state.current_epoch),
+            block_slot,
+            state.pparams.d_param,
+        )
+    state.ocert_counters.insert(issuer_pool_id, opcert_seq_no)
+    if state.pools.get_cloned(issuer_pool_id) is .Some(rec) {
+        let next_blocks = if is_obft_overlay {
+            rec.blocks_minted_in_epoch
+        } else {
+            rec.blocks_minted_in_epoch + 1u64
+        }
+        state.pools.insert(
+            issuer_pool_id,
+            PoolRecord {
+                params: rec.params,
+                retiring_epoch: rec.retiring_epoch,
+                last_ocert_counter: .Some(opcert_seq_no),
+                blocks_minted_in_epoch: next_blocks,
+                deposit: rec.deposit,
+                bls_key_state: rec.bls_key_state,
+            },
+        )
+    } else if !is_obft_overlay && pool_stake(state.snapshots.set, issuer_pool_id) > 0u64 {
+        let next_cnt = (state.extra_epoch_blocks.get_cloned(issuer_pool_id) ?? 0u64) + 1u64
+        state.extra_epoch_blocks.insert(issuer_pool_id, next_cnt)
+    }
+
+    match envelope {
+        .PostByron { prev_hash, nonce_vrf_output, vrf_result_output } => {
+            let is_tpraos: bool = match state.current_era {
+                .Shelley | .Allegra | .Mary | .Alonzo => true,
+                _ => false,
+            }
+            if is_tpraos {
+                let nv = match nonce_vrf_output {
+                    .Some(vc_out) => vc_out,
+                    .None => vrf_result_output,
+                }
+                let eta = aorta_consensus.Nonce.Hash(aorta_crypto.blake2b_256(nv))
+                state.nonce_state = state.nonce_state.roll_block_nonce_for_era(
+                    state.current_era,
+                    block_slot,
+                    prev_hash,
+                    eta,
+                    state.praos_params,
+                )
+            } else {
+                let vrf_out = aorta_crypto.VrfOutput { bytes: vrf_result_output }
+                state.nonce_state = state.nonce_state.roll_block_for_era(
+                    state.current_era,
+                    block_slot,
+                    prev_hash,
+                    vrf_out,
+                    state.praos_params,
+                )
+            }
+        },
+        .PqDijkstra { prev_hash, vrf_nonce_value } => {
+            let eta = aorta_consensus.Nonce.Hash(vrf_nonce_value)
+            state.nonce_state = state.nonce_state.roll_block_nonce_for_era(
+                .Dijkstra,
+                block_slot,
+                prev_hash,
+                eta,
+                state.praos_params,
+            )
+        },
+    }
+
+    state.tip = aorta_types.Tip {
+        point: .Block { slot: block_slot, hash: header_hash },
+        block_no: block_number,
+    }
+    state.last_is_ebb = false
+
+    LocalBackfillBlockResult {
+        header_hash,
+        slot: block_slot,
+        block_no: block_number,
+        is_ebb: false,
+        issuer_pool_id: .Some(issuer_pool_id),
+        spent_tx_outs,
+        byron_fee_lovelace: 0u64,
+        tx_output_lovelace,
+    }
+}
+
+pub fn apply_era_block_local_backfill(
+    mut state: LedgerState,
+    blk: aorta_codec.EraBlock,
+) -> LocalBackfillBlockResult fails { LedgerError } {
+    match blk {
+        .ByronEbb(eb) => {
+            let slot = eb.header.absolute_slot(state.byron_params.slots_per_epoch)
+            let bno = eb.header.block_number()
+            let target_epoch = aorta_types.EpochNo { raw: eb.header.epoch }
+            if target_epoch.raw > state.current_epoch.raw {
+                tick_epoch(mut state, target_epoch)
+            }
+            state.byron_gov.tick_slot(slot.raw)
+            state.tip = aorta_types.Tip {
+                point: .Block { slot, hash: eb.header.header_hash },
+                block_no: bno,
+            }
+            state.last_is_ebb = true
+            LocalBackfillBlockResult {
+                header_hash: eb.header.header_hash,
+                slot,
+                block_no: bno,
+                is_ebb: true,
+                issuer_pool_id: .None,
+                spent_tx_outs: Vec.new(),
+                byron_fee_lovelace: 0u64,
+                tx_output_lovelace: 0u64,
+            }
+        },
+        .ByronMain(mb) => {
+            let slot = mb.header.absolute_slot(state.byron_params.slots_per_epoch)
+            let bno = mb.header.block_number()
+            let target_epoch = aorta_types.EpochNo { raw: mb.header.epoch }
+            if target_epoch.raw > state.current_epoch.raw {
+                tick_epoch(mut state, target_epoch)
+            }
+            let spent_tx_outs: Vec<(LedgerUtxoKey, aorta_codec.TxOut)> = Vec.new()
+            let tx_output_lovelace: u64 = 0u64
+            let byron_fee_lovelace: u64 = 0u64
+            for aux in mb.txs {
+                let in_sum: u64 = 0u64
+                for inp in aux.tx.inputs {
+                    let k = LedgerUtxoKey { tx_id: inp.tx_id, output_index: inp.index }
+                    let .Some(prev) = state.utxos.get_cloned(k) else { fail .InputNotFound }
+                    in_sum = in_sum + prev.value.coin.lovelace
+                    spent_tx_outs.push((k, prev))
+                    state_remove_utxo(mut state, k)
+                }
+                let tx_id = aux.tx.tx_id()
+                let out_sum: u64 = 0u64
+                for oi in 0u64..aux.tx.outputs.len() {
+                    let bo = aux.tx.outputs[oi]
+                    let t_out = aorta_codec.TxOut {
+                        address: bo.address.clone(),
+                        value: aorta_codec.Value.lovelace(bo.coin.lovelace),
+                        datum: .None,
+                        script_ref: .None,
+                        format: .Legacy,
+                    }
+                    out_sum = out_sum + bo.coin.lovelace
+                    state_put_utxo(mut state, LedgerUtxoKey { tx_id, output_index: oi }, t_out)
+                }
+                tx_output_lovelace = tx_output_lovelace + out_sum
+                let fee: u64 = if in_sum > out_sum { in_sum - out_sum } else { 0u64 }
+                byron_fee_lovelace = byron_fee_lovelace + fee
+                state.treasury.fee_pot = aorta_types.Coin {
+                    lovelace: state.treasury.fee_pot.lovelace + fee,
+                }
+            }
+            state.byron_gov.tick_slot(slot.raw)
+            for cert in mb.dlg_payload {
+                state.byron_gov.apply_delegation_cert(cert, slot.raw, mb.header.epoch)?
+            }
+            if mb.update_proposal is .Some(up) {
+                state.byron_gov.register_proposal(up, slot.raw, mb.header.epoch)?
+                if up.max_tx_size is .Some(mts) && state.byron_gov.boot_stakeholders.is_empty() {
+                    state.byron_params.max_tx_size = mts
+                }
+                if up.max_block_size is .Some(mbs) && state.byron_gov.boot_stakeholders.is_empty() {
+                    state.byron_params.max_block_size = mbs
+                }
+                if up.tx_fee_policy is .Some(pol) && state.byron_gov.boot_stakeholders.is_empty() {
+                    state.byron_params.fee_summand_nano = pol.summand_nano
+                    state.byron_params.fee_multiplier_nano = pol.multiplier_nano
+                }
+                if up.block_version.major >= 2u64 && state.byron_gov.boot_stakeholders.is_empty() {
+                    state.byron_params.pending_hf_major = .Some(up.block_version.major)
+                }
+            }
+            for vote in mb.update_votes {
+                state.byron_gov.apply_vote(vote, slot.raw)?
+            }
+            if !mb.header.extra_data_raw.is_empty() && mb.header.issuer_pubkey.len() == 64u64 {
+                if decode_byron_extra_data_block_version(mb.header.extra_data_raw.view_of()) is .Some(hdr_bv) {
+                    let pk64: [u8; 64] = [0u8; 64]
+                    for k in 0u64..64u64 {
+                        pk64[k] = mb.header.issuer_pubkey[k]
+                    }
+                    let endorser = aorta_codec.byron_key_hash(pk64)
+                    state.byron_gov.apply_endorsement_for_version(
+                        hdr_bv,
+                        endorser,
+                        slot.raw,
+                        mb.header.epoch,
+                    )?
+                }
+            }
+            state.tip = aorta_types.Tip {
+                point: .Block { slot, hash: mb.header.header_hash },
+                block_no: bno,
+            }
+            state.last_is_ebb = false
+            LocalBackfillBlockResult {
+                header_hash: mb.header.header_hash,
+                slot,
+                block_no: bno,
+                is_ebb: false,
+                issuer_pool_id: .None,
+                spent_tx_outs,
+                byron_fee_lovelace,
+                tx_output_lovelace,
+            }
+        },
+        .PostByron { era, block } => {
+            let pid = aorta_types.PoolId {
+                hash: aorta_crypto.blake2b_224(block.header.body.issuer_vkey),
+            }
+            let nv_out: Option<[u8; 64]> = match block.header.body.nonce_vrf {
+                .Some(vc) => .Some(vc.output),
+                .None => .None,
+            }
+            apply_post_byron_local_backfill(
+                mut state,
+                block.header.hash_for_era(era),
+                block.header.body.slot,
+                block.header.body.block_number,
+                pid,
+                block.header.body.operational_cert.sequence_number,
+                block.tx_bodies.view_of(),
+                block.tx_witnesses.view_of(),
+                block.invalid_txs.view_of(),
+                .PostByron {
+                    prev_hash: block.header.body.prev_hash,
+                    nonce_vrf_output: nv_out,
+                    vrf_result_output: block.header.body.vrf_result.output,
+                },
+            )?
+        },
+        .PqDijkstra(pq) => {
+            apply_post_byron_local_backfill(
+                mut state,
+                pq.header.block_hash(),
+                pq.header.body.slot,
+                pq.header.body.block_number,
+                pq.header.pool_id(),
+                pq.header.body.operational_cert.sequence_number,
+                pq.tx_bodies.view_of(),
+                pq.tx_witnesses.view_of(),
+                pq.invalid_txs.view_of(),
+                .PqDijkstra {
+                    prev_hash: pq.header.body.prev_hash,
+                    vrf_nonce_value: aorta_consensus.vrf_nonce_value_bytes(
+                        pq.header.body.vrf_result.output.view_of(),
+                    ),
+                },
+            )?
+        },
+    }
+}

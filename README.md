@@ -2,7 +2,7 @@
 
 Aorta is a Cardano node, block producer, and query server written in [Blood](https://blood-lang.org). It compiles to one native binary with no garbage collector, linear handles for sockets, files, and keys, and typed capability grants across 21 workspace packages. Dynamic linkage uses only `libc` and `libm`.
 
-Inside the binary you get Praos VRF and KES consensus, Genesis `.Origin` sync from Byron through Conway with experimental pre-activation Dijkstra support, Mithril UTxO-HD snapshot bootstrap, full-duplex NtN and NtC networking with `PeerGovernor` and `TxSubmission2`, Plutus V1, V2, and V3 evaluation through [Nash](https://github.com/rvcas/nash) (`pkg/uplc`), embedded SQLite chain indexing through [Spatter](https://github.com/rvcas/spatter) over Blood's pure-Blood `bsqlite` WAL engine, Dolos-compatible query servers, out-of-process KES isolation, a background Mithril SPO signer, and a built-in web dashboard.
+Inside the binary you get Praos VRF and KES consensus, Genesis `.Origin` sync from Byron through Conway with experimental pre-activation Dijkstra support, Mithril UTxO-HD snapshot bootstrap, full-duplex NtN and NtC networking with `PeerGovernor` and `TxSubmission2`, Plutus V1, V2, and V3 evaluation through [Nash](https://github.com/rvcas/nash) (`pkg/uplc`), embedded SQLite chain indexing through [Spatter](https://github.com/rvcas/spatter) over Blood's pure-Blood `bsqlite` WAL engine, Aorta Query & Index APIs, out-of-process KES isolation, a background Mithril SPO signer, and a built-in web dashboard.
 
 All cryptography is pure Blood with zero C crypto libraries. Active Cardano networks (`Mainnet`, `Preprod`, and `Preview`) use classical primitives only: Ed25519, Praos VRF-03, `Sum6KES`, `secp256k1`, `BLS12-381`, Blake2b, and SHA-256. Proposed, unactivated CIP-0206 Plutus V4 verification builtins and experimental `QuantumDingo` devnet research prototypes live separately in `pkg/pq` and are not active on Cardano `Mainnet`, `Preprod`, or `Preview`.
 
@@ -19,7 +19,7 @@ See [SECURITY.md](SECURITY.md) for scope details and vulnerability reporting.
 Download the latest Linux x86_64 archive and checksum file from [GitHub Releases](https://github.com/honeycomb-Technologies/Aorta/releases), verify the SHA-256 hash, and extract `aorta`.
 
 ```sh
-ver=v0.2.15
+ver=v0.2.16
 pkg="aorta-${ver}-linux-x86_64"
 base="https://github.com/honeycomb-Technologies/Aorta/releases/download/${ver}"
 curl -fsSL "${base}/${pkg}.tar.gz" -o "${pkg}.tar.gz"
@@ -128,9 +128,9 @@ History and index options:
 - `--history-rolling-slots <N>` sets the rolling retention window when `--history-mode rolling` is used.
 - `--sqlite-index-expanded` enables expanded SQLite tables (`utxos`, `native_assets`, `scripts`, and `datums`).
 
-## Run Dolos-compatible query APIs
+## Run Aorta Query & Index APIs
 
-Relay nodes serve four Dolos-compatible APIs directly from pure Blood. Block producers reject these flags by design to keep producer exposure isolated.
+Relay nodes serve four built-in Cardano query APIs directly from pure Blood: Blockfrost-compatible REST (`MiniBF`), Kupo-compatible UTxO indexer (`MiniKupo`), UTxO RPC `v1beta`, and Tx3 `TRP`. Block producers reject these flags by design to keep producer exposure isolated. When `--history-mode full` or `rolling` is active on a relay, expanded and historical archive indexing turn on automatically.
 
 ```sh
 ./aorta run \
