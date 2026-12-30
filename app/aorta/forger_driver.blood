@@ -1,0 +1,1021 @@
+namespace aorta
+
+pub linear enum ForgingSigner {
+    Relay,
+    Local {
+        creds: aorta_keys.PoolCredentials,
+        paths: aorta_keys.KeyPaths,
+    },
+    LocalPq {
+        creds: aorta_keys.PqPoolCredentials,
+        paths: aorta_keys.KeyPaths,
+    },
+    RemoteAgent {
+        vrf_sk: aorta_crypto.VrfSecretKey,
+        cold_vkey: aorta_crypto.Ed25519PublicKey,
+        pool_id: aorta_types.PoolId,
+        vrf_key_hash: aorta_types.VrfKeyHash,
+        opcert: aorta_codec.OperationalCert,
+        agent_socket: str,
+        vrf_skey_path: str,
+        opcert_path: str,
+    },
+}
+
+priv struct ForgedEnvelope {
+    slot: aorta_types.SlotNo,
+    envelope_wire: Vec<u8>,
+    included_tx_count: u64,
+}
+
+pub fn ForgingSigner.wipe(move s: ForgingSigner) {
+    match move s {
+        .Relay => {},
+        .Local { creds, .. } => creds.wipe(),
+        .LocalPq { creds, .. } => creds.wipe(),
+        .RemoteAgent { vrf_sk, .. } => vrf_sk.wipe(),
+    }
+}
+
+pub fn ForgingSigner.is_block_producer(s: ForgingSigner) -> bool {
+    match s {
+        .Relay => false,
+        .Local { .. } => true,
+        .LocalPq { .. } => true,
+        .RemoteAgent { .. } => true,
+    }
+}
+
+pub fn ForgingSigner.pool_id(s: ForgingSigner) -> Option<aorta_types.PoolId> {
+    match s {
+        .Relay => .None,
+        .Local { creds, .. } => .Some(creds.pool_id()),
+        .LocalPq { creds, .. } => .Some(creds.pool_id()),
+        .RemoteAgent { pool_id, .. } => .Some(pool_id),
+    }
+}
+
+@derive(Eq)
+pub enum SlotTickOutcome {
+    RelayTick,
+    NotLeader { slot: aorta_types.SlotNo },
+    ForgedAndAdopted {
+        slot: aorta_types.SlotNo,
+        block_no: aorta_types.BlockNo,
+        header_hash: aorta_types.Hash32,
+        tx_count: u64,
+        envelope_wire: Vec<u8>,
+    },
+    LostSlotBattle { slot: aorta_types.SlotNo },
+    ForgeSkipped { slot: aorta_types.SlotNo, reason: str },
+}
+
+@derive(Eq)
+pub struct IncrementalScheduleScan {
+    pub epoch: u64,
+    pub rollback_seq: u64,
+    pub epoch_nonce: aorta_consensus.Nonce,
+    pub pool_id: aorta_types.PoolId,
+    pub vrf_key_hash: aorta_types.VrfKeyHash,
+    pub pool_stake: u64,
+    pub total_active_stake: u64,
+    pub start_slot: u64,
+    pub epoch_len: u64,
+    pub next_offset: u64,
+    pub wins: Vec<u64>,
+}
+
+priv fn draw_live_pq_forging_entropy() -> ([u8; 32], [u8; 40]) needs { std.sys.Random } fails { NodeError } {
+    let raw: Vec<u8> = try {
+        std.sys.Random.bytes(72u64)?
+    } catch {
+        err => fail NodeError.Io { message: "pq csprng failed: ${err}" },
+    }
+    if raw.len() != 72u64 {
+        fail NodeError.Io { message: "pq csprng returned short buffer" }
+    }
+    let vrf_eval_seed: [u8; 32] = [0u8; 32]
+    for i in 0u64..32u64 {
+        vrf_eval_seed[i] = raw[i]
+    }
+    let kes_sign_rnd: [u8; 40] = [0u8; 40]
+    for i in 0u64..40u64 {
+        kes_sign_rnd[i] = raw[32u64 + i]
+    }
+    (vrf_eval_seed, kes_sign_rnd)
+}
+
+priv fn load_forging_signer(
+    mode: CredentialMode,
+    current_kes_period: aorta_types.KesPeriod,
+    ledger: aorta_ledger.LedgerState,
+) -> ForgingSigner needs { std.sys.Fs } fails { NodeError } {
+    match mode {
+        .Relay => .Relay,
+        .LocalFiles { paths } => {
+            if ledger.is_pq_enabled() && ledger.pq_lav_params.is_initialized() {
+                let creds: aorta_keys.PqPoolCredentials = try {
+                    aorta_keys.PqPoolCredentials.load_from_files(
+                        paths,
+                        ledger.pq_lav_params,
+                        current_kes_period,
+                    )?
+                } catch {
+                    err => fail NodeError.Key { err },
+                }
+                .LocalPq { creds, paths: paths.clone() }
+            } else {
+                let creds: aorta_keys.PoolCredentials = try {
+                    aorta_keys.PoolCredentials.load_from_files(paths, current_kes_period)?
+                } catch {
+                    err => fail NodeError.Key { err },
+                }
+                .Local { creds, paths: paths.clone() }
+            }
+        }
+        .RemoteKesAgent { agent_socket, vrf_skey_path, opcert_path, cold_vkey_path } => {
+            let vrf_sk: aorta_crypto.VrfSecretKey = try {
+                aorta_keys.load_vrf_skey_file(vrf_skey_path)?
+            } catch {
+                err => fail NodeError.Key { err },
+            }
+            let loaded_oc_res: Result<aorta_keys.LoadedOpCert, aorta_keys.KeyError> = try {
+                Result.Ok(aorta_keys.load_opcert_file(opcert_path)?)
+            } catch {
+                err => Result.Err(err),
+            }
+            let loaded_oc: aorta_keys.LoadedOpCert = match loaded_oc_res {
+                .Ok(oc) => oc,
+                .Err(err) => {
+                    vrf_sk.wipe()
+                    fail NodeError.Key { err }
+                }
+            }
+            let cold_vk_res: Result<aorta_crypto.Ed25519PublicKey, aorta_keys.KeyError> = try {
+                Result.Ok(aorta_keys.load_cold_vkey_file(cold_vkey_path)?)
+            } catch {
+                err => Result.Err(err),
+            }
+            let cold_vk: aorta_crypto.Ed25519PublicKey = match cold_vk_res {
+                .Ok(vk) => vk,
+                .Err(err) => {
+                    vrf_sk.wipe()
+                    fail NodeError.Key { err }
+                }
+            }
+            if !std.crypto.ct_eq_fixed(cold_vk.bytes, loaded_oc.cold_vkey.bytes) {
+                vrf_sk.wipe()
+                fail NodeError.Key { err: .InvalidOpCertSignature }
+            }
+            let vrf_pk = aorta_crypto.vrf_public_key(vrf_sk)
+            let vrf_key_hash = aorta_crypto.vrf_key_hash(vrf_pk)
+            .RemoteAgent {
+                vrf_sk,
+                cold_vkey: loaded_oc.cold_vkey,
+                pool_id: aorta_crypto.pool_id_from_vkey(loaded_oc.cold_vkey),
+                vrf_key_hash,
+                opcert: loaded_oc.opcert,
+                agent_socket: agent_socket.clone(),
+                vrf_skey_path: vrf_skey_path.clone(),
+                opcert_path: opcert_path.clone(),
+            }
+        }
+    }
+}
+
+priv fn check_signer_leadership_for_slot(
+    eval_ledger: aorta_ledger.LedgerState,
+    move signer: ForgingSigner,
+    slot: aorta_types.SlotNo,
+) -> (
+    Result<Option<aorta_forger.SlotLeaderWin>, aorta_forger.ForgerError>,
+    ForgingSigner,
+    bool,
+) {
+    match move signer {
+        .Relay => (.Ok(.None), .Relay, false),
+        .Local { creds, paths } => (
+            try aorta_forger.check_pool_leadership_for_slot(eval_ledger, creds, slot),
+            .Local { creds, paths },
+            true,
+        ),
+        .LocalPq { creds, paths } => (
+            try aorta_forger.check_pq_pool_leadership_for_slot(eval_ledger, creds, slot),
+            .LocalPq { creds, paths },
+            true,
+        ),
+        .RemoteAgent { vrf_sk, cold_vkey, pool_id, vrf_key_hash, opcert, agent_socket, vrf_skey_path, opcert_path } => (
+            try aorta_forger.check_vrf_leadership_for_slot(eval_ledger, cold_vkey, vrf_sk, slot),
+            .RemoteAgent { vrf_sk, cold_vkey, pool_id, vrf_key_hash, opcert, agent_socket, vrf_skey_path, opcert_path },
+            true,
+        ),
+    }
+}
+
+priv fn signer_opcert_seq(s: ForgingSigner) -> Option<u64> {
+    match s {
+        .Relay => .None,
+        .Local { creds, .. } => .Some(creds.opcert().sequence_number),
+        .LocalPq { creds, .. } => .Some(creds.opcert().sequence_number),
+        .RemoteAgent { opcert, .. } => .Some(opcert.sequence_number),
+    }
+}
+
+pub fn NodeCore.on_slot_tick(
+    move core: NodeCore,
+    slot: aorta_types.SlotNo,
+) -> (NodeCore, SlotTickOutcome) needs {
+    std.sys.Fs,
+    std.sys.Unix,
+    std.sys.Net,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Stdio,
+} {
+    if slot.raw > core.mempool.eval_slot().raw {
+        match core.state_mode {
+            .FullLedger | .MithrilFullLedger { .. } => sync_mempool_with_disk(mut core, slot),
+            .MithrilConsensusSnapshot { .. } | .MithrilImmutableAnchor { .. } => {},
+        }
+    }
+
+    maybe_transition_genesis_to_praos(mut core, slot)
+
+    if !core.signer.is_block_producer() {
+        sync_metrics_from_state(
+            core.metrics,
+            core.ledger,
+            core.chain_db,
+            core.mempool,
+            core.slot_clock,
+            core.signer,
+            core.max_kes_evolutions,
+            slot,
+        )
+        return (move core, .RelayTick)
+    }
+
+    if core.state_mode is .MithrilImmutableAnchor { .. } {
+        sync_metrics_from_state(
+            core.metrics,
+            core.ledger,
+            core.chain_db,
+            core.mempool,
+            core.slot_clock,
+            core.signer,
+            core.max_kes_evolutions,
+            slot,
+        )
+        return (move core, .ForgeSkipped { slot, reason: "mithril-anchor-no-ledger-snapshot" })
+    }
+
+    let active_tip: aorta_types.Tip = core.ledger.tip
+    let is_battle: bool = match active_tip.point {
+        .Origin => false,
+        .Block { slot: tip_slot, .. } => {
+            if tip_slot.raw > slot.raw {
+                sync_metrics_from_state(
+                    core.metrics,
+                    core.ledger,
+                    core.chain_db,
+                    core.mempool,
+                    core.slot_clock,
+                    core.signer,
+                    core.max_kes_evolutions,
+                    slot,
+                )
+                return (move core, .ForgeSkipped { slot, reason: "tip-ahead-of-slot" })
+            }
+            tip_slot.raw == slot.raw
+        }
+    }
+
+    let parent_ledger: aorta_ledger.LedgerState = if is_battle {
+        match core.prev_ledger_before_tip {
+            .Some(prev) => {
+                if core.ledger.mode == .DiskBackedFull {
+                    let rb_parent = core.ledger.clone()
+                    let rb_res: Result<u64, aorta_ledger.LedgerError> = try {
+                        Result.Ok(rollback_ledger_with_chain_db(mut rb_parent, mut core.chain_db, prev.tip.point)?)
+                    } catch {
+                        err => Result.Err(err),
+                    }
+                    match rb_res {
+                        .Ok(_) => rb_parent,
+                        .Err(_) => prev.clone(),
+                    }
+                } else {
+                    prev.clone()
+                }
+            }
+            .None => {
+                sync_metrics_from_state(
+                    core.metrics,
+                    core.ledger,
+                    core.chain_db,
+                    core.mempool,
+                    core.slot_clock,
+                    core.signer,
+                    core.max_kes_evolutions,
+                    slot,
+                )
+                return (move core, .ForgeSkipped { slot, reason: "no-shared-parent-for-battle" })
+            }
+        }
+    } else {
+        core.ledger.clone()
+    }
+
+    if core.signer is .Relay {
+        sync_metrics_from_state(
+            core.metrics,
+            core.ledger,
+            core.chain_db,
+            core.mempool,
+            core.slot_clock,
+            core.signer,
+            core.max_kes_evolutions,
+            slot,
+        )
+        return (move core, .RelayTick)
+    }
+
+    let rival_summary: Option<aorta_consensus.HeaderSummary> = if is_battle {
+        core.selector.tip_summary()
+    } else {
+        .None
+    }
+
+    let target_epoch = core.ledger.praos_params.slot_epoch(slot)
+    let crosses_epoch: bool = !is_battle && target_epoch.raw > core.ledger.current_epoch.raw
+    if crosses_epoch {
+        let cache_hit: bool = match core.epoch_preview_cache {
+            .Some((cached_tip, cached_ep, _)) => cached_tip == active_tip && cached_ep == target_epoch.raw,
+            .None => false,
+        }
+        if !cache_hit {
+            let preview_parent = core.ledger.clone()
+            if preview_parent.mode == .DiskBackedFull {
+                prefill_epoch_crossing_from_db(
+                    mut preview_parent,
+                    mut core.chain_db,
+                    slot,
+                    false,
+                    .Speculative,
+                )
+            }
+            let preview_eval = aorta_forger.ledger_for_slot(preview_parent, slot)
+            core.epoch_preview_cache = .Some((active_tip, target_epoch.raw, move preview_eval))
+        }
+    }
+
+    let prev_signer = std.mem.replace(mut core.signer, .Relay)
+    let (vrf_win_res, next_signer_mid, is_leader_check): (
+        Result<Option<aorta_forger.SlotLeaderWin>, aorta_forger.ForgerError>,
+        ForgingSigner,
+        bool,
+    ) = if is_battle {
+        let battle_eval = aorta_forger.ledger_for_slot(parent_ledger, slot)
+        check_signer_leadership_for_slot(battle_eval, move prev_signer, slot)
+    } else if crosses_epoch {
+        match core.epoch_preview_cache {
+            .Some((_, _, cached_eval)) => check_signer_leadership_for_slot(cached_eval, move prev_signer, slot),
+            .None => check_signer_leadership_for_slot(core.ledger, move prev_signer, slot),
+        }
+    } else {
+        check_signer_leadership_for_slot(core.ledger, move prev_signer, slot)
+    }
+
+    let has_leios_cert: bool = false
+    let pending_cert_info: Option<(aorta_types.Hash32, Vec<u8>, [u8; 48])> = .None
+    let (next_signer, forged_opt, early_outcome): (ForgingSigner, Option<ForgedEnvelope>, Option<SlotTickOutcome>) =
+        if !is_leader_check {
+            (move next_signer_mid, .None, .Some(.RelayTick))
+        } else {
+            match vrf_win_res {
+                .Err(.PoolNotInGoSnapshot) => {
+                    core.metrics.with_mutex(|mut m| { let _ = m.forge_not_leader.fetch_add(1u64, .Relaxed) })
+                    (move next_signer_mid, .None, .Some(.NotLeader { slot }))
+                }
+                .Err(err) => {
+                    core.metrics.with_mutex(|mut m| { let _ = m.forge_skipped.fetch_add(1u64, .Relaxed) })
+                    if core.last_forge_warn_slot == 0u64 || slot.raw >= core.last_forge_warn_slot + 60u64 {
+                        core.last_forge_warn_slot = slot.raw
+                        core.logger.warn(
+                            "forger",
+                            "leader check skipped due to error",
+                            [kv_u64("slot", slot.raw), kv_str("error", "${err}")],
+                        )
+                    }
+                    (move next_signer_mid, .None, .Some(.ForgeSkipped { slot, reason: "${err}" }))
+                }
+                .Ok(.None) => {
+                    core.metrics.with_mutex(|mut m| { let _ = m.forge_not_leader.fetch_add(1u64, .Relaxed) })
+                    (move next_signer_mid, .None, .Some(.NotLeader { slot }))
+                }
+                .Ok(.Some(win)) => {
+                    core.metrics.with_mutex(|mut m| { let _ = m.forge_is_leader.fetch_add(1u64, .Relaxed) })
+                    let lost_battle: bool = match (rival_summary, signer_opcert_seq(next_signer_mid)) {
+                        (.Some(rival_hdr), .Some(seq)) => !aorta_forger.would_win_slot_battle(win, rival_hdr, seq),
+                        _ => false,
+                    }
+                    if lost_battle {
+                        core.metrics.with_mutex(|mut m| { let _ = m.forge_didnt_adopt.fetch_add(1u64, .Relaxed) })
+                        (move next_signer_mid, .None, .Some(.LostSlotBattle { slot }))
+                    } else {
+                        let forge_parent = if is_battle {
+                            parent_ledger
+                        } else {
+                            core.ledger.clone()
+                        }
+                        let leios_inputs: aorta_forger.LeiosForgeInputs = if core.config.experimental_protocols_enabled
+                            && forge_parent.current_era == .Dijkstra
+                        {
+                            match forge_parent.last_eb_announcement {
+                                .Some(ann) if ann.is_applied => {
+                                    let raw_votes = match (try core.leios_db.get_votes(ann.header_hash)) {
+                                        .Ok(v) => v,
+                                        .Err(_) => Vec.new<(u16, [u8; 48])>(),
+                                    }
+                                    let shares: Vec<aorta_crypto.LeiosVoteShare> = Vec.with_capacity(raw_votes.len())
+                                    for pair in raw_votes {
+                                        shares.push(aorta_crypto.LeiosVoteShare {
+                                            seat_index: pair.0,
+                                            sig_48: pair.1,
+                                        })
+                                    }
+                                    match aorta_forger.try_build_leios_certificate(forge_parent, slot, shares.view_of()) {
+                                        .Some(cert) => {
+                                            pending_cert_info = .Some((ann.header_hash, cert.signers.clone(), cert.signature))
+                                            aorta_forger.LeiosForgeInputs {
+                                                eb_announcement: .None,
+                                                leios_certificate: .Some(cert),
+                                            }
+                                        }
+                                        .None => aorta_forger.LeiosForgeInputs {},
+                                    }
+                                }
+                                _ => aorta_forger.LeiosForgeInputs {},
+                            }
+                        } else {
+                            aorta_forger.LeiosForgeInputs {}
+                        }
+                        has_leios_cert = leios_inputs.leios_certificate.is_some()
+                        let candidate_txs: Vec<aorta_codec.ConwayTx> = if has_leios_cert {
+                            Vec.new()
+                        } else {
+                            match core.state_mode {
+                                .FullLedger | .MithrilFullLedger { .. } => core.mempool.select_txs_for_block(
+                                    core.ledger.pparams.max_block_body_size,
+                                    core.ledger.pparams.max_block_ex_units,
+                                ),
+                                .MithrilConsensusSnapshot { .. } | .MithrilImmutableAnchor { .. } => Vec.new(),
+                            }
+                        }
+                        if forge_parent.mode == .DiskBackedFull {
+                            if !candidate_txs.is_empty() {
+                                for tx in candidate_txs {
+                                    prefill_ledger_keys_from_db(
+                                        mut forge_parent,
+                                        mut core.chain_db,
+                                        aorta_ledger.collect_tx_disk_keys(tx),
+                                        false,
+                                    )
+                                }
+                            }
+                            prefill_epoch_crossing_from_db(
+                                mut forge_parent,
+                                mut core.chain_db,
+                                slot,
+                                false,
+                                .Speculative,
+                            )
+                        }
+                        let ctx = aorta_forger.ParentContext {
+                            active_tip,
+                            parent_ledger: forge_parent,
+                            rival_at_same_slot: rival_summary.clone(),
+                        }
+                        match move next_signer_mid {
+                            .Relay => (.Relay, .None, .Some(.RelayTick)),
+                            .Local { creds, paths } => {
+                                let f_res: Result<(aorta_keys.PoolCredentials, Result<aorta_forger.ForgedBlock, aorta_forger.ForgerError>), aorta_forger.ForgerError> = try {
+                                    Result.Ok(aorta_forger.forge_block_from_context_local_with_leios(
+                                        move creds,
+                                        ctx,
+                                        slot,
+                                        candidate_txs.view_of(),
+                                        leios_inputs,
+                                        core.header_minor_version,
+                                    )?)
+                                } catch {
+                                    err => Result.Err(err),
+                                }
+                                match move f_res {
+                                    .Ok((c_after, .Ok(fb))) => (
+                                        .Local { creds: c_after, paths },
+                                        .Some(ForgedEnvelope {
+                                            slot: fb.slot,
+                                            envelope_wire: fb.envelope_wire,
+                                            included_tx_count: fb.included_tx_count,
+                                        }),
+                                        .None,
+                                    ),
+                                    .Ok((c_after, .Err(fe))) => {
+                                        core.metrics.with_mutex(|mut m| { let _ = m.forge_didnt_adopt.fetch_add(1u64, .Relaxed) })
+                                        (.Local { creds: c_after, paths }, .None, .Some(.ForgeSkipped { slot, reason: "${fe}" }))
+                                    }
+                                    .Err(fe) => {
+                                        core.metrics.with_mutex(|mut m| { let _ = m.forge_didnt_adopt.fetch_add(1u64, .Relaxed) })
+                                        (.Relay, .None, .Some(.ForgeSkipped { slot, reason: "${fe}" }))
+                                    }
+                                }
+                            }
+                            .LocalPq { creds, paths } => {
+                                let ent_res: Result<([u8; 32], [u8; 40]), NodeError> = try {
+                                    Result.Ok(draw_live_pq_forging_entropy()?)
+                                } catch {
+                                    err => Result.Err(err),
+                                }
+                                match ent_res {
+                                    .Err(ent_err) => {
+                                        core.metrics.with_mutex(|mut m| { let _ = m.forge_didnt_adopt.fetch_add(1u64, .Relaxed) })
+                                        (.LocalPq { creds, paths }, .None, .Some(.ForgeSkipped { slot, reason: "${ent_err}" }))
+                                    }
+                                    .Ok((vrf_eval_seed, kes_sign_rnd)) => {
+                                        let f_res: Result<(aorta_keys.PqPoolCredentials, Result<aorta_forger.ForgedPqBlock, aorta_forger.ForgerError>), aorta_forger.ForgerError> = try {
+                                            Result.Ok(aorta_forger.forge_pq_block_from_context_local(
+                                                move creds,
+                                                ctx,
+                                                slot,
+                                                candidate_txs.view_of(),
+                                                vrf_eval_seed,
+                                                kes_sign_rnd,
+                                                core.header_minor_version,
+                                            )?)
+                                        } catch {
+                                            err => Result.Err(err),
+                                        }
+                                        match move f_res {
+                                            .Ok((c_after, .Ok(fb))) => (
+                                                .LocalPq { creds: c_after, paths },
+                                                .Some(ForgedEnvelope {
+                                                    slot: fb.slot,
+                                                    envelope_wire: fb.envelope_wire,
+                                                    included_tx_count: fb.included_tx_count,
+                                                }),
+                                                .None,
+                                            ),
+                                            .Ok((c_after, .Err(fe))) => {
+                                                core.metrics.with_mutex(|mut m| { let _ = m.forge_didnt_adopt.fetch_add(1u64, .Relaxed) })
+                                                (.LocalPq { creds: c_after, paths }, .None, .Some(.ForgeSkipped { slot, reason: "${fe}" }))
+                                            }
+                                            .Err(fe) => {
+                                                core.metrics.with_mutex(|mut m| { let _ = m.forge_didnt_adopt.fetch_add(1u64, .Relaxed) })
+                                                (.Relay, .None, .Some(.ForgeSkipped { slot, reason: "${fe}" }))
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            .RemoteAgent { vrf_sk, cold_vkey, pool_id, vrf_key_hash, opcert, agent_socket, vrf_skey_path, opcert_path } => {
+                                let agent = aorta_keys.KesAgentClient.new(
+                                    agent_socket,
+                                    aorta_keys.PeerPolicy { allowed_uid: .None, allowed_gid: .None },
+                                )
+                                let f_res: Result<aorta_forger.ForgedBlock, aorta_forger.ForgerError> = try {
+                                    Result.Ok(aorta_forger.forge_block_from_context_with_kes_agent_with_leios(
+                                        vrf_sk,
+                                        cold_vkey,
+                                        opcert,
+                                        agent,
+                                        ctx,
+                                        slot,
+                                        candidate_txs.view_of(),
+                                        leios_inputs,
+                                        core.header_minor_version,
+                                    )?)
+                                } catch {
+                                    err => Result.Err(err),
+                                }
+                                match f_res {
+                                    .Ok(fb) => (
+                                        .RemoteAgent { vrf_sk, cold_vkey, pool_id, vrf_key_hash, opcert, agent_socket, vrf_skey_path, opcert_path },
+                                        .Some(ForgedEnvelope {
+                                            slot: fb.slot,
+                                            envelope_wire: fb.envelope_wire,
+                                            included_tx_count: fb.included_tx_count,
+                                        }),
+                                        .None,
+                                    ),
+                                    .Err(fe) => {
+                                        core.metrics.with_mutex(|mut m| { let _ = m.forge_didnt_adopt.fetch_add(1u64, .Relaxed) })
+                                        (
+                                            .RemoteAgent { vrf_sk, cold_vkey, pool_id, vrf_key_hash, opcert, agent_socket, vrf_skey_path, opcert_path },
+                                            .None,
+                                            .Some(.ForgeSkipped { slot, reason: "${fe}" }),
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+    std.mem.replace(mut core.signer, move next_signer).wipe()
+
+    if early_outcome is .Some(out) {
+        sync_metrics_from_state(
+            core.metrics,
+            core.ledger,
+            core.chain_db,
+            core.mempool,
+            core.slot_clock,
+            core.signer,
+            core.max_kes_evolutions,
+            slot,
+        )
+        step_incremental_schedule_scan(mut core, 256u64)
+        return (move core, out)
+    }
+
+    let .Some(forged) = forged_opt else {
+        step_incremental_schedule_scan(mut core, 256u64)
+        return (move core, .NotLeader { slot })
+    }
+
+    core.metrics.with_mutex(|mut m| { let _ = m.forge_forged.fetch_add(1u64, .Relaxed) })
+    let env_wire = forged.envelope_wire.clone()
+    let unused_forged_vote: Option<aorta_ouroboros.LeiosVoteMsg> = .None
+    let adopt_out = on_inbound_block_inner(mut core, forged.envelope_wire, true, .None, mut unused_forged_vote)
+    match adopt_out {
+        .Adopted { block_no, header_hash, .. } => {
+            if pending_cert_info is .Some((ann_rb_hash, cert_signers, cert_sig)) {
+                let _ = (try core.leios_db.put_certificate(forged.slot.raw, ann_rb_hash, cert_signers.view_of(), cert_sig)).ok()
+            }
+            core.metrics.with_mutex(|mut m| {
+                let _ = m.forge_adopted.fetch_add(1u64, .Relaxed)
+                if has_leios_cert {
+                    let _ = m.leios_certs_embedded_total.fetch_add(1u64, .Relaxed)
+                }
+                m.mark_recent_block_forged(block_no.raw)
+            })
+            core.logger.info(
+                "forger",
+                "forged and adopted block",
+                [
+                    kv_u64("slot", forged.slot.raw),
+                    kv_u64("block_no", block_no.raw),
+                    kv_str("hash", header_hash.hex()),
+                    kv_u64("txs", forged.included_tx_count),
+                ],
+            )
+            step_incremental_schedule_scan(mut core, 256u64)
+            (
+                move core,
+                .ForgedAndAdopted {
+                    slot: forged.slot,
+                    block_no,
+                    header_hash,
+                    tx_count: forged.included_tx_count,
+                    envelope_wire: env_wire,
+                },
+            )
+        }
+        _ => {
+            core.metrics.with_mutex(|mut m| { let _ = m.forge_didnt_adopt.fetch_add(1u64, .Relaxed) })
+            step_incremental_schedule_scan(mut core, 256u64)
+            (move core, .ForgeSkipped { slot, reason: "forged-block-not-adopted" })
+        }
+    }
+}
+
+priv fn encode_schedule_cbor(mut enc: cbor.Encoder, snap: ScheduleSnapshot) {
+    enc.array(16u64)
+    enc.text("ok")
+    enc.text("schedule")
+    enc.text(snap.status.as_str())
+    enc.u64(snap.epoch)
+    enc.u64(snap.current_epoch)
+    enc.bool(snap.nonce_locked)
+    enc.text(snap.epoch_nonce_hex)
+    enc.text(snap.pool_id_hex)
+    enc.u64(snap.pool_stake)
+    enc.u64(snap.total_active_stake)
+    enc.u64(snap.progress_permille)
+    enc.u64(snap.total_wins)
+    enc.bool(snap.truncated)
+    enc.text(snap.reason)
+    enc.array(5u64)
+    enc.u64(snap.next_epoch.epoch)
+    enc.text(snap.next_epoch.status.as_str())
+    enc.bool(snap.next_epoch.nonce_locked)
+    enc.u64(snap.next_epoch.total_wins)
+    enc.u64(snap.next_epoch.progress_permille)
+    enc.array(snap.slots.len())
+    for item in snap.slots {
+        enc.array(4u64)
+        enc.u64(item.slot)
+        enc.u64(item.slot_in_epoch)
+        enc.i64(item.utc_ms)
+        enc.text(item.utc_iso)
+    }
+}
+
+priv fn check_signer_leadership_for_slot_params(
+    signer: ForgingSigner,
+    slot: aorta_types.SlotNo,
+    epoch_nonce: aorta_consensus.Nonce,
+    pool_stake: u64,
+    total_active_stake: u64,
+    praos_params: aorta_consensus.PraosParams,
+) -> bool {
+    match signer {
+        .Relay => false,
+        .Local { creds, .. } => {
+            let res: Result<aorta_consensus.LeadershipOutcome, aorta_consensus.ConsensusError> = try {
+                Result.Ok(creds.check_leadership_with_params(
+                    slot,
+                    epoch_nonce,
+                    pool_stake,
+                    total_active_stake,
+                    praos_params,
+                )?)
+            } catch {
+                err => Result.Err(err),
+            }
+            res is .Ok(.Leader { .. })
+        }
+        .LocalPq { .. } => false,
+        .RemoteAgent { vrf_sk, .. } => {
+            let res: Result<aorta_consensus.LeadershipOutcome, aorta_consensus.ConsensusError> = try {
+                Result.Ok(aorta_consensus.check_slot_leadership(
+                    slot,
+                    epoch_nonce,
+                    vrf_sk,
+                    pool_stake,
+                    total_active_stake,
+                    praos_params.active_slots_coeff,
+                )?)
+            } catch {
+                err => Result.Err(err),
+            }
+            res is .Ok(.Leader { .. })
+        }
+    }
+}
+
+priv fn select_incremental_target(
+    m: NodeMetrics,
+    inp: ScheduleWorkerInput,
+) -> Option<(u64, aorta_consensus.Nonce, u64, u64)> {
+    if inp.cur_in_go && inp.cur_pool_stake > 0u64 && inp.cur_total_stake > 0u64 {
+        let cur_ok: bool = match m.read_schedule_cache(inp.current_epoch) {
+            .Some(entry) => entry.epoch == inp.current_epoch
+                && entry.epoch_nonce == inp.cur_epoch_nonce
+                && entry.pool_id == inp.pool_id
+                && entry.vrf_key_hash == inp.vrf_key_hash
+                && entry.pool_stake == inp.cur_pool_stake
+                && entry.total_active_stake == inp.cur_total_stake
+                && !(entry.rollback_seq < inp.rollback_seq && inp.current_epoch >= inp.rollback_epoch),
+            .None => false,
+        }
+        if !cur_ok {
+            return .Some((inp.current_epoch, inp.cur_epoch_nonce, inp.cur_pool_stake, inp.cur_total_stake))
+        }
+    }
+    if inp.next_locked && inp.next_in_go && inp.next_pool_stake > 0u64 && inp.next_total_stake > 0u64 {
+        let next_ep: u64 = inp.current_epoch + 1u64
+        let next_ok: bool = match m.read_schedule_cache(next_ep) {
+            .Some(entry) => entry.epoch == next_ep
+                && entry.epoch_nonce == inp.next_epoch_nonce
+                && entry.pool_id == inp.pool_id
+                && entry.vrf_key_hash == inp.vrf_key_hash
+                && entry.pool_stake == inp.next_pool_stake
+                && entry.total_active_stake == inp.next_total_stake
+                && !(entry.rollback_seq < inp.rollback_seq && next_ep >= inp.rollback_epoch),
+            .None => false,
+        }
+        if !next_ok {
+            return .Some((next_ep, inp.next_epoch_nonce, inp.next_pool_stake, inp.next_total_stake))
+        }
+    }
+    .None
+}
+
+priv fn step_incremental_schedule_scan(
+    mut core: NodeCore,
+    batch_slots: u64,
+) {
+    if !core.signer.is_block_producer() {
+        core.schedule_inc_scan = .None
+        return ()
+    }
+    if core.signer is .LocalPq { .. } {
+        core.schedule_inc_scan = .None
+        return ()
+    }
+    let worker_active: bool = core.metrics.with_mutex(|mut m| m.schedule_is_worker_active())
+    if worker_active {
+        core.schedule_inc_scan = .None
+        return ()
+    }
+    let inp_opt: Option<ScheduleWorkerInput> = core.metrics.with_mutex(|mut m| m.read_schedule_input())
+    let .Some(inp) = inp_opt else {
+        return ()
+    }
+    let target_opt: Option<(u64, aorta_consensus.Nonce, u64, u64)> = core.metrics.with_mutex(|mut m| {
+        select_incremental_target(m, inp)
+    })
+    let .Some((target_ep, ep_nonce, p_stake, tot_stake)) = target_opt else {
+        core.schedule_inc_scan = .None
+        return ()
+    }
+    let .Some(start_slot) = aorta_forger.epoch_start_slot(
+        core.ledger.praos_params,
+        aorta_types.EpochNo { raw: target_ep },
+    ) else {
+        core.schedule_inc_scan = .None
+        return ()
+    }
+    let ep_len: u64 = core.ledger.praos_params.epoch_length
+    if ep_len == 0u64 {
+        core.schedule_inc_scan = .None
+        return ()
+    }
+
+    let scan: IncrementalScheduleScan = match core.schedule_inc_scan {
+        .Some(prev) if prev.epoch == target_ep
+            && prev.rollback_seq == inp.rollback_seq
+            && prev.epoch_nonce == ep_nonce
+            && prev.pool_id == inp.pool_id
+            && prev.vrf_key_hash == inp.vrf_key_hash
+            && prev.pool_stake == p_stake
+            && prev.total_active_stake == tot_stake
+            && prev.start_slot == start_slot
+            && prev.epoch_len == ep_len => prev.clone(),
+        _ => IncrementalScheduleScan {
+            epoch: target_ep,
+            rollback_seq: inp.rollback_seq,
+            epoch_nonce: ep_nonce,
+            pool_id: inp.pool_id,
+            vrf_key_hash: inp.vrf_key_hash,
+            pool_stake: p_stake,
+            total_active_stake: tot_stake,
+            start_slot,
+            epoch_len: ep_len,
+            next_offset: 0u64,
+            wins: Vec.new(),
+        },
+    }
+    core.schedule_inc_scan = .None
+
+    let end_off: u64 = if scan.next_offset + batch_slots < scan.epoch_len {
+        scan.next_offset + batch_slots
+    } else {
+        scan.epoch_len
+    }
+    for off in scan.next_offset..end_off {
+        let sl = aorta_types.SlotNo { raw: scan.start_slot + off }
+        if check_signer_leadership_for_slot_params(
+            core.signer,
+            sl,
+            scan.epoch_nonce,
+            scan.pool_stake,
+            scan.total_active_stake,
+            core.ledger.praos_params,
+        ) {
+            scan.wins.push(sl.raw)
+        }
+    }
+    scan.next_offset = end_off
+
+    if scan.next_offset >= scan.epoch_len {
+        core.metrics.with_mutex(|mut m| {
+            m.write_schedule_cache(
+                scan.epoch,
+                scan.rollback_seq,
+                scan.epoch_nonce,
+                scan.pool_id,
+                scan.vrf_key_hash,
+                scan.pool_stake,
+                scan.total_active_stake,
+                scan.wins.view_of(),
+            )
+            m.set_schedule_computing_progress(false, scan.epoch, 1_000u64)
+        })
+        core.schedule_inc_scan = .None
+    } else {
+        let pm: u64 = (scan.next_offset * 1_000u64) / scan.epoch_len
+        let scan_ep: u64 = scan.epoch
+        core.metrics.with_mutex(|mut m| m.set_schedule_computing_progress(true, scan_ep, pm))
+        core.schedule_inc_scan = .Some(move scan)
+    }
+}
+
+priv fn compute_schedule_for_small_epoch(
+    metrics: std.sync.Shared<std.sync.Mutex<NodeMetrics>>,
+    ledger: aorta_ledger.LedgerState,
+    signer: ForgingSigner,
+    target_ep: u64,
+    expected_nonce: aorta_consensus.Nonce,
+    p_stake: u64,
+    tot_stake: u64,
+    in_go: bool,
+    inp: ScheduleWorkerInput,
+) {
+    if !in_go || p_stake == 0u64 || tot_stake == 0u64 {
+        return ()
+    }
+    let already: bool = metrics.with_mutex(|mut m| {
+        match m.read_schedule_cache(target_ep) {
+            .Some(entry) => entry.epoch == target_ep
+                && entry.epoch_nonce == expected_nonce
+                && entry.pool_id == inp.pool_id
+                && entry.vrf_key_hash == inp.vrf_key_hash
+                && entry.pool_stake == p_stake
+                && entry.total_active_stake == tot_stake
+                && !(entry.rollback_seq < inp.rollback_seq && target_ep >= inp.rollback_epoch),
+            .None => false,
+        }
+    })
+    if already {
+        return ()
+    }
+    let ep = aorta_types.EpochNo { raw: target_ep }
+    let sched_res: Result<aorta_forger.EpochLeaderSchedule, aorta_forger.ForgerError> = try {
+        match signer {
+            .Local { creds, .. } => Result.Ok(aorta_forger.compute_epoch_schedule(ledger, creds, ep, .None)?),
+            .LocalPq { creds, .. } => Result.Ok(aorta_forger.compute_pq_epoch_schedule(ledger, creds, ep, .None)?),
+            .RemoteAgent { vrf_sk, cold_vkey, .. } => {
+                Result.Ok(aorta_forger.compute_epoch_schedule_for_keys(ledger, cold_vkey, vrf_sk, ep, .None)?)
+            }
+            .Relay => fail aorta_forger.ForgerError.PoolNotInGoSnapshot,
+        }
+    } catch {
+        err => Result.Err(err),
+    }
+    if sched_res is .Ok(sched) {
+        let win_raw: Vec<u64> = Vec.with_capacity(sched.wins.len())
+        for w in sched.wins {
+            win_raw.push(w.slot.raw)
+        }
+        metrics.with_mutex(|mut m| {
+            m.write_schedule_cache(
+                target_ep,
+                inp.rollback_seq,
+                expected_nonce,
+                inp.pool_id,
+                inp.vrf_key_hash,
+                p_stake,
+                tot_stake,
+                win_raw.view_of(),
+            )
+        })
+    }
+}
+
+priv fn prewarm_small_epoch_schedules(
+    metrics: std.sync.Shared<std.sync.Mutex<NodeMetrics>>,
+    ledger: aorta_ledger.LedgerState,
+    signer: ForgingSigner,
+) {
+    if !signer.is_block_producer() {
+        return ()
+    }
+    if ledger.praos_params.epoch_length == 0u64 || ledger.praos_params.epoch_length > 2_000u64 {
+        return ()
+    }
+    let inp_opt: Option<ScheduleWorkerInput> = metrics.with_mutex(|mut m| m.read_schedule_input())
+    let .Some(inp) = inp_opt else {
+        return ()
+    }
+    if inp.current_epoch >= inp.praos_params.shelley_start_epoch {
+        compute_schedule_for_small_epoch(
+            metrics,
+            ledger,
+            signer,
+            inp.current_epoch,
+            inp.cur_epoch_nonce,
+            inp.cur_pool_stake,
+            inp.cur_total_stake,
+            inp.cur_in_go,
+            inp,
+        )
+    }
+    if inp.next_locked {
+        compute_schedule_for_small_epoch(
+            metrics,
+            ledger,
+            signer,
+            inp.current_epoch + 1u64,
+            inp.next_epoch_nonce,
+            inp.next_pool_stake,
+            inp.next_total_stake,
+            inp.next_in_go,
+            inp,
+        )
+    }
+}

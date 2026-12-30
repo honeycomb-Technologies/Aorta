@@ -16,27 +16,6 @@ priv const ZSTD_STREAM_STEP_OUT: u64 = 262_144u64
 
 pub const CONSENSUS_SNAPSHOT_FILE_NAME: str = "consensus_snapshot.cbor"
 
-priv fn compare_str_lex(a: str, b: str) -> std.Ordering {
-    let ba: [u8] = std.bytes.of_str(a).view_of()
-    let bb: [u8] = std.bytes.of_str(b).view_of()
-    let n: u64 = if ba.len() < bb.len() { ba.len() } else { bb.len() }
-    for i in 0u64..n {
-        if ba[i] < bb[i] {
-            return .Less
-        }
-        if ba[i] > bb[i] {
-            return .Greater
-        }
-    }
-    if ba.len() < bb.len() {
-        .Less
-    } else if ba.len() > bb.len() {
-        .Greater
-    } else {
-        .Equal
-    }
-}
-
 priv fn is_safe_manifest_path(p: str) -> bool {
     if p.is_empty() || p.starts_with("/") || p.contains("..") || p.contains("\\") {
         return false
@@ -81,7 +60,7 @@ pub fn parse_ancillary_manifest_json(raw: [u8]) -> AncillaryManifest fails { Mit
         }
     }
     entries.sort_by(|a: (str, str), b: (str, str)| -> std.Ordering {
-        compare_str_lex(a.0, b.0)
+        std.text.cmp(a.0, b.0)
     })
 
     let sig_hex: str = json_field_str(c, "signature", "ancillary_manifest")?
@@ -106,7 +85,7 @@ pub fn compute_ancillary_manifest_digest(
 ) -> aorta_types.Hash32 {
     let sorted: Vec<(str, str)> = manifest.data.clone()
     sorted.sort_by(|a: (str, str), b: (str, str)| -> std.Ordering {
-        compare_str_lex(a.0, b.0)
+        std.text.cmp(a.0, b.0)
     })
     let buf = std.bytes.Bytes.with_capacity(512u64)
     for pair in sorted {
@@ -137,11 +116,17 @@ pub fn AncillaryManifest.lookup_digest(manifest: AncillaryManifest, rel_path: st
     .None
 }
 
+pub enum TablesMode {
+    StopBeforeTables,
+    StreamToBase { ledger_dir: str },
+}
+
 priv enum AncillaryEntryTarget {
     Ignore,
     Manifest,
     State { path: str },
     Meta { path: str },
+    Tables { path: str },
     Immutable { path: str },
 }
 
@@ -164,7 +149,7 @@ priv fn is_ancillary_immutable_path(clean: str) -> bool {
             || clean.ends_with(".secondary"))
 }
 
-priv fn classify_ancillary_entry(raw_path: str) -> AncillaryEntryTarget {
+priv fn classify_ancillary_entry(raw_path: str, stream_tables: bool) -> AncillaryEntryTarget {
     let clean: str = strip_leading_dotslash(raw_path)
     if clean == "ancillary_manifest.json" {
         .Manifest
@@ -172,6 +157,8 @@ priv fn classify_ancillary_entry(raw_path: str) -> AncillaryEntryTarget {
         .State { path: clean }
     } else if is_ledger_meta_path(clean) {
         .Meta { path: clean }
+    } else if stream_tables && is_ledger_tables_path(clean) {
+        .Tables { path: clean }
     } else if is_ancillary_immutable_path(clean) {
         .Immutable { path: clean }
     } else {
@@ -184,7 +171,37 @@ priv fn is_required_non_tables_manifest_path(p: str) -> bool {
         && (is_ledger_state_path(p) || is_ledger_meta_path(p) || is_ancillary_immutable_path(p))
 }
 
-pub struct AncillaryStreamExtractor {
+priv fn parse_slot_from_ledger_path(clean_path: str) -> u64 fails { MithrilError } {
+    let bs: [u8] = std.bytes.of_str(clean_path).view_of()
+    if bs.len() < 10u64 || !clean_path.starts_with("ledger/") {
+        fail MithrilError.AncillaryLedgerStateError {
+            reason: "unexpected ledger path '${clean_path}'",
+        }
+    }
+    let idx: u64 = 7u64
+    let val: u64 = 0u64
+    let digits: u64 = 0u64
+    while idx < bs.len() && bs[idx] != 0x2fu8 {
+        let c: u8 = bs[idx]
+        if c < 0x30u8 || c > 0x39u8 {
+            fail MithrilError.AncillaryLedgerStateError {
+                reason: "non-digit slot in ledger path '${clean_path}'",
+            }
+        }
+        val = val * 10u64 + (c - 0x30u8).to_u64()
+        digits += 1u64
+        idx += 1u64
+    }
+    if digits == 0u64 {
+        fail MithrilError.AncillaryLedgerStateError {
+            reason: "empty slot in ledger path '${clean_path}'",
+        }
+    }
+    val
+}
+
+pub linear struct AncillaryStreamExtractor {
+    priv mode: TablesMode,
     priv dec: std.compress.zstd.Decoder,
     priv reader: tar.Reader,
     priv active: AncillaryEntryTarget,
@@ -197,18 +214,28 @@ pub struct AncillaryStreamExtractor {
     priv meta_bytes: Option<Vec<u8>>,
     priv immutable_files: Vec<(str, Vec<u8>)>,
     priv completed_paths: std.Set<str>,
+    priv tables_path: Option<str>,
+    priv tables_sha256_hasher: Option<aorta_crypto.Sha256Hasher>,
+    priv tables_sha256_final: Option<aorta_types.Hash32>,
+    priv tables_parser: Option<UtxoTablesStreamParser>,
+    priv tables_writer: Option<aorta_storage.SortedBaseWriter>,
     priv compressed_bytes_read: u64,
     priv tar_finished: bool,
     priv ready_to_stop: bool,
 }
 
-pub fn AncillaryStreamExtractor.new() -> AncillaryStreamExtractor {
+pub fn AncillaryStreamExtractor.new(mode: TablesMode) -> AncillaryStreamExtractor {
+    let max_out: u64 = match mode {
+        .StopBeforeTables => MAX_ANCILLARY_STREAM_OUT_BYTES,
+        .StreamToBase { .. } => MAX_ANCILLARY_FULL_STREAM_OUT_BYTES,
+    }
     let zopts = std.compress.zstd.DecodeOptions {
-        max_out: MAX_ANCILLARY_STREAM_OUT_BYTES,
+        max_out,
         max_window: 33_554_432u64,
         reject_large_window: false,
     }
     AncillaryStreamExtractor {
+        mode: mode.clone(),
         dec: std.compress.zstd.Decoder.with_options(zopts),
         reader: tar.Reader.with_options(tar.Options.extract()),
         active: .Ignore,
@@ -221,6 +248,11 @@ pub fn AncillaryStreamExtractor.new() -> AncillaryStreamExtractor {
         meta_bytes: .None,
         immutable_files: Vec.new(),
         completed_paths: std.Set.new(),
+        tables_path: .None,
+        tables_sha256_hasher: .None,
+        tables_sha256_final: .None,
+        tables_parser: .None,
+        tables_writer: .None,
         compressed_bytes_read: 0u64,
         tar_finished: false,
         ready_to_stop: false,
@@ -229,10 +261,6 @@ pub fn AncillaryStreamExtractor.new() -> AncillaryStreamExtractor {
 
 pub fn AncillaryStreamExtractor.is_ready_to_stop(ex: AncillaryStreamExtractor) -> bool {
     ex.ready_to_stop || ex.tar_finished
-}
-
-pub fn AncillaryStreamExtractor.compressed_bytes_read(ex: AncillaryStreamExtractor) -> u64 {
-    ex.compressed_bytes_read
 }
 
 priv fn check_all_required_completed(ex: AncillaryStreamExtractor) -> bool {
@@ -266,7 +294,8 @@ priv fn append_bounded_slice(
 
 priv fn AncillaryStreamExtractor.drain_tar(
     mut ex: AncillaryStreamExtractor,
-) fails { MithrilError } {
+) needs { std.sys.Fs } fails { MithrilError } {
+    let stream_tables: bool = ex.mode is .StreamToBase { .. }
     loop {
         if ex.ready_to_stop || ex.tar_finished {
             break
@@ -287,7 +316,36 @@ priv fn AncillaryStreamExtractor.drain_tar(
                 if header.kind == .Directory {
                     ex.active = .Ignore
                 } else if header.kind == .Regular {
-                    ex.active = classify_ancillary_entry(header.path)
+                    let target = classify_ancillary_entry(header.path, stream_tables)
+                    if target is .Tables { path } {
+                        if ex.mode is .StreamToBase { ledger_dir } {
+                            if ex.tables_path is .Some(_) {
+                                fail MithrilError.ArchiveError {
+                                    message: "duplicate ledger tables file '${path}' in ancillary archive",
+                                }
+                            }
+                            let slot: u64 = parse_slot_from_ledger_path(path)?
+                            let hasher = aorta_crypto.Sha256Hasher.new()
+                            let w: aorta_storage.SortedBaseWriter = try {
+                                aorta_storage.SortedBaseWriter.create(
+                                    ledger_dir,
+                                    aorta_storage.UTXO_BASE_STEM,
+                                    slot,
+                                    34u32,
+                                )?
+                            } catch {
+                                err => fail MithrilError.Storage { err },
+                            }
+                            ex.tables_path = .Some(path.clone())
+                            ex.tables_sha256_hasher = .Some(move hasher)
+                            ex.tables_parser = .Some(UtxoTablesStreamParser.new())
+                            let old_w = std.mem.replace(mut ex.tables_writer, .Some(move w))
+                            if move old_w is .Some(prev) {
+                                prev.abort()
+                            }
+                        }
+                    }
+                    ex.active = move target
                 } else {
                     fail MithrilError.ArchiveError {
                         message: "forbidden non-regular tar entry '${header.path}' in ancillary archive",
@@ -305,6 +363,33 @@ priv fn AncillaryStreamExtractor.drain_tar(
                         .State { path } => append_bounded_slice(mut ex.active_buf, slice, MAX_ANCILLARY_STATE_BYTES, path)?,
                         .Meta { path } => append_bounded_slice(mut ex.active_buf, slice, MAX_ANCILLARY_META_BYTES, path)?,
                         .Immutable { path } => append_bounded_slice(mut ex.active_buf, slice, MAX_ANCILLARY_IMMUTABLE_FILE_BYTES, path)?,
+                        .Tables { .. } => {
+                            let .Some(hasher) = std.mem.replace(mut ex.tables_sha256_hasher, .None) else {
+                                fail MithrilError.ArchiveError { message: "tables sha256 hasher missing" }
+                            }
+                            let .Some(parser) = std.mem.replace(mut ex.tables_parser, .None) else {
+                                fail MithrilError.ArchiveError { message: "tables parser missing" }
+                            }
+                            let .Some(writer) = std.mem.replace(mut ex.tables_writer, .None) else {
+                                fail MithrilError.ArchiveError { message: "tables SortedBaseWriter missing" }
+                            }
+                            let step_res: Result<(), MithrilError> = try {
+                                hasher.update(slice)
+                                parser.push(slice, mut writer)?
+                                Result.Ok(())
+                            } catch {
+                                err => Result.Err(err),
+                            }
+                            ex.tables_sha256_hasher = .Some(move hasher)
+                            ex.tables_parser = .Some(move parser)
+                            let prev_w = std.mem.replace(mut ex.tables_writer, .Some(move writer))
+                            if move prev_w is .Some(pw) {
+                                pw.abort()
+                            }
+                            if step_res is .Err(err) {
+                                fail err
+                            }
+                        }
                         .Ignore => {},
                     }
                 }
@@ -320,9 +405,11 @@ priv fn AncillaryStreamExtractor.drain_tar(
                                 message: "duplicate ancillary_manifest.json in ancillary archive",
                             }
                         }
-                        let parsed = parse_ancillary_manifest_json(finished_buf.view_of())?
+                        if ex.mode is .StopBeforeTables {
+                            let parsed = parse_ancillary_manifest_json(finished_buf.view_of())?
+                            ex.parsed_manifest = .Some(move parsed)
+                        }
                         ex.manifest_raw = .Some(move finished_buf)
-                        ex.parsed_manifest = .Some(move parsed)
                     }
                     .State { path } => {
                         if ex.state_bytes is .Some(_) {
@@ -343,8 +430,19 @@ priv fn AncillaryStreamExtractor.drain_tar(
                         let _ = ex.completed_paths.insert(path.clone())
                         ex.immutable_files.push((path, move finished_buf))
                     }
+                    .Tables { .. } => {
+                        let .Some(hasher) = std.mem.replace(mut ex.tables_sha256_hasher, .None) else {
+                            fail MithrilError.ArchiveError { message: "tables sha256 hasher missing at EntryEnd" }
+                        }
+                        let .Some(parser) = std.mem.replace(mut ex.tables_parser, .None) else {
+                            fail MithrilError.ArchiveError { message: "tables parser missing at EntryEnd" }
+                        }
+                        let _ = parser.finish()?
+                        let digest: aorta_types.Hash32 = hasher.finish()
+                        ex.tables_sha256_final = .Some(digest)
+                    }
                 }
-                if check_all_required_completed(ex) {
+                if ex.mode is .StopBeforeTables && check_all_required_completed(ex) {
                     ex.ready_to_stop = true
                     break
                 }
@@ -356,7 +454,7 @@ priv fn AncillaryStreamExtractor.drain_tar(
 pub fn AncillaryStreamExtractor.push_compressed(
     mut ex: AncillaryStreamExtractor,
     chunk: [u8],
-) -> bool fails { MithrilError } {
+) -> bool needs { std.sys.Fs } fails { MithrilError } {
     if ex.is_ready_to_stop() {
         return true
     }
@@ -382,67 +480,280 @@ pub fn AncillaryStreamExtractor.push_compressed(
     ex.is_ready_to_stop()
 }
 
-pub fn AncillaryStreamExtractor.finish(
+pub fn AncillaryStreamExtractor.abort(
+    move ex: AncillaryStreamExtractor,
+) needs { std.sys.Fs } {
+    let AncillaryStreamExtractor {
+        mode: _,
+        dec: _,
+        reader: _,
+        active: _,
+        active_buf: _,
+        manifest_raw: _,
+        parsed_manifest: _,
+        state_path: _,
+        state_bytes: _,
+        meta_path: _,
+        meta_bytes: _,
+        immutable_files: _,
+        completed_paths: _,
+        tables_path: _,
+        tables_sha256_hasher: _,
+        tables_sha256_final: _,
+        tables_parser: _,
+        tables_writer,
+        compressed_bytes_read: _,
+        tar_finished: _,
+        ready_to_stop: _,
+    } = ex
+    if move tables_writer is .Some(w) {
+        w.abort()
+    }
+}
+
+priv fn AncillaryStreamExtractor.flush_eof(
     mut ex: AncillaryStreamExtractor,
+) needs { std.sys.Fs } fails { MithrilError } {
+    let plain: Vec<u8> = Vec.new()
+    let produced: u64 = try {
+        ex.dec.finish_reuse(mut plain)?
+    } catch {
+        err => fail MithrilError.ArchiveError { message: "ancillary zstd finish error: ${err}" },
+    }
+    if produced > 0u64 {
+        ex.reader.push(plain.view_of())
+    }
+    ex.reader.finish()
+    ex.drain_tar()?
+}
+
+pub fn AncillaryStreamExtractor.finish_bundle(
+    move ex: AncillaryStreamExtractor,
     reached_eof: bool,
-) -> ExtractedAncillaryBundle fails { MithrilError } {
+) -> ExtractedAncillaryBundle needs { std.sys.Fs } fails { MithrilError } {
     let stopped_early: bool = ex.ready_to_stop && !ex.tar_finished
-    if reached_eof && !ex.ready_to_stop && !ex.tar_finished {
-        let plain: Vec<u8> = Vec.new()
-        let produced: u64 = try {
-            ex.dec.finish_reuse(mut plain)?
-        } catch {
-            err => fail MithrilError.ArchiveError { message: "ancillary zstd finish error: ${err}" },
+    let flush_res: Result<(), MithrilError> = try {
+        if reached_eof && !ex.ready_to_stop && !ex.tar_finished {
+            ex.flush_eof()?
         }
-        if produced > 0u64 {
-            ex.reader.push(plain.view_of())
-        }
-        ex.reader.finish()
-        ex.drain_tar()?
+        Result.Ok(())
+    } catch {
+        err => Result.Err(err),
     }
 
-    let .Some(manifest_raw) = std.mem.replace(mut ex.manifest_raw, .None) else {
-        fail MithrilError.ArchiveError { message: "ancillary archive missing ancillary_manifest.json" }
-    }
-    let .Some(state_path) = std.mem.replace(mut ex.state_path, .None) else {
-        fail MithrilError.ArchiveError { message: "ancillary archive missing ledger/<slot>/state" }
-    }
-    let .Some(state_bytes) = std.mem.replace(mut ex.state_bytes, .None) else {
-        fail MithrilError.ArchiveError { message: "ancillary archive missing ledger/<slot>/state bytes" }
-    }
-    let meta_path: Option<str> = std.mem.replace(mut ex.meta_path, .None)
-    let meta_bytes: Option<Vec<u8>> = std.mem.replace(mut ex.meta_bytes, .None)
-    let immutable_files: Vec<(str, Vec<u8>)> = std.mem.replace(mut ex.immutable_files, Vec.new())
-
-    ExtractedAncillaryBundle {
+    let AncillaryStreamExtractor {
+        mode: _,
+        dec: _,
+        reader: _,
+        active: _,
+        active_buf: _,
         manifest_raw,
+        parsed_manifest: _,
         state_path,
         state_bytes,
         meta_path,
         meta_bytes,
         immutable_files,
-        compressed_bytes_read: ex.compressed_bytes_read,
+        completed_paths: _,
+        tables_path: _,
+        tables_sha256_hasher: _,
+        tables_sha256_final: _,
+        tables_parser: _,
+        tables_writer,
+        compressed_bytes_read,
+        tar_finished: _,
+        ready_to_stop: _,
+    } = ex
+
+    if move tables_writer is .Some(w) {
+        w.abort()
+    }
+    flush_res?
+
+    let .Some(mraw) = move manifest_raw else {
+        fail MithrilError.ArchiveError { message: "ancillary archive missing ancillary_manifest.json" }
+    }
+    let .Some(spath) = move state_path else {
+        fail MithrilError.ArchiveError { message: "ancillary archive missing ledger/<slot>/state" }
+    }
+    let .Some(sbytes) = move state_bytes else {
+        fail MithrilError.ArchiveError { message: "ancillary archive missing ledger/<slot>/state bytes" }
+    }
+
+    ExtractedAncillaryBundle {
+        manifest_raw: move mraw,
+        state_path: move spath,
+        state_bytes: move sbytes,
+        meta_path,
+        meta_bytes,
+        immutable_files,
+        compressed_bytes_read,
         stopped_before_tables: stopped_early,
     }
 }
 
-pub fn extract_ancillary_from_compressed_bytes(
+pub fn AncillaryStreamExtractor.finish_full(
+    move ex: AncillaryStreamExtractor,
+    avk: AncillaryVerificationKey,
+) -> ExtractedFullAncillaryBundle needs { std.sys.Fs } fails { MithrilError } {
+    let flush_res: Result<(), MithrilError> = try {
+        if !ex.tar_finished {
+            ex.flush_eof()?
+        }
+        Result.Ok(())
+    } catch {
+        err => Result.Err(err),
+    }
+
+    let AncillaryStreamExtractor {
+        mode: _,
+        dec: _,
+        reader: _,
+        active: _,
+        active_buf: _,
+        manifest_raw,
+        parsed_manifest: _,
+        state_path,
+        state_bytes,
+        meta_path,
+        meta_bytes,
+        immutable_files,
+        completed_paths: _,
+        tables_path,
+        tables_sha256_hasher: _,
+        tables_sha256_final,
+        tables_parser: _,
+        tables_writer,
+        compressed_bytes_read,
+        tar_finished: _,
+        ready_to_stop: _,
+    } = ex
+
+    if flush_res is .Err(err) {
+        if move tables_writer is .Some(w) {
+            w.abort()
+        }
+        fail err
+    }
+
+    let verify_res: Result<(ExtractedAncillaryBundle, str, Option<str>, Option<aorta_types.Hash32>), MithrilError> = try {
+        let .Some(mraw) = move manifest_raw else {
+            fail MithrilError.ArchiveError { message: "ancillary archive missing ancillary_manifest.json" }
+        }
+        let .Some(spath) = move state_path else {
+            fail MithrilError.ArchiveError { message: "ancillary archive missing ledger/<slot>/state" }
+        }
+        let .Some(sbytes) = move state_bytes else {
+            fail MithrilError.ArchiveError { message: "ancillary archive missing ledger/<slot>/state bytes" }
+        }
+        let base = ExtractedAncillaryBundle {
+            manifest_raw: move mraw,
+            state_path: move spath,
+            state_bytes: move sbytes,
+            meta_path: move meta_path,
+            meta_bytes: move meta_bytes,
+            immutable_files: move immutable_files,
+            compressed_bytes_read,
+            stopped_before_tables: false,
+        }
+        let (manifest, state_sha) = verify_extracted_ancillary_bundle(base, avk)?
+
+        let checked_tpath: Option<str> = move tables_path
+        let checked_tsha: Option<aorta_types.Hash32> = tables_sha256_final
+        if checked_tpath is .Some(tp) {
+            let .Some(actual_hash) = checked_tsha else {
+                fail MithrilError.ArchiveError { message: "tables entry '${tp}' did not complete cleanly" }
+            }
+            let .Some(expected_hex) = manifest.lookup_digest(tp) else {
+                fail MithrilError.DigestMismatch {
+                    file_name: tp.clone(),
+                    expected: "<present in signed manifest>",
+                    actual: actual_hash.hex(),
+                }
+            }
+            let actual_hex: str = actual_hash.hex()
+            if actual_hex != expected_hex {
+                fail MithrilError.DigestMismatch {
+                    file_name: tp.clone(),
+                    expected: expected_hex,
+                    actual: actual_hex,
+                }
+            }
+        }
+        Result.Ok((move base, state_sha, move checked_tpath, checked_tsha))
+    } catch {
+        err => Result.Err(err),
+    }
+
+    let (base, state_sha256_hex, verified_tpath, verified_tsha) = match move verify_res {
+        .Ok(tuple) => move tuple,
+        .Err(err) => {
+            if move tables_writer is .Some(w) {
+                w.abort()
+            }
+            fail err
+        }
+    }
+
+    let utxo_meta: Option<aorta_storage.SortedBaseMeta> = match (move tables_writer, verified_tsha) {
+        (.Some(w), .Some(sha)) => {
+            let m: aorta_storage.SortedBaseMeta = try {
+                w.finish(sha)?
+            } catch {
+                err => fail MithrilError.Storage { err },
+            }
+            .Some(move m)
+        }
+        (.Some(w), .None) => {
+            w.abort()
+            .None
+        }
+        (.None, _) => .None,
+    }
+    let tables_sha256_hex: Option<str> = match verified_tsha {
+        .Some(h) => .Some(h.hex()),
+        .None => .None,
+    }
+
+    ExtractedFullAncillaryBundle {
+        base: move base,
+        state_sha256_hex,
+        tables_path: move verified_tpath,
+        tables_sha256_hex,
+        utxo_meta: move utxo_meta,
+    }
+}
+
+pub fn extract_full_ancillary_from_compressed_bytes(
     compressed: [u8],
     chunk_size: u64,
-) -> ExtractedAncillaryBundle fails { MithrilError } {
-    let step: u64 = if chunk_size == 0u64 { 65_536u64 } else { chunk_size }
-    let ex = AncillaryStreamExtractor.new()
+    ledger_dir: str,
+    avk: AncillaryVerificationKey,
+) -> ExtractedFullAncillaryBundle needs { std.sys.Fs } fails { MithrilError } {
+    let step: u64 = if chunk_size == 0u64 { 16_384u64 } else { chunk_size }
+    let ex = AncillaryStreamExtractor.new(.StreamToBase { ledger_dir: ledger_dir.clone() })
     let pos: u64 = 0u64
-    let stopped: bool = false
-    while pos < compressed.len() {
-        let end: u64 = if compressed.len() - pos < step { compressed.len() } else { pos + step }
-        if ex.push_compressed(compressed[pos..end])? {
-            stopped = true
+    let n: u64 = compressed.len()
+    let push_err: Option<MithrilError> = .None
+    while pos < n {
+        let end: u64 = if pos + step < n { pos + step } else { n }
+        let res: Result<(), MithrilError> = try {
+            let _ = ex.push_compressed(compressed[pos..end])?
+            Result.Ok(())
+        } catch {
+            err => Result.Err(err),
+        }
+        if res is .Err(err) {
+            push_err = .Some(err)
             break
         }
         pos = end
     }
-    ex.finish(!stopped)?
+    if push_err is .Some(err) {
+        ex.abort()
+        fail err
+    }
+    ex.finish_full(avk)?
 }
 
 pub fn verify_extracted_ancillary_bundle(
@@ -525,6 +836,70 @@ priv fn cbor_u64(mut dec: cbor.Decoder, data: [u8], ctx: str) -> u64 fails { Mit
     }
 }
 
+priv fn cbor_i64(mut dec: cbor.Decoder, data: [u8], ctx: str) -> i64 fails { MithrilError } {
+    try {
+        dec.i64(data)?
+    } catch {
+        err => fail cbor_err(ctx, err),
+    }
+}
+
+priv fn cbor_text(mut dec: cbor.Decoder, data: [u8], ctx: str) -> str fails { MithrilError } {
+    try {
+        dec.text(data)?
+    } catch {
+        err => fail cbor_err(ctx, err),
+    }
+}
+
+priv fn cbor_bool(mut dec: cbor.Decoder, data: [u8], ctx: str) -> bool fails { MithrilError } {
+    try {
+        dec.bool(data)?
+    } catch {
+        err => fail cbor_err(ctx, err),
+    }
+}
+
+priv fn cbor_tag(mut dec: cbor.Decoder, data: [u8], ctx: str) -> u64 fails { MithrilError } {
+    try {
+        dec.tag(data)?
+    } catch {
+        err => fail cbor_err(ctx, err),
+    }
+}
+
+priv fn cbor_null(mut dec: cbor.Decoder, data: [u8], ctx: str) fails { MithrilError } {
+    try {
+        dec.null(data)?
+    } catch {
+        err => fail cbor_err(ctx, err),
+    }
+}
+
+priv fn cbor_bytes(mut dec: cbor.Decoder, data: [u8], ctx: str) -> Vec<u8> fails { MithrilError } {
+    try {
+        dec.bytes(data)?
+    } catch {
+        err => fail cbor_err(ctx, err),
+    }
+}
+
+priv fn cbor_bytes_slice(mut dec: cbor.Decoder, data: [u8], ctx: str) -> [u8] fails { MithrilError } {
+    try {
+        dec.bytes_slice(data)?
+    } catch {
+        err => fail cbor_err(ctx, err),
+    }
+}
+
+priv fn cbor_peek_kind(dec: cbor.Decoder, data: [u8], ctx: str) -> cbor.Kind fails { MithrilError } {
+    try {
+        dec.peek_kind(data)?
+    } catch {
+        err => fail cbor_err(ctx, err),
+    }
+}
+
 priv fn cbor_array(mut dec: cbor.Decoder, data: [u8], ctx: str) -> Option<u64> fails { MithrilError } {
     try {
         dec.array(data)?
@@ -562,40 +937,64 @@ priv fn cbor_break(mut dec: cbor.Decoder, data: [u8], ctx: str) fails { MithrilE
     }
 }
 
-priv fn cbor_bytes_28(mut dec: cbor.Decoder, data: [u8], ctx: str) -> aorta_types.Hash28 fails { MithrilError } {
-    let sl: [u8] = try {
-        dec.bytes_slice(data)?
+priv fn cbor_expect_end(dec: cbor.Decoder, ctx: str) fails { MithrilError } {
+    try {
+        dec.expect_end()?
     } catch {
         err => fail cbor_err(ctx, err),
     }
+}
+
+priv fn cbor_bytes_28(mut dec: cbor.Decoder, data: [u8], ctx: str) -> aorta_types.Hash28 fails { MithrilError } {
+    let sl: [u8] = cbor_bytes_slice(mut dec, data, ctx)?
     if sl.len() != 28u64 {
         fail MithrilError.AncillaryLedgerStateError {
             reason: "${ctx}: expected 28-byte hash, got ${sl.len()}",
         }
     }
-    let out: [u8; 28] = [0u8; 28]
-    for i in 0u64..28u64 {
-        out[i] = sl[i]
+    try {
+        aorta_types.Hash28.from_slice(sl)?
+    } catch {
+        err => fail MithrilError.AncillaryLedgerStateError { reason: "${ctx}: ${err}" },
     }
-    aorta_types.Hash28 { bytes: out }
 }
 
 priv fn cbor_bytes_32(mut dec: cbor.Decoder, data: [u8], ctx: str) -> aorta_types.Hash32 fails { MithrilError } {
-    let sl: [u8] = try {
-        dec.bytes_slice(data)?
-    } catch {
-        err => fail cbor_err(ctx, err),
-    }
+    let sl: [u8] = cbor_bytes_slice(mut dec, data, ctx)?
     if sl.len() != 32u64 {
         fail MithrilError.AncillaryLedgerStateError {
             reason: "${ctx}: expected 32-byte hash, got ${sl.len()}",
         }
     }
-    let out: [u8; 32] = [0u8; 32]
-    for i in 0u64..32u64 {
-        out[i] = sl[i]
+    try {
+        aorta_types.Hash32.from_slice(sl)?
+    } catch {
+        err => fail MithrilError.AncillaryLedgerStateError { reason: "${ctx}: ${err}" },
     }
-    aorta_types.Hash32 { bytes: out }
+}
+
+priv fn cbor_for_each_seq<E>(
+    mut dec: cbor.Decoder,
+    data: [u8],
+    len_opt: Option<u64>,
+    ctx: str,
+    step: (mut cbor.Decoder, u64) -> () fails E,
+) fails { E, MithrilError } {
+    match len_opt {
+        .Some(n) => {
+            for idx in 0u64..n {
+                step(mut dec, idx)?
+            }
+        }
+        .None => {
+            let idx: u64 = 0u64
+            while !cbor_at_break(dec, data) {
+                step(mut dec, idx)?
+                idx += 1u64
+            }
+            cbor_break(mut dec, data, ctx)?
+        }
+    }
 }
 
 priv fn cbor_read_array_spans(
@@ -608,25 +1007,12 @@ priv fn cbor_read_array_spans(
         .Some(n) => Vec.with_capacity(n),
         .None => Vec.new(),
     }
-    match len_opt {
-        .Some(n) => {
-            for _ in 0u64..n {
-                let s: u64 = dec.at()
-                cbor_skip(mut dec, data, ctx)?
-                let e: u64 = dec.at()
-                out.push((s, e))
-            }
-        }
-        .None => {
-            while !cbor_at_break(dec, data) {
-                let s: u64 = dec.at()
-                cbor_skip(mut dec, data, ctx)?
-                let e: u64 = dec.at()
-                out.push((s, e))
-            }
-            cbor_break(mut dec, data, ctx)?
-        }
-    }
+    cbor_for_each_seq<MithrilError>(mut dec, data, len_opt, ctx, |mut d: cbor.Decoder, _idx: u64| {
+        let s: u64 = d.at()
+        cbor_skip(mut d, data, ctx)?
+        let e: u64 = d.at()
+        out.push((s, e))
+    })?
     out
 }
 
@@ -780,34 +1166,19 @@ priv fn parse_pool_distr(slice: [u8]) -> (Vec<ConsensusSnapshotPoolEntry>, u64) 
         .Some(n) => Vec.with_capacity(n),
         .None => Vec.new(),
     }
-    let idx: u64 = 0u64
-    loop {
-        match map_len {
-            .Some(n) => {
-                if idx >= n {
-                    break
-                }
-            }
-            .None => {
-                if cbor_at_break(dec, slice) {
-                    cbor_break(mut dec, slice, "PoolDistr.pools")?
-                    break
-                }
-            }
-        }
-        let pid_hash: aorta_types.Hash28 = cbor_bytes_28(mut dec, slice, "PoolDistr.pool_id")?
-        let val_len: Option<u64> = cbor_array(mut dec, slice, "PoolDistr.entry")?
-        cbor_skip(mut dec, slice, "PoolDistr.entry.ratio")?
-        let stake: u64 = cbor_u64(mut dec, slice, "PoolDistr.entry.stake")?
-        let vrf_hash: aorta_types.Hash32 = cbor_bytes_32(mut dec, slice, "PoolDistr.entry.vrf")?
-        cbor_skip_array_tail(mut dec, slice, val_len, 3u64, "PoolDistr.entry")?
+    cbor_for_each_seq<MithrilError>(mut dec, slice, map_len, "PoolDistr.pools", |mut d: cbor.Decoder, _idx: u64| {
+        let pid_hash: aorta_types.Hash28 = cbor_bytes_28(mut d, slice, "PoolDistr.pool_id")?
+        let val_len: Option<u64> = cbor_array(mut d, slice, "PoolDistr.entry")?
+        cbor_skip(mut d, slice, "PoolDistr.entry.ratio")?
+        let stake: u64 = cbor_u64(mut d, slice, "PoolDistr.entry.stake")?
+        let vrf_hash: aorta_types.Hash32 = cbor_bytes_32(mut d, slice, "PoolDistr.entry.vrf")?
+        cbor_skip_array_tail(mut d, slice, val_len, 3u64, "PoolDistr.entry")?
         entries.push(ConsensusSnapshotPoolEntry {
             pool_id: aorta_types.PoolId { hash: pid_hash },
             stake,
             vrf_key_hash: aorta_types.VrfKeyHash { hash: vrf_hash },
         })
-        idx += 1u64
-    }
+    })?
     let total_stake: u64 = cbor_u64(mut dec, slice, "PoolDistr.total_stake")?
     cbor_skip_array_tail(mut dec, slice, top_len, 2u64, "PoolDistr")?
     (entries, total_stake)
@@ -821,37 +1192,22 @@ priv fn parse_mark_pool_snapshots(slice: [u8]) -> (Vec<ConsensusSnapshotPoolEntr
         .None => Vec.new(),
     }
     let total: u64 = 0u64
-    let idx: u64 = 0u64
-    loop {
-        match map_len {
-            .Some(n) => {
-                if idx >= n {
-                    break
-                }
-            }
-            .None => {
-                if cbor_at_break(dec, slice) {
-                    cbor_break(mut dec, slice, "SnapShot.Mark.pools")?
-                    break
-                }
-            }
-        }
-        let pid_hash: aorta_types.Hash28 = cbor_bytes_28(mut dec, slice, "Mark.pool_id")?
-        let val_len: Option<u64> = cbor_array(mut dec, slice, "Mark.pool_entry")?
-        let stake: u64 = cbor_u64(mut dec, slice, "Mark.pool_entry.stake")?
-        cbor_skip(mut dec, slice, "Mark.pool_entry.ratio")?
-        cbor_skip(mut dec, slice, "Mark.pool_entry.owners")?
-        cbor_skip(mut dec, slice, "Mark.pool_entry.pledge")?
-        let vrf_hash: aorta_types.Hash32 = cbor_bytes_32(mut dec, slice, "Mark.pool_entry.vrf")?
-        cbor_skip_array_tail(mut dec, slice, val_len, 5u64, "Mark.pool_entry")?
+    cbor_for_each_seq<MithrilError>(mut dec, slice, map_len, "SnapShot.Mark.pools", |mut d: cbor.Decoder, _idx: u64| {
+        let pid_hash: aorta_types.Hash28 = cbor_bytes_28(mut d, slice, "Mark.pool_id")?
+        let val_len: Option<u64> = cbor_array(mut d, slice, "Mark.pool_entry")?
+        let stake: u64 = cbor_u64(mut d, slice, "Mark.pool_entry.stake")?
+        cbor_skip(mut d, slice, "Mark.pool_entry.ratio")?
+        cbor_skip(mut d, slice, "Mark.pool_entry.owners")?
+        cbor_skip(mut d, slice, "Mark.pool_entry.pledge")?
+        let vrf_hash: aorta_types.Hash32 = cbor_bytes_32(mut d, slice, "Mark.pool_entry.vrf")?
+        cbor_skip_array_tail(mut d, slice, val_len, 5u64, "Mark.pool_entry")?
         total += stake
         entries.push(ConsensusSnapshotPoolEntry {
             pool_id: aorta_types.PoolId { hash: pid_hash },
             stake,
             vrf_key_hash: aorta_types.VrfKeyHash { hash: vrf_hash },
         })
-        idx += 1u64
-    }
+    })?
     (entries, total)
 }
 
@@ -880,26 +1236,11 @@ priv fn parse_poly_praos_state(slice: [u8]) -> ParsedPraosState fails { MithrilE
         .Some(n) => Vec.with_capacity(n),
         .None => Vec.new(),
     }
-    let idx: u64 = 0u64
-    loop {
-        match oc_len {
-            .Some(n) => {
-                if idx >= n {
-                    break
-                }
-            }
-            .None => {
-                if cbor_at_break(doc, oc_slice) {
-                    cbor_break(mut doc, oc_slice, "PolyPraosState.ocertCounters")?
-                    break
-                }
-            }
-        }
-        let pid_hash: aorta_types.Hash28 = cbor_bytes_28(mut doc, oc_slice, "ocertCounters.pool_id")?
-        let seq: u64 = cbor_u64(mut doc, oc_slice, "ocertCounters.seq")?
+    cbor_for_each_seq<MithrilError>(mut doc, oc_slice, oc_len, "PolyPraosState.ocertCounters", |mut d: cbor.Decoder, _idx: u64| {
+        let pid_hash: aorta_types.Hash28 = cbor_bytes_28(mut d, oc_slice, "ocertCounters.pool_id")?
+        let seq: u64 = cbor_u64(mut d, oc_slice, "ocertCounters.seq")?
         ocert_counters.push((aorta_types.PoolId { hash: pid_hash }, seq))
-        idx += 1u64
-    }
+    })?
 
     let d_ev = cbor_new(slice[spans[2u64].0..spans[2u64].1], "PolyPraosState.evolvingNonce")?
     let evolving_nonce = parse_cardano_nonce(mut d_ev, slice[spans[2u64].0..spans[2u64].1], "evolvingNonce")?
@@ -1407,10 +1748,10 @@ pub fn decode_consensus_snapshot_cbor(
     if top_n != 29u64 {
         fail MithrilError.AncillaryLedgerStateError { reason: "expected 29 top fields, got ${top_n}" }
     }
-    let snapshot_hash: str = try { dec.text(payload)? } catch { err => fail cbor_err("snapshot_hash", err) }
-    let ancillary_vkey_fingerprint: str = try { dec.text(payload)? } catch { err => fail cbor_err("avk_fp", err) }
-    let state_file_path: str = try { dec.text(payload)? } catch { err => fail cbor_err("state_path", err) }
-    let state_file_sha256: str = try { dec.text(payload)? } catch { err => fail cbor_err("state_sha256", err) }
+    let snapshot_hash: str = cbor_text(mut dec, payload, "snapshot_hash")?
+    let ancillary_vkey_fingerprint: str = cbor_text(mut dec, payload, "avk_fp")?
+    let state_file_path: str = cbor_text(mut dec, payload, "state_path")?
+    let state_file_sha256: str = cbor_text(mut dec, payload, "state_sha256")?
     let epoch: u64 = cbor_u64(mut dec, payload, "epoch")?
     let tip_slot: u64 = cbor_u64(mut dec, payload, "tip_slot")?
     let tip_block_no: u64 = cbor_u64(mut dec, payload, "tip_block_no")?
@@ -1470,11 +1811,7 @@ pub fn decode_consensus_snapshot_cbor(
     }
     let collateral_percentage = cbor_u64(mut dec, payload, "collateral_percentage")?
     let max_collateral_inputs = cbor_u64(mut dec, payload, "max_collateral_inputs")?
-    try {
-        dec.expect_end()?
-    } catch {
-        err => fail cbor_err("ConsensusLedgerSnapshot.end", err),
-    }
+    cbor_expect_end(dec, "ConsensusLedgerSnapshot.end")?
 
     ConsensusLedgerSnapshot {
         snapshot_hash,

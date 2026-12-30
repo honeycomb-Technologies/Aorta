@@ -1,0 +1,1008 @@
+namespace aorta
+
+priv fn make_enterprise_addr(network_id: u8, pkh: aorta_types.Hash28) -> Vec<u8> {
+    aorta_ledger.encode_enterprise_address(network_id, .Key(aorta_types.KeyHash { hash: pkh }))
+}
+
+priv fn make_base_addr(network_id: u8, pkh: aorta_types.Hash28, skh: aorta_types.Hash28) -> Vec<u8> {
+    aorta_ledger.encode_base_address(
+        network_id,
+        .Key(aorta_types.KeyHash { hash: pkh }),
+        .Key(aorta_types.KeyHash { hash: skh }),
+    )
+}
+
+priv fn make_reward_addr(network_id: u8, skh: aorta_types.Hash28) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(29u64)
+    out.push(0xe0u8 | (network_id & 0x0fu8))
+    for b in skh.bytes {
+        out.push(b)
+    }
+    out
+}
+
+priv fn extract_json_string(json: str, key: str) -> Option<str> {
+    let .Ok(doc) = (try std.json.Doc.parse_bytes(std.bytes.of_str(json).view_of())) else {
+        return .None
+    }
+    let .Some(node) = doc.root().get(key) else {
+        return .None
+    }
+    let .Some(s) = node.as_str() else {
+        return .None
+    }
+    if s.is_empty() { .None } else { .Some(s) }
+}
+
+priv fn vkey_eq(a: aorta_crypto.Ed25519PublicKey, b: aorta_crypto.Ed25519PublicKey) -> bool {
+    std.crypto.ct_eq_fixed(a.bytes, b.bytes)
+}
+
+priv fn network_name_from_magic(network_id: u8, magic: aorta_types.NetworkMagic) -> str {
+    if network_id != 0u8 {
+        "mainnet"
+    } else if magic.raw == aorta_types.PREVIEW_MAGIC.raw {
+        "preview"
+    } else if magic.raw == aorta_types.PREPROD_MAGIC.raw {
+        "preprod"
+    } else {
+        "testnet"
+    }
+}
+
+priv fn draw_csprng_seed32(label: str) -> [u8; 32] needs { std.sys.Random } fails { NodeError } {
+    let rand_vec: Vec<u8> = try {
+        std.sys.Random.bytes(32u64)?
+    } catch {
+        err => fail NodeError.Io { message: "CSPRNG failed while generating ${label}: ${err}" },
+    }
+    defer aorta_crypto.wipe_bytes(mut rand_vec.view_of_mut())
+    if rand_vec.len() != 32u64 {
+        fail NodeError.InvalidState { message: "CSPRNG returned unexpected seed length" }
+    }
+    let out: [u8; 32] = [0u8; 32]
+    for i in 0u64..32u64 {
+        out[i] = rand_vec[i]
+    }
+    out
+}
+
+priv fn draw_csprng_seed40(label: str) -> [u8; 40] needs { std.sys.Random } fails { NodeError } {
+    let rand_vec: Vec<u8> = try {
+        std.sys.Random.bytes(40u64)?
+    } catch {
+        err => fail NodeError.Io { message: "CSPRNG failed for ${label}: ${err}" },
+    }
+    defer {
+        if !rand_vec.is_empty() {
+            let rs: [u8] = rand_vec.view_of_mut()
+            aorta_crypto.wipe_bytes(mut rs)
+        }
+    }
+    if rand_vec.len() != 40u64 {
+        fail NodeError.InvalidState { message: "CSPRNG returned ${rand_vec.len()} bytes instead of 40" }
+    }
+    let out: [u8; 40] = [0u8; 40]
+    for i in 0u64..40u64 {
+        out[i] = rand_vec[i]
+    }
+    out
+}
+
+priv fn load_or_create_stake_keys(
+    keys_dir: str,
+    network_id: u8,
+) -> (aorta_crypto.SecretSeed, aorta_crypto.Ed25519PublicKey, bool)
+    needs { std.sys.Fs, std.sys.Random }
+    fails { NodeError }
+{
+    let sk_path = "${keys_dir}/stake.skey"
+    let vk_path = "${keys_dir}/stake.vkey"
+    let addr_path = "${keys_dir}/stake.addr"
+    if aorta_query.fs_exists_quiet(sk_path) {
+        let sk = try {
+            aorta_keys.load_stake_skey_file(sk_path)?
+        } catch {
+            err => fail NodeError.Key { err },
+        }
+        let derived_vk = try {
+            aorta_crypto.ed25519_public_key(sk)?
+        } catch {
+            err => {
+                sk.wipe()
+                fail NodeError.Crypto { err }
+            }
+        }
+        if aorta_query.fs_exists_quiet(vk_path) {
+            let file_vk = try {
+                aorta_keys.load_stake_vkey_file(vk_path)?
+            } catch {
+                err => {
+                    sk.wipe()
+                    fail NodeError.Key { err }
+                }
+            }
+            if !vkey_eq(derived_vk, file_vk) {
+                sk.wipe()
+                fail NodeError.InvalidState { message: "stake.skey does not match stake.vkey" }
+            }
+        }
+        return (move sk, derived_vk, false)
+    }
+
+    let seed_for_sk = draw_csprng_seed32("stake key")?
+    let seed_for_env: [u8; 32] = seed_for_sk
+    let sk = aorta_crypto.SecretSeed.from_mut_bytes(mut seed_for_sk)
+    let vk = try {
+        aorta_crypto.ed25519_public_key(sk)?
+    } catch {
+        err => {
+            aorta_crypto.wipe_bytes(mut seed_for_env)
+            sk.wipe()
+            fail NodeError.Crypto { err }
+        }
+    }
+    let sk_env = aorta_keys.encode_stake_skey_envelope(mut seed_for_env, "Stake Signing Key")
+    defer sk_env.wipe()
+    let vk_env = aorta_keys.encode_stake_vkey_envelope(vk, "Stake Verification Key")
+    let skh = aorta_crypto.blake2b_224(vk.bytes)
+    let stake_bech = aorta_codec.encode_stake_address(.Key(aorta_types.KeyHash { hash: skh }), network_id != 0u8)
+    try {
+        aorta_keys.write_secret_file_strict(sk_path, std.bytes.of_str(sk_env.to_json()).view_of())?
+        aorta_keys.write_secret_file_strict(vk_path, std.bytes.of_str(vk_env.to_json()).view_of())?
+        aorta_keys.write_secret_file_strict(addr_path, std.bytes.of_str("${stake_bech}\n").view_of())?
+    } catch {
+        err => {
+            sk.wipe()
+            fail NodeError.Key { err }
+        }
+    }
+    (move sk, vk, true)
+}
+
+priv fn load_or_create_bls_keys(
+    keys_dir: str,
+) -> (aorta_codec.BlsKey, aorta_types.Hash32, bool) needs { std.sys.Fs, std.sys.Random } fails { NodeError } {
+    let sk_path = "${keys_dir}/bls.skey"
+    let vk_path = "${keys_dir}/bls.vkey"
+    if aorta_query.fs_exists_quiet(sk_path) {
+        let sk = try { aorta_keys.load_bls_skey_bytes(sk_path)? } catch { err => fail NodeError.Key { err } }
+        defer sk.wipe()
+        let sk_bytes = sk.as_bytes()
+        defer aorta_crypto.wipe_bytes(mut sk_bytes)
+        let (pk_192, pop_96) = try { aorta_crypto.bls12_381_leios_keypair_and_pop_bytes(sk_bytes)? } catch { err => fail NodeError.Crypto { err } }
+        if aorta_query.fs_exists_quiet(vk_path) {
+            let existing_vk = try { aorta_keys.load_bls_vkey_file(vk_path)? } catch { err => fail NodeError.Key { err } }
+            if existing_vk != pk_192 {
+                fail NodeError.InvalidState { message: "bls.skey does not match bls.vkey" }
+            }
+        } else {
+            let vk_env = aorta_keys.encode_bls_vkey_envelope(pk_192, "Stake Pool Leios BLS Verification Key")
+            try {
+                aorta_keys.write_secret_file_strict(vk_path, std.bytes.of_str(vk_env.to_json()).view_of())?
+            } catch {
+                err => fail NodeError.Key { err },
+            }
+        }
+        let pk_vec: Vec<u8> = Vec.with_capacity(192u64)
+        for b in pk_192 { pk_vec.push(b) }
+        let pop_vec: Vec<u8> = Vec.with_capacity(96u64)
+        for b in pop_96 { pop_vec.push(b) }
+        return (
+            aorta_codec.BlsKey { bls_pubkey: pk_vec, bls_possession_proof: pop_vec },
+            aorta_crypto.blake2b_256(pk_192),
+            false,
+        )
+    }
+
+    let rand_vec: Vec<u8> = try {
+        std.sys.Random.bytes(64u64)?
+    } catch {
+        err => fail NodeError.Io { message: "CSPRNG failed while generating BLS key: ${err}" },
+    }
+    defer aorta_crypto.wipe_bytes(mut rand_vec.view_of_mut())
+    if rand_vec.len() != 64u64 {
+        fail NodeError.InvalidState { message: "CSPRNG returned unexpected seed length" }
+    }
+    let uniform64: [u8; 64] = [0u8; 64]
+    defer aorta_crypto.wipe_bytes(mut uniform64)
+    for i in 0u64..64u64 {
+        uniform64[i] = rand_vec[i]
+    }
+    aorta_crypto.wipe_bytes(mut rand_vec.view_of_mut())
+    let sk = aorta_keys.BlsSecretKey.from_uniform64(mut uniform64)
+    defer sk.wipe()
+    let sk_bytes = sk.as_bytes()
+    defer aorta_crypto.wipe_bytes(mut sk_bytes)
+    let kp_res: Result<([u8; 192], [u8; 96]), aorta_crypto.CryptoError> = try {
+        Result.Ok(aorta_crypto.bls12_381_leios_keypair_and_pop_bytes(sk_bytes)?)
+    } catch {
+        err => Result.Err(err),
+    }
+    let (pk_192, pop_96) = match kp_res {
+        .Ok(pair) => pair,
+        .Err(err) => fail NodeError.Crypto { err },
+    }
+    let sk_env = aorta_keys.encode_bls_skey_envelope_from_key(sk, "Stake Pool Leios BLS Signing Key")
+    defer sk_env.wipe()
+    let vk_env = aorta_keys.encode_bls_vkey_envelope(pk_192, "Stake Pool Leios BLS Verification Key")
+    try {
+        aorta_keys.write_secret_file_strict(sk_path, std.bytes.of_str(sk_env.to_json()).view_of())?
+        aorta_keys.write_secret_file_strict(vk_path, std.bytes.of_str(vk_env.to_json()).view_of())?
+    } catch {
+        err => fail NodeError.Key { err },
+    }
+    let pk_vec: Vec<u8> = Vec.with_capacity(192u64)
+    for b in pk_192 { pk_vec.push(b) }
+    let pop_vec: Vec<u8> = Vec.with_capacity(96u64)
+    for b in pop_96 { pop_vec.push(b) }
+    (
+        aorta_codec.BlsKey { bls_pubkey: pk_vec, bls_possession_proof: pop_vec },
+        aorta_crypto.blake2b_256(pk_192),
+        true,
+    )
+}
+
+priv fn update_pool_info_json(
+    keys_dir: str,
+    network_id: u8,
+    magic: aorta_types.NetworkMagic,
+    pool_id: aorta_types.PoolId,
+    payment_bech: str,
+    stake_kh: aorta_types.Hash28,
+    stake_bech: str,
+    base_bech: str,
+    bls_key_hash_opt: Option<aorta_types.Hash32>,
+) needs { std.sys.Fs } fails { NodeError } {
+    let info_path = "${keys_dir}/pool_info.json"
+    let base_addr_path = "${keys_dir}/base.addr"
+    let pool_bech = aorta_codec.encode_pool_id(pool_id)
+    let net_name: str = network_name_from_magic(network_id, magic)
+    let opcert_seq: str = "0"
+    let opcert_start: str = "0"
+    let opcert_expiry: str = "0"
+    let bls_hash_hex: str = match bls_key_hash_opt {
+        .Some(h) => h.hex(),
+        .None => "",
+    }
+    if aorta_query.fs_exists_quiet(info_path) {
+        let raw_res: Result<std.bytes.Bytes, std.sys.IoError> = try {
+            Result.Ok(std.sys.Fs.read_regular_bounded(info_path, 16_384u64)?)
+        } catch {
+            e => Result.Err(e),
+        }
+        if raw_res is .Ok(raw) {
+            if (try std.json.Doc.parse_bytes(raw.view_of())) is .Ok(doc) {
+                let root = doc.root()
+                if root.get("network") is .Some(n) && n.as_str() is .Some(s) && !s.is_empty() {
+                    net_name = s
+                }
+                if root.get("opcert_seq_no") is .Some(n) && n.as_u64() is .Some(v) {
+                    opcert_seq = "${v}"
+                }
+                if root.get("opcert_start_kes_period") is .Some(n) && n.as_u64() is .Some(v) {
+                    opcert_start = "${v}"
+                }
+                if root.get("opcert_expiry_kes_period") is .Some(n) && n.as_u64() is .Some(v) {
+                    opcert_expiry = "${v}"
+                }
+                if bls_hash_hex.is_empty() {
+                    if root.get("bls_key_hash") is .Some(n) && n.as_str() is .Some(bh) && !bh.is_empty() {
+                        bls_hash_hex = bh
+                    }
+                }
+            }
+        }
+    }
+    let bls_line: str = if bls_hash_hex.is_empty() {
+        ""
+    } else {
+        ",\n  \"bls_key_hash\": \"${json_escape(bls_hash_hex)}\""
+    }
+    let json = "{\n  \"network\": \"${json_escape(net_name)}\",\n  \"pool_id_hex\": \"${pool_id.hash.hex()}\",\n  \"pool_id_bech32\": \"${pool_bech}\",\n  \"payment_addr\": \"${payment_bech}\",\n  \"stake_key_hash\": \"${stake_kh.hex()}\",\n  \"stake_addr\": \"${stake_bech}\",\n  \"base_addr\": \"${base_bech}\",\n  \"opcert_seq_no\": ${opcert_seq},\n  \"opcert_start_kes_period\": ${opcert_start},\n  \"opcert_expiry_kes_period\": ${opcert_expiry}${bls_line}\n}\n"
+    try {
+        aorta_keys.write_secret_file_strict(base_addr_path, std.bytes.of_str("${base_bech}\n").view_of())?
+        aorta_keys.write_secret_file_strict(info_path, std.bytes.of_str(json).view_of())?
+    } catch {
+        err => fail NodeError.Key { err },
+    }
+}
+
+priv fn load_or_create_cold_keys(
+    keys_dir: str,
+) -> (aorta_crypto.SecretSeed, aorta_crypto.Ed25519PublicKey, bool)
+    needs { std.sys.Fs, std.sys.Random }
+    fails { NodeError }
+{
+    let sk_path = "${keys_dir}/cold.skey"
+    let vk_path = "${keys_dir}/cold.vkey"
+    if aorta_query.fs_exists_quiet(sk_path) {
+        let sk = try { aorta_keys.load_cold_skey_file(sk_path)? } catch { err => fail NodeError.Key { err } }
+        let derived_vk = try {
+            aorta_crypto.ed25519_public_key(sk)?
+        } catch {
+            err => {
+                sk.wipe()
+                fail NodeError.Crypto { err }
+            }
+        }
+        if aorta_query.fs_exists_quiet(vk_path) {
+            let file_vk = try {
+                aorta_keys.load_cold_vkey_file(vk_path)?
+            } catch {
+                err => {
+                    sk.wipe()
+                    fail NodeError.Key { err }
+                }
+            }
+            if !vkey_eq(derived_vk, file_vk) {
+                sk.wipe()
+                fail NodeError.InvalidState { message: "cold.skey does not match cold.vkey" }
+            }
+        } else {
+            let vk_env = aorta_keys.encode_cold_vkey_envelope(derived_vk, "Stake Pool Verification Key")
+            try {
+                aorta_keys.write_secret_file_strict(vk_path, std.bytes.of_str(vk_env.to_json()).view_of())?
+            } catch {
+                err => {
+                    sk.wipe()
+                    fail NodeError.Key { err }
+                }
+            }
+        }
+        return (move sk, derived_vk, false)
+    }
+    let seed_for_sk = draw_csprng_seed32("cold key")?
+    let seed_for_env: [u8; 32] = seed_for_sk
+    let sk = aorta_crypto.SecretSeed.from_mut_bytes(mut seed_for_sk)
+    let vk = try {
+        aorta_crypto.ed25519_public_key(sk)?
+    } catch {
+        err => {
+            aorta_crypto.wipe_bytes(mut seed_for_env)
+            sk.wipe()
+            fail NodeError.Crypto { err }
+        }
+    }
+    let sk_env = aorta_keys.encode_cold_skey_envelope(mut seed_for_env, "Stake Pool Signing Key")
+    defer sk_env.wipe()
+    let vk_env = aorta_keys.encode_cold_vkey_envelope(vk, "Stake Pool Verification Key")
+    try {
+        aorta_keys.write_secret_file_strict(sk_path, std.bytes.of_str(sk_env.to_json()).view_of())?
+        aorta_keys.write_secret_file_strict(vk_path, std.bytes.of_str(vk_env.to_json()).view_of())?
+    } catch {
+        err => {
+            sk.wipe()
+            fail NodeError.Key { err }
+        }
+    }
+    (move sk, vk, true)
+}
+
+priv fn load_or_create_payment_keys(
+    keys_dir: str,
+    network_id: u8,
+) -> (aorta_crypto.Ed25519PublicKey, str, bool)
+    needs { std.sys.Fs, std.sys.Random }
+    fails { NodeError }
+{
+    let sk_path = "${keys_dir}/payment.skey"
+    let vk_path = "${keys_dir}/payment.vkey"
+    let addr_path = "${keys_dir}/payment.addr"
+    if aorta_query.fs_exists_quiet(sk_path) {
+        let sk = try { aorta_keys.load_payment_skey_file(sk_path)? } catch { err => fail NodeError.Key { err } }
+        defer sk.wipe()
+        let derived_vk = try { aorta_crypto.ed25519_public_key(sk)? } catch { err => fail NodeError.Crypto { err } }
+        if aorta_query.fs_exists_quiet(vk_path) {
+            let file_vk = try { aorta_keys.load_payment_vkey_file(vk_path)? } catch { err => fail NodeError.Key { err } }
+            if !vkey_eq(derived_vk, file_vk) {
+                fail NodeError.InvalidState { message: "payment.skey does not match payment.vkey" }
+            }
+        } else {
+            let vk_env = aorta_keys.encode_payment_vkey_envelope(derived_vk, "Payment Verification Key")
+            try {
+                aorta_keys.write_secret_file_strict(vk_path, std.bytes.of_str(vk_env.to_json()).view_of())?
+            } catch {
+                err => fail NodeError.Key { err },
+            }
+        }
+        let pay_kh = aorta_crypto.blake2b_224(derived_vk.bytes)
+        let ent_addr = aorta_ledger.encode_enterprise_address(network_id, .Key(aorta_types.KeyHash { hash: pay_kh }))
+        let ent_bech = aorta_codec.encode_cardano_address(ent_addr.view_of())
+        if !aorta_query.fs_exists_quiet(addr_path) {
+            try {
+                aorta_keys.write_secret_file_strict(addr_path, std.bytes.of_str("${ent_bech}\n").view_of())?
+            } catch {
+                err => fail NodeError.Key { err },
+            }
+        }
+        return (derived_vk, ent_bech, false)
+    }
+    let seed_for_sk = draw_csprng_seed32("payment key")?
+    let seed_for_env: [u8; 32] = seed_for_sk
+    let sk = aorta_crypto.SecretSeed.from_mut_bytes(mut seed_for_sk)
+    defer sk.wipe()
+    let vk = try {
+        aorta_crypto.ed25519_public_key(sk)?
+    } catch {
+        err => {
+            aorta_crypto.wipe_bytes(mut seed_for_env)
+            fail NodeError.Crypto { err }
+        }
+    }
+    let sk_env = aorta_keys.encode_payment_skey_envelope(mut seed_for_env, "Payment Signing Key")
+    defer sk_env.wipe()
+    let vk_env = aorta_keys.encode_payment_vkey_envelope(vk, "Payment Verification Key")
+    let pay_kh = aorta_crypto.blake2b_224(vk.bytes)
+    let ent_addr = aorta_ledger.encode_enterprise_address(network_id, .Key(aorta_types.KeyHash { hash: pay_kh }))
+    let ent_bech = aorta_codec.encode_cardano_address(ent_addr.view_of())
+    try {
+        aorta_keys.write_secret_file_strict(sk_path, std.bytes.of_str(sk_env.to_json()).view_of())?
+        aorta_keys.write_secret_file_strict(vk_path, std.bytes.of_str(vk_env.to_json()).view_of())?
+        aorta_keys.write_secret_file_strict(addr_path, std.bytes.of_str("${ent_bech}\n").view_of())?
+    } catch {
+        err => fail NodeError.Key { err },
+    }
+    (vk, ent_bech, true)
+}
+
+priv fn load_or_create_vrf_keys(
+    keys_dir: str,
+) -> (aorta_types.VrfKeyHash, bool)
+    needs { std.sys.Fs, std.sys.Random }
+    fails { NodeError }
+{
+    let sk_path = "${keys_dir}/vrf.skey"
+    let vk_path = "${keys_dir}/vrf.vkey"
+    if aorta_query.fs_exists_quiet(sk_path) {
+        let sk = try { aorta_keys.load_vrf_skey_file(sk_path)? } catch { err => fail NodeError.Key { err } }
+        let vk = aorta_crypto.vrf_public_key(sk)
+        sk.wipe()
+        if !aorta_query.fs_exists_quiet(vk_path) {
+            let vk_env = aorta_keys.encode_vrf_vkey_envelope(vk, "VRF Verification Key")
+            try {
+                aorta_keys.write_secret_file_strict(vk_path, std.bytes.of_str(vk_env.to_json()).view_of())?
+            } catch {
+                err => fail NodeError.Key { err },
+            }
+        }
+        return (aorta_crypto.vrf_key_hash(vk), false)
+    }
+    let seed = draw_csprng_seed32("VRF key")?
+    let sk_env = try {
+        aorta_keys.encode_vrf_skey_envelope_from_seed(mut seed, "VRF Signing Key")?
+    } catch {
+        err => fail NodeError.Key { err },
+    }
+    defer sk_env.wipe()
+    try {
+        aorta_keys.write_secret_file_strict(sk_path, std.bytes.of_str(sk_env.to_json()).view_of())?
+    } catch {
+        err => fail NodeError.Key { err },
+    }
+    let sk = try { aorta_keys.load_vrf_skey_file(sk_path)? } catch { err => fail NodeError.Key { err } }
+    let vk = aorta_crypto.vrf_public_key(sk)
+    sk.wipe()
+    let vk_env = aorta_keys.encode_vrf_vkey_envelope(vk, "VRF Verification Key")
+    try {
+        aorta_keys.write_secret_file_strict(vk_path, std.bytes.of_str(vk_env.to_json()).view_of())?
+    } catch {
+        err => fail NodeError.Key { err },
+    }
+    (aorta_crypto.vrf_key_hash(vk), true)
+}
+
+priv fn query_live_kes_period(
+    socket_path: str,
+    magic: aorta_types.NetworkMagic,
+    slots_per_kes_period: u64,
+    timeout_ms: u64,
+) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Unix } fails { NodeError } {
+    let conn = NtcClientConn.connect(socket_path, magic, timeout_ms, false)?
+    defer NtcClientConn.close(move conn)
+    let pp = conn.query_live_pparams()?
+    pp.tip_slot / slots_per_kes_period
+}
+
+pub fn run_pool_keygen(
+    args: PoolKeygenArgs,
+) -> str
+    needs {
+        std.sys.Fs,
+        std.sys.Random,
+        std.sys.Net,
+        std.sys.Poll,
+        std.sys.Clock,
+        std.sys.Unix,
+    }
+    fails { NodeError }
+{
+    try {
+        std.sys.Fs.make_dir_all(args.keys_dir)?
+    } catch {
+        err => fail NodeError.Io { message: "mkdir '${args.keys_dir}' failed: ${err}" },
+    }
+
+    let start_kes_period: u64 = match args.kes_period {
+        .Some(kp) => kp,
+        .None => match args.socket_path {
+            .Some(sock) => query_live_kes_period(sock, args.magic, args.slots_per_kes_period, args.timeout_ms)?,
+            .None => 0u64,
+        },
+    }
+
+    let (cold_sk, cold_vk, cold_created) = load_or_create_cold_keys(args.keys_dir)?
+    defer cold_sk.wipe()
+    let pool_id = aorta_crypto.pool_id_from_vkey(cold_vk)
+    let pool_bech = aorta_codec.encode_pool_id(pool_id)
+    let (vrf_kh, vrf_created) = load_or_create_vrf_keys(args.keys_dir)?
+    let (pay_vk, ent_bech, pay_created) = load_or_create_payment_keys(args.keys_dir, args.network_id)?
+    let pay_kh = aorta_crypto.blake2b_224(pay_vk.bytes)
+    let (stake_sk, stake_vk, stake_created) = load_or_create_stake_keys(args.keys_dir, args.network_id)?
+    stake_sk.wipe()
+    let stake_kh = aorta_crypto.blake2b_224(stake_vk.bytes)
+    let base_bytes = aorta_ledger.encode_base_address(
+        args.network_id,
+        .Key(aorta_types.KeyHash { hash: pay_kh }),
+        .Key(aorta_types.KeyHash { hash: stake_kh }),
+    )
+    let base_bech = aorta_codec.encode_cardano_address(base_bytes.view_of())
+    let stake_bech = aorta_codec.encode_stake_address(.Key(aorta_types.KeyHash { hash: stake_kh }), args.network_id != 0u8)
+
+    let bls_sk_path = "${args.keys_dir}/bls.skey"
+    let (bls_kh_opt, bls_created): (Option<aorta_types.Hash32>, bool) = if args.bls_key || aorta_query.fs_exists_quiet(bls_sk_path) {
+        let (_bk, bh, created) = load_or_create_bls_keys(args.keys_dir)?
+        (.Some(bh), created)
+    } else {
+        (.None, false)
+    }
+
+    let kes_sk_path = "${args.keys_dir}/kes.skey"
+    let kes_vk_path = "${args.keys_dir}/kes.vkey"
+    let oc_path = "${args.keys_dir}/node.cert"
+    let (seq_no, oc_start, kes_created): (u64, u64, bool) = if !args.rotate_kes && aorta_query.fs_exists_quiet(kes_sk_path) && aorta_query.fs_exists_quiet(oc_path) {
+        let loaded_oc = try { aorta_keys.load_opcert_file(oc_path)? } catch { err => fail NodeError.Key { err } }
+        if !vkey_eq(loaded_oc.cold_vkey, cold_vk) {
+            fail NodeError.InvalidState { message: "node.cert cold vkey does not match cold.vkey" }
+        }
+        try { aorta_keys.verify_opcert(loaded_oc.opcert, cold_vk)? } catch { err => fail NodeError.Key { err } }
+        let kes_sk = try { aorta_keys.load_kes_skey_file(kes_sk_path, 0u64)? } catch { err => fail NodeError.Key { err } }
+        let kes_vk = try {
+            aorta_keys.verify_kes_matches_opcert(kes_sk, loaded_oc.opcert)?
+        } catch {
+            err => {
+                kes_sk.wipe()
+                fail NodeError.Key { err }
+            }
+        }
+        kes_sk.wipe()
+        if !aorta_query.fs_exists_quiet(kes_vk_path) {
+            let vk_env = aorta_keys.encode_kes_vkey_envelope(kes_vk, "Stake Pool KES Verification Key")
+            try {
+                aorta_keys.write_secret_file_strict(kes_vk_path, std.bytes.of_str(vk_env.to_json()).view_of())?
+            } catch {
+                err => fail NodeError.Key { err },
+            }
+        }
+        (loaded_oc.opcert.sequence_number, loaded_oc.opcert.kes_period.raw, false)
+    } else {
+        let next_seq: u64 = match args.opcert_seq {
+            .Some(s) => s,
+            .None => if args.rotate_kes && aorta_query.fs_exists_quiet(oc_path) {
+                let prev = try { aorta_keys.load_opcert_file(oc_path)? } catch { err => fail NodeError.Key { err } }
+                prev.opcert.sequence_number + 1u64
+            } else {
+                0u64
+            },
+        }
+        let kes_seed = draw_csprng_seed32("KES key")?
+        let (kes_env, kes_vk) = try {
+            aorta_keys.encode_kes_skey_envelope_from_seed(mut kes_seed, "Stake Pool KES Signing Key")?
+        } catch {
+            err => fail NodeError.Key { err },
+        }
+        defer kes_env.wipe()
+        let oc_signable = aorta_consensus.encode_ocert_signable(
+            kes_vk.bytes,
+            next_seq,
+            aorta_types.KesPeriod { raw: start_kes_period },
+        )
+        let cold_sig = try { aorta_crypto.ed25519_sign(cold_sk, oc_signable)? } catch { err => fail NodeError.Crypto { err } }
+        let opcert = aorta_codec.OperationalCert {
+            hot_vkey: kes_vk.bytes,
+            sequence_number: next_seq,
+            kes_period: aorta_types.KesPeriod { raw: start_kes_period },
+            cold_signature: cold_sig.bytes,
+        }
+        try { aorta_keys.verify_opcert(opcert, cold_vk)? } catch { err => fail NodeError.Key { err } }
+        let kes_vk_env = aorta_keys.encode_kes_vkey_envelope(kes_vk, "Stake Pool KES Verification Key")
+        let oc_env = aorta_keys.encode_opcert_envelope(opcert, cold_vk, "Stake Pool Operational Certificate")
+        try {
+            aorta_keys.write_secret_file_strict(kes_sk_path, std.bytes.of_str(kes_env.to_json()).view_of())?
+            aorta_keys.write_secret_file_strict(kes_vk_path, std.bytes.of_str(kes_vk_env.to_json()).view_of())?
+            aorta_keys.write_secret_file_strict(oc_path, std.bytes.of_str(oc_env.to_json()).view_of())?
+        } catch {
+            err => fail NodeError.Key { err },
+        }
+        let check_kes = try { aorta_keys.load_kes_skey_file(kes_sk_path, 0u64)? } catch { err => fail NodeError.Key { err } }
+        let _ = try {
+            aorta_keys.verify_kes_matches_opcert(check_kes, opcert)?
+        } catch {
+            err => {
+                check_kes.wipe()
+                fail NodeError.Key { err }
+            }
+        }
+        check_kes.wipe()
+        (next_seq, start_kes_period, true)
+    }
+
+    let net_name: str = network_name_from_magic(args.network_id, args.magic)
+    let oc_expiry: u64 = oc_start + args.max_kes_evolutions
+    let bls_info_line: str = match bls_kh_opt {
+        .Some(bh) => ",\n  \"bls_key_hash\": \"${bh.hex()}\"",
+        .None => "",
+    }
+    let info_json = "{\n  \"network\": \"${net_name}\",\n  \"pool_id_hex\": \"${pool_id.hash.hex()}\",\n  \"pool_id_bech32\": \"${pool_bech}\",\n  \"vrf_key_hash\": \"${vrf_kh.hash.hex()}\",\n  \"payment_addr\": \"${ent_bech}\",\n  \"stake_key_hash\": \"${stake_kh.hex()}\",\n  \"stake_addr\": \"${stake_bech}\",\n  \"base_addr\": \"${base_bech}\",\n  \"opcert_seq_no\": ${seq_no},\n  \"opcert_start_kes_period\": ${oc_start},\n  \"opcert_expiry_kes_period\": ${oc_expiry}${bls_info_line}\n}\n"
+    try {
+        aorta_keys.write_secret_file_strict("${args.keys_dir}/base.addr", std.bytes.of_str("${base_bech}\n").view_of())?
+        aorta_keys.write_secret_file_strict("${args.keys_dir}/pool_info.json", std.bytes.of_str(info_json).view_of())?
+    } catch {
+        err => fail NodeError.Key { err },
+    }
+    let bls_json_fields: str = match bls_kh_opt {
+        .Some(bh) => ",\"bls_key_hash\":\"${bh.hex()}\",\"bls_key_created\":${if bls_created { "true" } else { "false" }}",
+        .None => "",
+    }
+    "{\"status\":\"ok\",\"network\":\"${net_name}\",\"network_magic\":${args.magic.raw},\"pool_id_bech32\":\"${pool_bech}\",\"pool_id_hex\":\"${pool_id.hash.hex()}\",\"vrf_key_hash\":\"${vrf_kh.hash.hex()}\",\"payment_addr\":\"${ent_bech}\",\"stake_addr\":\"${stake_bech}\",\"base_addr\":\"${base_bech}\",\"opcert_seq_no\":${seq_no},\"opcert_start_kes_period\":${oc_start},\"opcert_expiry_kes_period\":${oc_expiry},\"cold_created\":${if cold_created { "true" } else { "false" }},\"vrf_created\":${if vrf_created { "true" } else { "false" }},\"kes_created\":${if kes_created { "true" } else { "false" }},\"payment_created\":${if pay_created { "true" } else { "false" }},\"stake_created\":${if stake_created { "true" } else { "false" }}${bls_json_fields}}\n"
+}
+
+priv fn load_or_create_pq_mldsa44_key(
+    keys_dir: str,
+    prefix: str,
+    sk_type: aorta_keys.TextEnvelopeType,
+    vk_type: aorta_keys.TextEnvelopeType,
+    sk_desc: str,
+    vk_desc: str,
+) -> (aorta_types.KeyHash, bool)
+    needs { std.sys.Fs, std.sys.Random }
+    fails { NodeError }
+{
+    let sk_path = "${keys_dir}/${prefix}.skey"
+    let vk_path = "${keys_dir}/${prefix}.vkey"
+    if aorta_query.fs_exists_quiet(sk_path) {
+        let sk = try {
+            if prefix == "payment" {
+                aorta_keys.load_pq_payment_skey_file(sk_path)?
+            } else {
+                aorta_keys.load_pq_stake_skey_file(sk_path)?
+            }
+        } catch {
+            err => fail NodeError.Key { err },
+        }
+        defer sk.wipe()
+        let kh = sk.key_hash()
+        if !aorta_query.fs_exists_quiet(vk_path) {
+            let pk_obj = sk.pk_object()
+            let vk_env = aorta_keys.encode_pq_vkey_envelope(vk_type, pk_obj.view_of(), vk_desc)
+            try {
+                aorta_keys.write_secret_file_strict(vk_path, std.bytes.of_str(vk_env.to_json()).view_of())?
+            } catch {
+                err => fail NodeError.Key { err },
+            }
+        }
+        return (kh, false)
+    }
+    let seed = draw_csprng_seed32("PQ ${prefix} key")?
+    let sk = try {
+        aorta_keys.PqMlDsaSecretKey.from_seed(.MlDsa44, mut seed)?
+    } catch {
+        err => fail NodeError.Key { err },
+    }
+    defer sk.wipe()
+    let pk_obj = sk.pk_object()
+    let kh = sk.key_hash()
+    let sk_env = aorta_keys.encode_pq_skey_envelope(sk_type, sk, sk_desc)
+    defer sk_env.wipe()
+    let vk_env = aorta_keys.encode_pq_vkey_envelope(vk_type, pk_obj.view_of(), vk_desc)
+    try {
+        aorta_keys.write_secret_file_strict(sk_path, std.bytes.of_str(sk_env.to_json()).view_of())?
+        aorta_keys.write_secret_file_strict(vk_path, std.bytes.of_str(vk_env.to_json()).view_of())?
+    } catch {
+        err => fail NodeError.Key { err },
+    }
+    (kh, true)
+}
+
+pub fn run_pq_wallet_keygen(
+    args: PqWalletKeygenArgs,
+) -> str
+    needs { std.sys.Fs, std.sys.Random }
+    fails { NodeError }
+{
+    try {
+        std.sys.Fs.make_dir_all(args.keys_dir)?
+    } catch {
+        err => fail NodeError.Io { message: "mkdir '${args.keys_dir}' failed: ${err}" },
+    }
+    let (pay_kh, pay_created) = load_or_create_pq_mldsa44_key(
+        args.keys_dir,
+        "payment",
+        .PaymentSigningKeyPqMlDsa44,
+        .PaymentVerificationKeyPqMlDsa44,
+        "Payment Signing Key (ML-DSA-44)",
+        "Payment Verification Key (ML-DSA-44)",
+    )?
+    let (stake_kh, stake_created) = load_or_create_pq_mldsa44_key(
+        args.keys_dir,
+        "stake",
+        .StakeSigningKeyPqMlDsa44,
+        .StakeVerificationKeyPqMlDsa44,
+        "Stake Signing Key (ML-DSA-44)",
+        "Stake Verification Key (ML-DSA-44)",
+    )?
+    let ent_bytes = aorta_ledger.encode_enterprise_address(args.network_id, .Key(pay_kh))
+    let base_bytes = aorta_ledger.encode_base_address(args.network_id, .Key(pay_kh), .Key(stake_kh))
+    let ent_bech = aorta_codec.encode_cardano_address(ent_bytes.view_of())
+    let base_bech = aorta_codec.encode_cardano_address(base_bytes.view_of())
+    let stake_bech = aorta_codec.encode_stake_address(.Key(stake_kh), args.network_id != 0u8)
+    try {
+        aorta_keys.write_secret_file_strict("${args.keys_dir}/payment.addr", std.bytes.of_str("${ent_bech}\n").view_of())?
+        aorta_keys.write_secret_file_strict("${args.keys_dir}/base.addr", std.bytes.of_str("${base_bech}\n").view_of())?
+        aorta_keys.write_secret_file_strict("${args.keys_dir}/stake.addr", std.bytes.of_str("${stake_bech}\n").view_of())?
+    } catch {
+        err => fail NodeError.Key { err },
+    }
+    "{\"alg\":\"ML-DSA-44\",\"network_id\":${args.network_id},\"magic\":${args.magic.raw},\"keys_dir\":\"${json_escape(args.keys_dir)}\",\"base_address\":\"${base_bech}\",\"enterprise_address\":\"${ent_bech}\",\"stake_address\":\"${stake_bech}\",\"payment_key_hash\":\"${pay_kh.hash.hex()}\",\"stake_key_hash\":\"${stake_kh.hash.hex()}\",\"payment_created\":${if pay_created { "true" } else { "false" }},\"stake_created\":${if stake_created { "true" } else { "false" }}}\n"
+}
+
+priv fn parse_vrf_params_seed(hex_str: str) -> [u8; 32] fails { NodeError } {
+    let h = try {
+        aorta_types.Hash32.from_hex(hex_str)?
+    } catch {
+        aorta_types.CodecError.InvalidHashLength { .. } => {
+            fail NodeError.InvalidState { message: "--vrf-params-seed must be 32 bytes (64 hex chars)" }
+        }
+        _ => fail NodeError.InvalidState { message: "invalid --vrf-params-seed hex" },
+    }
+    h.bytes
+}
+
+pub fn run_pq_pool_keygen(
+    args: PqPoolKeygenArgs,
+) -> str
+    needs {
+        std.sys.Fs,
+        std.sys.Random,
+        std.sys.Net,
+        std.sys.Poll,
+        std.sys.Clock,
+        std.sys.Unix,
+    }
+    fails { NodeError }
+{
+    let params_seed = parse_vrf_params_seed(args.vrf_params_seed_hex)?
+    let lav_params = aorta_pq.LavPublicParams.from_seed(params_seed)
+
+    try {
+        std.sys.Fs.make_dir_all(args.out_dir)?
+    } catch {
+        err => fail NodeError.Io { message: "mkdir '${args.out_dir}' failed: ${err}" },
+    }
+
+    let start_kes_period: u64 = match args.kes_period {
+        .Some(kp) => kp,
+        .None => match args.socket_path {
+            .Some(sock) => query_live_kes_period(sock, args.magic, args.slots_per_kes_period, args.timeout_ms)?,
+            .None => 0u64,
+        },
+    }
+
+    let cold_sk_path = "${args.out_dir}/cold.skey"
+    let cold_vk_path = "${args.out_dir}/cold.vkey"
+    let cold_counter_path = "${args.out_dir}/cold.counter"
+    let (cold_sk, cold_vk, cold_created): (aorta_keys.PqColdSecretKey, Vec<u8>, bool) = if aorta_query.fs_exists_quiet(cold_sk_path) {
+        let sk = try { aorta_keys.load_pq_cold_skey_file(cold_sk_path)? } catch { err => fail NodeError.Key { err } }
+        let pk = sk.pk_object()
+        if aorta_query.fs_exists_quiet(cold_vk_path) {
+            let existing_vk = try { aorta_keys.load_pq_cold_vkey_file(cold_vk_path)? } catch { err => { sk.wipe(); fail NodeError.Key { err } } }
+            if existing_vk != pk {
+                sk.wipe()
+                fail NodeError.InvalidState { message: "cold.skey does not match existing cold.vkey" }
+            }
+        } else {
+            let vk_env = aorta_keys.encode_pq_cold_vkey_envelope(pk.view_of(), "Stake Pool Cold Verification Key (post-quantum, experimental)")
+            try {
+                aorta_keys.write_secret_file_strict(cold_vk_path, std.bytes.of_str(vk_env.to_json()).view_of())?
+            } catch {
+                err => { sk.wipe(); fail NodeError.Key { err } }
+            }
+        }
+        (sk, pk, false)
+    } else {
+        let seed = draw_csprng_seed32("PQ cold key")?
+        let sk = try { aorta_keys.PqColdSecretKey.from_seed(mut seed)? } catch { err => fail NodeError.Key { err } }
+        let pk = sk.pk_object()
+        let sk_env = aorta_keys.encode_pq_cold_skey_envelope(sk, "Stake Pool Cold Signing Key (post-quantum, experimental)")
+        let vk_env = aorta_keys.encode_pq_cold_vkey_envelope(pk.view_of(), "Stake Pool Cold Verification Key (post-quantum, experimental)")
+        let write_res: Result<(), aorta_keys.KeyError> = try {
+            aorta_keys.write_secret_file_strict(cold_sk_path, std.bytes.of_str(sk_env.to_json()).view_of())?
+            aorta_keys.write_secret_file_strict(cold_vk_path, std.bytes.of_str(vk_env.to_json()).view_of())?
+            .Ok(())
+        } catch {
+            err => .Err(err),
+        }
+        sk_env.wipe()
+        match write_res {
+            .Ok(()) => {},
+            .Err(err) => { sk.wipe(); fail NodeError.Key { err } },
+        }
+        (sk, pk, true)
+    }
+    defer cold_sk.wipe()
+    let pool_id = cold_sk.pool_id()
+    let pool_bech = aorta_codec.encode_pool_id(pool_id)
+
+    if !aorta_query.fs_exists_quiet(cold_counter_path) {
+        let counter_json = "{\n    \"type\": \"NodeOperationalCertificateIssueCounter\",\n    \"description\": \"Next certificate issue number: 0\",\n    \"cborHex\": \"00\"\n}\n"
+        try {
+            aorta_keys.write_secret_file_strict(cold_counter_path, std.bytes.of_str(counter_json).view_of())?
+        } catch {
+            err => fail NodeError.Key { err },
+        }
+    }
+
+    let vrf_sk_path = "${args.out_dir}/vrf.skey"
+    let vrf_vk_path = "${args.out_dir}/vrf.vkey"
+    let (vrf_kh, vrf_created): (aorta_types.VrfKeyHash, bool) = if aorta_query.fs_exists_quiet(vrf_sk_path) {
+        let vrf_sk = try { aorta_keys.load_pq_vrf_skey_file(vrf_sk_path)? } catch { err => fail NodeError.Key { err } }
+        let pk_res: Result<Vec<u8>, aorta_keys.KeyError> = try {
+            Result.Ok(vrf_sk.public_key_object(lav_params)?)
+        } catch {
+            err => Result.Err(err),
+        }
+        vrf_sk.wipe()
+        let pk = match pk_res {
+            .Ok(p) => p,
+            .Err(err) => fail NodeError.Key { err },
+        }
+        if aorta_query.fs_exists_quiet(vrf_vk_path) {
+            let existing_vk = try { aorta_keys.load_pq_vrf_vkey_file(vrf_vk_path)? } catch { err => fail NodeError.Key { err } }
+            if existing_vk != pk {
+                fail NodeError.InvalidState { message: "vrf.skey does not match existing vrf.vkey" }
+            }
+        } else {
+            let vk_env = try {
+                aorta_keys.encode_pq_vrf_vkey_envelope(pk.view_of(), "VRF Verification Key (post-quantum, experimental)")?
+            } catch {
+                err => fail NodeError.Key { err },
+            }
+            try {
+                aorta_keys.write_secret_file_strict(vrf_vk_path, std.bytes.of_str(vk_env.to_json()).view_of())?
+            } catch {
+                err => fail NodeError.Key { err },
+            }
+        }
+        (aorta_types.VrfKeyHash { hash: aorta_crypto.blake2b_256(pk.view_of()) }, false)
+    } else {
+        let seed = draw_csprng_seed32("PQ VRF key")?
+        let vrf_sk = aorta_keys.PqVrfSecretKey.from_seed(mut seed)
+        let pk_res: Result<Vec<u8>, aorta_keys.KeyError> = try {
+            Result.Ok(vrf_sk.public_key_object(lav_params)?)
+        } catch {
+            err => Result.Err(err),
+        }
+        let sk_env = aorta_keys.encode_pq_vrf_skey_envelope(vrf_sk, "VRF Signing Key (post-quantum, experimental)")
+        vrf_sk.wipe()
+        let pk = match pk_res {
+            .Ok(p) => p,
+            .Err(err) => { sk_env.wipe(); fail NodeError.Key { err } },
+        }
+        let vk_env_res: Result<aorta_keys.TextEnvelope, aorta_keys.KeyError> = try {
+            Result.Ok(aorta_keys.encode_pq_vrf_vkey_envelope(pk.view_of(), "VRF Verification Key (post-quantum, experimental)")?)
+        } catch {
+            err => Result.Err(err),
+        }
+        let vk_env = match vk_env_res {
+            .Ok(e) => e,
+            .Err(err) => { sk_env.wipe(); fail NodeError.Key { err } },
+        }
+        let write_res: Result<(), aorta_keys.KeyError> = try {
+            aorta_keys.write_secret_file_strict(vrf_sk_path, std.bytes.of_str(sk_env.to_json()).view_of())?
+            aorta_keys.write_secret_file_strict(vrf_vk_path, std.bytes.of_str(vk_env.to_json()).view_of())?
+            .Ok(())
+        } catch {
+            err => .Err(err),
+        }
+        sk_env.wipe()
+        match write_res {
+            .Ok(()) => {},
+            .Err(err) => fail NodeError.Key { err },
+        }
+        (aorta_types.VrfKeyHash { hash: aorta_crypto.blake2b_256(pk.view_of()) }, true)
+    }
+
+    let kes_sk_path = "${args.out_dir}/kes.skey"
+    let kes_vk_path = "${args.out_dir}/kes.vkey"
+    let oc_path = "${args.out_dir}/node.cert"
+    let (seq_no, oc_start, kes_created): (u64, u64, bool) = if aorta_query.fs_exists_quiet(kes_sk_path) && aorta_query.fs_exists_quiet(oc_path) {
+        let loaded_oc = try { aorta_keys.load_pq_opcert_file(oc_path)? } catch { err => fail NodeError.Key { err } }
+        if loaded_oc.cold_vkey != cold_vk {
+            fail NodeError.InvalidState { message: "node.cert cold vkey does not match cold.vkey" }
+        }
+        let kes_sk = try { aorta_keys.load_pq_kes_skey_file(kes_sk_path)? } catch { err => fail NodeError.Key { err } }
+        let kes_vk_res: Result<[u8; 32], aorta_keys.KeyError> = try {
+            Result.Ok(aorta_keys.verify_pq_kes_matches_opcert(kes_sk, loaded_oc)?)
+        } catch {
+            err => Result.Err(err),
+        }
+        kes_sk.wipe()
+        let kes_vk = match kes_vk_res {
+            .Ok(vk) => vk,
+            .Err(err) => fail NodeError.Key { err },
+        }
+        if !aorta_query.fs_exists_quiet(kes_vk_path) {
+            let vk_env = aorta_keys.encode_pq_kes_vkey_envelope(kes_vk, "KES Verification Key (post-quantum, experimental)")
+            try {
+                aorta_keys.write_secret_file_strict(kes_vk_path, std.bytes.of_str(vk_env.to_json()).view_of())?
+            } catch {
+                err => fail NodeError.Key { err },
+            }
+        }
+        (loaded_oc.sequence_number, loaded_oc.kes_period.raw, false)
+    } else if !aorta_query.fs_exists_quiet(kes_sk_path) && !aorta_query.fs_exists_quiet(oc_path) {
+        let kes_seed = draw_csprng_seed32("PQ KES key")?
+        let kes_sk_res: Result<aorta_pq.PqKesSecretKey, aorta_pq.PqError> = try {
+            Result.Ok(aorta_pq.PqKesSecretKey.keygen(mut kes_seed)?)
+        } catch {
+            err => Result.Err(err),
+        }
+        let kes_sk = match move kes_sk_res {
+            .Ok(k) => k,
+            .Err(_) => fail NodeError.InvalidState { message: "PQ KES keygen failed" },
+        }
+        let kes_vk = kes_sk.public_key()
+        let kes_sk_env = aorta_keys.encode_pq_kes_skey_envelope(kes_sk, "KES Signing Key (post-quantum, experimental)")
+        kes_sk.wipe()
+        let oc_rnd = draw_csprng_seed40("PQ OpCert signature")?
+        let opcert_res: Result<aorta_keys.LoadedPqOpCert, aorta_keys.KeyError> = try {
+            Result.Ok(cold_sk.sign_opcert(kes_vk, 0u64, aorta_types.KesPeriod { raw: start_kes_period }, oc_rnd)?)
+        } catch {
+            err => Result.Err(err),
+        }
+        let opcert = match opcert_res {
+            .Ok(oc) => oc,
+            .Err(err) => { kes_sk_env.wipe(); fail NodeError.Key { err } },
+        }
+        let ver_res: Result<(), aorta_keys.KeyError> = try {
+            aorta_keys.verify_pq_opcert(opcert)?
+            .Ok(())
+        } catch {
+            err => .Err(err),
+        }
+        if ver_res is .Err(err) {
+            kes_sk_env.wipe()
+            fail NodeError.Key { err }
+        }
+        let kes_vk_env = aorta_keys.encode_pq_kes_vkey_envelope(kes_vk, "KES Verification Key (post-quantum, experimental)")
+        let oc_env = aorta_keys.encode_pq_opcert_envelope(opcert, "Operational Certificate (post-quantum, experimental)")
+        let write_res: Result<(), aorta_keys.KeyError> = try {
+            aorta_keys.write_secret_file_strict(kes_sk_path, std.bytes.of_str(kes_sk_env.to_json()).view_of())?
+            aorta_keys.write_secret_file_strict(kes_vk_path, std.bytes.of_str(kes_vk_env.to_json()).view_of())?
+            aorta_keys.write_secret_file_strict(oc_path, std.bytes.of_str(oc_env.to_json()).view_of())?
+            .Ok(())
+        } catch {
+            err => .Err(err),
+        }
+        kes_sk_env.wipe()
+        match write_res {
+            .Ok(()) => {},
+            .Err(err) => fail NodeError.Key { err },
+        }
+        (0u64, start_kes_period, true)
+    } else {
+        fail NodeError.InvalidState { message: "incomplete existing kes.skey / node.cert pair in '${args.out_dir}'" }
+    }
+
+    "{\"status\":\"ok\",\"alg\":\"FN-DSA-512+HashedCompactSum6+LaV-128-FS\",\"network_magic\":${args.magic.raw},\"pool_id_bech32\":\"${pool_bech}\",\"pool_id_hex\":\"${pool_id.hash.hex()}\",\"vrf_key_hash\":\"${vrf_kh.hash.hex()}\",\"kes_period\":${oc_start},\"sequence_number\":${seq_no},\"cold_created\":${if cold_created { "true" } else { "false" }},\"vrf_created\":${if vrf_created { "true" } else { "false" }},\"kes_created\":${if kes_created { "true" } else { "false" }}}\n"
+}

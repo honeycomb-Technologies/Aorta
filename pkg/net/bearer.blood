@@ -132,6 +132,44 @@ priv fn cleanup_poller_and_fd(
     std.sys.Net.close_quiet(move fd)
 }
 
+priv fn finish_bearer_from_poller(
+    move fd: std.os.Fd,
+    move poller: std.sys.Poller,
+    profile: aorta_ouroboros.MuxProfile,
+    tx_mode: aorta_types.MuxMode,
+    rx_mode: aorta_types.MuxMode,
+) -> MuxBearer
+    needs { std.sys.Net, std.sys.Poll }
+    fails { NetError }
+{
+    let demux_res: Result<aorta_ouroboros.MuxDemuxer, aorta_ouroboros.MuxError> = try {
+        Result.Ok(aorta_ouroboros.MuxDemuxer.with_config(
+            aorta_types.MUX_MAX_PAYLOAD,
+            profile,
+            .Some(rx_mode),
+        )?)
+    } catch {
+        e => Result.Err(e),
+    }
+    let demuxer: aorta_ouroboros.MuxDemuxer = match demux_res {
+        .Ok(d) => d,
+        .Err(err) => {
+            cleanup_poller_and_fd(mut poller, move fd, true)
+            fail NetError.MuxError { err }
+        }
+    }
+
+    MuxBearer {
+        fd,
+        poller,
+        segmenter: aorta_ouroboros.MuxSegmenter.default(),
+        demuxer,
+        profile,
+        tx_mode,
+        rx_mode,
+    }
+}
+
 priv fn init_bearer(
     move fd: std.os.Fd,
     profile: aorta_ouroboros.MuxProfile,
@@ -181,32 +219,7 @@ priv fn init_bearer(
         fail NetError.IoError { err }
     }
 
-    let demux_res: Result<aorta_ouroboros.MuxDemuxer, aorta_ouroboros.MuxError> = try {
-        Result.Ok(aorta_ouroboros.MuxDemuxer.with_config(
-            aorta_types.MUX_MAX_PAYLOAD,
-            profile,
-            .Some(rx_mode),
-        )?)
-    } catch {
-        e => Result.Err(e),
-    }
-    let demuxer: aorta_ouroboros.MuxDemuxer = match demux_res {
-        .Ok(d) => d,
-        .Err(err) => {
-            cleanup_poller_and_fd(mut poller, move fd, true)
-            fail NetError.MuxError { err }
-        }
-    }
-
-    MuxBearer {
-        fd,
-        poller,
-        segmenter: aorta_ouroboros.MuxSegmenter.default(),
-        demuxer,
-        profile,
-        tx_mode,
-        rx_mode,
-    }
+    finish_bearer_from_poller(move fd, move poller, profile, tx_mode, rx_mode)?
 }
 
 pub fn MuxBearer.connect_tcp(
@@ -292,32 +305,7 @@ pub fn MuxBearer.connect_tcp(
                 fail NetError.IoError { err }
             }
 
-            let demux_res: Result<aorta_ouroboros.MuxDemuxer, aorta_ouroboros.MuxError> = try {
-                Result.Ok(aorta_ouroboros.MuxDemuxer.with_config(
-                    aorta_types.MUX_MAX_PAYLOAD,
-                    .NodeToNode,
-                    .Some(.Responder),
-                )?)
-            } catch {
-                e => Result.Err(e),
-            }
-            let demuxer: aorta_ouroboros.MuxDemuxer = match demux_res {
-                .Ok(d) => d,
-                .Err(err) => {
-                    cleanup_poller_and_fd(mut poller, move fd, true)
-                    fail NetError.MuxError { err }
-                }
-            }
-
-            MuxBearer {
-                fd,
-                poller,
-                segmenter: aorta_ouroboros.MuxSegmenter.default(),
-                demuxer,
-                profile: .NodeToNode,
-                tx_mode: .Initiator,
-                rx_mode: .Responder,
-            }
+            finish_bearer_from_poller(move fd, move poller, .NodeToNode, .Initiator, .Responder)?
         }
     }
 }
@@ -336,12 +324,6 @@ pub fn MuxBearer.connect_tcp_duplex(
 
 pub fn MuxBearer.enable_duplex(mut b: MuxBearer) {
     b.demuxer.expected_mode = .None
-}
-
-pub fn MuxBearer.swap_modes(mut b: MuxBearer) {
-    let prev_tx = b.tx_mode
-    b.tx_mode = b.rx_mode
-    b.rx_mode = prev_tx
 }
 
 pub fn MuxBearer.set_initiator_modes(mut b: MuxBearer) {
@@ -399,6 +381,45 @@ priv fn find_buffered_duplex(
     .None
 }
 
+priv fn pump_bearer_once(
+    mut b: MuxBearer,
+    mut chunk: std.bytes.Bytes,
+    mut events: Vec<std.sys.PollEvent>,
+    deadline_opt: Option<u64>,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { NetError } {
+    loop {
+        chunk.clear()
+        let read_res: Result<u64, std.sys.IoError> = try {
+            Result.Ok(std.sys.Net.recv_upto(b.fd, mut chunk, BEARER_READ_CHUNK)?)
+        } catch {
+            e => Result.Err(e),
+        }
+        match read_res {
+            .Ok(n) => {
+                if n == 0u64 {
+                    fail NetError.ConnectionClosed
+                }
+                let _frames = try {
+                    b.demuxer.feed(chunk.view_of())?
+                } catch {
+                    err => fail NetError.MuxError { err },
+                }
+                return ()
+            }
+            .Err(err) => {
+                if err.is_interrupted() {
+                    continue
+                }
+                if err.kind is .WouldBlock {
+                    let _ev: std.sys.PollEvent = wait_poller_event(mut b.poller, mut events, deadline_opt)?
+                } else {
+                    fail NetError.IoError { err }
+                }
+            }
+        }
+    }
+}
+
 pub fn MuxBearer.wait_ready_duplex(
     mut b: MuxBearer,
     protos: [aorta_ouroboros.MiniProtocolId],
@@ -422,36 +443,9 @@ pub fn MuxBearer.wait_ready_duplex(
     let events: Vec<std.sys.PollEvent> = Vec.with_capacity(4u64)
 
     loop {
-        chunk.clear()
-        let read_res: Result<u64, std.sys.IoError> = try {
-            Result.Ok(std.sys.Net.recv_upto(b.fd, mut chunk, BEARER_READ_CHUNK)?)
-        } catch {
-            e => Result.Err(e),
-        }
-        match read_res {
-            .Ok(n) => {
-                if n == 0u64 {
-                    fail NetError.ConnectionClosed
-                }
-                let _frames = try {
-                    b.demuxer.feed(chunk.view_of())?
-                } catch {
-                    err => fail NetError.MuxError { err },
-                }
-                if find_buffered_duplex(b, protos) is .Some(ready) {
-                    return ready
-                }
-            }
-            .Err(err) => {
-                if err.is_interrupted() {
-                    continue
-                }
-                if err.kind is .WouldBlock {
-                    let _ev: std.sys.PollEvent = wait_poller_event(mut b.poller, mut events, deadline_opt)?
-                } else {
-                    fail NetError.IoError { err }
-                }
-            }
+        pump_bearer_once(mut b, mut chunk, mut events, deadline_opt)?
+        if find_buffered_duplex(b, protos) is .Some(ready) {
+            return ready
         }
     }
 }
@@ -502,32 +496,8 @@ pub fn MuxBearer.experimental_protocols_enabled(b: MuxBearer) -> bool {
     b.demuxer.allow_experimental
 }
 
-pub fn MuxBearer.set_ingress_limit(
-    mut b: MuxBearer,
-    proto: aorta_ouroboros.MiniProtocolId,
-    limit: u64,
-) {
-    b.demuxer.set_ingress_limit(proto, b.rx_mode, limit)
-}
-
-pub fn MuxBearer.set_max_segment_size(mut b: MuxBearer, size: u16) fails { NetError } {
-    b.segmenter = try {
-        aorta_ouroboros.MuxSegmenter.new(size)?
-    } catch {
-        err => fail NetError.MuxError { err },
-    }
-}
-
 pub fn MuxBearer.buffered_len(b: MuxBearer, proto: aorta_ouroboros.MiniProtocolId) -> u64 {
     b.demuxer.protocol_buffered_len(proto, b.rx_mode)
-}
-
-pub fn MuxBearer.shutdown_write(b: MuxBearer) needs { std.sys.Net } fails { NetError } {
-    try {
-        std.sys.Net.shutdown_write(b.fd)?
-    } catch {
-        err => fail NetError.IoError { err },
-    }
 }
 
 pub fn MuxBearer.close_quiet(move b: MuxBearer) needs { std.sys.Net, std.sys.Poll } {
@@ -567,21 +537,26 @@ priv fn wait_bearer_writable(
     let _ev: std.sys.PollEvent = wait_poller_event(mut b.poller, mut events, deadline_opt)?
 }
 
-pub fn MuxBearer.send_cbor_with_timeout(
-    mut b: MuxBearer,
+priv fn segment_bearer_wire(
+    b: MuxBearer,
     proto: aorta_ouroboros.MiniProtocolId,
     payload: [u8],
-    timeout_ns: Option<u64>,
-) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { NetError } {
+) -> Vec<u8> needs { std.sys.Clock } fails { NetError } {
     validate_bearer_proto(b, proto)?
     let now_ns: u64 = std.sys.Clock.now()
     let ts_us: u32 = ((now_ns / 1_000u64) & 0xffff_ffffu64).to_u32()
-    let wire_vec: Vec<u8> = try {
+    try {
         b.segmenter.segment_wire(proto, b.tx_mode, ts_us, payload)?
     } catch {
         err => fail NetError.MuxError { err },
     }
-    let tx_bytes: std.bytes.Bytes = std.bytes.Bytes.from_vec(move wire_vec)
+}
+
+priv fn write_all_bearer_bytes(
+    mut b: MuxBearer,
+    tx_bytes: std.bytes.Bytes,
+    timeout_ns: Option<u64>,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { NetError } {
     let total: u64 = tx_bytes.len()
     let deadline_opt: Option<u64> = deadline_from_timeout(timeout_ns)
     let offset: u64 = 0u64
@@ -614,6 +589,17 @@ pub fn MuxBearer.send_cbor_with_timeout(
     }
 }
 
+pub fn MuxBearer.send_cbor_with_timeout(
+    mut b: MuxBearer,
+    proto: aorta_ouroboros.MiniProtocolId,
+    payload: [u8],
+    timeout_ns: Option<u64>,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { NetError } {
+    let wire_vec: Vec<u8> = segment_bearer_wire(b, proto, payload)?
+    let tx_bytes: std.bytes.Bytes = std.bytes.Bytes.from_vec(move wire_vec)
+    write_all_bearer_bytes(mut b, tx_bytes, timeout_ns)?
+}
+
 pub fn MuxBearer.send_cbor_burst_with_timeout(
     mut b: MuxBearer,
     proto: aorta_ouroboros.MiniProtocolId,
@@ -628,48 +614,12 @@ pub fn MuxBearer.send_cbor_burst_with_timeout(
         b.send_cbor_with_timeout(proto, payload, timeout_ns)?
         return ()
     }
-    validate_bearer_proto(b, proto)?
-    let now_ns: u64 = std.sys.Clock.now()
-    let ts_us: u32 = ((now_ns / 1_000u64) & 0xffff_ffffu64).to_u32()
-    let frame_wire: Vec<u8> = try {
-        b.segmenter.segment_wire(proto, b.tx_mode, ts_us, payload)?
-    } catch {
-        err => fail NetError.MuxError { err },
-    }
+    let frame_wire: Vec<u8> = segment_bearer_wire(b, proto, payload)?
     let tx_bytes: std.bytes.Bytes = std.bytes.Bytes.with_capacity(frame_wire.len() * count)
     for _ in 0u64..count {
         tx_bytes.push_bytes(frame_wire.view_of())
     }
-    let total: u64 = tx_bytes.len()
-    let deadline_opt: Option<u64> = deadline_from_timeout(timeout_ns)
-    let offset: u64 = 0u64
-    while offset < total {
-        let res: Result<u64, std.sys.IoError> = try {
-            Result.Ok(std.sys.Net.send_from(b.fd, tx_bytes, offset)?)
-        } catch {
-            e => Result.Err(e),
-        }
-        match res {
-            .Ok(n) => {
-                if n == 0u64 {
-                    fail NetError.ConnectionClosed
-                }
-                offset += n
-            }
-            .Err(err) => {
-                if err.is_interrupted() {
-                    continue
-                }
-                match err.kind {
-                    .BrokenPipe => fail NetError.ConnectionClosed,
-                    .WouldBlock => {
-                        wait_bearer_writable(mut b, deadline_opt)?
-                    }
-                    _ => fail NetError.IoError { err },
-                }
-            }
-        }
-    }
+    write_all_bearer_bytes(mut b, tx_bytes, timeout_ns)?
 }
 
 pub fn MuxBearer.send_cbor(
@@ -703,41 +653,14 @@ pub fn MuxBearer.recv_cbor(
     let events: Vec<std.sys.PollEvent> = Vec.with_capacity(4u64)
 
     loop {
-        chunk.clear()
-        let read_res: Result<u64, std.sys.IoError> = try {
-            Result.Ok(std.sys.Net.recv_upto(b.fd, mut chunk, BEARER_READ_CHUNK)?)
+        pump_bearer_once(mut b, mut chunk, mut events, deadline_opt)?
+        let popped: Option<Vec<u8>> = try {
+            b.demuxer.try_pop_cbor_message(proto, b.rx_mode)?
         } catch {
-            e => Result.Err(e),
+            err => fail NetError.CodecError { err },
         }
-        match read_res {
-            .Ok(n) => {
-                if n == 0u64 {
-                    fail NetError.ConnectionClosed
-                }
-                let _frames = try {
-                    b.demuxer.feed(chunk.view_of())?
-                } catch {
-                    err => fail NetError.MuxError { err },
-                }
-                let popped: Option<Vec<u8>> = try {
-                    b.demuxer.try_pop_cbor_message(proto, b.rx_mode)?
-                } catch {
-                    err => fail NetError.CodecError { err },
-                }
-                if popped is .Some(msg) {
-                    return msg
-                }
-            }
-            .Err(err) => {
-                if err.is_interrupted() {
-                    continue
-                }
-                if err.kind is .WouldBlock {
-                    let _ev: std.sys.PollEvent = wait_poller_event(mut b.poller, mut events, deadline_opt)?
-                } else {
-                    fail NetError.IoError { err }
-                }
-            }
+        if popped is .Some(msg) {
+            return msg
         }
     }
 }
@@ -777,36 +700,9 @@ pub fn MuxBearer.wait_ready_proto(
     let events: Vec<std.sys.PollEvent> = Vec.with_capacity(4u64)
 
     loop {
-        chunk.clear()
-        let read_res: Result<u64, std.sys.IoError> = try {
-            Result.Ok(std.sys.Net.recv_upto(b.fd, mut chunk, BEARER_READ_CHUNK)?)
-        } catch {
-            e => Result.Err(e),
-        }
-        match read_res {
-            .Ok(n) => {
-                if n == 0u64 {
-                    fail NetError.ConnectionClosed
-                }
-                let _frames = try {
-                    b.demuxer.feed(chunk.view_of())?
-                } catch {
-                    err => fail NetError.MuxError { err },
-                }
-                if find_buffered_proto(b, protos) is .Some(ready) {
-                    return ready
-                }
-            }
-            .Err(err) => {
-                if err.is_interrupted() {
-                    continue
-                }
-                if err.kind is .WouldBlock {
-                    let _ev: std.sys.PollEvent = wait_poller_event(mut b.poller, mut events, deadline_opt)?
-                } else {
-                    fail NetError.IoError { err }
-                }
-            }
+        pump_bearer_once(mut b, mut chunk, mut events, deadline_opt)?
+        if find_buffered_proto(b, protos) is .Some(ready) {
+            return ready
         }
     }
 }
@@ -838,6 +734,67 @@ priv fn fail_from_refuse_reason(move reason: aorta_ouroboros.RefuseReason) -> Ne
     }
 }
 
+priv fn handshake_client_exchange(
+    mut b: MuxBearer,
+    move propose: aorta_ouroboros.HandshakeMsg,
+    timeout_ns: Option<u64>,
+) -> (u16, Vec<u8>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { NetError }
+{
+    let hs: aorta_ouroboros.HandshakeState = step_handshake(.Propose, propose)?
+    b.send_cbor_with_timeout(.Handshake, propose.encode_cbor().view_of(), timeout_ns)?
+
+    let rx_wire: Vec<u8> = b.recv_cbor(.Handshake, timeout_ns)?
+    let reply: aorta_ouroboros.HandshakeMsg = decode_handshake(rx_wire.view_of())?
+    let _done_hs = step_handshake(hs, reply)?
+
+    match move reply {
+        .AcceptVersion { version, data_cbor } => (version, data_cbor),
+        .Refuse { reason } => fail fail_from_refuse_reason(move reason),
+        .QueryReply { .. } | .ProposeVersions { .. } => {
+            fail NetError.ProtocolError { err: .UnexpectedMessage }
+        }
+    }
+}
+
+priv fn recv_handshake_propose(
+    mut b: MuxBearer,
+    timeout_ns: Option<u64>,
+) -> (aorta_ouroboros.HandshakeState, Vec<aorta_ouroboros.VersionEntry>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { NetError }
+{
+    let rx_wire: Vec<u8> = b.recv_cbor(.Handshake, timeout_ns)?
+    let rx_msg: aorta_ouroboros.HandshakeMsg = decode_handshake(rx_wire.view_of())?
+    let hs: aorta_ouroboros.HandshakeState = step_handshake(.Propose, rx_msg)?
+    let .ProposeVersions { versions: proposed } = rx_msg else {
+        fail NetError.ProtocolError { err: .UnexpectedMessage }
+    }
+    (hs, proposed)
+}
+
+priv fn handshake_server_exchange(
+    mut b: MuxBearer,
+    hs: aorta_ouroboros.HandshakeState,
+    move reply: aorta_ouroboros.HandshakeMsg,
+    is_query: bool,
+    timeout_ns: Option<u64>,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { NetError } {
+    let _done_hs = step_handshake(hs, reply)?
+    b.send_cbor_with_timeout(.Handshake, reply.encode_cbor().view_of(), timeout_ns)?
+    if is_query {
+        fail NetError.HandshakeRefused {
+            version: 0u16,
+            message: "handshake query replied",
+        }
+    }
+    match move reply {
+        .Refuse { reason } => fail fail_from_refuse_reason(move reason),
+        _ => {}
+    }
+}
+
 pub fn ntn_handshake_client(
     mut b: MuxBearer,
     offers: [aorta_ouroboros.NtnOfferedVersion],
@@ -849,49 +806,34 @@ pub fn ntn_handshake_client(
     if offers.len == 0u64 {
         fail NetError.ProtocolError { err: .UnexpectedMessage }
     }
-    let hs: aorta_ouroboros.HandshakeState = .Propose
     let propose: aorta_ouroboros.HandshakeMsg = aorta_ouroboros.propose_ntn(offers)
-    hs = step_handshake(hs, propose)?
-    b.send_cbor_with_timeout(.Handshake, propose.encode_cbor().view_of(), timeout_ns)?
-
-    let rx_wire: Vec<u8> = b.recv_cbor(.Handshake, timeout_ns)?
-    let reply: aorta_ouroboros.HandshakeMsg = decode_handshake(rx_wire.view_of())?
-    hs = step_handshake(hs, reply)?
-
-    match move reply {
-        .AcceptVersion { version, data_cbor } => {
-            let offered_idx: Option<u64> = .None
-            for i in 0u64..offers.len {
-                if offers[i].version == version {
-                    offered_idx = .Some(i)
-                    break
-                }
-            }
-            let .Some(idx) = offered_idx else {
-                let supported: Vec<u16> = []
-                for i in 0u64..offers.len {
-                    supported.push(offers[i].version)
-                }
-                fail NetError.HandshakeVersionMismatch { supported_versions: supported }
-            }
-            let data: aorta_ouroboros.NtnVersionData = try {
-                aorta_ouroboros.NtnVersionData.decode_cbor_for_version(data_cbor.view_of(), version)?
-            } catch {
-                err => fail NetError.CodecError { err },
-            }
-            if data.network_magic != offers[idx].data.network_magic {
-                fail NetError.HandshakeRefused {
-                    version,
-                    message: "accepted network magic mismatch",
-                }
-            }
-            NegotiatedNtn { version, data }
-        }
-        .Refuse { reason } => fail fail_from_refuse_reason(move reason),
-        .QueryReply { .. } | .ProposeVersions { .. } => {
-            fail NetError.ProtocolError { err: .UnexpectedMessage }
+    let (version, data_cbor): (u16, Vec<u8>) = handshake_client_exchange(mut b, move propose, timeout_ns)?
+    let offered_idx: Option<u64> = .None
+    for i in 0u64..offers.len {
+        if offers[i].version == version {
+            offered_idx = .Some(i)
+            break
         }
     }
+    let .Some(idx) = offered_idx else {
+        let supported: Vec<u16> = []
+        for i in 0u64..offers.len {
+            supported.push(offers[i].version)
+        }
+        fail NetError.HandshakeVersionMismatch { supported_versions: supported }
+    }
+    let data: aorta_ouroboros.NtnVersionData = try {
+        aorta_ouroboros.NtnVersionData.decode_cbor_for_version(data_cbor.view_of(), version)?
+    } catch {
+        err => fail NetError.CodecError { err },
+    }
+    if data.network_magic != offers[idx].data.network_magic {
+        fail NetError.HandshakeRefused {
+            version,
+            message: "accepted network magic mismatch",
+        }
+    }
+    NegotiatedNtn { version, data }
 }
 
 pub fn ntn_handshake_server(
@@ -902,39 +844,23 @@ pub fn ntn_handshake_server(
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
     fails { NetError }
 {
-    let hs: aorta_ouroboros.HandshakeState = .Propose
-    let rx_wire: Vec<u8> = b.recv_cbor(.Handshake, timeout_ns)?
-    let rx_msg: aorta_ouroboros.HandshakeMsg = decode_handshake(rx_wire.view_of())?
-    hs = step_handshake(hs, rx_msg)?
-
-    let .ProposeVersions { versions: proposed } = rx_msg else {
-        fail NetError.ProtocolError { err: .UnexpectedMessage }
-    }
+    let (hs, proposed) = recv_handshake_propose(mut b, timeout_ns)?
     let outcome: aorta_ouroboros.NtnNegotiationOutcome = aorta_ouroboros.negotiate_ntn(
         local_offers,
         proposed.view_of(),
     )
     match move outcome {
         .Accepted { version, data, reply } => {
-            hs = step_handshake(hs, reply)?
-            b.send_cbor_with_timeout(.Handshake, reply.encode_cbor().view_of(), timeout_ns)?
+            handshake_server_exchange(mut b, hs, move reply, false, timeout_ns)?
             NegotiatedNtn { version, data }
         }
         .QueryReplied { reply } => {
-            hs = step_handshake(hs, reply)?
-            b.send_cbor_with_timeout(.Handshake, reply.encode_cbor().view_of(), timeout_ns)?
-            fail NetError.HandshakeRefused {
-                version: 0u16,
-                message: "handshake query replied",
-            }
+            handshake_server_exchange(mut b, hs, move reply, true, timeout_ns)?
+            fail NetError.ProtocolError { err: .UnexpectedMessage }
         }
         .Refused { reply } => {
-            hs = step_handshake(hs, reply)?
-            b.send_cbor_with_timeout(.Handshake, reply.encode_cbor().view_of(), timeout_ns)?
-            match move reply {
-                .Refuse { reason } => fail fail_from_refuse_reason(move reason),
-                _ => fail NetError.ProtocolError { err: .UnexpectedMessage },
-            }
+            handshake_server_exchange(mut b, hs, move reply, false, timeout_ns)?
+            fail NetError.ProtocolError { err: .UnexpectedMessage }
         }
     }
 }
@@ -950,49 +876,34 @@ pub fn ntc_handshake_client(
     if offers.len == 0u64 {
         fail NetError.ProtocolError { err: .UnexpectedMessage }
     }
-    let hs: aorta_ouroboros.HandshakeState = .Propose
     let propose: aorta_ouroboros.HandshakeMsg = aorta_ouroboros.propose_ntc(offers)
-    hs = step_handshake(hs, propose)?
-    b.send_cbor_with_timeout(.Handshake, propose.encode_cbor().view_of(), timeout_ns)?
-
-    let rx_wire: Vec<u8> = b.recv_cbor(.Handshake, timeout_ns)?
-    let reply: aorta_ouroboros.HandshakeMsg = decode_handshake(rx_wire.view_of())?
-    hs = step_handshake(hs, reply)?
-
-    match move reply {
-        .AcceptVersion { version, data_cbor } => {
-            let offered_idx: Option<u64> = .None
-            for i in 0u64..offers.len {
-                if offers[i].version == version {
-                    offered_idx = .Some(i)
-                    break
-                }
-            }
-            let .Some(idx) = offered_idx else {
-                let supported: Vec<u16> = []
-                for i in 0u64..offers.len {
-                    supported.push(offers[i].version)
-                }
-                fail NetError.HandshakeVersionMismatch { supported_versions: supported }
-            }
-            let data: aorta_ouroboros.NtcVersionData = try {
-                aorta_ouroboros.NtcVersionData.decode_cbor(data_cbor.view_of())?
-            } catch {
-                err => fail NetError.CodecError { err },
-            }
-            if data.network_magic != offers[idx].data.network_magic {
-                fail NetError.HandshakeRefused {
-                    version,
-                    message: "accepted network magic mismatch",
-                }
-            }
-            NegotiatedNtc { version, data }
-        }
-        .Refuse { reason } => fail fail_from_refuse_reason(move reason),
-        .QueryReply { .. } | .ProposeVersions { .. } => {
-            fail NetError.ProtocolError { err: .UnexpectedMessage }
+    let (version, data_cbor): (u16, Vec<u8>) = handshake_client_exchange(mut b, move propose, timeout_ns)?
+    let offered_idx: Option<u64> = .None
+    for i in 0u64..offers.len {
+        if offers[i].version == version {
+            offered_idx = .Some(i)
+            break
         }
     }
+    let .Some(idx) = offered_idx else {
+        let supported: Vec<u16> = []
+        for i in 0u64..offers.len {
+            supported.push(offers[i].version)
+        }
+        fail NetError.HandshakeVersionMismatch { supported_versions: supported }
+    }
+    let data: aorta_ouroboros.NtcVersionData = try {
+        aorta_ouroboros.NtcVersionData.decode_cbor(data_cbor.view_of())?
+    } catch {
+        err => fail NetError.CodecError { err },
+    }
+    if data.network_magic != offers[idx].data.network_magic {
+        fail NetError.HandshakeRefused {
+            version,
+            message: "accepted network magic mismatch",
+        }
+    }
+    NegotiatedNtc { version, data }
 }
 
 pub fn ntc_handshake_server(
@@ -1003,39 +914,69 @@ pub fn ntc_handshake_server(
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
     fails { NetError }
 {
-    let hs: aorta_ouroboros.HandshakeState = .Propose
-    let rx_wire: Vec<u8> = b.recv_cbor(.Handshake, timeout_ns)?
-    let rx_msg: aorta_ouroboros.HandshakeMsg = decode_handshake(rx_wire.view_of())?
-    hs = step_handshake(hs, rx_msg)?
-
-    let .ProposeVersions { versions: proposed } = rx_msg else {
-        fail NetError.ProtocolError { err: .UnexpectedMessage }
-    }
+    let (hs, proposed) = recv_handshake_propose(mut b, timeout_ns)?
     let outcome: aorta_ouroboros.NtcNegotiationOutcome = aorta_ouroboros.negotiate_ntc(
         local_offers,
         proposed.view_of(),
     )
     match move outcome {
         .Accepted { version, data, reply } => {
-            hs = step_handshake(hs, reply)?
-            b.send_cbor_with_timeout(.Handshake, reply.encode_cbor().view_of(), timeout_ns)?
+            handshake_server_exchange(mut b, hs, move reply, false, timeout_ns)?
             NegotiatedNtc { version, data }
         }
         .QueryReplied { reply } => {
-            hs = step_handshake(hs, reply)?
-            b.send_cbor_with_timeout(.Handshake, reply.encode_cbor().view_of(), timeout_ns)?
-            fail NetError.HandshakeRefused {
-                version: 0u16,
-                message: "handshake query replied",
-            }
+            handshake_server_exchange(mut b, hs, move reply, true, timeout_ns)?
+            fail NetError.ProtocolError { err: .UnexpectedMessage }
         }
         .Refused { reply } => {
-            hs = step_handshake(hs, reply)?
-            b.send_cbor_with_timeout(.Handshake, reply.encode_cbor().view_of(), timeout_ns)?
-            match move reply {
-                .Refuse { reason } => fail fail_from_refuse_reason(move reason),
-                _ => fail NetError.ProtocolError { err: .UnexpectedMessage },
-            }
+            handshake_server_exchange(mut b, hs, move reply, false, timeout_ns)?
+            fail NetError.ProtocolError { err: .UnexpectedMessage }
+        }
+    }
+}
+
+pub fn accept_ntn(
+    move fd: std.os.Fd,
+    local_offers: [aorta_ouroboros.NtnOfferedVersion],
+    timeout_ns: Option<u64>,
+) -> (MuxBearer, NegotiatedNtn)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { NetError }
+{
+    let b: MuxBearer = MuxBearer.from_tcp_accepted(move fd)?
+    let neg_res: Result<NegotiatedNtn, NetError> = try {
+        Result.Ok(ntn_handshake_server(mut b, local_offers, timeout_ns)?)
+    } catch {
+        err => Result.Err(err),
+    }
+    match neg_res {
+        .Ok(neg) => (b, neg),
+        .Err(err) => {
+            MuxBearer.close_quiet(move b)
+            fail err
+        }
+    }
+}
+
+pub fn accept_ntc(
+    move fd: std.os.Fd,
+    local_offers: [aorta_ouroboros.NtcOfferedVersion],
+    timeout_ns: Option<u64>,
+) -> (MuxBearer, NegotiatedNtc)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { NetError }
+{
+    let b: MuxBearer = MuxBearer.from_unix_accepted(move fd)?
+    let neg_res: Result<NegotiatedNtc, NetError> = try {
+        Result.Ok(ntc_handshake_server(mut b, local_offers, timeout_ns)?)
+    } catch {
+        err => Result.Err(err),
+    }
+    match neg_res {
+        .Ok(neg) => (b, neg),
+        .Err(err) => {
+            MuxBearer.close_quiet(move b)
+            fail err
         }
     }
 }

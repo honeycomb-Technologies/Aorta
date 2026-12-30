@@ -1,0 +1,962 @@
+namespace aorta_api_utxorpc
+
+priv fn flush_call_actions_to_h2(
+    mut h2: http.H2Conn,
+    mut st: ActiveH2Stream,
+    mut h2_out: std.bytes.Bytes,
+) {
+    let actions = st.call.take_actions()
+    for act in move actions {
+        if st.outgoing_closed {
+            break
+        }
+        match move act {
+            .InitialMetadata { metadata } => {
+                if !st.headers_sent {
+                    st.headers_sent = true
+                    let hdrs = grpc.response_headers(st.call.response_encoding(), move metadata)
+                    if (try h2.send_headers(st.call.id(), move hdrs, false, mut h2_out)) is .Err(_) {
+                        st.outgoing_closed = true
+                        st.call.finish(grpc.Status.unavailable("h2 send headers failed"))
+                        break
+                    }
+                }
+            }
+            .Message { payload } => {
+                if !st.headers_sent {
+                    st.headers_sent = true
+                    let hdrs = grpc.response_headers(st.call.response_encoding(), grpc.Metadata.new())
+                    if (try h2.send_headers(st.call.id(), move hdrs, false, mut h2_out)) is .Err(_) {
+                        st.outgoing_closed = true
+                        st.call.finish(grpc.Status.unavailable("h2 send headers failed"))
+                        break
+                    }
+                }
+                let framed_res: Result<Vec<u8>, grpc.Status> = try grpc.frame_message(payload.view_of(), st.call.response_encoding(), st.call.limits())
+                match move framed_res {
+                    .Ok(framed) => {
+                        if (try h2.send_data(st.call.id(), framed.view_of(), false, mut h2_out)) is .Err(_) {
+                            st.outgoing_closed = true
+                            st.call.finish(grpc.Status.unavailable("h2 send data failed"))
+                            break
+                        }
+                    }
+                    .Err(ust) => {
+                        let tr = grpc.response_trailers(ust, grpc.Metadata.new())
+                        let _ = try h2.send_trailers(st.call.id(), move tr, mut h2_out)
+                        st.outgoing_closed = true
+                        st.call.finish(ust)
+                        break
+                    }
+                }
+            }
+            .Trailers { status, metadata } => {
+                if st.headers_sent {
+                    let tr = grpc.response_trailers(status, move metadata)
+                    let _ = try h2.send_trailers(st.call.id(), move tr, mut h2_out)
+                } else {
+                    let hdrs = grpc.trailers_only_headers(status, move metadata)
+                    let _ = try h2.send_headers(st.call.id(), move hdrs, true, mut h2_out)
+                }
+                st.outgoing_closed = true
+            }
+        }
+    }
+}
+
+priv fn send_all_nb(
+    fd: std.os.Fd,
+    mut poll: std.sys.Poller,
+    mut events: Vec<std.sys.PollEvent>,
+    buf: std.bytes.Bytes,
+    mut sent_at: u64,
+    deadline_ns: u64,
+) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    while sent_at < buf.len() {
+        let step: Result<u64, std.sys.IoError> = try std.sys.Net.send_from(fd, buf, sent_at)
+        match step {
+            .Ok(n) => {
+                if n == 0u64 {
+                    return false
+                }
+                sent_at += n
+            }
+            .Err(err) => {
+                if err.kind is .WouldBlock {
+                    if std.sys.Clock.now() >= deadline_ns {
+                        return true
+                    }
+                    let _ = try std.sys.Poll.modify_fd(
+                        mut poll,
+                        fd.borrow(),
+                        std.sys.Token { raw: 1u64 },
+                        std.sys.Interest.of(.Readable).with(.Writable),
+                    )
+                    let _ = try std.sys.Poll.wait(mut poll, mut events, .Some(10_000_000u64))
+                    continue
+                }
+                if err.kind is .Other { code } && (code == std.os.EAGAIN || code == std.os.EINTR) {
+                    continue
+                }
+                return false
+            }
+        }
+    }
+    true
+}
+
+priv fn serve_h2_grpc_conn(
+    facade: aorta_query.QueryFacade,
+    cfg: UtxoRpcConfig,
+    shutdown: std.sync.Shared<std.sync.Atomic<u64>>,
+    move fd: std.os.Fd,
+    move poll: std.sys.Poller,
+    move rx: std.bytes.Bytes,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs } {
+    let routes = build_route_table(facade.sip_key())
+    let limits = grpc.EnvelopeLimits {
+        max_recv_message_bytes: cfg.max_frame_bytes,
+        max_send_message_bytes: cfg.max_frame_bytes,
+    }
+    let h2_out = std.bytes.Bytes.new()
+    let h2 = http.H2Conn.open_with_key(.Server, http.H2Config.streaming(), facade.sip_key(), mut h2_out)
+    let streams: Vec<ActiveH2Stream> = Vec.new()
+    let events: Vec<std.sys.PollEvent> = Vec.new()
+    let rx_at: u64 = 0u64
+    let eof = false
+
+    loop {
+        if shutdown.with(|a| a.load(.Acquire)) != 0u64 {
+            break
+        }
+        if h2_out.len() > 0u64 {
+            let flush_at: u64 = 0u64
+            let flush_ok = send_all_nb(fd, mut poll, mut events, h2_out, mut flush_at, std.sys.Clock.now() + 2_000_000_000u64)
+            h2_out.clear()
+            if !flush_ok {
+                break
+            }
+        }
+        let progressed = false
+        while rx_at < rx.len() {
+            let ev_res: Result<Option<http.H2StreamEvent>, http.H2Error> = try h2.receive_stream(rx.view_of(), mut rx_at, mut h2_out)
+            match move ev_res {
+                .Err(err) => {
+                    if err.stream == 0u32 {
+                        eof = true
+                        break
+                    }
+                    break
+                }
+                .Ok(.None) => break,
+                .Ok(.Some(ev)) => {
+                    progressed = true
+                    match move ev {
+                        .Headers { stream, headers, end_stream } => {
+                            let req_state: grpc.RequestState = if end_stream { .HalfClosed } else { .Open }
+                            match (try grpc.parse_request_headers(headers)) {
+                                .Err(st) => {
+                                    let hdrs = grpc.trailers_only_headers(st, grpc.Metadata.new())
+                                    let _ = try h2.send_headers(stream, move hdrs, true, mut h2_out)
+                                    if !end_stream {
+                                        h2.reset(stream, .NoError, mut h2_out)
+                                    }
+                                }
+                                .Ok(head) => {
+                                    let path = head.path.clone()
+                                    let rid_opt = routes.get_cloned_str(path)
+                                    let pair_opt = split_grpc_path(path)
+                                    match (rid_opt, pair_opt) {
+                                        (.Some(rid), .Some(pair)) => {
+                                            let deadline: Option<u64> = match head.timeout_ns {
+                                                .Some(ns) => .Some(std.sys.Clock.now().saturating_add(ns)),
+                                                .None => .None,
+                                            }
+                                            let call = grpc.ServerCall.new(
+                                                stream,
+                                                move path,
+                                                move head.metadata,
+                                                head.encoding,
+                                                deadline,
+                                                limits,
+                                                req_state,
+                                            )
+                                            let accepted: grpc.AcceptedEncodings = if head.accepts_gzip { .IdentityOrGzip } else { .IdentityOnly }
+                                            call.negotiate_response_encoding(accepted)
+                                            let act_st = ActiveH2Stream {
+                                                id: stream,
+                                                call,
+                                                kind: stream_kind_for_route(rid),
+                                                service: pair.0,
+                                                method: pair.1,
+                                            }
+                                            if end_stream {
+                                                initialize_stream_call(facade, mut act_st, [])
+                                                flush_call_actions_to_h2(mut h2, mut act_st, mut h2_out)
+                                            }
+                                            if !act_st.call.is_closed() && !act_st.outgoing_closed {
+                                                streams.push(move act_st)
+                                            }
+                                        }
+                                        _ => {
+                                            let hdrs = grpc.trailers_only_headers(
+                                                grpc.Status.unimplemented("unknown method: ${path}"),
+                                                grpc.Metadata.new(),
+                                            )
+                                            let _ = try h2.send_headers(stream, move hdrs, true, mut h2_out)
+                                            if !end_stream {
+                                                h2.reset(stream, .NoError, mut h2_out)
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        .Data { stream, bytes, end_stream } => {
+                            if bytes.len() > 0u64 {
+                                let _ = try h2.release_stream_capacity(stream, bytes.len(), mut h2_out)
+                            }
+                            let idx_opt: Option<u64> = .None
+                            for i in 0u64..streams.len() {
+                                if streams[i].id == stream {
+                                    idx_opt = .Some(i)
+                                    break
+                                }
+                            }
+                            if idx_opt is .Some(idx) {
+                                let act_st = streams.swap_remove(idx) ?? ActiveH2Stream {
+                                    id: stream,
+                                    call: grpc.ServerCall.new(stream, "", grpc.Metadata.new(), .Identity, .None, limits, .HalfClosed),
+                                    kind: .Unary,
+                                    service: "",
+                                    method: "",
+                                }
+                                let payloads: Vec<Vec<u8>> = Vec.new()
+                                if (try act_st.call.feed_deframer(bytes.view_of(), mut payloads)) is .Err(st) {
+                                    act_st.call.finish(st)
+                                    flush_call_actions_to_h2(mut h2, mut act_st, mut h2_out)
+                                    continue
+                                }
+                                for p in move payloads {
+                                    if act_st.kind is .Reflection {
+                                        initialize_stream_call(facade, mut act_st, p.view_of())
+                                        flush_call_actions_to_h2(mut h2, mut act_st, mut h2_out)
+                                    } else {
+                                        act_st.unary_msg_count += 1u64
+                                        if act_st.unary_msg_count == 1u64 {
+                                            act_st.unary_req = .Some(move p)
+                                        } else {
+                                            act_st.call.finish(grpc.Status.invalid_argument("multiple request messages not supported"))
+                                            flush_call_actions_to_h2(mut h2, mut act_st, mut h2_out)
+                                        }
+                                    }
+                                }
+                                if end_stream && !act_st.call.is_closed() && !act_st.outgoing_closed {
+                                    if (try act_st.call.finish_deframer()) is .Err(st) {
+                                        act_st.call.finish(st)
+                                    } else if act_st.kind is .Reflection {
+                                        act_st.call.finish(grpc.Status.ok())
+                                    } else if act_st.unary_msg_count == 0u64 {
+                                        initialize_stream_call(facade, mut act_st, [])
+                                    } else if act_st.unary_req is .Some(req_p) {
+                                        initialize_stream_call(facade, mut act_st, req_p.view_of())
+                                    }
+                                    flush_call_actions_to_h2(mut h2, mut act_st, mut h2_out)
+                                }
+                                if !act_st.call.is_closed() && !act_st.outgoing_closed {
+                                    streams.push(move act_st)
+                                }
+                            }
+                        }
+                        .Trailers { stream, .. } => {
+                            let idx_opt: Option<u64> = .None
+                            for i in 0u64..streams.len() {
+                                if streams[i].id == stream {
+                                    idx_opt = .Some(i)
+                                    break
+                                }
+                            }
+                            if idx_opt is .Some(idx) {
+                                let act_st = streams.swap_remove(idx) ?? ActiveH2Stream {
+                                    id: stream,
+                                    call: grpc.ServerCall.new(stream, "", grpc.Metadata.new(), .Identity, .None, limits, .HalfClosed),
+                                    kind: .Unary,
+                                    service: "",
+                                    method: "",
+                                }
+                                if !act_st.call.is_closed() && !act_st.outgoing_closed {
+                                    if (try act_st.call.finish_deframer()) is .Err(st) {
+                                        act_st.call.finish(st)
+                                    } else if act_st.kind is .Reflection {
+                                        act_st.call.finish(grpc.Status.ok())
+                                    } else if act_st.unary_req is .Some(req_p) {
+                                        initialize_stream_call(facade, mut act_st, req_p.view_of())
+                                    } else {
+                                        initialize_stream_call(facade, mut act_st, [])
+                                    }
+                                    flush_call_actions_to_h2(mut h2, mut act_st, mut h2_out)
+                                }
+                                if !act_st.call.is_closed() && !act_st.outgoing_closed {
+                                    streams.push(move act_st)
+                                }
+                            }
+                        }
+                        .Reset { stream, .. } => {
+                            for i in 0u64..streams.len() {
+                                if streams[i].id == stream {
+                                    let _ = try streams.swap_remove(i)
+                                    break
+                                }
+                            }
+                        }
+                        .GoAway { .. } => {
+                            h2.drain(mut h2_out)
+                        }
+                        .Informational { .. } => {}
+                    }
+                }
+            }
+        }
+        if rx_at > 0u64 {
+            if rx_at >= rx.len() {
+                rx.clear()
+            } else {
+                rx.consume(rx_at)
+            }
+            rx_at = 0u64
+        }
+        let now_ns = std.sys.Clock.now()
+        let next_streams: Vec<ActiveH2Stream> = Vec.new()
+        while !streams.is_empty() {
+            let act_st = (try streams.pop()).ok() ?? break
+            if act_st.call.is_deadline_due(now_ns) {
+                act_st.call.finish(grpc.Status.deadline_exceeded("deadline exceeded"))
+            } else if now_ns >= act_st.next_poll_ns {
+                act_st.next_poll_ns = now_ns + 10_000_000u64
+                match act_st.kind {
+                    .FollowTip => step_follow_tip_stream(facade, mut act_st),
+                    .DumpHistory => step_dump_history_stream(facade, mut act_st),
+                    .WaitForTx => step_wait_for_tx_stream(facade, mut act_st),
+                    .WatchMempool => step_watch_mempool_stream(facade, mut act_st),
+                    .WatchTx => step_watch_tx_stream(facade, mut act_st),
+                    _ => {}
+                }
+            }
+            flush_call_actions_to_h2(mut h2, mut act_st, mut h2_out)
+            if !act_st.call.is_closed() && !act_st.outgoing_closed {
+                next_streams.push(move act_st)
+            }
+        }
+        streams = move next_streams
+        if h2_out.len() > 0u64 {
+            let flush_at: u64 = 0u64
+            let flush_ok = send_all_nb(fd, mut poll, mut events, h2_out, mut flush_at, std.sys.Clock.now() + 2_000_000_000u64)
+            h2_out.clear()
+            if !flush_ok {
+                break
+            }
+        }
+        if eof {
+            break
+        }
+        if !progressed {
+            let read_res: Result<u64, std.sys.IoError> = try std.sys.Net.recv_upto(fd, mut rx, 65_536u64)
+            match read_res {
+                .Ok(0u64) => break,
+                .Ok(_) => continue,
+                .Err(err) => {
+                    if err.kind is .WouldBlock {
+                        let wait_ns: u64 = if !streams.is_empty() { 10_000_000u64 } else { 25_000_000u64 }
+                        let _ = try std.sys.Poll.modify_fd(
+                            mut poll,
+                            fd.borrow(),
+                            std.sys.Token { raw: 1u64 },
+                            std.sys.Interest.of(.Readable),
+                        )
+                        let _ = try std.sys.Poll.wait(mut poll, mut events, .Some(wait_ns))
+                    } else if err.kind is .Other { code } && (code == std.os.EAGAIN || code == std.os.EINTR) {
+                        continue
+                    } else {
+                        break
+                    }
+                }
+            }
+        }
+    }
+    let _ = try std.sys.Poll.deregister_fd(mut poll, fd.borrow())
+    let _ = try std.sys.Poll.close(mut poll)
+    std.sys.Net.close_quiet(move fd)
+}
+
+priv fn extract_http1_headers_secure(
+    rx: [u8],
+    head: http.RequestHead,
+    sip_key: std.crypto.SipKey,
+) -> std.SecureMap<str, str> {
+    let m = std.SecureMap.with_key<str, str>(sip_key)
+    let start = head.headers.off.to_u64()
+    let end = start + head.headers.len.to_u64()
+    let pos = start
+    while pos < end {
+        let line_end = http.line_end_of(rx, pos, end)
+        let line_res = try std.text.from_utf8_slice(rx[pos..line_end])
+        if line_res is .Ok(line) {
+            let colon = http.colon_in(line, 0u64, line.len())
+            if colon < line.len() {
+                let k = aorta_query.ascii_lowercase(line[0u64..colon].trim())
+                let v = line[colon + 1u64..line.len()].trim()
+                m.insert(k, v)
+            }
+        }
+        if line_end + 2u64 <= end {
+            pos = line_end + 2u64
+        } else {
+            break
+        }
+    }
+    m
+}
+
+priv fn normalize_content_type_base(raw: str) -> str {
+    let lower = aorta_query.ascii_lowercase(raw.trim())
+    if (try lower.find(";")) is .Ok(idx) {
+        lower[0u64..idx].trim()
+    } else {
+        lower
+    }
+}
+
+priv fn build_grpc_web_trailers(status: UtxoRpcStatus) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_str("grpc-status: ")
+    b.push_u64(status.code.to_u64())
+    b.push_str("\r\n")
+    if !status.message.is_empty() {
+        b.push_str("grpc-message: ")
+        b.push_str(grpc.encode_status_message(status.message))
+        b.push_str("\r\n")
+    }
+    b.into_vec()
+}
+
+priv fn frame_grpc_web_response(
+    messages: [Vec<u8>],
+    status: UtxoRpcStatus,
+    is_text: bool,
+) -> Vec<u8> {
+    let raw = std.bytes.Bytes.new()
+    for msg in messages {
+        raw.push_byte(0x00u8)
+        raw.push_u32_be(msg.len().to_u32())
+        raw.push_bytes(msg.view_of())
+    }
+    let tr = build_grpc_web_trailers(status)
+    raw.push_byte(0x80u8)
+    raw.push_u32_be(tr.len().to_u32())
+    raw.push_bytes(tr.view_of())
+    let raw_vec = raw.into_vec()
+    if is_text {
+        let encoded = std.enc.base64_str(raw_vec.view_of(), .Standard)
+        let out: Vec<u8> = Vec.with_capacity(encoded.len())
+        out.push_bytes(encoded)
+        out
+    } else {
+        raw_vec
+    }
+}
+
+priv fn write_http1_response(
+    fd: std.os.Fd,
+    mut poll: std.sys.Poller,
+    mut events: Vec<std.sys.PollEvent>,
+    status_line: str,
+    content_type: str,
+    body: [u8],
+    keep_alive: bool,
+) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let resp = std.bytes.Bytes.with_capacity(256u64 + body.len())
+    resp.push_str("HTTP/1.1 ")
+    resp.push_str(status_line)
+    resp.push_str("\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: POST, OPTIONS\r\nAccess-Control-Allow-Headers: content-type, x-grpc-web, x-user-agent, grpc-timeout\r\nAccess-Control-Expose-Headers: grpc-status, grpc-message, grpc-encoding\r\n")
+    if !content_type.is_empty() {
+        resp.push_str("Content-Type: ")
+        resp.push_str(content_type)
+        resp.push_str("\r\n")
+    }
+    resp.push_str("Content-Length: ")
+    resp.push_u64(body.len())
+    resp.push_str("\r\nConnection: ")
+    resp.push_str(if keep_alive { "keep-alive" } else { "close" })
+    resp.push_str("\r\n\r\n")
+    if !body.is_empty() {
+        resp.push_bytes(body)
+    }
+    let send_at: u64 = 0u64
+    send_all_nb(fd, mut poll, mut events, resp, mut send_at, std.sys.Clock.now() + 5_000_000_000u64)
+}
+
+priv fn read_http1_more(
+    fd: std.os.Fd,
+    mut poll: std.sys.Poller,
+    mut events: Vec<std.sys.PollEvent>,
+    mut rx: std.bytes.Bytes,
+    deadline_ns: u64,
+) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    loop {
+        if std.sys.Clock.now() >= deadline_ns {
+            return false
+        }
+        let read_res: Result<u64, std.sys.IoError> = try std.sys.Net.recv_upto(fd, mut rx, 65_536u64)
+        match read_res {
+            .Ok(0u64) => return false,
+            .Ok(_) => return true,
+            .Err(err) => {
+                if err.kind is .WouldBlock {
+                    let _ = try std.sys.Poll.modify_fd(
+                        mut poll,
+                        fd.borrow(),
+                        std.sys.Token { raw: 1u64 },
+                        std.sys.Interest.of(.Readable),
+                    )
+                    let _ = try std.sys.Poll.wait(mut poll, mut events, .Some(25_000_000u64))
+                } else if err.kind is .Other { code } && (code == std.os.EAGAIN || code == std.os.EINTR) {
+                    continue
+                } else {
+                    return false
+                }
+            }
+        }
+    }
+}
+
+priv fn serve_http1_grpc_web_conn(
+    facade: aorta_query.QueryFacade,
+    cfg: UtxoRpcConfig,
+    shutdown: std.sync.Shared<std.sync.Atomic<u64>>,
+    move fd: std.os.Fd,
+    move poll: std.sys.Poller,
+    move rx: std.bytes.Bytes,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs } {
+    let events: Vec<std.sys.PollEvent> = Vec.new()
+    let routes = build_route_table(facade.sip_key())
+    let limits = grpc.EnvelopeLimits {
+        max_recv_message_bytes: cfg.max_frame_bytes,
+        max_send_message_bytes: cfg.max_frame_bytes,
+    }
+    loop {
+        if shutdown.with(|a| a.load(.Acquire)) != 0u64 {
+            break
+        }
+        let last_scan: u64 = 0u64
+        let head_end: u64 = 0u64
+        let deadline_ns = std.sys.Clock.now() + 5_000_000_000u64
+        let got_head = false
+        loop {
+            if shutdown.with(|a| a.load(.Acquire)) != 0u64 {
+                break
+            }
+            if (try http.scan_head(rx.view_of(), mut last_scan)) is .Ok(end_pos) {
+                head_end = end_pos
+                got_head = true
+                break
+            }
+            if rx.len() > http.MAX_HEAD {
+                let _ = write_http1_response(fd, mut poll, mut events, "431 Request Header Fields Too Large", "text/plain", b"header too large", false)
+                break
+            }
+            if !read_http1_more(fd, mut poll, mut events, mut rx, deadline_ns) {
+                break
+            }
+        }
+        if !got_head {
+            break
+        }
+        let head = match (try http.parse_head(rx.view_of(), head_end, http.ConnLimits { max_body: cfg.max_frame_bytes + 65_536u64 })) {
+            .Ok(h) => h,
+            .Err(_) => {
+                let _ = write_http1_response(fd, mut poll, mut events, "400 Bad Request", "text/plain", b"bad request", false)
+                break
+            }
+        }
+        let target_off = head.target.off.to_u64()
+        let path_str = (try std.text.from_utf8_slice(rx.view_range(target_off, target_off + head.path_len.to_u64()))).ok() ?? ""
+        let hdrs_map = extract_http1_headers_secure(rx.view_of(), head, facade.sip_key())
+        if head.method is .Options {
+            rx.consume(head_end)
+            if !write_http1_response(fd, mut poll, mut events, "204 No Content", "", b"", head.keep_alive) {
+                break
+            }
+            if !head.keep_alive {
+                break
+            }
+            continue
+        }
+        if !(head.method is .Post) {
+            let _ = write_http1_response(fd, mut poll, mut events, "405 Method Not Allowed", "text/plain", b"POST required", false)
+            break
+        }
+        let ct_raw = hdrs_map.get_cloned_str("content-type") ?? ""
+        let ct_base = normalize_content_type_base(ct_raw)
+        let is_text = if ct_base == "application/grpc-web-text" || ct_base == "application/grpc-web-text+proto" {
+            true
+        } else if ct_base == "application/grpc-web" || ct_base == "application/grpc-web+proto" {
+            false
+        } else {
+            let _ = write_http1_response(fd, mut poll, mut events, "415 Unsupported Media Type", "text/plain", b"unsupported content-type", false)
+            break
+        }
+        let resp_ct = if is_text { "application/grpc-web-text+proto" } else { "application/grpc-web+proto" }
+        let body_len = head.content_length
+        if body_len > cfg.max_frame_bytes + 65_536u64 {
+            let _ = write_http1_response(fd, mut poll, mut events, "413 Payload Too Large", "text/plain", b"body too large", false)
+            break
+        }
+        let total_needed = head_end + body_len
+        while rx.len() < total_needed {
+            if !read_http1_more(fd, mut poll, mut events, mut rx, deadline_ns) {
+                break
+            }
+        }
+        if rx.len() < total_needed {
+            break
+        }
+        let raw_body = clone_u8_vec(rx.view_range(head_end, total_needed))
+        rx.consume(total_needed)
+
+        let framed_wire: Vec<u8> = if is_text {
+            match (try std.enc.base64_decode_vec(raw_body.view_of(), .Standard)) {
+                .Ok(v) => v,
+                .Err(_) => {
+                    let out = frame_grpc_web_response([], UtxoRpcStatus.new(GRPC_CODE_INVALID_ARGUMENT, "invalid base64 grpc-web-text body"), is_text)
+                    let _ = write_http1_response(fd, mut poll, mut events, "200 OK", resp_ct, out.view_of(), head.keep_alive)
+                    if !head.keep_alive { break }
+                    continue
+                }
+            }
+        } else {
+            move raw_body
+        }
+
+        let deframer = grpc.Deframer.new(.Identity, limits)
+        let req_msgs: Vec<Vec<u8>> = Vec.new()
+        let deframe_res: Result<(), grpc.Status> = try {
+            deframer.feed(framed_wire.view_of(), mut req_msgs)?
+            deframer.finish()?
+            Result.Ok(())
+        } catch {
+            st => Result.Err(st),
+        }
+        if deframe_res is .Err(st) {
+            let out = frame_grpc_web_response([], UtxoRpcStatus.new(st.code.to_u8().to_u32(), st.message), is_text)
+            let _ = write_http1_response(fd, mut poll, mut events, "200 OK", resp_ct, out.view_of(), head.keep_alive)
+            if !head.keep_alive { break }
+            continue
+        }
+        let req_payload = if req_msgs.is_empty() { Vec.new() } else { req_msgs[0u64].clone() }
+        let (resp_msgs, final_status) = match (routes.get_cloned_str(path_str), split_grpc_path(path_str)) {
+            (.Some(3u32), _) => {
+                match (try decode_dump_history_request(req_payload.view_of())) {
+                    .Ok(req) => {
+                        let start_seq = resolve_dump_start_seq(facade, req.start_token)
+                        match (try dump_history_page_bytes(facade, start_seq, req.max_items)) {
+                            .Ok(res) => {
+                                let out_msgs: Vec<Vec<u8>> = Vec.new()
+                                out_msgs.push(move res.0)
+                                (move out_msgs, UtxoRpcStatus.ok())
+                            }
+                            .Err(ust) => (Vec.new<Vec<u8>>(), ust),
+                        }
+                    }
+                    .Err(_) => (Vec.new<Vec<u8>>(), UtxoRpcStatus.new(GRPC_CODE_INVALID_ARGUMENT, "invalid DumpHistoryRequest")),
+                }
+            }
+            (.Some(4u32), _) => {
+                let tv = facade.tip()
+                let slots_ep = byron_slots_per_epoch(facade)
+                let (_, _, evs) = facade.poll_tip_events(0u64)
+                let msgs: Vec<Vec<u8>> = Vec.new()
+                for ev in evs {
+                    if ev.kind is .Compacted {
+                        continue
+                    }
+                    msgs.push(build_follow_tip_response_for_event(facade, ev, tv, slots_ep))
+                    if msgs.len() >= 64u64 {
+                        break
+                    }
+                }
+                if msgs.is_empty() {
+                    let w = proto.Writer.new()
+                    encode_block_ref(mut w, 3u32, tip_to_block_ref(tv))
+                    encode_block_ref(mut w, 4u32, tip_to_block_ref(tv))
+                    msgs.push(w.finish())
+                }
+                (msgs, UtxoRpcStatus.ok())
+            }
+            (.Some(_), .Some(pair)) => {
+                match handle_utxorpc_unary(facade, pair.0, pair.1, req_payload.view_of()) {
+                    .Ok(b) => {
+                        let out_msgs: Vec<Vec<u8>> = Vec.new()
+                        out_msgs.push(move b)
+                        (move out_msgs, UtxoRpcStatus.ok())
+                    }
+                    .Err(ust) => (Vec.new<Vec<u8>>(), ust),
+                }
+            }
+            _ => (Vec.new<Vec<u8>>(), UtxoRpcStatus.new(GRPC_CODE_UNIMPLEMENTED, "unknown method: ${path_str}")),
+        }
+        let body_bytes = frame_grpc_web_response(resp_msgs.view_of(), final_status, is_text)
+        if !write_http1_response(fd, mut poll, mut events, "200 OK", resp_ct, body_bytes.view_of(), head.keep_alive) {
+            break
+        }
+        if !head.keep_alive {
+            break
+        }
+    }
+    let _ = try std.sys.Poll.deregister_fd(mut poll, fd.borrow())
+    let _ = try std.sys.Poll.close(mut poll)
+    std.sys.Net.close_quiet(move fd)
+}
+
+priv fn handle_accepted_conn(
+    facade: aorta_query.QueryFacade,
+    cfg: UtxoRpcConfig,
+    shutdown: std.sync.Shared<std.sync.Atomic<u64>>,
+    move fd: std.os.Fd,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs } {
+    if (try std.sys.Net.set_nonblocking(fd, true)) is .Err(_) {
+        std.sys.Net.close_quiet(move fd)
+        return
+    }
+    let poll = match (try std.sys.Poll.open()) {
+        .Ok(p) => p,
+        .Err(_) => {
+            std.sys.Net.close_quiet(move fd)
+            return
+        }
+    }
+    if (try std.sys.Poll.register_fd(mut poll, fd.borrow(), std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Readable))) is .Err(_) {
+        let _ = try std.sys.Poll.close(mut poll)
+        std.sys.Net.close_quiet(move fd)
+        return
+    }
+    let rx = std.bytes.Bytes.with_capacity(4096u64)
+    let events: Vec<std.sys.PollEvent> = Vec.new()
+    let preface: [u8] = http.H2_PREFACE
+    let deadline_ns = std.sys.Clock.now() + 2_000_000_000u64
+    let decided_h2: Option<bool> = .None
+
+    while decided_h2 is .None {
+        if shutdown.with(|a| a.load(.Acquire)) != 0u64 || std.sys.Clock.now() >= deadline_ns {
+            let _ = try std.sys.Poll.deregister_fd(mut poll, fd.borrow())
+            let _ = try std.sys.Poll.close(mut poll)
+            std.sys.Net.close_quiet(move fd)
+            return
+        }
+        let avail = rx.len()
+        if avail > 0u64 {
+            let check_n = if avail < preface.len() { avail } else { preface.len() }
+            if !slice_eq_u8(rx.view_range(0u64, check_n), preface[0u64..check_n]) {
+                decided_h2 = .Some(false)
+                break
+            }
+            if avail >= preface.len() {
+                decided_h2 = .Some(true)
+                break
+            }
+        }
+        if !read_http1_more(fd, mut poll, mut events, mut rx, deadline_ns) {
+            let _ = try std.sys.Poll.deregister_fd(mut poll, fd.borrow())
+            let _ = try std.sys.Poll.close(mut poll)
+            std.sys.Net.close_quiet(move fd)
+            return
+        }
+    }
+
+    match decided_h2 {
+        .Some(true) => serve_h2_grpc_conn(facade, cfg, shutdown, move fd, move poll, move rx),
+        .Some(false) => serve_http1_grpc_web_conn(facade, cfg, shutdown, move fd, move poll, move rx),
+        .None => {
+            let _ = try std.sys.Poll.deregister_fd(mut poll, fd.borrow())
+            let _ = try std.sys.Poll.close(mut poll)
+            std.sys.Net.close_quiet(move fd)
+        }
+    }
+}
+
+priv fn parse_bind_socket_addr(bind_addr: str) -> std.sys.SocketAddr fails { UtxoRpcError } {
+    let trimmed = bind_addr.trim()
+    if trimmed.is_empty() {
+        fail .InvalidConfig { message: "empty bind_addr" }
+    }
+    let norm = if trimmed.starts_with(":") {
+        "127.0.0.1${trimmed}"
+    } else {
+        trimmed
+    }
+    match (try std.sys.SocketAddr.parse(norm)) {
+        .Ok(sa) => sa,
+        .Err(_) => fail .InvalidConfig { message: "invalid bind_addr: ${bind_addr}" },
+    }
+}
+
+priv const UTXORPC_WORKER_COUNT: u64 = 4u64
+priv const UTXORPC_QUEUE_CAP: u64 = 128u64
+
+priv fn run_utxorpc_worker(
+    job_ch: std.sync.Channel<(aorta_query.QueryFacade, std.os.Fd)>,
+    max_frame_bytes: u64,
+    shutdown: std.sync.Shared<std.sync.Atomic<u64>>,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs } {
+    let cfg_copy = UtxoRpcConfig {
+        bind_addr: "",
+        max_frame_bytes,
+    }
+    loop {
+        if shutdown.with(|a| a.load(.Acquire)) != 0u64 {
+            break
+        }
+        match job_ch.recv_timeout(20_000_000u64) {
+            .Ok((f_share, conn_fd)) => {
+                let s_share = shutdown.share()
+                handle_accepted_conn(f_share, cfg_copy, s_share, move conn_fd)
+                f_share.release()
+                s_share.release()
+            }
+            .Err(.Timeout) => continue,
+            .Err(.Closed) => break,
+        }
+    }
+}
+
+priv fn run_utxorpc_accept_driver(
+    facade: aorta_query.QueryFacade,
+    listener: std.os.Fd,
+    mut poll: std.sys.Poller,
+    move job_sink: std.sync.Sink<(aorta_query.QueryFacade, std.os.Fd)>,
+    shutdown: std.sync.Shared<std.sync.Atomic<u64>>,
+) needs { std.sys.Net, std.sys.Poll } {
+    let events: Vec<std.sys.PollEvent> = Vec.new()
+    loop {
+        if shutdown.with(|a| a.load(.Acquire)) != 0u64 || std.tasks.scope_cancelled() {
+            break
+        }
+        let accepted: Result<std.os.Fd, std.sys.IoError> = try std.sys.Net.accept_nonblocking(listener)
+        match move accepted {
+            .Ok(peer_fd) => {
+                match job_sink.try_send((facade.share(), move peer_fd)) {
+                    .Ok(()) => {}
+                    .Err(.Full { item } | .Closed { item }) => {
+                        let (rem_f, rem_fd) = move item
+                        rem_f.release()
+                        std.sys.Net.close_quiet(move rem_fd)
+                    }
+                }
+            }
+            .Err(err) => {
+                if err.kind is .WouldBlock || (err.kind is .Other { code } && (code == std.os.EAGAIN || code == std.os.EINTR)) {
+                    let _ = try std.sys.Poll.wait(mut poll, mut events, .Some(20_000_000u64))
+                } else {
+                    break
+                }
+            }
+        }
+    }
+    std.sync.Sink.close(job_sink)
+    std.sync.Sink.release(move job_sink)
+}
+
+priv fn run_utxorpc_workers_and_accept(
+    next_slot: u64,
+    worker_count: u64,
+    facade: aorta_query.QueryFacade,
+    listener: std.os.Fd,
+    mut poll: std.sys.Poller,
+    job_ch: std.sync.Channel<(aorta_query.QueryFacade, std.os.Fd)>,
+    move job_sink: std.sync.Sink<(aorta_query.QueryFacade, std.os.Fd)>,
+    max_frame_bytes: u64,
+    shutdown: std.sync.Shared<std.sync.Atomic<u64>>,
+) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+    if next_slot >= worker_count {
+        run_utxorpc_accept_driver(facade, listener, mut poll, move job_sink, shutdown)
+        return
+    }
+    scope {
+        let w = fork {
+            let s_share = shutdown.share()
+            run_utxorpc_worker(job_ch, max_frame_bytes, s_share)
+            s_share.release()
+        }
+        run_utxorpc_workers_and_accept(
+            next_slot + 1u64,
+            worker_count,
+            facade,
+            listener,
+            mut poll,
+            job_ch,
+            move job_sink,
+            max_frame_bytes,
+            shutdown,
+        )
+        std.tasks.Task.join_ok(move w)
+    }
+}
+
+pub fn run_utxorpc_server(
+    facade: aorta_query.QueryFacade,
+    cfg: UtxoRpcConfig,
+    shutdown: std.sync.Shared<std.sync.Atomic<u64>>,
+    bound_port_out: Option<std.sync.Shared<std.sync.Atomic<u64>>>,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random, std.tasks.Tasks } fails { UtxoRpcError } {
+    let sa = parse_bind_socket_addr(cfg.bind_addr)?
+    let listener = match (try std.sys.Net.listen(sa, std.sys.ListenOptions { reuse_addr: true, backlog: 128i32 })) {
+        .Ok(fd) => fd,
+        .Err(cause) => fail .Io { cause },
+    }
+    let bound_port = match (try std.sys.Net.local_port(listener)) {
+        .Ok(p) => p,
+        .Err(cause) => {
+            std.sys.Net.close_quiet(move listener)
+            fail .Io { cause }
+        }
+    }
+    if (try std.sys.Net.set_nonblocking(listener, true)) is .Err(cause) {
+        std.sys.Net.close_quiet(move listener)
+        fail .Io { cause }
+    }
+    if bound_port_out is .Some(port_atom) {
+        port_atom.with(|a| a.store(bound_port.to_u64(), .Release))
+    }
+    let poll = match (try std.sys.Poll.open()) {
+        .Ok(p) => p,
+        .Err(cause) => {
+            std.sys.Net.close_quiet(move listener)
+            fail .Io { cause }
+        }
+    }
+    if (try std.sys.Poll.register_fd(mut poll, listener.borrow(), std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Readable))) is .Err(cause) {
+        let _ = try std.sys.Poll.close(mut poll)
+        std.sys.Net.close_quiet(move listener)
+        fail .Io { cause }
+    }
+    let job_ch = std.sync.Channel.new<(aorta_query.QueryFacade, std.os.Fd)>(UTXORPC_QUEUE_CAP)
+    let job_sink = job_ch.sink()
+    run_utxorpc_workers_and_accept(
+        0u64,
+        UTXORPC_WORKER_COUNT,
+        facade,
+        listener,
+        mut poll,
+        job_ch,
+        move job_sink,
+        cfg.max_frame_bytes,
+        shutdown,
+    )
+    std.sync.Channel.close_drain<(aorta_query.QueryFacade, std.os.Fd)>(move job_ch, |move rem| {
+        let (rem_f, rem_fd) = move rem
+        rem_f.release()
+        std.sys.Net.close_quiet(move rem_fd)
+    })
+    let _ = try std.sys.Poll.deregister_fd(mut poll, listener.borrow())
+    let _ = try std.sys.Poll.close(mut poll)
+    std.sys.Net.close_quiet(move listener)
+}

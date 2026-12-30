@@ -1,0 +1,392 @@
+namespace aorta_query
+
+pub enum QueryError {
+    Storage { cause: aorta_storage.StorageError },
+    Sql { cause: sql.Error },
+    Codec { cause: aorta_types.CodecError },
+    Ledger { cause: aorta_ledger.LedgerError },
+    Scan { cause: HeavyScanError },
+    InvalidInput { message: str },
+    NotFound { message: str },
+    Unavailable { message: str },
+}
+
+pub struct QueryConfig {
+    pub magic: aorta_types.NetworkMagic,
+    pub db_dir: str,
+    pub imm_dir: str,
+    pub vol_dir: str,
+    pub ledger_dir: str,
+    pub sqlite_path: str,
+    pub history_mode: aorta_types.HistoryMode,
+    pub is_block_producer: bool,
+    pub enable_live_tags: bool,
+    pub geneses: QueryGenesisData,
+    pub volatile_max_blocks_per_file: u64 = aorta_storage.DEFAULT_VOLATILE_MAX_BLOCKS_PER_FILE,
+    pub heavy_scan_max_concurrent: u64 = DEFAULT_MAX_CONCURRENT_HEAVY_SCANS,
+    pub heavy_scan_queue_ms: u64 = DEFAULT_HEAVY_SCAN_QUEUE_MS,
+    pub heavy_scan_max_items: u64 = DEFAULT_MAX_SCAN_ITEMS,
+}
+
+pub fn QueryConfig.clone_config(config: QueryConfig) -> QueryConfig {
+    QueryConfig {
+        magic: config.magic,
+        db_dir: config.db_dir.clone(),
+        imm_dir: config.imm_dir.clone(),
+        vol_dir: config.vol_dir.clone(),
+        ledger_dir: config.ledger_dir.clone(),
+        sqlite_path: config.sqlite_path.clone(),
+        history_mode: config.history_mode,
+        is_block_producer: config.is_block_producer,
+        enable_live_tags: config.enable_live_tags,
+        geneses: config.geneses.clone_data(),
+        volatile_max_blocks_per_file: config.volatile_max_blocks_per_file,
+        heavy_scan_max_concurrent: config.heavy_scan_max_concurrent,
+        heavy_scan_queue_ms: config.heavy_scan_queue_ms,
+        heavy_scan_max_items: config.heavy_scan_max_items,
+    }
+}
+
+pub linear struct BaseReaderSession {
+    pub dir: str,
+    pub readers: aorta_storage.ReadOnlyBaseReaders,
+    pub reload_count: u64,
+}
+
+pub fn BaseReaderSession.open(dir: str) -> BaseReaderSession needs { std.sys.Fs } fails { QueryError } {
+    let readers = try {
+        aorta_storage.ReadOnlyBaseReaders.open(dir)?
+    } catch {
+        cause => fail .Storage { cause },
+    }
+    BaseReaderSession {
+        dir: dir.clone(),
+        readers,
+        reload_count: 0u64,
+    }
+}
+
+pub fn BaseReaderSession.reload_if_changed(mut s: BaseReaderSession) -> bool needs { std.sys.Fs } fails { QueryError } {
+    let changed = try {
+        s.readers.reload_if_changed(s.dir)?
+    } catch {
+        cause => fail .Storage { cause },
+    }
+    if changed {
+        s.reload_count += 1u64
+    }
+    changed
+}
+
+pub fn BaseReaderSession.get_utxo(
+    mut s: BaseReaderSession,
+    key: aorta_ledger.LedgerUtxoKey,
+) -> Option<aorta_codec.TxOut> needs { std.sys.Fs } fails { QueryError } {
+    let _ = s.reload_if_changed()?
+    let .Some(ub) = s.readers.utxo_base else { return .None }
+    let sk = aorta_storage.UtxoKey { tx_id: key.tx_id, output_index: key.output_index }
+    let .Some(k34) = aorta_storage.encode_utxo_base_key(sk) else { return .None }
+    let raw_opt: Option<Vec<u8>> = try {
+        ub.get(k34)?
+    } catch {
+        cause => fail .Storage { cause },
+    }
+    let .Some(mp_bytes) = raw_opt else { return .None }
+    let tx_out: aorta_codec.TxOut = try {
+        aorta_storage.decode_base_utxo_txout(mp_bytes.view_of())?
+    } catch {
+        cause => fail .Storage { cause },
+    }
+    .Some(tx_out)
+}
+
+pub fn BaseReaderSession.close_quiet(move s: BaseReaderSession) needs { std.sys.Fs } {
+    let BaseReaderSession { dir: _, readers, reload_count: _ } = move s
+    readers.close_quiet()
+}
+
+pub linear struct QueryFacade {
+    priv config: QueryConfig,
+    priv mirror: std.sync.Shared<std.sync.Mutex<QueryMirrorState>>,
+    priv bridge_sink: Option<std.sync.Sink<QueryBridgeCommand>>,
+    priv limiter: HeavyScanLimiter,
+    priv sip_key: std.crypto.SipKey,
+    priv last_manifest: std.sync.Shared<std.sync.Mutex<Option<aorta_storage.BaseManifest>>>,
+    priv manifest_reloads: std.sync.Shared<std.sync.Atomic<u64>>,
+}
+
+pub fn QueryFacade.new(
+    move config: QueryConfig,
+    move mirror: std.sync.Shared<std.sync.Mutex<QueryMirrorState>>,
+    move bridge_sink: Option<std.sync.Sink<QueryBridgeCommand>>,
+    move limiter: HeavyScanLimiter,
+) -> QueryFacade needs { std.sys.Random } fails { QueryError } {
+    let sip_key = match (try std.crypto.SipKey.random()) {
+        .Ok(k) => k,
+        .Err(_) => {
+            std.sync.Shared.release_mutex(move mirror)
+            if move bridge_sink is .Some(s) {
+                std.sync.Sink.release(move s)
+            }
+            limiter.release()
+            fail .Unavailable { message: "failed to sample SipKey from OS RNG" }
+        }
+    }
+    QueryFacade {
+        config: move config,
+        mirror: move mirror,
+        bridge_sink: move bridge_sink,
+        limiter: move limiter,
+        sip_key,
+        last_manifest: std.sync.Shared.new_mutex(.None),
+        manifest_reloads: std.sync.Shared.new_atomic(0u64),
+    }
+}
+
+pub fn QueryFacade.new_with_sip_key(
+    move config: QueryConfig,
+    move mirror: std.sync.Shared<std.sync.Mutex<QueryMirrorState>>,
+    move bridge_sink: Option<std.sync.Sink<QueryBridgeCommand>>,
+    move limiter: HeavyScanLimiter,
+    sip_key: std.crypto.SipKey,
+) -> QueryFacade {
+    QueryFacade {
+        config: move config,
+        mirror: move mirror,
+        bridge_sink: move bridge_sink,
+        limiter: move limiter,
+        sip_key,
+        last_manifest: std.sync.Shared.new_mutex(.None),
+        manifest_reloads: std.sync.Shared.new_atomic(0u64),
+    }
+}
+
+pub fn QueryFacade.from_mirror(
+    move config: QueryConfig,
+    move mirror_state: QueryMirrorState,
+) -> QueryFacade needs { std.sys.Random } fails { QueryError } {
+    let lim = HeavyScanLimiter.new(
+        config.heavy_scan_max_concurrent,
+        config.heavy_scan_queue_ms,
+        config.heavy_scan_max_items,
+    )
+    let mirror = std.sync.Shared.new_mutex(move mirror_state)
+    QueryFacade.new(move config, move mirror, .None, move lim)?
+}
+
+pub fn QueryFacade.share(f: QueryFacade) -> QueryFacade {
+    let bs_opt: Option<std.sync.Sink<QueryBridgeCommand>> = match f.bridge_sink {
+        .Some(s) => .Some(std.sync.Sink.share(s)),
+        .None => .None,
+    }
+    QueryFacade {
+        config: f.config.clone_config(),
+        mirror: f.mirror.share(),
+        bridge_sink: move bs_opt,
+        limiter: f.limiter.share(),
+        sip_key: f.sip_key,
+        last_manifest: f.last_manifest.share(),
+        manifest_reloads: f.manifest_reloads.share(),
+    }
+}
+
+pub fn QueryFacade.release(move f: QueryFacade) {
+    let QueryFacade {
+        config: _,
+        mirror,
+        bridge_sink,
+        limiter,
+        sip_key: _,
+        last_manifest,
+        manifest_reloads,
+    } = move f
+    std.sync.Shared.release_mutex(move mirror)
+    if move bridge_sink is .Some(s) {
+        std.sync.Sink.release(move s)
+    }
+    limiter.release()
+    std.sync.Shared.release_mutex(move last_manifest)
+    manifest_reloads.release()
+}
+
+pub fn QueryFacade.config(f: QueryFacade) -> QueryConfig {
+    f.config.clone_config()
+}
+
+pub fn QueryFacade.limiter(f: QueryFacade) -> HeavyScanLimiter {
+    f.limiter.share()
+}
+
+pub fn QueryFacade.sip_key(f: QueryFacade) -> std.crypto.SipKey {
+    f.sip_key
+}
+
+priv fn facade_config_ref(f: QueryFacade) -> QueryConfig {
+    f.config.clone_config()
+}
+
+priv fn facade_limiter_share(f: QueryFacade) -> HeavyScanLimiter {
+    f.limiter.share()
+}
+
+priv fn track_base_manifest_generation(
+    f: QueryFacade,
+    manifest: aorta_storage.BaseManifest,
+) -> bool {
+    let changed = f.last_manifest.with_mutex(|mut prev| {
+        match prev {
+            .None => {
+                prev = .Some(manifest.clone())
+                false
+            }
+            .Some(p) => {
+                if p != manifest {
+                    prev = .Some(manifest.clone())
+                    true
+                } else {
+                    false
+                }
+            }
+        }
+    })
+    if changed {
+        f.manifest_reloads.with(|a| {
+            let _ = a.fetch_add(1u64, .AcqRel)
+        })
+    }
+    changed
+}
+
+priv fn open_ro_bases(f: QueryFacade) -> Option<aorta_storage.ReadOnlyBaseReaders> needs { std.sys.Fs } fails { QueryError } {
+    if !fs_exists_quiet(f.config.ledger_dir) {
+        return .None
+    }
+    let ro_res: Result<aorta_storage.ReadOnlyBaseReaders, aorta_storage.StorageError> = try {
+        Result.Ok(aorta_storage.ReadOnlyBaseReaders.open(f.config.ledger_dir)?)
+    } catch {
+        cause => Result.Err(cause),
+    }
+    match move ro_res {
+        .Ok(ro) => {
+            let _ = track_base_manifest_generation(f, ro.manifest)
+            .Some(move ro)
+        }
+        .Err(cause) => fail .Storage { cause },
+    }
+}
+
+priv fn send_bridge_cmd(
+    sink: std.sync.Sink<QueryBridgeCommand>,
+    move cmd: QueryBridgeCommand,
+) -> bool {
+    match sink.send(move cmd) {
+        .Ok(()) => true,
+        .Err(.Full { item }) => {
+            QueryBridgeCommand.drop_quiet(move item)
+            false
+        }
+        .Err(.Closed { item }) => {
+            QueryBridgeCommand.drop_quiet(move item)
+            false
+        }
+    }
+}
+
+pub fn QueryFacade.call_bridge_or<R>(
+    f: QueryFacade,
+    make_cmd: |move std.sync.Sink<R>| -> QueryBridgeCommand,
+    fallback: |QueryMirrorState| -> R,
+) -> R {
+    if f.bridge_sink is .Some(sink) {
+        let ch = std.sync.Channel.new<R>(1u64)
+        let reply = ch.sink()
+        if send_bridge_cmd(sink, make_cmd(move reply)) {
+            if (try ch.recv()) is .Ok(v) {
+                std.sync.Channel.release(move ch)
+                return v
+            }
+        }
+        std.sync.Channel.release(move ch)
+    }
+    let snap = f.mirror.with_mutex(|m| m.clone())
+    fallback(snap)
+}
+
+pub fn QueryFacade.tip(f: QueryFacade) -> QueryTipState {
+    f.call_bridge_or(
+        |move reply| .ReadTip { reply },
+        |m| m.tip_view.clone(),
+    )
+}
+
+pub fn QueryFacade.read_overlay(f: QueryFacade) -> LiveOverlayState {
+    f.call_bridge_or(
+        |move reply| .ReadOverlay { reply },
+        |m| m.live_overlay.clone(),
+    )
+}
+
+pub fn QueryFacade.locate_block(f: QueryFacade, hash: aorta_types.Hash32) -> Option<BlockLocation> {
+    f.call_bridge_or(
+        |move reply| .LocateBlock { hash, reply },
+        |m| m.block_locator.get(hash),
+    )
+}
+
+pub fn QueryFacade.read_mempool(f: QueryFacade) -> MempoolView {
+    f.call_bridge_or(
+        |move reply| .ReadMempool { reply },
+        |m| m.mempool.clone(),
+    )
+}
+
+pub fn QueryFacade.poll_tip_events(
+    f: QueryFacade,
+    since_seq: u64,
+) -> (u64, bool, Vec<TipStreamEvent>) {
+    f.call_bridge_or(
+        |move reply| .PollTipEvents { since_seq, reply },
+        |m| m.tip_ring.poll_since(since_seq),
+    )
+}
+
+pub fn QueryFacade.submit_tx(
+    f: QueryFacade,
+    era_id: u16,
+    tx_cbor: Vec<u8>,
+) -> Result<aorta_types.TxId, str> {
+    let .Some(sink) = f.bridge_sink else {
+        return .Err("tx submission bridge unavailable in read-only standalone mode")
+    }
+    let ch = std.sync.Channel.new<Result<aorta_types.TxId, str>>(1u64)
+    let reply = ch.sink()
+    if !send_bridge_cmd(sink, .SubmitTx { era_id, tx_cbor: tx_cbor.clone(), reply }) {
+        std.sync.Channel.release(move ch)
+        return .Err("query bridge queue full or closed")
+    }
+    let out = match (try ch.recv()) {
+        .Ok(res) => res,
+        .Err(_) => .Err("query bridge reply channel closed"),
+    }
+    std.sync.Channel.release(move ch)
+    out
+}
+
+pub fn QueryFacade.era_history(f: QueryFacade) -> Vec<aorta_types.EraBound> {
+    let tv = f.tip()
+    tv.era_history
+}
+
+pub fn QueryFacade.protocol_params(f: QueryFacade) -> aorta_ledger.ProtocolParams {
+    let ov = f.read_overlay()
+    ov.pparams
+}
+
+pub fn QueryFacade.genesis(f: QueryFacade) -> QueryGenesisData {
+    f.config.geneses.clone_data()
+}
+
+pub fn QueryFacade.list_proposals(f: QueryFacade) -> Vec<aorta_ledger.GovActionState> {
+    let ov = f.read_overlay()
+    ov.proposals
+}

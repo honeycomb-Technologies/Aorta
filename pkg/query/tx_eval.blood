@@ -1,0 +1,262 @@
+namespace aorta_query
+
+@derive(Copy, Eq)
+pub struct EvalRedeemerBudget {
+    pub tag: aorta_codec.RedeemerTag,
+    pub index: u64,
+    pub script_hash: aorta_types.ScriptHash,
+    pub ex_units: aorta_codec.ExUnits,
+}
+
+@derive(Eq)
+pub struct EvalTxReport {
+    pub tx_id: aorta_types.TxId,
+    pub consumed_ex_units: aorta_codec.ExUnits,
+    pub fee_collected: aorta_types.Coin,
+    pub is_collateral_only: bool,
+    pub redeemers: Vec<EvalRedeemerBudget>,
+}
+
+priv fn build_eval_ledger_snapshot(
+    f: QueryFacade,
+    tx: aorta_codec.ConwayTx,
+) -> (aorta_ledger.LedgerState, aorta_types.SlotNo) needs { std.sys.Fs } fails { QueryError } {
+    let cfg = facade_config_ref(f)
+    let tv = f.tip()
+    let ov = f.read_overlay()
+    let network_id: aorta_codec.NetworkId = match cfg.geneses.shelley {
+        .Some(sg) => sg.network_id,
+        .None => if cfg.magic.raw == 764824073u32 { .Mainnet } else { .Testnet },
+    }
+    let praos_params = match cfg.geneses.shelley {
+        .Some(sg) => aorta_consensus.PraosParams.from_shelley_genesis(sg),
+        .None => aorta_consensus.PraosParams {
+            security_param: 2160u64,
+            active_slots_coeff: rational.Rational.from_ratio(1, 20) ?? rational.Rational.zero(),
+            epoch_length: 432_000u64,
+            slots_per_kes_period: 129_600u64,
+            max_kes_evolutions: 62u64,
+            max_header_size: 1_100u64,
+            max_block_body_size: 90_112u64,
+        },
+    }
+    let slot_length_ms: u64 = if tv.slot_length_ns >= 1_000_000u64 {
+        tv.slot_length_ns / 1_000_000u64
+    } else {
+        1_000u64
+    }
+    let state = aorta_ledger.LedgerState {
+        utxos: ov.utxos,
+        accounts: ov.accounts,
+        pools: ov.pools,
+        dreps: ov.dreps,
+        committee: aorta_ledger.CommitteeState.empty(),
+        constitution: aorta_codec.Constitution {
+            anchor: aorta_codec.Anchor {
+                url: "",
+                data_hash: aorta_types.Hash32 { bytes: [0u8; 32] },
+            },
+            guardrails_script_hash: .None,
+        },
+        proposals: ov.proposals,
+        snapshots: ov.snapshots,
+        pparams: ov.pparams,
+        praos_params,
+        treasury: ov.treasury,
+        nonce_state: aorta_consensus.EpochNonceState.genesis(.Neutral),
+        tip: ov.tip,
+        current_epoch: ov.current_epoch,
+        network_id,
+        undo_stack: Vec.new(),
+        mode: ov.ledger_mode,
+        system_start_ms: tv.system_start_ns / 1_000_000i64,
+        slot_length_ms,
+        disk_spent_utxos: ov.spent,
+        disk_deleted_accounts: ov.deleted_accounts,
+        disk_deleted_dreps: ov.deleted_dreps,
+        current_era: ov.current_era,
+        era_history: tv.era_history,
+        genesis_shelley: cfg.geneses.shelley.clone(),
+        genesis_alonzo: cfg.geneses.alonzo.clone(),
+        genesis_conway: cfg.geneses.conway.clone(),
+        genesis_dijkstra: cfg.geneses.dijkstra.clone(),
+    }
+    if state.mode == .DiskBackedFull {
+        let keys = aorta_ledger.collect_tx_disk_keys(tx)
+        let ro_opt = open_ro_bases(f)?
+        if move ro_opt is .Some(ro) {
+            defer ro.close_quiet()
+            if ro.utxo_base is .Some(ub) {
+                for uk in keys.utxos {
+                    if state.needs_disk_utxo(uk) {
+                        let sk = aorta_storage.UtxoKey { tx_id: uk.tx_id, output_index: uk.output_index }
+                        if aorta_storage.encode_utxo_base_key(sk) is .Some(k34) {
+                            let mp_opt: Option<Vec<u8>> = try {
+                                ub.get(k34)?
+                            } catch {
+                                cause => fail .Storage { cause },
+                            }
+                            if mp_opt is .Some(mp_bytes) {
+                                let tx_out = try {
+                                    aorta_storage.decode_base_utxo_txout(mp_bytes.view_of())?
+                                } catch {
+                                    cause => fail .Storage { cause },
+                                }
+                                state.prefill_disk_utxo(uk, tx_out)
+                            }
+                        }
+                    }
+                }
+            }
+            if ro.acct_base is .Some(ab) {
+                for cred in keys.accounts {
+                    if state.needs_disk_account(cred) {
+                        let k29 = cred.to_key29()
+                        let raw_opt: Option<Vec<u8>> = try {
+                            ab.get(k29)?
+                        } catch {
+                            cause => fail .Storage { cause },
+                        }
+                        if raw_opt is .Some(raw) {
+                            let acct = try {
+                                aorta_ledger.decode_stake_account(raw.view_of())?
+                            } catch {
+                                cause => fail .Ledger { cause },
+                            }
+                            state.prefill_disk_account(cred, acct)
+                        }
+                    }
+                }
+            }
+            if ro.drep_base is .Some(drb) {
+                for cred in keys.dreps {
+                    if state.needs_disk_drep(cred) {
+                        let k29 = cred.to_key29()
+                        let raw_opt: Option<Vec<u8>> = try {
+                            drb.get(k29)?
+                        } catch {
+                            cause => fail .Storage { cause },
+                        }
+                        if raw_opt is .Some(raw) {
+                            let drep = try {
+                                aorta_ledger.decode_drep_record(raw.view_of())?
+                            } catch {
+                                cause => fail .Ledger { cause },
+                            }
+                            state.prefill_disk_drep(cred, drep)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let eval_slot: aorta_types.SlotNo = match tv.tip.point {
+        .Origin => aorta_types.SlotNo { raw: 0u64 },
+        .Block { slot, .. } => slot,
+    }
+    (state, eval_slot)
+}
+
+priv fn eval_tx_inner(
+    f: QueryFacade,
+    tx_cbor: [u8],
+    slot_override: Option<aorta_types.SlotNo>,
+    verify_vkeys: bool,
+) -> EvalTxReport needs { std.sys.Fs } fails { QueryError } {
+    let ov = f.read_overlay()
+    let tx: aorta_codec.ConwayTx = try {
+        aorta_codec.ConwayTx.decode_mempool_for_era(ov.current_era, tx_cbor)?
+    } catch {
+        cause => fail .Codec { cause },
+    }
+    let (state, default_slot) = build_eval_ledger_snapshot(f, tx)?
+    let eval_slot = slot_override ?? default_slot
+    let p1 = try {
+        if verify_vkeys {
+            aorta_ledger.validate_tx_phase1(state, tx, tx_cbor.len(), eval_slot)?
+        } else {
+            aorta_ledger.validate_tx_phase1_for_eval(state, tx, tx_cbor.len(), eval_slot)?
+        }
+    } catch {
+        cause => fail .Ledger { cause },
+    }
+    let zero_count: u64 = 0u64
+    for r in tx.witness_set.redeemers {
+        if r.ex_units.mem == 0u64 && r.ex_units.steps == 0u64 {
+            zero_count += 1u64
+        }
+    }
+    let phase2_tx: aorta_codec.ConwayTx = if zero_count > 0u64 {
+        let per_mem = state.pparams.max_tx_ex_units.mem / zero_count
+        let per_steps = state.pparams.max_tx_ex_units.steps / zero_count
+        let est_reds: Vec<aorta_codec.Redeemer> = Vec.with_capacity(tx.witness_set.redeemers.len())
+        for r in tx.witness_set.redeemers {
+            if r.ex_units.mem == 0u64 && r.ex_units.steps == 0u64 {
+                est_reds.push(aorta_codec.Redeemer {
+                    tag: r.tag,
+                    index: r.index,
+                    data: r.data.clone(),
+                    ex_units: aorta_codec.ExUnits { mem: per_mem, steps: per_steps },
+                })
+            } else {
+                est_reds.push(r.clone())
+            }
+        }
+        aorta_codec.ConwayTx {
+            witness_set: aorta_codec.TxWitnessSet {
+                redeemers: est_reds,
+                ..tx.witness_set.clone()
+            },
+            ..tx.clone()
+        }
+    } else {
+        tx.clone()
+    }
+    let p2 = try {
+        aorta_ledger.validate_tx_phase2(state, phase2_tx, p1)?
+    } catch {
+        cause => fail .Ledger { cause },
+    }
+    let inv_count = p1.plutus_invocations.len()
+    let redeemers: Vec<EvalRedeemerBudget> = Vec.with_capacity(inv_count)
+    for inv in p1.plutus_invocations {
+        let budget = p2.consumed_ex_units
+        if inv_count > 1u64 {
+            for r in tx.witness_set.redeemers {
+                if r.tag == inv.tag && r.index == inv.index {
+                    budget = r.ex_units
+                    break
+                }
+            }
+        }
+        redeemers.push(EvalRedeemerBudget {
+            tag: inv.tag,
+            index: inv.index,
+            script_hash: inv.script_hash,
+            ex_units: budget,
+        })
+    }
+    EvalTxReport {
+        tx_id: p1.tx_id,
+        consumed_ex_units: p2.consumed_ex_units,
+        fee_collected: tx.body.fee,
+        is_collateral_only: p2.is_collateral_only,
+        redeemers,
+    }
+}
+
+pub fn QueryFacade.eval_tx(
+    f: QueryFacade,
+    tx_cbor: [u8],
+    slot_override: Option<aorta_types.SlotNo> = .None,
+) -> EvalTxReport needs { std.sys.Fs } fails { QueryError } {
+    eval_tx_inner(f, tx_cbor, slot_override, true)?
+}
+
+pub fn QueryFacade.eval_tx_unsigned(
+    f: QueryFacade,
+    tx_cbor: [u8],
+    slot_override: Option<aorta_types.SlotNo> = .None,
+) -> EvalTxReport needs { std.sys.Fs } fails { QueryError } {
+    eval_tx_inner(f, tx_cbor, slot_override, false)?
+}

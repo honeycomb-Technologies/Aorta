@@ -1,0 +1,512 @@
+namespace aorta_api_minibf
+
+priv fn handle_addresses(
+    facade: aorta_query.QueryFacade,
+    route: MiniBfRoute,
+    pag: PaginationParams,
+) -> MiniBfResponse needs { std.sys.Fs, std.sys.Clock } fails { aorta_query.QueryError, MiniBfApiError } {
+    let is_main = is_mainnet_magic(facade.config().magic)
+    let tv = facade.tip()
+    match route {
+        .AddressInfo { address } | .AddressExtended { address } => {
+            let is_ext = route is .AddressExtended { .. }
+            let .Some(addr_bytes) = aorta_codec.parse_cardano_address(address) else {
+                fail .BadRequest { message: "invalid address" }
+            }
+            let utxos = facade.search_utxos_by_address(addr_bytes.view_of(), 0u64)?
+            let lovelace: u64 = 0u64
+            let asset_totals = std.SecureMap.with_key<str, u64>(facade.sip_key())
+            for pair in utxos {
+                collect_txout_assets_into(pair.1, mut lovelace, mut asset_totals)
+            }
+            let canonical_addr = aorta_codec.encode_cardano_address(addr_bytes.view_of())
+            let addr_type_byte = if !addr_bytes.is_empty() { addr_bytes[0u64] >> 4u8 } else { 8u8 }
+            let kind_str = if addr_type_byte <= 7u8 || addr_type_byte == 14u8 || addr_type_byte == 15u8 {
+                "shelley"
+            } else {
+                "byron"
+            }
+            let is_script: bool = (addr_type_byte & 1u8) == 1u8 && addr_type_byte <= 7u8
+            let stake_opt = aorta_codec.stake_cred_from_address(addr_bytes.view_of())
+            let w = std.json.Writer.new()
+            w.begin_object()
+            w.field_str("address", canonical_addr)
+            w.key("amount")
+            if is_ext {
+                w.begin_array()
+                w.begin_object()
+                w.field_str("unit", "lovelace")
+                w.field_str("quantity", "${lovelace}")
+                w.field_null("decimals")
+                w.field_bool("has_nft_onchain_metadata", false)
+                w.end_object()
+                for unit in asset_totals.keys() {
+                    let qty = asset_totals.get_cloned_str(unit) ?? 0u64
+                    if qty > 0u64 {
+                        w.begin_object()
+                        w.field_str("unit", unit)
+                        w.field_str("quantity", "${qty}")
+                        w.field_null("decimals")
+                        w.field_bool("has_nft_onchain_metadata", false)
+                        w.end_object()
+                    }
+                }
+                w.end_array()
+            } else {
+                write_aggregated_amounts(mut w, lovelace, asset_totals)
+            }
+            match stake_opt {
+                .Some(sc) => w.field_str("stake_address", aorta_codec.encode_stake_address(sc, is_main)),
+                .None => w.field_null("stake_address"),
+            }
+            w.field_str("type", kind_str)
+            w.field_bool("script", is_script)
+            w.end_object()
+            bf_json_response(200u16, std.bytes.Bytes.into_vec(w.finish_bytes()))
+        }
+        .AddressTotal { address } => {
+            let .Some(addr_bytes) = aorta_codec.parse_cardano_address(address) else {
+                fail .BadRequest { message: "invalid address" }
+            }
+            let utxos = facade.search_utxos_by_address(addr_bytes.view_of(), 0u64)?
+            let lovelace: u64 = 0u64
+            let asset_totals = std.SecureMap.with_key<str, u64>(facade.sip_key())
+            for pair in utxos {
+                collect_txout_assets_into(pair.1, mut lovelace, mut asset_totals)
+            }
+            let tx_count: u64 = 0u64
+            if aorta_query.fs_exists_quiet(facade.config().sqlite_path) {
+                let permit = acquire_scan_permit(facade)?
+                defer permit.release()
+                let rows = facade.sql_find_addr_txs(std.enc.hex_str(addr_bytes.view_of()), 3000u64, 0u64)?
+                tx_count = rows.len()
+            }
+            let w = std.json.Writer.new()
+            w.begin_object()
+            w.field_str("address", aorta_codec.encode_cardano_address(addr_bytes.view_of()))
+            w.key("received_sum")
+            write_aggregated_amounts(mut w, lovelace, asset_totals)
+            w.key("sent_sum")
+            w.begin_array()
+            w.begin_object()
+            w.field_str("unit", "lovelace")
+            w.field_str("quantity", "0")
+            w.end_object()
+            w.end_array()
+            w.field_u64("tx_count", tx_count)
+            w.end_object()
+            bf_json_response(200u16, std.bytes.Bytes.into_vec(w.finish_bytes()))
+        }
+        .AddressUtxos { address } => {
+            let .Some(addr_bytes) = aorta_codec.parse_cardano_address(address) else {
+                fail .BadRequest { message: "invalid address" }
+            }
+            let utxos = facade.search_utxos_by_address(addr_bytes.view_of(), 0u64)?
+            let paged = paginate_slice(utxos.view_of(), pag)
+            let blk_hex = tip_block_hash_hex(tv)
+            let w = std.json.Writer.new()
+            w.begin_array()
+            for pair in paged {
+                write_blockfrost_utxo(mut w, pair.0.tx_id.hash.hex(), pair.0.output_index, pair.1, 0u64, blk_hex)
+            }
+            w.end_array()
+            bf_json_response(200u16, std.bytes.Bytes.into_vec(w.finish_bytes()))
+        }
+        .AddressUtxosAsset { address, asset } => {
+            let .Some(addr_bytes) = aorta_codec.parse_cardano_address(address) else {
+                fail .BadRequest { message: "invalid address" }
+            }
+            let is_lovelace = asset == "lovelace"
+            let want_pol_opt: Option<(aorta_types.ScriptHash, Vec<u8>)> = if is_lovelace {
+                .None
+            } else {
+                let .Some(parsed) = aorta_codec.parse_asset_id(asset) else {
+                    fail .BadRequest { message: "invalid asset identifier" }
+                }
+                .Some(move parsed)
+            }
+            let utxos = facade.search_utxos_by_address(addr_bytes.view_of(), 0u64)?
+            let filtered: Vec<(aorta_ledger.LedgerUtxoKey, aorta_codec.TxOut)> = Vec.new()
+            for pair in utxos {
+                if is_lovelace {
+                    if pair.1.value.coin.lovelace > 0u64 {
+                        filtered.push(pair.clone())
+                    }
+                } else if want_pol_opt is .Some((pol, aname)) {
+                    let matched: bool = false
+                    for pa in pair.1.value.multi_asset {
+                        if pa.policy_id == pol {
+                            for a in pa.assets {
+                                if a.name == aname {
+                                    matched = true
+                                    break
+                                }
+                            }
+                        }
+                        if matched { break }
+                    }
+                    if matched {
+                        filtered.push(pair.clone())
+                    }
+                }
+            }
+            let paged = paginate_slice(filtered.view_of(), pag)
+            let blk_hex = tip_block_hash_hex(tv)
+            let w = std.json.Writer.new()
+            w.begin_array()
+            for pair in paged {
+                write_blockfrost_utxo(mut w, pair.0.tx_id.hash.hex(), pair.0.output_index, pair.1, 0u64, blk_hex)
+            }
+            w.end_array()
+            bf_json_response(200u16, std.bytes.Bytes.into_vec(w.finish_bytes()))
+        }
+        .AddressTxs { address } => {
+            let .Some(addr_bytes) = aorta_codec.parse_cardano_address(address) else {
+                fail .BadRequest { message: "invalid address" }
+            }
+            let permit = acquire_scan_permit(facade)?
+            defer permit.release()
+            let (q_limit, q_off) = sql_fetch_limit(facade, pag)
+            let rows = if aorta_query.fs_exists_quiet(facade.config().sqlite_path) {
+                facade.sql_find_addr_txs(std.enc.hex_str(addr_bytes.view_of()), q_limit, q_off)?
+            } else {
+                Vec.new()
+            }
+            let w = std.json.Writer.new()
+            w.begin_array()
+            for idx in order_page_indices(rows.len(), pag) {
+                w.str(rows[idx].tx_hash)
+            }
+            w.end_array()
+            bf_json_response(200u16, std.bytes.Bytes.into_vec(w.finish_bytes()))
+        }
+        .AddressTransactions { address } => {
+            let .Some(addr_bytes) = aorta_codec.parse_cardano_address(address) else {
+                fail .BadRequest { message: "invalid address" }
+            }
+            let permit = acquire_scan_permit(facade)?
+            defer permit.release()
+            let (q_limit, q_off) = sql_fetch_limit(facade, pag)
+            let rows = if aorta_query.fs_exists_quiet(facade.config().sqlite_path) {
+                facade.sql_find_addr_txs(std.enc.hex_str(addr_bytes.view_of()), q_limit, q_off)?
+            } else {
+                Vec.new()
+            }
+            let w = std.json.Writer.new()
+            w.begin_array()
+            for idx in order_page_indices(rows.len(), pag) {
+                let r = rows[idx]
+                let sl_u64 = if r.slot >= 0i64 { r.slot.to_u64() } else { 0u64 }
+                let blk_t = slot_to_unix_sec(tv.era_history.view_of(), sl_u64, tv)
+                w.begin_object()
+                w.field_str("tx_hash", r.tx_hash)
+                w.field_i64("tx_index", r.tx_index)
+                w.field_i64("block_height", r.chain_seq)
+                w.field_u64("block_time", blk_t)
+                w.end_object()
+            }
+            w.end_array()
+            bf_json_response(200u16, std.bytes.Bytes.into_vec(w.finish_bytes()))
+        }
+        _ => bf_error_response(500u16, "unreachable address route"),
+    }
+}
+
+priv fn handle_accounts(
+    facade: aorta_query.QueryFacade,
+    route: MiniBfRoute,
+    pag: PaginationParams,
+) -> MiniBfResponse needs { std.sys.Fs, std.sys.Clock } fails { aorta_query.QueryError, MiniBfApiError } {
+    let is_main = is_mainnet_magic(facade.config().magic)
+    let tv = facade.tip()
+    match route {
+        .AccountInfo { stake_address } => {
+            let .Some((cred, _)) = aorta_codec.parse_stake_credential(stake_address) else {
+                fail .BadRequest { message: "invalid stake address" }
+            }
+            let .Some(acct) = facade.get_account(cred)? else {
+                fail MiniBfApiError.NotFound { message: "stake account not found" }
+            }
+            let k29 = cred.to_key29()
+            let utxos = facade.search_utxos_by_state_tag(aorta_storage.STATE_TAG_STAKE, k29, 0u64)?
+            let utxo_lovelace: u64 = 0u64
+            for pair in utxos {
+                utxo_lovelace += pair.1.value.coin.lovelace
+            }
+            let controlled = utxo_lovelace + acct.reward_balance.lovelace
+            let w = std.json.Writer.new()
+            w.begin_object()
+            w.field_str("stake_address", aorta_codec.encode_stake_address(cred, is_main))
+            w.field_bool("active", acct.registered)
+            if acct.registered {
+                w.field_u64("active_epoch", tv.current_epoch.raw)
+            } else {
+                w.field_null("active_epoch")
+            }
+            w.field_str("controlled_amount", "${controlled}")
+            w.field_str("rewards_sum", "${acct.reward_balance.lovelace}")
+            w.field_str("withdrawals_sum", "0")
+            w.field_str("reserves_sum", "0")
+            w.field_str("treasury_sum", "0")
+            w.field_str("withdrawable_amount", "${acct.reward_balance.lovelace}")
+            match acct.delegated_pool {
+                .Some(pid) => w.field_str("pool_id", aorta_codec.encode_pool_id(pid)),
+                .None => w.field_null("pool_id"),
+            }
+            match acct.delegated_drep {
+                .Some(.KeyHash(kh)) => w.field_str("drep_id", aorta_codec.encode_drep_id(.Key(kh))),
+                .Some(.ScriptHash(sh)) => w.field_str("drep_id", aorta_codec.encode_drep_id(.Script(sh))),
+                .Some(.AlwaysAbstain) => w.field_str("drep_id", "drep_always_abstain"),
+                .Some(.AlwaysNoConfidence) => w.field_str("drep_id", "drep_always_no_confidence"),
+                .None => w.field_null("drep_id"),
+            }
+            w.end_object()
+            bf_json_response(200u16, std.bytes.Bytes.into_vec(w.finish_bytes()))
+        }
+        .AccountRewards { stake_address } => {
+            let .Some((cred, _)) = aorta_codec.parse_stake_credential(stake_address) else {
+                fail .BadRequest { message: "invalid stake address" }
+            }
+            let permit = acquire_scan_permit(facade)?
+            defer permit.release()
+            let k29_hex = std.enc.hex_str(cred.to_key29())
+            let log_opt: Option<aorta_query.SqlAccountEpochLogRow> = if aorta_query.fs_exists_quiet(facade.config().sqlite_path) {
+                facade.sql_find_account_epoch_log(k29_hex, tv.current_epoch.raw)?
+            } else {
+                Option<aorta_query.SqlAccountEpochLogRow>.None
+            }
+            let w = std.json.Writer.new()
+            w.begin_array()
+            if log_opt is .Some(row) && row.rewards_earned > 0i64 {
+                w.begin_object()
+                w.field_i64("epoch", row.epoch)
+                w.field_str("amount", "${row.rewards_earned}")
+                match row.pool_id {
+                    .Some(pid_s) => w.field_str("pool_id", pid_s),
+                    .None => w.field_str("pool_id", ""),
+                }
+                w.field_str("type", "member")
+                w.end_object()
+            }
+            w.end_array()
+            bf_json_response(200u16, std.bytes.Bytes.into_vec(w.finish_bytes()))
+        }
+        .AccountHistory { stake_address } => {
+            let .Some((cred, _)) = aorta_codec.parse_stake_credential(stake_address) else {
+                fail .BadRequest { message: "invalid stake address" }
+            }
+            let permit = acquire_scan_permit(facade)?
+            defer permit.release()
+            let k29_hex = std.enc.hex_str(cred.to_key29())
+            let log_opt: Option<aorta_query.SqlAccountEpochLogRow> = if aorta_query.fs_exists_quiet(facade.config().sqlite_path) {
+                facade.sql_find_account_epoch_log(k29_hex, tv.current_epoch.raw)?
+            } else {
+                Option<aorta_query.SqlAccountEpochLogRow>.None
+            }
+            let w = std.json.Writer.new()
+            w.begin_array()
+            if log_opt is .Some(row) {
+                w.begin_object()
+                w.field_i64("active_epoch", row.epoch)
+                w.field_str("amount", "${row.active_stake}")
+                match row.pool_id {
+                    .Some(pid_s) => w.field_str("pool_id", pid_s),
+                    .None => w.field_str("pool_id", ""),
+                }
+                w.end_object()
+            }
+            w.end_array()
+            bf_json_response(200u16, std.bytes.Bytes.into_vec(w.finish_bytes()))
+        }
+        .AccountDelegations { stake_address }
+        | .AccountRegistrations { stake_address }
+        | .AccountWithdrawals { stake_address }
+        | .AccountMirs { stake_address } => {
+            let .Some((cred, _)) = aorta_codec.parse_stake_credential(stake_address) else {
+                fail .BadRequest { message: "invalid stake address" }
+            }
+            let permit = acquire_scan_permit(facade)?
+            defer permit.release()
+            let k29_hex = std.enc.hex_str(cred.to_key29())
+            let offset = (pag.page - 1u64) * pag.count
+            let certs = if aorta_query.fs_exists_quiet(facade.config().sqlite_path) {
+                facade.sql_find_account_certs(k29_hex, pag.count, offset)?
+            } else {
+                Vec.new()
+            }
+            let w = std.json.Writer.new()
+            w.begin_array()
+            for c in certs {
+                match route {
+                    .AccountDelegations { .. } => {
+                        if c.cert_kind == "delegation" || c.cert_kind == "stake_delegation" {
+                            w.begin_object()
+                            w.field_i64("active_epoch", c.epoch + 2i64)
+                            w.field_str("tx_hash", c.tx_hash)
+                            w.field_str("amount", "0")
+                            w.field_str("pool_id", c.pool_id ?? "")
+                            w.end_object()
+                        }
+                    }
+                    .AccountRegistrations { .. } => {
+                        if c.cert_kind == "registration" || c.cert_kind == "deregistration" {
+                            w.begin_object()
+                            w.field_str("tx_hash", c.tx_hash)
+                            w.field_str("action", if c.cert_kind == "registration" { "registered" } else { "deregistered" })
+                            w.end_object()
+                        }
+                    }
+                    .AccountWithdrawals { .. } => {
+                        if c.cert_kind == "withdrawal" {
+                            w.begin_object()
+                            w.field_str("tx_hash", c.tx_hash)
+                            w.field_str("amount", "0")
+                            w.end_object()
+                        }
+                    }
+                    .AccountMirs { .. } => {
+                        if c.cert_kind == "mir" {
+                            w.begin_object()
+                            w.field_str("tx_hash", c.tx_hash)
+                            w.field_str("amount", "0")
+                            w.end_object()
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            w.end_array()
+            bf_json_response(200u16, std.bytes.Bytes.into_vec(w.finish_bytes()))
+        }
+        .AccountAddresses { stake_address } => {
+            let .Some((cred, _)) = aorta_codec.parse_stake_credential(stake_address) else {
+                fail .BadRequest { message: "invalid stake address" }
+            }
+            let k29 = cred.to_key29()
+            let utxos = facade.search_utxos_by_state_tag(aorta_storage.STATE_TAG_STAKE, k29, 0u64)?
+            let seen = std.SecureMap.with_key<str, bool>(facade.sip_key())
+            let addrs: Vec<str> = Vec.new()
+            for pair in utxos {
+                let a = aorta_codec.encode_cardano_address(pair.1.address.view_of())
+                if seen.index_of_str_opt(a[..]).is_none() {
+                    seen.insert(a.clone(), true)
+                    addrs.push(a)
+                }
+            }
+            let paged = paginate_slice(addrs.view_of(), pag)
+            let w = std.json.Writer.new()
+            w.begin_array()
+            for a in paged {
+                w.begin_object()
+                w.field_str("address", a)
+                w.end_object()
+            }
+            w.end_array()
+            bf_json_response(200u16, std.bytes.Bytes.into_vec(w.finish_bytes()))
+        }
+        .AccountAddressesAssets { stake_address } => {
+            let .Some((cred, _)) = aorta_codec.parse_stake_credential(stake_address) else {
+                fail .BadRequest { message: "invalid stake address" }
+            }
+            let k29 = cred.to_key29()
+            let utxos = facade.search_utxos_by_state_tag(aorta_storage.STATE_TAG_STAKE, k29, 0u64)?
+            let asset_totals = std.SecureMap.with_key<str, u64>(facade.sip_key())
+            let dummy: u64 = 0u64
+            for pair in utxos {
+                collect_txout_assets_into(pair.1, mut dummy, mut asset_totals)
+            }
+            let keys = asset_totals.keys()
+            let paged = paginate_slice(keys.view_of(), pag)
+            let w = std.json.Writer.new()
+            w.begin_array()
+            for unit in paged {
+                let qty = asset_totals.get_cloned_str(unit) ?? 0u64
+                w.begin_object()
+                w.field_str("unit", unit)
+                w.field_str("quantity", "${qty}")
+                w.end_object()
+            }
+            w.end_array()
+            bf_json_response(200u16, std.bytes.Bytes.into_vec(w.finish_bytes()))
+        }
+        .AccountAddressesTotal { stake_address } => {
+            let .Some((cred, _)) = aorta_codec.parse_stake_credential(stake_address) else {
+                fail .BadRequest { message: "invalid stake address" }
+            }
+            let k29 = cred.to_key29()
+            let utxos = facade.search_utxos_by_state_tag(aorta_storage.STATE_TAG_STAKE, k29, 0u64)?
+            let lovelace: u64 = 0u64
+            let asset_totals = std.SecureMap.with_key<str, u64>(facade.sip_key())
+            for pair in utxos {
+                collect_txout_assets_into(pair.1, mut lovelace, mut asset_totals)
+            }
+            let tx_count: u64 = 0u64
+            if aorta_query.fs_exists_quiet(facade.config().sqlite_path) {
+                let permit = acquire_scan_permit(facade)?
+                defer permit.release()
+                let rows = facade.sql_find_stake_txs(std.enc.hex_str(k29), 3000u64, 0u64)?
+                tx_count = rows.len()
+            }
+            let w = std.json.Writer.new()
+            w.begin_object()
+            w.field_str("stake_address", aorta_codec.encode_stake_address(cred, is_main))
+            w.key("received_sum")
+            write_aggregated_amounts(mut w, lovelace, asset_totals)
+            w.key("sent_sum")
+            w.begin_array()
+            w.begin_object()
+            w.field_str("unit", "lovelace")
+            w.field_str("quantity", "0")
+            w.end_object()
+            w.end_array()
+            w.field_u64("tx_count", tx_count)
+            w.end_object()
+            bf_json_response(200u16, std.bytes.Bytes.into_vec(w.finish_bytes()))
+        }
+        .AccountUtxos { stake_address } => {
+            let .Some((cred, _)) = aorta_codec.parse_stake_credential(stake_address) else {
+                fail .BadRequest { message: "invalid stake address" }
+            }
+            let k29 = cred.to_key29()
+            let utxos = facade.search_utxos_by_state_tag(aorta_storage.STATE_TAG_STAKE, k29, 0u64)?
+            let paged = paginate_slice(utxos.view_of(), pag)
+            let blk_hex = tip_block_hash_hex(tv)
+            let w = std.json.Writer.new()
+            w.begin_array()
+            for pair in paged {
+                write_blockfrost_utxo(mut w, pair.0.tx_id.hash.hex(), pair.0.output_index, pair.1, 0u64, blk_hex)
+            }
+            w.end_array()
+            bf_json_response(200u16, std.bytes.Bytes.into_vec(w.finish_bytes()))
+        }
+        .AccountTransactions { stake_address } => {
+            let .Some((cred, _)) = aorta_codec.parse_stake_credential(stake_address) else {
+                fail .BadRequest { message: "invalid stake address" }
+            }
+            let permit = acquire_scan_permit(facade)?
+            defer permit.release()
+            let k29_hex = std.enc.hex_str(cred.to_key29())
+            let (q_limit, q_off) = sql_fetch_limit(facade, pag)
+            let rows = if aorta_query.fs_exists_quiet(facade.config().sqlite_path) {
+                facade.sql_find_stake_txs(k29_hex, q_limit, q_off)?
+            } else {
+                Vec.new()
+            }
+            let w = std.json.Writer.new()
+            w.begin_array()
+            for idx in order_page_indices(rows.len(), pag) {
+                let r = rows[idx]
+                let sl_u64 = if r.slot >= 0i64 { r.slot.to_u64() } else { 0u64 }
+                w.begin_object()
+                w.field_str("tx_hash", r.tx_hash)
+                w.field_i64("tx_index", r.tx_index)
+                w.field_i64("block_height", r.chain_seq)
+                w.field_u64("block_time", slot_to_unix_sec(tv.era_history.view_of(), sl_u64, tv))
+                w.end_object()
+            }
+            w.end_array()
+            bf_json_response(200u16, std.bytes.Bytes.into_vec(w.finish_bytes()))
+        }
+        _ => bf_error_response(500u16, "unreachable account route"),
+    }
+}

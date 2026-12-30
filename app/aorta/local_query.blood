@@ -1,0 +1,2460 @@
+namespace aorta
+
+@derive(Copy, Eq)
+pub enum LsqAcquireTarget {
+    Point { point: aorta_types.Point },
+    VolatileTip,
+    ImmutableTip,
+}
+
+@derive(Eq)
+pub struct PinnedLsqSnapshot {
+    pub point: aorta_types.Point,
+    pub ledger: aorta_ledger.LedgerState,
+}
+
+pub const LOCAL_QUERY_TIP: str = "get-tip"
+pub const LOCAL_QUERY_ERA: str = "get-current-era"
+pub const LOCAL_QUERY_EPOCH: str = "get-epoch-no"
+pub const LOCAL_QUERY_UTXO_COUNT: str = "get-utxo-count"
+pub const LOCAL_QUERY_BLOCK_NO: str = "get-block-no"
+pub const LOCAL_QUERY_PPARAMS: str = "get-pparams"
+pub const LOCAL_QUERY_UTXOS_PREFIX: str = "get-utxos:"
+pub const LOCAL_QUERY_POOL_PREFIX: str = "get-pool:"
+pub const LOCAL_QUERY_ACCOUNT_PREFIX: str = "get-account:"
+pub const LOCAL_QUERY_SCHEDULE: str = "schedule"
+pub const LOCAL_QUERY_SCHEDULE_PREFIX: str = "schedule:"
+pub const LOCAL_QUERY_BLOCK_PREFIX: str = "block:"
+pub const LOCAL_QUERY_TX_PREFIX: str = "tx:"
+
+priv fn decode_local_query_text(query_cbor: [u8]) -> Option<str> {
+    let d_res: Result<cbor.Decoder, cbor.Error> = try {
+        Result.Ok(cbor.Decoder.new(query_cbor, cbor.Options.standard())?)
+    } catch {
+        err => Result.Err(err),
+    }
+    match move d_res {
+        .Ok(dec) => {
+            let t_res: Result<str, cbor.Error> = try {
+                Result.Ok(dec.text(query_cbor)?)
+            } catch {
+                err => Result.Err(err),
+            }
+            match t_res {
+                .Ok(s) => .Some(s),
+                .Err(_) => .None,
+            }
+        }
+        .Err(_) => .None,
+    }
+}
+
+priv fn encode_indexed_block_cbor(mut enc: cbor.Encoder, blk: IndexedBlock) {
+    enc.array(10u64)
+    enc.text("ok")
+    enc.text("block")
+    enc.i64(blk.height_or_zero())
+    enc.i64(blk.slot)
+    enc.i64(blk.epoch)
+    enc.text(blk.hash)
+    enc.text(blk.prev_hash)
+    enc.i64(blk.tx_count)
+    enc.bool(blk.forged)
+    enc.i64(blk.adopted_unix_ms)
+}
+
+priv fn encode_indexed_tx_cbor(mut enc: cbor.Encoder, t: IndexedTx) {
+    enc.array(6u64)
+    enc.text("ok")
+    enc.text("tx")
+    enc.text(t.tx_hash)
+    enc.i64(t.block_height)
+    enc.i64(t.slot)
+    enc.i64(t.tx_index)
+}
+
+priv fn slice_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0u64..a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn query_live_utxos_by_addr(
+    mut core: NodeCore,
+    target_addr: [u8],
+) -> Result<Vec<(aorta_ledger.LedgerUtxoKey, aorta_codec.TxOut)>, str> needs { std.sys.Fs } {
+    let skip_utxos: std.Set<aorta_ledger.LedgerUtxoKey> = core.ledger.disk_spent_utxos.clone()
+    let found: Vec<(aorta_ledger.LedgerUtxoKey, aorta_codec.TxOut)> = Vec.new()
+    core.ledger.utxos.for_each(|k: aorta_ledger.LedgerUtxoKey, tx_out: aorta_codec.TxOut| {
+        let _ = skip_utxos.insert(k)
+        if slice_eq(tx_out.address.view_of(), target_addr) {
+            found.push((k, tx_out.clone()))
+        }
+    })
+    if core.ledger.mode == .DiskBackedFull {
+        if !load_utxo_tombstones_into(mut skip_utxos, mut core.chain_db) {
+            return .Err("failed to list tombstoned UTxOs")
+        }
+        if core.chain_db.ledger.enable_live_tags() {
+            let tag_res: Result<Vec<aorta_storage.UtxoKey>, aorta_storage.StorageError> = try {
+                Result.Ok(core.chain_db.ledger.scan_state_tag_utxo_keys(aorta_storage.STATE_TAG_ADDRESS, target_addr)?)
+            } catch {
+                err => Result.Err(err),
+            }
+            let .Ok(tag_keys) = tag_res else {
+                return .Err("failed to scan address state tags")
+            }
+            for sk in tag_keys {
+                let lk = aorta_ledger.LedgerUtxoKey {
+                    tx_id: sk.tx_id,
+                    output_index: sk.output_index,
+                }
+                if !skip_utxos.contains(lk) {
+                    let _ = skip_utxos.insert(lk)
+                    if (try core.chain_db.ledger.get_utxo_decoded(sk)) is .Ok(.Some(tx_out)) {
+                        found.push((lk, tx_out))
+                    }
+                }
+            }
+        } else {
+            let ov_res: Result<u64, aorta_storage.StorageError> = try {
+                Result.Ok(core.chain_db.ledger.scan_overlay_utxos_decoded_each(|sk: aorta_storage.UtxoKey, tx_out: aorta_codec.TxOut| {
+                    let lk = aorta_ledger.LedgerUtxoKey {
+                        tx_id: sk.tx_id,
+                        output_index: sk.output_index,
+                    }
+                    if !skip_utxos.contains(lk) {
+                        let _ = skip_utxos.insert(lk)
+                        if slice_eq(tx_out.address.view_of(), target_addr) {
+                            found.push((lk, tx_out.clone()))
+                        }
+                    }
+                })?)
+            } catch {
+                err => Result.Err(err),
+            }
+            if ov_res is .Err(_) {
+                return .Err("failed to scan overlay UTxOs")
+            }
+            let base_res: Result<Vec<(aorta_storage.UtxoKey, aorta_codec.TxOut)>, aorta_storage.StorageError> = try {
+                Result.Ok(core.chain_db.ledger.scan_base_utxos_by_address(target_addr)?)
+            } catch {
+                err => Result.Err(err),
+            }
+            let .Ok(base_hits) = base_res else {
+                return .Err("failed to scan base UTxOs")
+            }
+            for pair in base_hits {
+                let (sk, tx_out) = pair
+                let lk = aorta_ledger.LedgerUtxoKey {
+                    tx_id: sk.tx_id,
+                    output_index: sk.output_index,
+                }
+                if !skip_utxos.contains(lk) {
+                    let _ = skip_utxos.insert(lk)
+                    found.push((lk, tx_out.clone()))
+                }
+            }
+        }
+    }
+    .Ok(move found)
+}
+
+pub fn NodeCore.query_state_tag_utxos_by_addrs(
+    mut core: NodeCore,
+    addresses: [Vec<u8>],
+    limit: u64,
+) -> Vec<(aorta_ledger.LedgerUtxoKey, aorta_codec.TxOut)> needs { std.sys.Fs } {
+    let eff_cap: u64 = if limit == 0u64 { 3000u64 } else { limit }
+    let skip_utxos: std.Set<aorta_ledger.LedgerUtxoKey> = std.Set.new()
+    let found: Vec<(aorta_ledger.LedgerUtxoKey, aorta_codec.TxOut)> = Vec.new()
+    core.ledger.disk_spent_utxos.for_each(|k: aorta_ledger.LedgerUtxoKey| {
+        let _ = skip_utxos.insert(k)
+    })
+    core.ledger.utxos.for_each(|k: aorta_ledger.LedgerUtxoKey, tx_out: aorta_codec.TxOut| {
+        let _ = skip_utxos.insert(k)
+        if found.len() < eff_cap {
+            for target_addr in addresses {
+                if slice_eq(tx_out.address.view_of(), target_addr.view_of()) {
+                    found.push((k, tx_out.clone()))
+                    break
+                }
+            }
+        }
+    })
+    if core.ledger.mode == .DiskBackedFull && core.chain_db.ledger.enable_live_tags() && found.len() < eff_cap {
+        let _ = load_utxo_tombstones_into(mut skip_utxos, mut core.chain_db)
+        for target_addr in addresses {
+            if found.len() >= eff_cap {
+                break
+            }
+            let remaining: u64 = eff_cap - found.len()
+            let batch_keys: Vec<aorta_storage.UtxoKey> = Vec.new()
+            let _ = (try core.chain_db.ledger.scan_state_tag_utxo_keys_while(
+                aorta_storage.STATE_TAG_ADDRESS,
+                target_addr.view_of(),
+                |sk: aorta_storage.UtxoKey| -> bool {
+                    let lk = aorta_ledger.LedgerUtxoKey {
+                        tx_id: sk.tx_id,
+                        output_index: sk.output_index,
+                    }
+                    if !skip_utxos.contains(lk) {
+                        let _ = skip_utxos.insert(lk)
+                        batch_keys.push(sk)
+                    }
+                    batch_keys.len() < remaining
+                },
+            )).ok()
+            for sk in batch_keys {
+                if found.len() >= eff_cap {
+                    break
+                }
+                let lk = aorta_ledger.LedgerUtxoKey {
+                    tx_id: sk.tx_id,
+                    output_index: sk.output_index,
+                }
+                if (try core.chain_db.ledger.get_utxo_decoded(sk)) is .Ok(.Some(tx_out)) {
+                    found.push((lk, tx_out))
+                }
+            }
+        }
+    }
+    found
+}
+
+priv fn strip_str_prefix(s: str, prefix: str) -> Option<str> {
+    if !s.starts_with(prefix) {
+        return .None
+    }
+    let sb = std.bytes.of_str(s)
+    let pb = std.bytes.of_str(prefix)
+    let tail = std.bytes.Bytes.with_capacity(sb.len() - pb.len())
+    for i in pb.len()..sb.len() {
+        tail.push_byte(sb[i])
+    }
+    let res: Result<str, std.Malformed> = try {
+        Result.Ok(tail.into_str()?)
+    } catch {
+        err => Result.Err(err),
+    }
+    match res {
+        .Ok(t) => .Some(t),
+        .Err(_) => .None,
+    }
+}
+
+priv fn raw_cred_to_codec(rc: aorta_ouroboros.RawCredential) -> aorta_codec.Credential {
+    if rc.kind == 0u8 {
+        .Key(aorta_types.KeyHash { hash: rc.hash })
+    } else {
+        .Script(aorta_types.ScriptHash { hash: rc.hash })
+    }
+}
+
+priv fn raw_drep_to_codec(rd: aorta_ouroboros.RawDRep) -> aorta_codec.DRep {
+    match rd {
+        .Key(h) => .KeyHash(aorta_types.KeyHash { hash: h }),
+        .Script(h) => .ScriptHash(aorta_types.ScriptHash { hash: h }),
+        .AlwaysAbstain => .AlwaysAbstain,
+        .AlwaysNoConfidence => .AlwaysNoConfidence,
+    }
+}
+
+priv fn is_leap_year(year: i64) -> bool {
+    (year % 4i64 == 0i64 && year % 100i64 != 0i64) || (year % 400i64 == 0i64)
+}
+
+priv fn unix_ns_to_system_start(system_start_ns: i64) -> (i64, u64, u64) {
+    let ns_per_sec: i64 = 1_000_000_000i64
+    let secs_per_day: i64 = 86_400i64
+    let sec: i64 = system_start_ns / ns_per_sec
+    let rem_ns: i64 = system_start_ns % ns_per_sec
+    if rem_ns < 0i64 {
+        sec -= 1i64
+        rem_ns += ns_per_sec
+    }
+    let days: i64 = sec / secs_per_day
+    let sec_in_day: i64 = sec % secs_per_day
+    if sec_in_day < 0i64 {
+        days -= 1i64
+        sec_in_day += secs_per_day
+    }
+    let picoseconds: u64 = ((sec_in_day.to_u64()) * 1_000_000_000u64 + rem_ns.to_u64()) * 1_000u64
+    let z: i64 = days + 719_468i64
+    let era: i64 = if z >= 0i64 { z } else { z - 146_096i64 } / 146_097i64
+    let doe: i64 = z - era * 146_097i64
+    let yoe: i64 = (doe - doe / 1_460i64 + doe / 36_524i64 - doe / 146_096i64) / 365i64
+    let y: i64 = yoe + era * 400i64
+    let doy: i64 = doe - (365i64 * yoe + yoe / 4i64 - yoe / 100i64)
+    let mp: i64 = (5i64 * doy + 2i64) / 153i64
+    let d: i64 = doy - (153i64 * mp + 2i64) / 5i64 + 1i64
+    let m: i64 = mp + if mp < 10i64 { 3i64 } else { -9i64 }
+    let year: i64 = y + if m <= 2i64 { 1i64 } else { 0i64 }
+    let mdays: [i64; 12] = [31i64, 28i64, 31i64, 30i64, 31i64, 30i64, 31i64, 31i64, 30i64, 31i64, 30i64, 31i64]
+    let day_of_year: i64 = d
+    let m_idx: i64 = 1i64
+    while m_idx < m {
+        day_of_year += mdays[(m_idx - 1i64).to_u64()]
+        if m_idx == 2i64 && is_leap_year(year) {
+            day_of_year += 1i64
+        }
+        m_idx += 1i64
+    }
+    (year, day_of_year.to_u64(), picoseconds)
+}
+
+priv fn build_hfc_era_summaries(core: NodeCore) -> Vec<aorta_ouroboros.HfcEraSummary> {
+    let sc = core.slot_clock
+    let epoch_len: u64 = if sc.epoch_length == 0u64 { 432_000u64 } else { sc.epoch_length }
+    let slot_ms: u64 = if sc.slot_length_ns == 0u64 { 1_000u64 } else { sc.slot_length_ns / 1_000_000u64 }
+    let byron_slot_ms: u64 = if sc.byron_slot_length_ns == 0u64 { 20_000u64 } else { sc.byron_slot_length_ns / 1_000_000u64 }
+    let stab_w: u64 = core.ledger.praos_params.stability_window()
+    let safe_zone: u64 = if stab_w > 0u64 { stab_w } else { epoch_len }
+    let tip_slot: u64 = match core.ledger.tip.point {
+        .Origin => 0u64,
+        .Block { slot, .. } => slot.raw,
+    }
+    let tip_epoch: u64 = sc.epoch_of_slot(aorta_types.SlotNo { raw: tip_slot }).raw
+
+    let bounds = core.ledger.era_history
+    let from_bounds: Vec<aorta_ouroboros.HfcEraSummary> = if !bounds.is_empty() {
+        aorta_ouroboros.era_bounds_to_hfc_summaries(bounds.view_of())
+    } else {
+        Vec.new()
+    }
+    if !from_bounds.is_empty() {
+        let total_slots: u64 = if core.ledger.current_era == .Dijkstra { 8u64 } else { 7u64 }
+        let slots: [Option<aorta_ouroboros.HfcEraSummary>; 8] = [.None, .None, .None, .None, .None, .None, .None, .None]
+        let n_b = bounds.len()
+        for i in 0u64..n_b {
+            let eid = era_hfc_id(bounds[i].era)
+            if eid < total_slots {
+                slots[eid] = .Some(from_bounds[i])
+            }
+        }
+        let first_idx: u64 = 0u64
+        while first_idx < total_slots && slots[first_idx].is_none() {
+            first_idx += 1u64
+        }
+        let last_idx: u64 = if total_slots > 0u64 { total_slots - 1u64 } else { 0u64 }
+        while last_idx > 0u64 && slots[last_idx].is_none() {
+            last_idx -= 1u64
+        }
+        if first_idx < total_slots {
+            if slots[first_idx] is .Some(first_sum) {
+                for j in 0u64..first_idx {
+                    let s_len = if j == 0u64 { byron_slot_ms } else { slot_ms }
+                    let e_len = if j == 0u64 && core.ledger.byron_params.slots_per_epoch > 0u64 {
+                        core.ledger.byron_params.slots_per_epoch
+                    } else {
+                        epoch_len
+                    }
+                    slots[j] = .Some(aorta_ouroboros.HfcEraSummary {
+                        start: first_sum.start,
+                        end: .Some(first_sum.start),
+                        epoch_size: e_len,
+                        slot_length_ms: s_len,
+                        safe_zone: first_sum.safe_zone,
+                        genesis_window: first_sum.genesis_window,
+                    })
+                }
+            }
+            let cur_next_start: aorta_ouroboros.HfcBound = match slots[last_idx] {
+                .Some(last_s) => {
+                    let h_ep = if tip_epoch + 2u64 > last_s.start.epoch + 2u64 {
+                        tip_epoch + 2u64
+                    } else {
+                        last_s.start.epoch + 2u64
+                    }
+                    let d_ep = h_ep - last_s.start.epoch
+                    let h_slot = last_s.start.slot + d_ep * (if last_s.epoch_size > 0u64 { last_s.epoch_size } else { epoch_len })
+                    let d_sl = if h_slot >= last_s.start.slot { h_slot - last_s.start.slot } else { 0u64 }
+                    let h_ps = last_s.start.time_ps.add(
+                        aorta_types.U128.from_u64(d_sl)
+                            .mul_u64(if last_s.slot_length_ms > 0u64 { last_s.slot_length_ms } else { slot_ms })
+                            .mul_u64(1_000_000_000u64),
+                    )
+                    aorta_ouroboros.HfcBound { time_ps: h_ps, slot: h_slot, epoch: h_ep }
+                }
+                .None => aorta_ouroboros.HfcBound { time_ps: aorta_types.U128.zero(), slot: 0u64, epoch: 0u64 },
+            }
+            if slots[last_idx] is .Some(ls) {
+                slots[last_idx] = .Some(aorta_ouroboros.HfcEraSummary {
+                    start: ls.start,
+                    end: .Some(cur_next_start),
+                    epoch_size: ls.epoch_size,
+                    slot_length_ms: ls.slot_length_ms,
+                    safe_zone: ls.safe_zone,
+                    genesis_window: ls.genesis_window,
+                })
+            }
+            let tail_cursor = cur_next_start
+            let fill_idx = last_idx
+            while fill_idx > first_idx {
+                fill_idx -= 1u64
+                if slots[fill_idx] is .Some(s) {
+                    let next_end = match s.end {
+                        .Some(e) => e,
+                        .None => tail_cursor,
+                    }
+                    slots[fill_idx] = .Some(aorta_ouroboros.HfcEraSummary {
+                        start: s.start,
+                        end: .Some(next_end),
+                        epoch_size: s.epoch_size,
+                        slot_length_ms: s.slot_length_ms,
+                        safe_zone: s.safe_zone,
+                        genesis_window: s.genesis_window,
+                    })
+                    tail_cursor = s.start
+                } else {
+                    slots[fill_idx] = .Some(aorta_ouroboros.HfcEraSummary {
+                        start: tail_cursor,
+                        end: .Some(tail_cursor),
+                        epoch_size: epoch_len,
+                        slot_length_ms: slot_ms,
+                        safe_zone,
+                        genesis_window: safe_zone,
+                    })
+                }
+            }
+            if core.ledger.current_era == .Dijkstra && last_idx == 7u64 {
+                if slots[7] is .Some(dj_s) {
+                    if sc.shelley_start_epoch == dj_s.start.epoch && sc.shelley_start_slot != dj_s.start.slot {
+                        let sh_b = aorta_ouroboros.HfcBound {
+                            time_ps: dj_s.start.time_ps,
+                            slot: sc.shelley_start_slot,
+                            epoch: sc.shelley_start_epoch,
+                        }
+                        slots[7] = .Some(aorta_ouroboros.HfcEraSummary {
+                            start: sh_b,
+                            end: dj_s.end,
+                            epoch_size: dj_s.epoch_size,
+                            slot_length_ms: dj_s.slot_length_ms,
+                            safe_zone: dj_s.safe_zone,
+                            genesis_window: dj_s.genesis_window,
+                        })
+                    }
+                }
+            } else if core.ledger.current_era == .Dijkstra && last_idx < 7u64 {
+                let b_s = slots[last_idx]
+                if b_s is .Some(prev_s) {
+                    let sh_b = aorta_ouroboros.HfcBound {
+                        time_ps: prev_s.start.time_ps,
+                        slot: sc.shelley_start_slot,
+                        epoch: sc.shelley_start_epoch,
+                    }
+                    for j in (last_idx + 1u64)..7u64 {
+                        slots[j] = .Some(aorta_ouroboros.HfcEraSummary {
+                            start: sh_b,
+                            end: .Some(sh_b),
+                            epoch_size: epoch_len,
+                            slot_length_ms: slot_ms,
+                            safe_zone,
+                            genesis_window: safe_zone,
+                        })
+                    }
+                    slots[7] = .Some(aorta_ouroboros.HfcEraSummary {
+                        start: sh_b,
+                        end: .Some(cur_next_start),
+                        epoch_size: epoch_len,
+                        slot_length_ms: slot_ms,
+                        safe_zone,
+                        genesis_window: safe_zone,
+                    })
+                }
+            }
+            let out: Vec<aorta_ouroboros.HfcEraSummary> = Vec.with_capacity(total_slots)
+            for i in 0u64..total_slots {
+                if slots[i] is .Some(es) {
+                    out.push(es)
+                }
+            }
+            if !out.is_empty() {
+                return out
+            }
+        }
+    }
+
+    let sh_slot: u64 = sc.shelley_start_slot
+    let sh_epoch: u64 = sc.shelley_start_epoch
+    let sh_time_ps: aorta_types.U128 = if sh_slot > 0u64 {
+        aorta_types.U128.from_u64(sh_slot)
+            .mul_u64(byron_slot_ms)
+            .mul_u64(1_000_000_000u64)
+    } else {
+        aorta_types.U128.zero()
+    }
+    let sh_bound = aorta_ouroboros.HfcBound {
+        time_ps: sh_time_ps,
+        slot: sh_slot,
+        epoch: sh_epoch,
+    }
+    let zero_bound = aorta_ouroboros.HfcBound { time_ps: aorta_types.U128.zero(), slot: 0u64, epoch: 0u64 }
+    let horizon_epoch: u64 = if tip_epoch + 2u64 > sh_epoch + 2u64 {
+        tip_epoch + 2u64
+    } else {
+        sh_epoch + 2u64
+    }
+    let post_sh_epochs: u64 = horizon_epoch - sh_epoch
+    let horizon_slot: u64 = sh_slot + post_sh_epochs * epoch_len
+    let horizon_ps: aorta_types.U128 = sh_time_ps.add(
+        aorta_types.U128.from_u64(horizon_slot - sh_slot)
+            .mul_u64(slot_ms)
+            .mul_u64(1_000_000_000u64),
+    )
+    let horizon_bound = aorta_ouroboros.HfcBound {
+        time_ps: horizon_ps,
+        slot: horizon_slot,
+        epoch: horizon_epoch,
+    }
+
+    let eras: Vec<aorta_ouroboros.HfcEraSummary> = Vec.with_capacity(8u64)
+    eras.push(aorta_ouroboros.HfcEraSummary {
+        start: zero_bound,
+        end: .Some(sh_bound),
+        epoch_size: 21_600u64,
+        slot_length_ms: byron_slot_ms,
+        safe_zone,
+        genesis_window: safe_zone,
+    })
+    for _ in 1u64..6u64 {
+        eras.push(aorta_ouroboros.HfcEraSummary {
+            start: sh_bound,
+            end: .Some(sh_bound),
+            epoch_size: epoch_len,
+            slot_length_ms: slot_ms,
+            safe_zone,
+            genesis_window: safe_zone,
+        })
+    }
+    if core.ledger.current_era == .Dijkstra {
+        let dj_epoch_raw: u64 = match core.ledger.test_dijkstra_hard_fork_at_epoch {
+            .Some(hf_ep) => if hf_ep > tip_epoch { tip_epoch } else { hf_ep },
+            .None => match core.ledger.genesis_shelley {
+                .Some(sg) if sg.protocol_params.protocol_version.major >= 12u64 => sh_epoch,
+                _ => tip_epoch,
+            },
+        }
+        let dj_epoch: u64 = if dj_epoch_raw < sh_epoch { sh_epoch } else { dj_epoch_raw }
+        let dj_slot: u64 = sh_slot + (dj_epoch - sh_epoch) * epoch_len
+        let dj_ps: aorta_types.U128 = sh_time_ps.add(
+            aorta_types.U128.from_u64(dj_slot - sh_slot)
+                .mul_u64(slot_ms)
+                .mul_u64(1_000_000_000u64),
+        )
+        let dj_bound = aorta_ouroboros.HfcBound {
+            time_ps: dj_ps,
+            slot: dj_slot,
+            epoch: dj_epoch,
+        }
+        eras.push(aorta_ouroboros.HfcEraSummary {
+            start: sh_bound,
+            end: .Some(dj_bound),
+            epoch_size: epoch_len,
+            slot_length_ms: slot_ms,
+            safe_zone,
+            genesis_window: safe_zone,
+        })
+        eras.push(aorta_ouroboros.HfcEraSummary {
+            start: dj_bound,
+            end: .Some(horizon_bound),
+            epoch_size: epoch_len,
+            slot_length_ms: slot_ms,
+            safe_zone,
+            genesis_window: safe_zone,
+        })
+    } else {
+        eras.push(aorta_ouroboros.HfcEraSummary {
+            start: sh_bound,
+            end: .Some(horizon_bound),
+            epoch_size: epoch_len,
+            slot_length_ms: slot_ms,
+            safe_zone,
+            genesis_window: safe_zone,
+        })
+    }
+    eras
+}
+
+priv fn encode_rational_tag30(r: rational.Rational, mut enc: cbor.Encoder) {
+    let pair: (i64, u64) = try {
+        r.to_ratio_i64()?
+    } catch {
+        std.Overflow => (0i64, 1u64),
+    }
+    let n: u64 = if pair.0 < 0i64 { 0u64 } else { pair.0.to_u64() }
+    let d: u64 = if pair.1 == 0u64 { 1u64 } else { pair.1 }
+    enc.tag(30u64)
+    enc.array(2u64)
+    enc.u64(n)
+    enc.u64(d)
+}
+
+priv fn encode_strict_maybe_empty(mut enc: cbor.Encoder) {
+    enc.array(0u64)
+}
+
+priv fn encode_anchor_into(a: aorta_codec.Anchor, mut enc: cbor.Encoder) {
+    enc.array(2u64)
+    enc.text(a.url)
+    enc.bytes(a.data_hash.bytes)
+}
+
+priv fn encode_constitution_into(c: aorta_codec.Constitution, mut enc: cbor.Encoder) {
+    enc.array(2u64)
+    encode_anchor_into(c.anchor, mut enc)
+    match c.guardrails_script_hash {
+        .Some(sh) => enc.bytes(sh.hash.bytes),
+        .None => enc.null(),
+    }
+}
+
+priv fn encode_conway_pparams_into(pp: aorta_ledger.ProtocolParams, mut enc: cbor.Encoder) {
+    enc.array(31u64)
+    enc.u64(pp.min_fee_a.lovelace)
+    enc.u64(pp.min_fee_b.lovelace)
+    enc.u64(pp.max_block_body_size)
+    enc.u64(pp.max_tx_size)
+    enc.u64(pp.max_block_header_size)
+    enc.u64(pp.key_deposit.lovelace)
+    enc.u64(pp.pool_deposit.lovelace)
+    enc.u64(pp.e_max.raw)
+    enc.u64(pp.n_opt)
+    encode_rational_tag30(pp.a0, mut enc)
+    encode_rational_tag30(pp.rho, mut enc)
+    encode_rational_tag30(pp.tau, mut enc)
+    enc.array(2u64)
+    enc.u64(pp.protocol_version.major)
+    enc.u64(pp.protocol_version.minor)
+    enc.u64(pp.min_pool_cost.lovelace)
+    enc.u64(pp.coins_per_utxo_byte.lovelace)
+
+    let cm_count: u64 = 0u64
+    if !pp.cost_model_v1.is_empty() { cm_count += 1u64 }
+    if !pp.cost_model_v2.is_empty() { cm_count += 1u64 }
+    if !pp.cost_model_v3.is_empty() { cm_count += 1u64 }
+    enc.map(cm_count)
+    if !pp.cost_model_v1.is_empty() {
+        enc.u64(0u64)
+        enc.array(pp.cost_model_v1.len())
+        for v in pp.cost_model_v1 { enc.i64(v) }
+    }
+    if !pp.cost_model_v2.is_empty() {
+        enc.u64(1u64)
+        enc.array(pp.cost_model_v2.len())
+        for v in pp.cost_model_v2 { enc.i64(v) }
+    }
+    if !pp.cost_model_v3.is_empty() {
+        enc.u64(2u64)
+        enc.array(pp.cost_model_v3.len())
+        for v in pp.cost_model_v3 { enc.i64(v) }
+    }
+
+    enc.array(2u64)
+    encode_rational_tag30(pp.price_mem, mut enc)
+    encode_rational_tag30(pp.price_step, mut enc)
+
+    enc.array(2u64)
+    enc.u64(pp.max_tx_ex_units.mem)
+    enc.u64(pp.max_tx_ex_units.steps)
+
+    enc.array(2u64)
+    enc.u64(pp.max_block_ex_units.mem)
+    enc.u64(pp.max_block_ex_units.steps)
+
+    enc.u64(pp.max_value_size)
+    enc.u64(pp.collateral_percentage)
+    enc.u64(pp.max_collateral_inputs)
+
+    enc.array(5u64)
+    encode_rational_tag30(pp.pool_voting_thresholds.motion_no_confidence, mut enc)
+    encode_rational_tag30(pp.pool_voting_thresholds.committee_normal, mut enc)
+    encode_rational_tag30(pp.pool_voting_thresholds.committee_no_confidence, mut enc)
+    encode_rational_tag30(pp.pool_voting_thresholds.hard_fork_initiation, mut enc)
+    encode_rational_tag30(pp.pool_voting_thresholds.pp_security_group, mut enc)
+
+    enc.array(10u64)
+    encode_rational_tag30(pp.drep_voting_thresholds.motion_no_confidence, mut enc)
+    encode_rational_tag30(pp.drep_voting_thresholds.committee_normal, mut enc)
+    encode_rational_tag30(pp.drep_voting_thresholds.committee_no_confidence, mut enc)
+    encode_rational_tag30(pp.drep_voting_thresholds.update_to_constitution, mut enc)
+    encode_rational_tag30(pp.drep_voting_thresholds.hard_fork_initiation, mut enc)
+    encode_rational_tag30(pp.drep_voting_thresholds.pp_network_group, mut enc)
+    encode_rational_tag30(pp.drep_voting_thresholds.pp_economic_group, mut enc)
+    encode_rational_tag30(pp.drep_voting_thresholds.pp_technical_group, mut enc)
+    encode_rational_tag30(pp.drep_voting_thresholds.pp_gov_group, mut enc)
+    encode_rational_tag30(pp.drep_voting_thresholds.treasury_withdrawal, mut enc)
+
+    enc.u64(pp.committee_min_size)
+    enc.u64(pp.committee_max_term_length.raw)
+    enc.u64(pp.gov_action_lifetime.raw)
+    enc.u64(pp.gov_action_deposit.lovelace)
+    enc.u64(pp.drep_deposit.lovelace)
+    enc.u64(pp.drep_activity.raw)
+    encode_rational_tag30(pp.min_fee_ref_script_cost_per_byte, mut enc)
+}
+
+priv fn encode_utxo_entries_cbor(entries: [(aorta_ledger.LedgerUtxoKey, aorta_codec.TxOut)]) -> Vec<u8> {
+    let enc = cbor.Encoder.new()
+    enc.map(entries.len)
+    for pair in entries {
+        let (uk, tx_out) = pair
+        enc.array(2u64)
+        enc.bytes(uk.tx_id.hash.bytes)
+        enc.u64(uk.output_index)
+        tx_out.encode_into(mut enc)
+    }
+    enc.finish()
+}
+
+priv fn query_live_utxos_whole(mut core: NodeCore) -> Vec<(aorta_ledger.LedgerUtxoKey, aorta_codec.TxOut)> needs { std.sys.Fs } {
+    let skip_utxos: std.Set<aorta_ledger.LedgerUtxoKey> = core.ledger.disk_spent_utxos.clone()
+    let found: Vec<(aorta_ledger.LedgerUtxoKey, aorta_codec.TxOut)> = Vec.new()
+    core.ledger.utxos.for_each(|k: aorta_ledger.LedgerUtxoKey, tx_out: aorta_codec.TxOut| {
+        let _ = skip_utxos.insert(k)
+        found.push((k, tx_out.clone()))
+    })
+    if core.ledger.mode == .DiskBackedFull {
+        let _ = load_utxo_tombstones_into(mut skip_utxos, mut core.chain_db)
+        let scan_res: Result<(), aorta_storage.StorageError> = try {
+            let _ = core.chain_db.ledger.scan_overlay_utxos_decoded_each(|sk: aorta_storage.UtxoKey, tx_out: aorta_codec.TxOut| {
+                let lk = aorta_ledger.LedgerUtxoKey {
+                    tx_id: sk.tx_id,
+                    output_index: sk.output_index,
+                }
+                if !skip_utxos.contains(lk) {
+                    let _ = skip_utxos.insert(lk)
+                    found.push((lk, tx_out.clone()))
+                }
+            })?
+            Result.Ok(())
+        } catch {
+            err => Result.Err(err),
+        }
+        let _ = scan_res is .Ok(_)
+        if found.len() < 10_000u64 {
+            if (try aorta_storage.ReadOnlyBaseReaders.open(core.chain_db.ledger.dir())) is .Ok(ro) {
+                let cap: u64 = 10_000u64
+                if ro.utxo_base is .Some(ub) {
+                    let _ = (try ub.scan_each_while(|k34: [u8], mp_bytes: [u8]| -> bool {
+                        if found.len() >= cap {
+                            return false
+                        }
+                        if k34.len == 34u64 {
+                            let h: [u8; 32] = [0u8; 32]
+                            for i in 0u64..32u64 {
+                                h[i] = k34[i]
+                            }
+                            let ix: u64 = ((k34[32].to_u64()) << 8u64) | k34[33].to_u64()
+                            let lk = aorta_ledger.LedgerUtxoKey {
+                                tx_id: aorta_types.TxId { hash: aorta_types.Hash32 { bytes: h } },
+                                output_index: ix,
+                            }
+                            if !skip_utxos.contains(lk) {
+                                if (try aorta_storage.decode_base_utxo_txout(mp_bytes)) is .Ok(tx_out) {
+                                    let _ = skip_utxos.insert(lk)
+                                    found.push((lk, tx_out))
+                                }
+                            }
+                        }
+                        true
+                    })).ok()
+                }
+                ro.close_quiet()
+            }
+        }
+    }
+    found
+}
+
+priv fn query_live_utxos_by_txins(
+    mut core: NodeCore,
+    tx_ins: [aorta_ouroboros.RawTxIn],
+) -> Vec<(aorta_ledger.LedgerUtxoKey, aorta_codec.TxOut)> needs { std.sys.Fs } {
+    let found: Vec<(aorta_ledger.LedgerUtxoKey, aorta_codec.TxOut)> = Vec.new()
+    for ti in tx_ins {
+        let lk = aorta_ledger.LedgerUtxoKey {
+            tx_id: ti.tx_id,
+            output_index: ti.index,
+        }
+        if core.ledger.utxos.get_cloned(lk) is .Some(tx_out) {
+            found.push((lk, tx_out))
+        } else if core.ledger.mode == .DiskBackedFull && !core.ledger.disk_spent_utxos.contains(lk) {
+            let sk = aorta_storage.UtxoKey {
+                tx_id: ti.tx_id,
+                output_index: ti.index,
+            }
+            let db_res: Result<Option<aorta_codec.TxOut>, aorta_storage.StorageError> = try {
+                Result.Ok(core.chain_db.ledger.get_utxo_decoded(sk)?)
+            } catch {
+                err => Result.Err(err),
+            }
+            if db_res is .Ok(.Some(tx_out)) {
+                found.push((lk, tx_out))
+            }
+        }
+    }
+    found
+}
+
+priv fn lookup_effective_account(
+    mut core: NodeCore,
+    cred: aorta_codec.Credential,
+) -> Option<aorta_ledger.StakeAccount> needs { std.sys.Fs } {
+    match core.ledger.accounts.get_cloned(cred) {
+        .Some(a) => .Some(a),
+        .None => {
+            if core.ledger.mode == .DiskBackedFull && !core.ledger.disk_deleted_accounts.contains(cred) {
+                let k29 = aorta_ledger.encode_credential_key29(cred)
+                match read_effective_disk_account(
+                    mut core.chain_db,
+                    k29,
+                    false,
+                    core.ledger.base_rewards_applied,
+                ) {
+                    .Some(acc) => .Some(core.ledger.sanitize_disk_account(acc)),
+                    .None => .None,
+                }
+            } else {
+                .None
+            }
+        }
+    }
+}
+
+priv fn lookup_effective_drep(
+    mut core: NodeCore,
+    cred: aorta_codec.Credential,
+) -> Option<aorta_ledger.DRepRecord> needs { std.sys.Fs } {
+    match core.ledger.dreps.get_cloned(cred) {
+        .Some(d) => .Some(d),
+        .None => {
+            if core.ledger.mode == .DiskBackedFull && !core.ledger.disk_deleted_dreps.contains(cred) {
+                let k29 = aorta_ledger.encode_credential_key29(cred)
+                let raw_res: Result<Option<Vec<u8>>, aorta_storage.StorageError> = try {
+                    Result.Ok(core.chain_db.ledger.get_drep_raw(k29)?)
+                } catch {
+                    err => Result.Err(err),
+                }
+                if raw_res is .Ok(.Some(raw)) {
+                    let dec_res: Result<aorta_ledger.DRepRecord, aorta_ledger.LedgerError> = try {
+                        Result.Ok(aorta_ledger.decode_drep_record(raw.view_of())?)
+                    } catch {
+                        err => Result.Err(err),
+                    }
+                    if dec_res is .Ok(rec) {
+                        return .Some(rec)
+                    }
+                }
+            }
+            .None
+        }
+    }
+}
+
+priv fn encode_pool_distr_map(
+    snap: aorta_ledger.StakeSnapshot,
+    pools: std.Map<aorta_types.PoolId, aorta_ledger.PoolRecord>,
+    filter_ids: Option<Vec<aorta_types.PoolId>>,
+    mut enc: cbor.Encoder,
+) {
+    let total: u64 = snap.total_active_stake
+    let items: Vec<(aorta_types.PoolId, u64, aorta_types.VrfKeyHash)> = Vec.new()
+    if total > 0u64 {
+        for pair in snap.pool_stakes {
+            let (pid, st) = pair
+            if st == 0u64 {
+                continue
+            }
+            let matched: bool = match filter_ids {
+                .None => true,
+                .Some(ids) => ids.contains(pid),
+            }
+            if !matched {
+                continue
+            }
+            let vrf_opt: Option<aorta_types.VrfKeyHash> = match aorta_ledger.pool_vrf_hash(snap, pid) {
+                .Some(v) => .Some(v),
+                .None => match pools.get_view(pid) {
+                    .Some(rec) => .Some(rec.params.vrf_keyhash),
+                    .None => .None,
+                },
+            }
+            if vrf_opt is .Some(vrf) {
+                items.push((pid, st, vrf))
+            }
+        }
+    }
+    enc.map(items.len())
+    for item in items {
+        let (pid, st, vrf) = item
+        enc.bytes(pid.hash.bytes)
+        enc.array(2u64)
+        enc.tag(30u64)
+        enc.array(2u64)
+        enc.u64(st)
+        enc.u64(total)
+        enc.bytes(vrf.hash.bytes)
+    }
+}
+
+priv fn encode_pool_params_array(p: aorta_codec.PoolParams, mut enc: cbor.Encoder) {
+    enc.array(9u64)
+    enc.bytes(p.operator.hash.bytes)
+    enc.bytes(p.vrf_keyhash.hash.bytes)
+    enc.u64(p.pledge.lovelace)
+    enc.u64(p.cost.lovelace)
+    p.margin.encode_into(mut enc)
+    enc.bytes(p.reward_account.view_of())
+    enc.tag(258u64)
+    enc.array(p.pool_owners.len())
+    for owner in p.pool_owners {
+        enc.bytes(owner.hash.bytes)
+    }
+    enc.array(p.relays.len())
+    for relay in p.relays {
+        relay.encode_into(mut enc)
+    }
+    match p.pool_metadata {
+        .Some(pm) => pm.encode_into(mut enc),
+        .None => enc.null(),
+    }
+}
+
+priv fn encode_gov_action_state_into(g: aorta_ledger.GovActionState, mut enc: cbor.Encoder) {
+    enc.array(7u64)
+    g.id.encode_into(mut enc)
+    enc.map(g.cc_votes.len())
+    for cv in g.cc_votes {
+        cv.0.encode_into(mut enc)
+        cv.1.encode_into(mut enc)
+    }
+    enc.map(g.drep_votes.len())
+    for dv in g.drep_votes {
+        dv.0.encode_into(mut enc)
+        dv.1.encode_into(mut enc)
+    }
+    enc.map(g.spo_votes.len())
+    for sv in g.spo_votes {
+        enc.bytes(sv.0.hash.bytes)
+        sv.1.encode_into(mut enc)
+    }
+    g.proposal.encode_into(mut enc)
+    enc.u64(g.proposed_in.raw)
+    enc.u64(g.expires_after.raw)
+}
+
+priv fn encode_strict_maybe_gov_id(id_opt: Option<aorta_codec.GovActionId>, mut enc: cbor.Encoder) {
+    match id_opt {
+        .None => encode_strict_maybe_empty(mut enc),
+        .Some(gid) => {
+            enc.array(1u64)
+            gid.encode_into(mut enc)
+        }
+    }
+}
+
+priv fn encode_gov_relation_into(core: NodeCore, mut enc: cbor.Encoder) {
+    enc.array(4u64)
+    encode_strict_maybe_gov_id(core.ledger.last_gov_param_change, mut enc)
+    encode_strict_maybe_gov_id(core.ledger.last_gov_hard_fork, mut enc)
+    encode_strict_maybe_gov_id(core.ledger.last_gov_committee, mut enc)
+    encode_strict_maybe_gov_id(core.ledger.last_gov_constitution, mut enc)
+}
+
+priv fn encode_committee_strict_maybe_into(c: aorta_ledger.CommitteeState, mut enc: cbor.Encoder) {
+    if c.members.is_empty() && c.quorum.is_zero() {
+        encode_strict_maybe_empty(mut enc)
+    } else {
+        enc.array(1u64)
+        enc.array(2u64)
+        enc.map(c.members.len())
+        for m in c.members {
+            m.0.encode_into(mut enc)
+            enc.u64(m.1.raw)
+        }
+        encode_rational_tag30(c.quorum, mut enc)
+    }
+}
+
+priv fn encode_enact_state_into(core: NodeCore, mut enc: cbor.Encoder) {
+    enc.array(7u64)
+    encode_committee_strict_maybe_into(core.ledger.committee, mut enc)
+    encode_constitution_into(core.ledger.constitution, mut enc)
+    encode_conway_pparams_into(core.ledger.pparams, mut enc)
+    encode_conway_pparams_into(core.ledger.pparams, mut enc)
+    enc.u64(core.ledger.treasury.treasury.lovelace)
+    enc.map(0u64)
+    encode_gov_relation_into(core, mut enc)
+}
+
+priv fn encode_ratify_state_into(core: NodeCore, mut enc: cbor.Encoder) {
+    enc.array(4u64)
+    encode_enact_state_into(core, mut enc)
+    enc.array(0u64)
+    enc.tag(258u64)
+    enc.array(0u64)
+    enc.bool(false)
+}
+
+priv fn decode_live_disk_account_if_unshadowed(
+    core: NodeCore,
+    k29: [u8],
+    acct_raw_opt: Option<[u8]>,
+) -> Option<(aorta_codec.Credential, aorta_ledger.StakeAccount)> {
+    let .Some(acct_raw) = acct_raw_opt else {
+        return .None
+    }
+    let c_res: Result<aorta_codec.Credential, aorta_ledger.LedgerError> = try {
+        Result.Ok(aorta_ledger.decode_credential_key29(k29)?)
+    } catch {
+        err => Result.Err(err),
+    }
+    let .Ok(cred) = c_res else {
+        return .None
+    }
+    if core.ledger.accounts.contains(cred) || core.ledger.disk_deleted_accounts.contains(cred) {
+        return .None
+    }
+    let a_res: Result<aorta_ledger.StakeAccount, aorta_ledger.LedgerError> = try {
+        Result.Ok(aorta_ledger.decode_stake_account(acct_raw)?)
+    } catch {
+        err => Result.Err(err),
+    }
+    let .Ok(raw_acc) = a_res else {
+        return .None
+    }
+    let acc = core.ledger.sanitize_disk_account(raw_acc)
+    if !acc.registered {
+        return .None
+    }
+    .Some((cred, acc))
+}
+
+priv fn lsq_encode_error_into(mut enc: cbor.Encoder, msg: str) {
+    enc.array(2u64)
+    enc.text("error")
+    enc.text(msg)
+}
+
+priv fn lsq_error_cbor(msg: str) -> Vec<u8> {
+    let enc = cbor.Encoder.new()
+    lsq_encode_error_into(mut enc, msg)
+    enc.finish()
+}
+
+priv fn encode_indexed_block_lookup(
+    mut enc: cbor.Encoder,
+    res: Result<Option<IndexedBlock>, sql.Error>,
+) {
+    match res {
+        .Ok(.Some(blk)) => encode_indexed_block_cbor(mut enc, blk),
+        .Ok(.None) => lsq_encode_error_into(mut enc, "block-not-found"),
+        .Err(_) => lsq_encode_error_into(mut enc, "sqlite-query-failed"),
+    }
+}
+
+priv fn encode_shelley_query_result(
+    mut core: NodeCore,
+    move q: aorta_ouroboros.ShelleyBlockQuery,
+) -> Vec<u8> needs { std.sys.Fs } {
+    let enc = cbor.Encoder.new()
+    match move q {
+        .GetLedgerTip => {
+            aorta_ouroboros.encode_point_into(mut enc, core.ledger.tip.point)
+        }
+        .GetEpochNo => {
+            enc.u64(core.ledger.current_epoch.raw)
+        }
+        .GetCurrentPParams => {
+            encode_conway_pparams_into(core.ledger.pparams, mut enc)
+        }
+        .GetUTxOWhole => {
+            let entries = query_live_utxos_whole(mut core)
+            return encode_utxo_entries_cbor(entries.view_of())
+        }
+        .GetUTxOByAddress { addresses } => {
+            let entries: Vec<(aorta_ledger.LedgerUtxoKey, aorta_codec.TxOut)> = Vec.new()
+            for addr in addresses {
+                if query_live_utxos_by_addr(mut core, addr.view_of()) is .Ok(hits) {
+                    for h in move hits {
+                        entries.push(h)
+                    }
+                }
+            }
+            return encode_utxo_entries_cbor(entries.view_of())
+        }
+        .GetUTxOByTxIn { tx_ins } => {
+            let entries = query_live_utxos_by_txins(mut core, tx_ins.view_of())
+            return encode_utxo_entries_cbor(entries.view_of())
+        }
+        .GetStakeDistribution => {
+            encode_pool_distr_map(core.ledger.snapshots.set, core.ledger.pools, .None, mut enc)
+        }
+        .GetStakeDistribution2 => {
+            enc.array(2u64)
+            encode_pool_distr_map(core.ledger.snapshots.set, core.ledger.pools, .None, mut enc)
+            enc.u64(core.ledger.snapshots.set.total_active_stake)
+        }
+        .GetPoolDistr { pool_ids } | .GetPoolDistr2 { pool_ids } => {
+            enc.array(2u64)
+            encode_pool_distr_map(core.ledger.snapshots.set, core.ledger.pools, pool_ids, mut enc)
+            enc.u64(core.ledger.snapshots.set.total_active_stake)
+        }
+        .GetFilteredDelegationsAndRewardAccounts { creds } => {
+            let delegs: Vec<(aorta_codec.Credential, aorta_types.PoolId)> = Vec.new()
+            let rews: Vec<(aorta_codec.Credential, u64)> = Vec.new()
+            for rc in creds {
+                let cred = raw_cred_to_codec(rc)
+                if lookup_effective_account(mut core, cred) is .Some(acc) {
+                    if acc.registered {
+                        rews.push((cred, acc.reward_balance.lovelace))
+                        if acc.delegated_pool is .Some(pid) {
+                            delegs.push((cred, pid))
+                        }
+                    }
+                }
+            }
+            enc.array(2u64)
+            enc.map(delegs.len())
+            for d in delegs {
+                d.0.encode_into(mut enc)
+                enc.bytes(d.1.hash.bytes)
+            }
+            enc.map(rews.len())
+            for r in rews {
+                r.0.encode_into(mut enc)
+                enc.u64(r.1)
+            }
+        }
+        .GetStakeDelegDeposits { creds } => {
+            let deps: Vec<(aorta_codec.Credential, u64)> = Vec.new()
+            for rc in creds {
+                let cred = raw_cred_to_codec(rc)
+                if lookup_effective_account(mut core, cred) is .Some(acc) {
+                    if acc.registered {
+                        deps.push((cred, acc.deposit.lovelace))
+                    }
+                }
+            }
+            enc.map(deps.len())
+            for d in deps {
+                d.0.encode_into(mut enc)
+                enc.u64(d.1)
+            }
+        }
+        .GetFilteredVoteDelegatees { creds } => {
+            let votes: Vec<(aorta_codec.Credential, aorta_codec.DRep)> = Vec.new()
+            for rc in creds {
+                let cred = raw_cred_to_codec(rc)
+                if lookup_effective_account(mut core, cred) is .Some(acc) {
+                    if acc.registered {
+                        if acc.delegated_drep is .Some(dr) {
+                            votes.push((cred, dr))
+                        }
+                    }
+                }
+            }
+            enc.map(votes.len())
+            for v in votes {
+                v.0.encode_into(mut enc)
+                v.1.encode_into(mut enc)
+            }
+        }
+        .GetAccountState => {
+            enc.array(2u64)
+            enc.u64(core.ledger.treasury.treasury.lovelace)
+            enc.u64(core.ledger.treasury.reserves.lovelace)
+        }
+        .GetStakePools => {
+            let pids: Vec<aorta_types.PoolId> = Vec.new()
+            core.ledger.pools.for_each(|pid: aorta_types.PoolId, _rec: aorta_ledger.PoolRecord| {
+                pids.push(pid)
+            })
+            enc.tag(258u64)
+            enc.array(pids.len())
+            for pid in pids {
+                enc.bytes(pid.hash.bytes)
+            }
+        }
+        .GetStakePoolParams { pool_ids } => {
+            let hits: Vec<(aorta_types.PoolId, aorta_codec.PoolParams)> = Vec.new()
+            if pool_ids.is_empty() {
+                core.ledger.pools.for_each(|pid: aorta_types.PoolId, rec: aorta_ledger.PoolRecord| {
+                    hits.push((pid, rec.params.clone()))
+                })
+            } else {
+                for pid in pool_ids {
+                    if core.ledger.pools.get_view(pid) is .Some(rec) {
+                        hits.push((pid, rec.params.clone()))
+                    }
+                }
+            }
+            enc.map(hits.len())
+            for h in hits {
+                enc.bytes(h.0.hash.bytes)
+                encode_pool_params_array(h.1, mut enc)
+            }
+        }
+        .GetPoolState { pool_ids } => {
+            let active: Vec<(aorta_types.PoolId, aorta_codec.PoolParams)> = Vec.new()
+            let future: Vec<(aorta_types.PoolId, aorta_codec.PoolParams)> = Vec.new()
+            let retiring: Vec<(aorta_types.PoolId, u64)> = Vec.new()
+            let deposits: Vec<(aorta_types.PoolId, u64)> = Vec.new()
+            core.ledger.pools.for_each(|pid: aorta_types.PoolId, rec: aorta_ledger.PoolRecord| {
+                let want: bool = match pool_ids {
+                    .None => true,
+                    .Some(ids) => ids.contains(pid),
+                }
+                if want {
+                    active.push((pid, rec.params.clone()))
+                    if rec.retiring_epoch is .Some(ret_ep) {
+                        retiring.push((pid, ret_ep.raw))
+                    }
+                    deposits.push((pid, rec.deposit.lovelace))
+                }
+            })
+            core.ledger.future_pool_params.for_each(|pid: aorta_types.PoolId, pp: aorta_codec.PoolParams| {
+                let want: bool = match pool_ids {
+                    .None => true,
+                    .Some(ids) => ids.contains(pid),
+                }
+                if want {
+                    future.push((pid, pp.clone()))
+                }
+            })
+            enc.array(4u64)
+            enc.map(active.len())
+            for a in active {
+                enc.bytes(a.0.hash.bytes)
+                encode_pool_params_array(a.1, mut enc)
+            }
+            enc.map(future.len())
+            for f in future {
+                enc.bytes(f.0.hash.bytes)
+                encode_pool_params_array(f.1, mut enc)
+            }
+            enc.map(retiring.len())
+            for r in retiring {
+                enc.bytes(r.0.hash.bytes)
+                enc.u64(r.1)
+            }
+            enc.map(deposits.len())
+            for d in deposits {
+                enc.bytes(d.0.hash.bytes)
+                enc.u64(d.1)
+            }
+        }
+        .GetStakeSnapshots { pool_ids } => {
+            let pid_set: Vec<aorta_types.PoolId> = Vec.new()
+            match pool_ids {
+                .Some(ids) => {
+                    for pid in ids { pid_set.push(pid) }
+                }
+                .None => {
+                    core.ledger.pools.for_each(|pid: aorta_types.PoolId, _rec: aorta_ledger.PoolRecord| {
+                        pid_set.push(pid)
+                    })
+                }
+            }
+            enc.array(4u64)
+            enc.map(pid_set.len())
+            for pid in pid_set {
+                enc.bytes(pid.hash.bytes)
+                enc.array(3u64)
+                enc.u64(aorta_ledger.pool_stake(core.ledger.snapshots.mark, pid))
+                enc.u64(aorta_ledger.pool_stake(core.ledger.snapshots.set, pid))
+                enc.u64(aorta_ledger.pool_stake(core.ledger.snapshots.go, pid))
+            }
+            enc.u64(core.ledger.snapshots.mark.total_active_stake)
+            enc.u64(core.ledger.snapshots.set.total_active_stake)
+            enc.u64(core.ledger.snapshots.go.total_active_stake)
+        }
+        .GetRewardInfoPools => {
+            enc.array(2u64)
+            enc.array(4u64)
+            enc.u64(core.ledger.pparams.n_opt)
+            encode_rational_tag30(core.ledger.pparams.a0, mut enc)
+            encode_rational_tag30(core.ledger.pparams.rho, mut enc)
+            encode_rational_tag30(core.ledger.pparams.tau, mut enc)
+            enc.map(0u64)
+        }
+        .GetConstitution => {
+            encode_constitution_into(core.ledger.constitution, mut enc)
+        }
+        .GetGovState => {
+            enc.array(7u64)
+            enc.array(2u64)
+            encode_gov_relation_into(core, mut enc)
+            enc.array(core.ledger.proposals.len())
+            for g in core.ledger.proposals {
+                encode_gov_action_state_into(g, mut enc)
+            }
+            encode_committee_strict_maybe_into(core.ledger.committee, mut enc)
+            encode_constitution_into(core.ledger.constitution, mut enc)
+            encode_conway_pparams_into(core.ledger.pparams, mut enc)
+            encode_conway_pparams_into(core.ledger.pparams, mut enc)
+            enc.array(1u64)
+            enc.u64(0u64)
+            enc.array(2u64)
+            enc.array(4u64)
+            enc.array(0u64)
+            enc.map(0u64)
+            enc.map(0u64)
+            enc.map(0u64)
+            encode_ratify_state_into(core, mut enc)
+        }
+        .GetProposals { gov_ids } => {
+            let hits: Vec<aorta_ledger.GovActionState> = Vec.new()
+            for g in core.ledger.proposals {
+                let want: bool = if gov_ids.is_empty() {
+                    true
+                } else {
+                    let matched: bool = for gid in gov_ids {
+                        if gid.tx_id == g.id.tx_id && gid.index == g.id.index {
+                            break true
+                        }
+                    } else {
+                        false
+                    }
+                    matched
+                }
+                if want {
+                    hits.push(g.clone())
+                }
+            }
+            enc.array(hits.len())
+            for h in hits {
+                encode_gov_action_state_into(h, mut enc)
+            }
+        }
+        .GetRatifyState => {
+            encode_ratify_state_into(core, mut enc)
+        }
+        .GetFuturePParams => {
+            enc.array(1u64)
+            enc.u64(0u64)
+        }
+        .GetDRepState { creds } => {
+            let hits: Vec<(aorta_codec.Credential, aorta_ledger.DRepRecord)> = Vec.new()
+            if creds.is_empty() {
+                core.ledger.dreps.for_each(|cred: aorta_codec.Credential, rec: aorta_ledger.DRepRecord| {
+                    hits.push((cred, rec.clone()))
+                })
+                if core.ledger.mode == .DiskBackedFull {
+                    let seen_creds: std.Set<aorta_codec.Credential> = core.ledger.disk_deleted_dreps.clone()
+                    for pair in hits {
+                        let _ = seen_creds.insert(pair.0)
+                    }
+                    let drep_scan_res: Result<(), aorta_storage.StorageError> = try {
+                        let _ = core.chain_db.ledger.scan_live_dreps_each(false, |k29: [u8], raw: [u8]| {
+                            let cred_res: Result<aorta_codec.Credential, aorta_ledger.LedgerError> = try {
+                                Result.Ok(aorta_ledger.decode_credential_key29(k29)?)
+                            } catch {
+                                e => Result.Err(e),
+                            }
+                            if cred_res is .Ok(cred) {
+                                if !seen_creds.contains(cred) {
+                                    let _ = seen_creds.insert(cred)
+                                    let rec_res: Result<aorta_ledger.DRepRecord, aorta_ledger.LedgerError> = try {
+                                        Result.Ok(aorta_ledger.decode_drep_record(raw)?)
+                                    } catch {
+                                        e => Result.Err(e),
+                                    }
+                                    if rec_res is .Ok(rec) {
+                                        hits.push((cred, rec))
+                                    }
+                                }
+                            }
+                        })?
+                        Result.Ok(())
+                    } catch {
+                        err => Result.Err(err),
+                    }
+                    let _ = drep_scan_res is .Ok(_)
+                }
+            } else {
+                for rc in creds {
+                    let cred = raw_cred_to_codec(rc)
+                    if lookup_effective_drep(mut core, cred) is .Some(rec) {
+                        hits.push((cred, rec))
+                    }
+                }
+            }
+            enc.map(hits.len())
+            for h in hits {
+                h.0.encode_into(mut enc)
+                enc.array(4u64)
+                enc.u64(h.1.expiry_epoch.raw)
+                match h.1.anchor {
+                    .None => encode_strict_maybe_empty(mut enc),
+                    .Some(anch) => {
+                        enc.array(1u64)
+                        encode_anchor_into(anch, mut enc)
+                    }
+                }
+                enc.u64(h.1.deposit.lovelace)
+                enc.tag(258u64)
+                enc.array(0u64)
+            }
+        }
+        .GetDRepStakeDistr { dreps } => {
+            let wanted_dreps: Option<std.Set<aorta_codec.DRep>> = if dreps.is_empty() {
+                .None
+            } else {
+                let ws: std.Set<aorta_codec.DRep> = std.Set.new()
+                for rd in dreps {
+                    let _ = ws.insert(raw_drep_to_codec(rd))
+                }
+                .Some(ws)
+            }
+            let proposal_deposits_by_cred: std.Map<aorta_codec.Credential, u64> = std.Map.new()
+            for gas in core.ledger.proposals {
+                let dep = gas.proposal.deposit.lovelace
+                if dep > 0u64 {
+                    if aorta_ledger.extract_reward_account_cred(gas.proposal.reward_account.view_of()) is .Some(pcred) {
+                        let cur_dep = proposal_deposits_by_cred.get_cloned(pcred) ?? 0u64
+                        proposal_deposits_by_cred.insert(pcred, cur_dep + dep)
+                    }
+                }
+            }
+            let acct_drep_and_stake: std.Map<aorta_codec.Credential, (aorta_codec.DRep, u64)> = std.Map.new()
+            core.ledger.accounts.for_each(|cred: aorta_codec.Credential, acc: aorta_ledger.StakeAccount| {
+                if acc.registered {
+                    if acc.delegated_drep is .Some(dr) {
+                        let want: bool = match wanted_dreps {
+                            .None => true,
+                            .Some(ws) => ws.contains(dr),
+                        }
+                        if want {
+                            let pending: u64 = if core.ledger.mode == .DiskBackedFull {
+                                core.ledger.pending_base_rewards.get_cloned(cred) ?? 0u64
+                            } else {
+                                0u64
+                            }
+                            let prop_dep: u64 = proposal_deposits_by_cred.get_cloned(cred) ?? 0u64
+                            acct_drep_and_stake.insert(cred, (dr, acc.reward_balance.lovelace + pending + prop_dep))
+                        }
+                    }
+                }
+            })
+            if core.ledger.mode == .DiskBackedFull {
+                let acct_scan_res: Result<u64, aorta_storage.StorageError> = try {
+                    Result.Ok(core.chain_db.ledger.scan_live_accounts_and_rewards_each(
+                        aorta_storage.AccountScanOptions {
+                            base_only: false,
+                            include_rewards: core.ledger.base_rewards_applied,
+                        },
+                        |k29: [u8], acct_raw_opt: Option<[u8]>, from_overlay: bool, rew_amt: u64| {
+                            if decode_live_disk_account_if_unshadowed(core, k29, acct_raw_opt) is .Some((cred, acc)) {
+                                if acc.delegated_drep is .Some(dr) {
+                                    let want: bool = match wanted_dreps {
+                                        .None => true,
+                                        .Some(ws) => ws.contains(dr),
+                                    }
+                                    if want {
+                                        let eff_rew: u64 = if !from_overlay && core.ledger.base_rewards_applied {
+                                            acc.reward_balance.lovelace + rew_amt
+                                        } else {
+                                            acc.reward_balance.lovelace
+                                        }
+                                        let prop_dep: u64 = proposal_deposits_by_cred.get_cloned(cred) ?? 0u64
+                                        acct_drep_and_stake.insert(cred, (dr, eff_rew + prop_dep))
+                                    }
+                                }
+                            }
+                        },
+                    )?)
+                } catch {
+                    err => Result.Err(err),
+                }
+                let _ = acct_scan_res is .Ok(_)
+            }
+            if !acct_drep_and_stake.is_empty() {
+                core.ledger.utxos.for_each(|_k: aorta_ledger.LedgerUtxoKey, tx_out: aorta_codec.TxOut| {
+                    if tx_out.value.coin.lovelace > 0u64 {
+                        if aorta_ledger.extract_address_staking_cred(tx_out.address.view_of()) is .Some(cred) {
+                            if acct_drep_and_stake.get_cloned(cred) is .Some(pair) {
+                                acct_drep_and_stake.insert(cred, (pair.0, pair.1 + tx_out.value.coin.lovelace))
+                            }
+                        }
+                    }
+                })
+                if core.ledger.mode == .DiskBackedFull {
+                    let utxo_scan_res: Result<u64, aorta_storage.StorageError> = try {
+                        Result.Ok(core.chain_db.ledger.scan_live_utxos_stake_and_coin_each(
+                            false,
+                            |sk: aorta_storage.UtxoKey, cred_opt: Option<aorta_codec.Credential>, coin: u64| {
+                                if coin > 0u64 {
+                                    if cred_opt is .Some(cred) {
+                                        if acct_drep_and_stake.get_cloned(cred) is .Some(pair) {
+                                            let lk = aorta_ledger.LedgerUtxoKey {
+                                                tx_id: sk.tx_id,
+                                                output_index: sk.output_index,
+                                            }
+                                            if !core.ledger.disk_spent_utxos.contains(lk) && !core.ledger.utxos.contains(lk) {
+                                                acct_drep_and_stake.insert(cred, (pair.0, pair.1 + coin))
+                                            }
+                                        }
+                                    }
+                                }
+                            },
+                        )?)
+                    } catch {
+                        err => Result.Err(err),
+                    }
+                    let _ = utxo_scan_res is .Ok(_)
+                }
+            }
+            let totals: std.Map<aorta_codec.DRep, u64> = std.Map.new()
+            acct_drep_and_stake.for_each(|_cred: aorta_codec.Credential, pair: (aorta_codec.DRep, u64)| {
+                let cur: u64 = totals.get_cloned(pair.0) ?? 0u64
+                totals.insert(pair.0, cur + pair.1)
+            })
+            let items: Vec<(aorta_codec.DRep, u64)> = Vec.new()
+            if dreps.is_empty() {
+                totals.for_each(|dr: aorta_codec.DRep, amt: u64| {
+                    items.push((dr, amt))
+                })
+            } else {
+                for rd in dreps {
+                    let dr = raw_drep_to_codec(rd)
+                    let amt: u64 = totals.get_cloned(dr) ?? 0u64
+                    items.push((dr, amt))
+                }
+            }
+            enc.map(items.len())
+            for item in items {
+                item.0.encode_into(mut enc)
+                enc.u64(item.1)
+            }
+        }
+        .GetSPOStakeDistr { pool_ids } => {
+            let items: Vec<(aorta_types.PoolId, u64)> = Vec.new()
+            if pool_ids.is_empty() {
+                for pair in core.ledger.snapshots.set.pool_stakes {
+                    items.push(pair)
+                }
+            } else {
+                for pid in pool_ids {
+                    items.push((pid, aorta_ledger.pool_stake(core.ledger.snapshots.set, pid)))
+                }
+            }
+            enc.map(items.len())
+            for item in items {
+                enc.bytes(item.0.hash.bytes)
+                enc.u64(item.1)
+            }
+        }
+        .GetCommitteeMembersState { cold_creds, .. } => {
+            let c = core.ledger.committee
+            let cur_ep: u64 = core.ledger.current_epoch.raw
+            let entries: Vec<(aorta_codec.Credential, Option<aorta_codec.Credential>, bool, u64)> = Vec.new()
+            for m in c.members {
+                let cold = m.0
+                let exp = m.1.raw
+                let want: bool = if cold_creds.is_empty() {
+                    true
+                } else {
+                    let matched: bool = for fc in cold_creds {
+                        if raw_cred_to_codec(fc) == cold {
+                            break true
+                        }
+                    } else {
+                        false
+                    }
+                    matched
+                }
+                if !want {
+                    continue
+                }
+                let hot_opt: Option<aorta_codec.Credential> = .None
+                for hk in c.hot_keys {
+                    if hk.0 == cold {
+                        hot_opt = .Some(hk.1)
+                        break
+                    }
+                }
+                let resigned: bool = c.is_resigned(cold)
+                entries.push((cold, hot_opt, resigned, exp))
+            }
+            enc.array(3u64)
+            enc.map(entries.len())
+            for e in entries {
+                e.0.encode_into(mut enc)
+                enc.array(3u64)
+                match e.1 {
+                    .Some(hc) => {
+                        enc.array(2u64)
+                        enc.u64(1u64)
+                        hc.encode_into(mut enc)
+                    }
+                    .None => {
+                        if e.2 {
+                            enc.array(1u64)
+                            enc.u64(2u64)
+                        } else {
+                            enc.array(1u64)
+                            enc.u64(0u64)
+                        }
+                    }
+                }
+                enc.u64(if e.3 >= cur_ep { 0u64 } else { 2u64 })
+                enc.array(1u64)
+                enc.u64(0u64)
+            }
+            if c.quorum.is_zero() {
+                encode_strict_maybe_empty(mut enc)
+            } else {
+                enc.array(1u64)
+                encode_rational_tag30(c.quorum, mut enc)
+            }
+            enc.u64(cur_ep)
+        }
+        .GetGenesisConfig => {
+            let (year, doy, ps) = unix_ns_to_system_start(core.slot_clock.system_start_ns)
+            let net_magic: u64 = core.network_magic.raw.to_u64()
+            let net_id: u64 = match core.ledger.network_id {
+                .Testnet => 0u64,
+                .Mainnet => 1u64,
+            }
+            let epoch_len: u64 = if core.slot_clock.epoch_length == 0u64 { 432_000u64 } else { core.slot_clock.epoch_length }
+            let slot_ms: u64 = if core.slot_clock.slot_length_ns == 0u64 { 1_000u64 } else { core.slot_clock.slot_length_ns / 1_000_000u64 }
+            let k_val: u64 = if core.ledger.praos_params.security_param > 0u64 {
+                core.ledger.praos_params.security_param
+            } else {
+                2_160u64
+            }
+            let pp = core.ledger.pparams
+            enc.array(15u64)
+            enc.array(3u64)
+            enc.i64(year)
+            enc.u64(doy)
+            enc.u64(ps)
+            enc.u64(net_magic)
+            enc.u64(net_id)
+            enc.array(2u64)
+            enc.u64(1u64)
+            enc.u64(20u64)
+            enc.u64(k_val)
+            enc.u64(epoch_len)
+            enc.u64(core.slot_clock.slots_per_kes_period)
+            enc.u64(core.max_kes_evolutions)
+            enc.u64(slot_ms)
+            enc.u64(5u64)
+            enc.u64(core.ledger.treasury.max_lovelace_supply)
+            enc.array(17u64)
+            enc.u64(pp.min_fee_a.lovelace)
+            enc.u64(pp.min_fee_b.lovelace)
+            enc.u64(pp.max_block_body_size)
+            enc.u64(pp.max_tx_size)
+            enc.u64(pp.max_block_header_size)
+            enc.u64(pp.key_deposit.lovelace)
+            enc.u64(pp.pool_deposit.lovelace)
+            enc.u64(pp.e_max.raw)
+            enc.u64(pp.n_opt)
+            encode_rational_tag30(pp.a0, mut enc)
+            encode_rational_tag30(pp.rho, mut enc)
+            encode_rational_tag30(pp.tau, mut enc)
+            encode_rational_tag30(rational.Rational.zero(), mut enc)
+            enc.array(1u64)
+            enc.u64(0u64)
+            enc.array(2u64)
+            enc.u64(pp.protocol_version.major)
+            enc.u64(pp.protocol_version.minor)
+            enc.u64(0u64)
+            enc.u64(pp.min_pool_cost.lovelace)
+            enc.map(0u64)
+            enc.map(0u64)
+            enc.array(2u64)
+            enc.map(0u64)
+            enc.map(0u64)
+        }
+        .GetMaxMajorProtocolVersion => {
+            enc.u64(core.ledger.pparams.protocol_version.major)
+        }
+        .GetLedgerPeerSnapshot { big_peers } => {
+            enc.array(2u64)
+            enc.u64(if big_peers { 2u64 } else { 3u64 })
+            enc.array(3u64)
+            aorta_ouroboros.encode_point_into(mut enc, core.ledger.tip.point)
+            enc.u64(core.network_magic.raw.to_u64())
+            enc.array(0u64)
+        }
+        .GetDRepDelegations { dreps } => {
+            let wanted_dreps: Option<std.Set<aorta_codec.DRep>> = if dreps.is_empty() {
+                .None
+            } else {
+                let ws: std.Set<aorta_codec.DRep> = std.Set.new()
+                for rd in dreps {
+                    let _ = ws.insert(raw_drep_to_codec(rd))
+                }
+                .Some(ws)
+            }
+            let map_out: std.Map<aorta_codec.DRep, Vec<aorta_codec.Credential>> = std.Map.new()
+            core.ledger.accounts.for_each(|cred: aorta_codec.Credential, acc: aorta_ledger.StakeAccount| {
+                if acc.registered {
+                    if acc.delegated_drep is .Some(dr) {
+                        let want: bool = match wanted_dreps {
+                            .None => true,
+                            .Some(ws) => ws.contains(dr),
+                        }
+                        if want {
+                            let cur = map_out.get_cloned(dr) ?? Vec.new()
+                            cur.push(cred)
+                            map_out.insert(dr, cur)
+                        }
+                    }
+                }
+            })
+            if core.ledger.mode == .DiskBackedFull {
+                let acct_scan_res: Result<u64, aorta_storage.StorageError> = try {
+                    Result.Ok(core.chain_db.ledger.scan_live_accounts_and_rewards_each(
+                        aorta_storage.AccountScanOptions {
+                            base_only: false,
+                            include_rewards: false,
+                        },
+                        |k29: [u8], acct_raw_opt: Option<[u8]>, _from_overlay: bool, _rew_amt: u64| {
+                            if decode_live_disk_account_if_unshadowed(core, k29, acct_raw_opt) is .Some((cred, acc)) {
+                                if acc.delegated_drep is .Some(dr) {
+                                    let want: bool = match wanted_dreps {
+                                        .None => true,
+                                        .Some(ws) => ws.contains(dr),
+                                    }
+                                    if want {
+                                        let cur = map_out.get_cloned(dr) ?? Vec.new()
+                                        cur.push(cred)
+                                        map_out.insert(dr, cur)
+                                    }
+                                }
+                            }
+                        },
+                    )?)
+                } catch {
+                    err => Result.Err(err),
+                }
+                let _ = acct_scan_res is .Ok(_)
+            }
+            let items: Vec<(aorta_codec.DRep, Vec<aorta_codec.Credential>)> = Vec.new()
+            if dreps.is_empty() {
+                map_out.for_each(|dr: aorta_codec.DRep, cs: Vec<aorta_codec.Credential>| {
+                    items.push((dr, cs.clone()))
+                })
+            } else {
+                for rd in dreps {
+                    let dr = raw_drep_to_codec(rd)
+                    let cs = map_out.get_cloned(dr) ?? Vec.new()
+                    items.push((dr, cs))
+                }
+            }
+            enc.map(items.len())
+            for item in items {
+                item.0.encode_into(mut enc)
+                enc.tag(258u64)
+                enc.array(item.1.len())
+                for c in item.1 {
+                    c.encode_into(mut enc)
+                }
+            }
+        }
+        .QueryStakePoolDefaultVote { .. } => {
+            enc.array(1u64)
+            enc.u64(0u64)
+        }
+        .GetStakePoolState { pool_ids, include_delegators } => {
+            let hits: Vec<(aorta_types.PoolId, aorta_ledger.PoolRecord)> = Vec.new()
+            core.ledger.pools.for_each(|pid: aorta_types.PoolId, rec: aorta_ledger.PoolRecord| {
+                let want: bool = match pool_ids {
+                    .None => true,
+                    .Some(ids) => ids.contains(pid),
+                }
+                if want {
+                    hits.push((pid, rec.clone()))
+                }
+            })
+            let delegators_by_pool: std.Map<aorta_types.PoolId, Vec<aorta_codec.Credential>> = std.Map.new()
+            core.ledger.accounts.for_each(|cred: aorta_codec.Credential, acc: aorta_ledger.StakeAccount| {
+                let sacc = core.ledger.sanitize_disk_account(acc)
+                if sacc.registered {
+                    if sacc.delegated_pool is .Some(dpid) {
+                        let want: bool = match pool_ids {
+                            .None => true,
+                            .Some(ids) => ids.contains(dpid),
+                        }
+                        if want {
+                            let cur = delegators_by_pool.get_cloned(dpid) ?? Vec.new()
+                            cur.push(cred)
+                            delegators_by_pool.insert(dpid, cur)
+                        }
+                    }
+                }
+            })
+            if core.ledger.mode == .DiskBackedFull && !hits.is_empty() {
+                let acct_scan_res: Result<u64, aorta_storage.StorageError> = try {
+                    Result.Ok(core.chain_db.ledger.scan_live_accounts_and_rewards_each(
+                        aorta_storage.AccountScanOptions {
+                            base_only: false,
+                            include_rewards: false,
+                        },
+                        |k29: [u8], acct_raw_opt: Option<[u8]>, _from_overlay: bool, _rew_amt: u64| {
+                            if decode_live_disk_account_if_unshadowed(core, k29, acct_raw_opt) is .Some((cred, sacc)) {
+                                if sacc.delegated_pool is .Some(dpid) {
+                                    let want: bool = match pool_ids {
+                                        .None => true,
+                                        .Some(ids) => ids.contains(dpid),
+                                    }
+                                    if want {
+                                        let cur = delegators_by_pool.get_cloned(dpid) ?? Vec.new()
+                                        cur.push(cred)
+                                        delegators_by_pool.insert(dpid, cur)
+                                    }
+                                }
+                            }
+                        },
+                    )?)
+                } catch {
+                    err => Result.Err(err),
+                }
+                let _ = acct_scan_res is .Ok(_)
+            }
+            enc.map(hits.len())
+            for h in hits {
+                let pid = h.0
+                let rec = h.1
+                let p = rec.params
+                enc.bytes(pid.hash.bytes)
+                enc.array(14u64)
+                enc.bytes(p.vrf_keyhash.hash.bytes)
+                match rec.bls_key_state {
+                    .Some(bks) => {
+                        enc.array(2u64)
+                        enc.bytes(bks.key_192.view_of())
+                        enc.u64(bks.registered_in.raw)
+                    }
+                    .None => enc.null(),
+                }
+                enc.u64(p.pledge.lovelace)
+                enc.u64(p.cost.lovelace)
+                p.margin.encode_into(mut enc)
+                reward_account_to_credential(p.reward_account.view_of()).encode_into(mut enc)
+                enc.tag(258u64)
+                enc.array(p.pool_owners.len())
+                for owner in p.pool_owners {
+                    enc.bytes(owner.hash.bytes)
+                }
+                enc.array(p.relays.len())
+                for relay in p.relays {
+                    relay.encode_into(mut enc)
+                }
+                match p.pool_metadata {
+                    .Some(pm) => pm.encode_into(mut enc),
+                    .None => enc.null(),
+                }
+                enc.u64(rec.deposit.lovelace)
+                let del_list = delegators_by_pool.get_cloned(pid) ?? Vec.new()
+                enc.u64(del_list.len())
+                if include_delegators {
+                    enc.tag(258u64)
+                    enc.array(del_list.len())
+                    for dc in del_list {
+                        dc.encode_into(mut enc)
+                    }
+                } else {
+                    enc.null()
+                }
+                match rec.retiring_epoch {
+                    .Some(ret_ep) => enc.u64(ret_ep.raw),
+                    .None => enc.null(),
+                }
+                match core.ledger.future_pool_params.get_view(pid) {
+                    .Some(fp) => encode_pool_params_array(fp, mut enc),
+                    .None => enc.null(),
+                }
+            }
+        }
+        .GetLeiosCommittee => {
+            let current_seats = aorta_ledger.active_leios_committee(core.ledger)
+            let future_seats = core.ledger.snapshots.mark.leios_committee
+            enc.array(2u64)
+            enc.array(current_seats.len())
+            for seat in current_seats {
+                enc.array(3u64)
+                encode_rational_tag30(seat.weight, mut enc)
+                match seat.bls_key_192 {
+                    .Some(k) => {
+                        enc.array(1u64)
+                        enc.bytes(k.view_of())
+                    }
+                    .None => encode_strict_maybe_empty(mut enc),
+                }
+                enc.bytes(seat.pool_id.hash.bytes)
+            }
+            enc.array(1u64)
+            enc.array(future_seats.len())
+            for seat in future_seats {
+                enc.array(3u64)
+                encode_rational_tag30(seat.weight, mut enc)
+                match seat.bls_key_192 {
+                    .Some(k) => {
+                        enc.array(1u64)
+                        enc.bytes(k.view_of())
+                    }
+                    .None => encode_strict_maybe_empty(mut enc),
+                }
+                enc.bytes(seat.pool_id.hash.bytes)
+            }
+        }
+        .GetProposedPParamsUpdates | .DebugEpochState | .DebugNewEpochState | .DebugChainDepState | .GetRewardProvenance | .GetNonMyopicMemberRewards { .. } | .Unknown { .. } => {
+            enc.map(0u64)
+        }
+    }
+    enc.finish()
+}
+
+pub fn NodeCore.on_local_query_for_version(
+    mut core: NodeCore,
+    query_cbor: [u8],
+    query_version: u8,
+) -> Vec<u8> needs { std.sys.Fs } {
+    let q_res: Result<aorta_ouroboros.HfcLocalQuery, aorta_types.CodecError> = try {
+        Result.Ok(aorta_ouroboros.HfcLocalQuery.decode_cbor_with_version(query_cbor, query_version)?)
+    } catch {
+        err => Result.Err(err),
+    }
+    let enc = cbor.Encoder.new()
+    let .Ok(hfc_q) = move q_res else {
+        return lsq_error_cbor("unknown-query")
+    }
+    match move hfc_q {
+        .LegacyText { text: q } => {
+            if q == LOCAL_QUERY_TIP {
+                match core.ledger.tip.point {
+                    .Origin => {
+                        enc.array(1u64)
+                        enc.u64(0u64)
+                    }
+                    .Block { slot, hash } => {
+                        enc.array(3u64)
+                        enc.u64(core.ledger.tip.block_no.raw)
+                        enc.u64(slot.raw)
+                        enc.bytes(hash.bytes)
+                    }
+                }
+            } else if q == LOCAL_QUERY_ERA {
+                let era_name: str = match core.ledger.current_era {
+                    .Byron => "Byron",
+                    .Shelley => "Shelley",
+                    .Allegra => "Allegra",
+                    .Mary => "Mary",
+                    .Alonzo => "Alonzo",
+                    .Babbage => "Babbage",
+                    .Conway => "Conway",
+                    .Dijkstra => "Dijkstra",
+                }
+                enc.text(era_name)
+            } else if q == LOCAL_QUERY_EPOCH {
+                enc.u64(core.ledger.current_epoch.raw)
+            } else if q == LOCAL_QUERY_UTXO_COUNT {
+                enc.u64(core.ledger.live_utxo_count())
+            } else if q == LOCAL_QUERY_BLOCK_NO {
+                enc.u64(core.ledger.tip.block_no.raw)
+            } else if q == LOCAL_QUERY_PPARAMS {
+                let pp = core.ledger.pparams
+                let net_u64: u64 = match core.ledger.network_id {
+                    .Testnet => 0u64,
+                    .Mainnet => 1u64,
+                }
+                let tip_slot: u64 = match core.ledger.tip.point {
+                    .Origin => 0u64,
+                    .Block { slot, .. } => slot.raw,
+                }
+                enc.array(12u64)
+                enc.u64(pp.min_fee_a.lovelace)
+                enc.u64(pp.min_fee_b.lovelace)
+                enc.u64(pp.key_deposit.lovelace)
+                enc.u64(pp.pool_deposit.lovelace)
+                enc.u64(pp.min_pool_cost.lovelace)
+                enc.u64(pp.coins_per_utxo_byte.lovelace)
+                enc.u64(pp.max_tx_size)
+                enc.u64(net_u64)
+                enc.u64(pp.protocol_version.major)
+                enc.u64(pp.protocol_version.minor)
+                enc.u64(tip_slot)
+                enc.u64(core.ledger.current_epoch.raw)
+            } else if strip_str_prefix(q, LOCAL_QUERY_UTXOS_PREFIX) is .Some(addr_hex) {
+                match decode_hex_bytes(addr_hex) {
+                    .Some(addr_bs) if !addr_bs.is_empty() => {
+                        match query_live_utxos_by_addr(mut core, addr_bs.view_of()) {
+                            .Ok(hits) => {
+                                enc.array(hits.len())
+                                for pair in hits {
+                                    let (uk, tx_out) = pair
+                                    enc.array(4u64)
+                                    enc.bytes(uk.tx_id.hash.bytes)
+                                    enc.u64(uk.output_index)
+                                    enc.u64(tx_out.value.coin.lovelace)
+                                    enc.bool(!tx_out.value.multi_asset.is_empty())
+                                }
+                            }
+                            .Err(msg) => lsq_encode_error_into(mut enc, msg),
+                        }
+                    }
+                    _ => lsq_encode_error_into(mut enc, "invalid-address-hex"),
+                }
+            } else if strip_str_prefix(q, LOCAL_QUERY_POOL_PREFIX) is .Some(pool_hex) {
+                match decode_hex_bytes(pool_hex) {
+                    .Some(bs) if bs.len() == 28u64 => {
+                        let hb: [u8; 28] = [0u8; 28]
+                        for i in 0u64..28u64 {
+                            hb[i] = bs[i]
+                        }
+                        let pid = aorta_types.PoolId { hash: aorta_types.Hash28 { bytes: hb } }
+                        match core.ledger.pools.get_view(pid) {
+                            .None => {
+                                enc.array(1u64)
+                                enc.u64(0u64)
+                            }
+                            .Some(rec) => {
+                                let mark_stake: u64 = aorta_ledger.pool_stake(core.ledger.snapshots.mark, pid)
+                                let set_stake: u64 = aorta_ledger.pool_stake(core.ledger.snapshots.set, pid)
+                                let go_stake: u64 = aorta_ledger.pool_stake(core.ledger.snapshots.go, pid)
+                                enc.array(19u64)
+                                enc.u64(1u64)
+                                enc.bytes(rec.params.operator.hash.bytes)
+                                enc.bytes(rec.params.vrf_keyhash.hash.bytes)
+                                enc.u64(rec.params.pledge.lovelace)
+                                enc.u64(rec.params.cost.lovelace)
+                                enc.u64(rec.params.margin.numerator)
+                                enc.u64(rec.params.margin.denominator)
+                                enc.bytes(rec.params.reward_account.view_of())
+                                match rec.retiring_epoch {
+                                    .Some(ep) => enc.u64(ep.raw),
+                                    .None => enc.null(),
+                                }
+                                enc.u64(rec.deposit.lovelace)
+                                enc.u64(rec.params.pool_owners.len())
+                                enc.u64(rec.params.relays.len())
+                                enc.u64(mark_stake)
+                                enc.u64(set_stake)
+                                enc.u64(go_stake)
+                                enc.u64(core.ledger.snapshots.mark.total_active_stake)
+                                enc.u64(core.ledger.snapshots.set.total_active_stake)
+                                enc.u64(core.ledger.snapshots.go.total_active_stake)
+                                enc.u64(rec.blocks_minted_in_epoch)
+                            }
+                        }
+                    }
+                    _ => lsq_encode_error_into(mut enc, "invalid-pool-id-hex"),
+                }
+            } else if strip_str_prefix(q, LOCAL_QUERY_ACCOUNT_PREFIX) is .Some(kh_hex) {
+                match decode_hex_bytes(kh_hex) {
+                    .Some(bs) if bs.len() == 28u64 => {
+                        let hb: [u8; 28] = [0u8; 28]
+                        for i in 0u64..28u64 {
+                            hb[i] = bs[i]
+                        }
+                        let cred = aorta_codec.Credential.Key(aorta_types.KeyHash {
+                            hash: aorta_types.Hash28 { bytes: hb },
+                        })
+                        let acct_opt: Option<aorta_ledger.StakeAccount> = lookup_effective_account(mut core, cred)
+                        match acct_opt {
+                            .None => {
+                                enc.array(1u64)
+                                enc.u64(0u64)
+                            }
+                            .Some(acc) => {
+                                enc.array(5u64)
+                                enc.u64(1u64)
+                                enc.bool(acc.registered)
+                                enc.u64(acc.deposit.lovelace)
+                                enc.u64(acc.reward_balance.lovelace)
+                                match acc.delegated_pool {
+                                    .Some(pid) => enc.bytes(pid.hash.bytes),
+                                    .None => enc.null(),
+                                }
+                            }
+                        }
+                    }
+                    _ => lsq_encode_error_into(mut enc, "invalid-stake-keyhash-hex"),
+                }
+            } else if q == LOCAL_QUERY_SCHEDULE {
+                let has_inp: bool = core.metrics.with_mutex(|mut m| m.read_schedule_input() is .Some(_))
+                if !has_inp {
+                    let tip_slot: aorta_types.SlotNo = match core.ledger.tip.point {
+                        .Origin => aorta_types.SlotNo { raw: 0u64 },
+                        .Block { slot, .. } => slot,
+                    }
+                    sync_metrics_from_state(
+                        core.metrics,
+                        core.ledger,
+                        core.chain_db,
+                        core.mempool,
+                        core.slot_clock,
+                        core.signer,
+                        core.max_kes_evolutions,
+                        tip_slot,
+                    )
+                }
+                let snap = core.metrics.with_mutex(|mut m| m.snapshot_schedule(.None))
+                encode_schedule_cbor(mut enc, snap)
+            } else if strip_str_prefix(q, LOCAL_QUERY_SCHEDULE_PREFIX) is .Some(ep_str) {
+                match (try std.text.parse_u64(ep_str)).ok() {
+                    .Some(ep) => {
+                        let has_inp: bool = core.metrics.with_mutex(|mut m| m.read_schedule_input() is .Some(_))
+                        if !has_inp {
+                            let tip_slot: aorta_types.SlotNo = match core.ledger.tip.point {
+                                .Origin => aorta_types.SlotNo { raw: 0u64 },
+                                .Block { slot, .. } => slot,
+                            }
+                            sync_metrics_from_state(
+                                core.metrics,
+                                core.ledger,
+                                core.chain_db,
+                                core.mempool,
+                                core.slot_clock,
+                                core.signer,
+                                core.max_kes_evolutions,
+                                tip_slot,
+                            )
+                        }
+                        core.metrics.with_mutex(|mut m| m.set_schedule_requested_epoch(.Some(ep)))
+                        let snap = core.metrics.with_mutex(|mut m| m.snapshot_schedule(.Some(ep)))
+                        encode_schedule_cbor(mut enc, snap)
+                    }
+                    .None => lsq_encode_error_into(mut enc, "invalid-schedule-epoch"),
+                }
+            } else if strip_str_prefix(q, LOCAL_QUERY_BLOCK_PREFIX) is .Some(hex_arg) {
+                match normalize_hash64_hex(hex_arg) {
+                    .Some(_) => lsq_encode_error_into(mut enc, "sqlite-index-disabled"),
+                    .None => lsq_encode_error_into(mut enc, "invalid-block-hash"),
+                }
+            } else if strip_str_prefix(q, LOCAL_QUERY_TX_PREFIX) is .Some(hex_arg) {
+                match normalize_hash64_hex(hex_arg) {
+                    .Some(_) => lsq_encode_error_into(mut enc, "sqlite-index-disabled"),
+                    .None => lsq_encode_error_into(mut enc, "invalid-tx-hash"),
+                }
+            } else {
+                lsq_encode_error_into(mut enc, "unknown-query")
+            }
+            enc.finish()
+        }
+        .GetSystemStart => {
+            let (year, doy, ps) = unix_ns_to_system_start(core.slot_clock.system_start_ns)
+            aorta_ouroboros.encode_system_start_result(year, doy, ps)
+        }
+        .GetChainBlockNo => {
+            let bno_opt: Option<u64> = match core.ledger.tip.point {
+                .Origin => .None,
+                .Block { .. } => .Some(core.ledger.tip.block_no.raw),
+            }
+            aorta_ouroboros.encode_chain_block_no_result(bno_opt)
+        }
+        .GetChainPoint => {
+            aorta_ouroboros.encode_chain_point_result(core.ledger.tip.point)
+        }
+        .GetCurrentEra => {
+            enc.u64(era_hfc_id(core.ledger.current_era))
+            enc.finish()
+        }
+        .GetEraHistory => {
+            let eras = build_hfc_era_summaries(core)
+            aorta_ouroboros.encode_era_history_result(eras.view_of(), query_version)
+        }
+        .GetEraStart { era_id } => {
+            let eras = build_hfc_era_summaries(core)
+            let b_opt: Option<aorta_ouroboros.HfcBound> = if era_id < eras.len() {
+                .Some(eras[era_id].start)
+            } else {
+                .None
+            }
+            aorta_ouroboros.encode_era_start_result(b_opt, query_version)
+        }
+        .EraBlockQuery { era_id, cbor_wrapped, query } => {
+            let cur_era_id = era_hfc_id(core.ledger.current_era)
+            if era_id != cur_era_id {
+                return aorta_ouroboros.encode_hf_mismatch_result(era_id, cur_era_id)
+            }
+            let inner_raw = encode_shelley_query_result(mut core, move query)
+            let payload: Vec<u8> = if cbor_wrapped {
+                aorta_ouroboros.encode_cbor_wrapped_result(inner_raw.view_of())
+            } else {
+                inner_raw
+            }
+            aorta_ouroboros.encode_hf_right_result(payload.view_of())
+        }
+    }
+}
+
+pub fn NodeCore.on_local_query_with_index_for_version(
+    mut core: NodeCore,
+    query_cbor: [u8],
+    query_version: u8,
+) -> Vec<u8> needs { std.sys.Fs, sql.Db } {
+    if decode_local_query_text(query_cbor) is .Some(q) {
+        if strip_str_prefix(q, LOCAL_QUERY_BLOCK_PREFIX) is .Some(blk_arg) {
+            let enc = cbor.Encoder.new()
+            if parse_block_height_digits(blk_arg) is .Some(height) {
+                let res: Result<Option<IndexedBlock>, sql.Error> = try {
+                    Result.Ok(sqlite_index_find_block_at_height(height)?)
+                } catch {
+                    err => Result.Err(err),
+                }
+                encode_indexed_block_lookup(mut enc, res)
+                return enc.finish()
+            }
+            match normalize_hash64_hex(blk_arg) {
+                .Some(norm) => {
+                    let res: Result<Option<IndexedBlock>, sql.Error> = try {
+                        Result.Ok(sqlite_index_find_block_by_hash(norm)?)
+                    } catch {
+                        err => Result.Err(err),
+                    }
+                    encode_indexed_block_lookup(mut enc, res)
+                }
+                .None => lsq_encode_error_into(mut enc, "invalid-block-hash"),
+            }
+            return enc.finish()
+        }
+        if strip_str_prefix(q, LOCAL_QUERY_TX_PREFIX) is .Some(hex_arg) {
+            let enc = cbor.Encoder.new()
+            match normalize_hash64_hex(hex_arg) {
+                .Some(norm) => {
+                    let res: Result<Option<IndexedTx>, sql.Error> = try {
+                        Result.Ok(sqlite_index_find_tx(norm)?)
+                    } catch {
+                        err => Result.Err(err),
+                    }
+                    match res {
+                        .Ok(.Some(t)) => encode_indexed_tx_cbor(mut enc, t),
+                        .Ok(.None) => lsq_encode_error_into(mut enc, "tx-not-found"),
+                        .Err(_) => lsq_encode_error_into(mut enc, "sqlite-query-failed"),
+                    }
+                }
+                .None => lsq_encode_error_into(mut enc, "invalid-tx-hash"),
+            }
+            return enc.finish()
+        }
+    }
+    core.on_local_query_for_version(query_cbor, query_version)
+}
+
+priv fn apply_undo_overlay_for_pinned_query(
+    mut ledger: aorta_ledger.LedgerState,
+    mut chain_db: aorta_storage.ChainDb,
+    target_point: aorta_types.Point,
+) -> bool needs { std.sys.Fs } {
+    let undo_res: Result<Vec<aorta_storage.UndoBlock>, aorta_storage.StorageError> = try {
+        Result.Ok(chain_db.ledger.load_undo_tail_until(target_point)?)
+    } catch {
+        err => Result.Err(err),
+    }
+    let .Ok(undo_blocks) = move undo_res else {
+        return false
+    }
+    for u in move undo_blocks {
+        let frame_res: Result<aorta_ledger.DiskUndoFrame, aorta_ledger.LedgerError> = try {
+            Result.Ok(undo_block_to_disk_frame(ledger, mut chain_db, move u, false)?)
+        } catch {
+            err => Result.Err(err),
+        }
+        let .Ok(frame) = move frame_res else {
+            return false
+        }
+        for ck in frame.created_utxos {
+            let _ = ledger.utxos.remove(ck)
+            let _ = ledger.disk_spent_utxos.insert(ck)
+        }
+        for sp in frame.spent_utxos {
+            ledger.utxos.insert(sp.0, sp.1.clone())
+            let _ = ledger.disk_spent_utxos.remove(sp.0)
+        }
+        for pa in frame.prev_accounts {
+            match pa.1 {
+                .Some(acc) => {
+                    ledger.accounts.insert(pa.0, acc)
+                    let _ = ledger.disk_deleted_accounts.remove(pa.0)
+                }
+                .None => {
+                    let _ = ledger.accounts.remove(pa.0)
+                    let _ = ledger.disk_deleted_accounts.insert(pa.0)
+                }
+            }
+        }
+        for pd in frame.prev_dreps {
+            match pd.1 {
+                .Some(rec) => {
+                    ledger.dreps.insert(pd.0, rec.clone())
+                    let _ = ledger.disk_deleted_dreps.remove(pd.0)
+                }
+                .None => {
+                    let _ = ledger.dreps.remove(pd.0)
+                    let _ = ledger.disk_deleted_dreps.insert(pd.0)
+                }
+            }
+        }
+    }
+    true
+}
+
+pub fn NodeCore.capture_pinned_lsq_snapshot(
+    mut core: NodeCore,
+    target: LsqAcquireTarget,
+) -> Result<PinnedLsqSnapshot, aorta_ouroboros.AcquireFailure> needs { std.sys.Fs } {
+    let target_point: aorta_types.Point = match target {
+        .VolatileTip => core.ledger.tip.point,
+        .ImmutableTip => core.chain_db.immutable.tip().point,
+        .Point { point } => point,
+    }
+    if target_point == core.ledger.tip.point {
+        let snap_ledger = clone_ledger_without_undo(mut core.ledger)
+        return .Ok(PinnedLsqSnapshot {
+            point: target_point,
+            ledger: snap_ledger,
+        })
+    }
+    match target_point {
+        .Origin => {
+            if core.state_mode is .MithrilImmutableAnchor { .. } {
+                if core.chain_db.immutable.block_count() > 0u64 {
+                    return .Err(.PointTooOld)
+                }
+                let snap_ledger = clone_ledger_without_undo(mut core.ledger)
+                snap_ledger.tip = aorta_types.Tip {
+                    point: .Origin,
+                    block_no: aorta_types.BlockNo { raw: 0u64 },
+                }
+                snap_ledger.current_epoch = aorta_types.EpochNo { raw: 0u64 }
+                return .Ok(PinnedLsqSnapshot {
+                    point: .Origin,
+                    ledger: snap_ledger,
+                })
+            }
+            let snap_ledger = core.ledger.clone()
+            let rb_res: Result<u64, aorta_ledger.LedgerError> = try {
+                Result.Ok(rollback_ledger_with_chain_db(mut snap_ledger, mut core.chain_db, .Origin)?)
+            } catch {
+                err => Result.Err(err),
+            }
+            match rb_res {
+                .Ok(_) => {
+                    snap_ledger.undo_stack = Vec.new()
+                    .Ok(PinnedLsqSnapshot {
+                        point: .Origin,
+                        ledger: snap_ledger,
+                    })
+                },
+                .Err(_) => .Err(.PointTooOld),
+            }
+        },
+        .Block { slot, hash } => {
+            let found_rec: Option<CanonicalBlockRecord> = {
+                let i: u64 = core.canonical_chain.len()
+                let hit: Option<CanonicalBlockRecord> = .None
+                while i > 0u64 {
+                    i -= 1u64
+                    if core.canonical_chain[i].hash == hash {
+                        hit = .Some(core.canonical_chain[i].clone())
+                        break
+                    }
+                }
+                hit
+            }
+            let .Some(rec) = found_rec else {
+                let imm_tip = core.chain_db.immutable.tip()
+                if imm_tip.point is .Block { slot: imm_s, .. } {
+                    if slot.raw <= imm_s.raw {
+                        return .Err(.PointTooOld)
+                    }
+                }
+                return .Err(.PointNotOnChain)
+            }
+            if rec.point != target_point {
+                return .Err(.PointNotOnChain)
+            }
+            if core.state_mode is .MithrilImmutableAnchor { .. } {
+                let snap_ledger = clone_ledger_without_undo(mut core.ledger)
+                snap_ledger.tip = aorta_types.Tip {
+                    point: rec.point,
+                    block_no: rec.block_no,
+                }
+                snap_ledger.current_epoch = epoch_no_for_slot(core.slot_clock, slot)
+                return .Ok(PinnedLsqSnapshot {
+                    point: rec.point,
+                    ledger: snap_ledger,
+                })
+            }
+            let snap_ledger = core.ledger.clone()
+            let rb_res: Result<u64, aorta_ledger.LedgerError> = try {
+                Result.Ok(rollback_ledger_with_chain_db(mut snap_ledger, mut core.chain_db, target_point)?)
+            } catch {
+                err => Result.Err(err),
+            }
+            match rb_res {
+                .Ok(_) => {
+                    snap_ledger.undo_stack = Vec.new()
+                    .Ok(PinnedLsqSnapshot {
+                        point: target_point,
+                        ledger: snap_ledger,
+                    })
+                },
+                .Err(_) => .Err(.PointTooOld),
+            }
+        },
+    }
+}
+
+priv fn query_pinned_lsq_inner(
+    mut core: NodeCore,
+    snap: PinnedLsqSnapshot,
+    query_cbor: [u8],
+    query_version: u8,
+) -> (Vec<u8>, bool) needs { std.sys.Fs } {
+    let query_ledger = snap.ledger.clone()
+    if query_ledger.mode == .DiskBackedFull && query_ledger.tip.point != core.chain_db.ledger.tip().point {
+        if !apply_undo_overlay_for_pinned_query(mut query_ledger, mut core.chain_db, snap.point) {
+            return (lsq_error_cbor("pinned-point-unavailable"), false)
+        }
+    }
+    let live_ledger = std.mem.replace(mut core.ledger, move query_ledger)
+    let resp = core.on_local_query_for_version(query_cbor, query_version)
+    core.ledger = move live_ledger
+    (resp, true)
+}
+
+pub fn NodeCore.acquire_lsq_pin(
+    mut core: NodeCore,
+    target: LsqAcquireTarget,
+) -> Result<(u64, aorta_types.Point), aorta_ouroboros.AcquireFailure> needs { std.sys.Fs } {
+    let snap = core.capture_pinned_lsq_snapshot(target)?
+    let pt = snap.point
+    let pin_id = core.next_lsq_pin_id
+    core.next_lsq_pin_id += 1u64
+    core.pinned_lsq_snapshots.insert(pin_id, move snap)
+    .Ok((pin_id, pt))
+}
+
+pub fn NodeCore.on_local_query_pin_for_version(
+    mut core: NodeCore,
+    pin_id: u64,
+    query_cbor: [u8],
+    query_version: u8,
+) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let .Some(snap) = core.pinned_lsq_snapshots.get_cloned(pin_id) else {
+        return .None
+    }
+    let (resp, valid) = query_pinned_lsq_inner(mut core, snap, query_cbor, query_version)
+    if !valid {
+        let _ = core.pinned_lsq_snapshots.remove(pin_id)
+    }
+    .Some(resp)
+}
+
+pub fn NodeCore.release_lsq_pin(mut core: NodeCore, pin_id: u64) {
+    let _ = core.pinned_lsq_snapshots.remove(pin_id)
+}

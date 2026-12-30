@@ -1,0 +1,707 @@
+namespace aorta_api_trp
+
+priv fn substitute_arg_str(raw: str, args_map: std.SecureMap<str, str>) -> str {
+    let trimmed = raw.trim()
+    if trimmed.starts_with("$") && trimmed.len() > 1u64 {
+        let key = trimmed[1u64..trimmed.len()]
+        if args_map.get_cloned_str(key) is .Some(v) {
+            return v
+        }
+    }
+    raw.clone()
+}
+
+priv fn parse_tx_input_node(
+    node: std.json.DocNode,
+    args_map: std.SecureMap<str, str>,
+) -> Option<aorta_codec.TxInput> {
+    if node.as_str() is .Some(raw_s) {
+        let s = substitute_arg_str(raw_s, args_map)
+        let hash_pos = match (try s.find("#")) {
+            .Ok(p) => p,
+            .Err(_) => return .None,
+        }
+        let tx_hex = s[0u64..hash_pos]
+        let ix_str = s[(hash_pos + 1u64)..s.len()]
+        let .Some((h, _)) = normalize_hash32_hex(tx_hex) else { return .None }
+        let ix_opt: Option<u64> = (try std.num.parse_u64(ix_str.trim())).ok()
+        let .Some(ix) = ix_opt else { return .None }
+        return .Some(aorta_codec.TxInput { tx_id: aorta_types.TxId { hash: h }, index: ix })
+    }
+    if !node.is_object() {
+        return .None
+    }
+    let tx_str_opt: Option<str> = match node.get("txHash") {
+        .Some(v) => v.as_str(),
+        .None => match node.get("txId") {
+            .Some(v) => v.as_str(),
+            .None => match node.get("tx_id") {
+                .Some(v) => v.as_str(),
+                .None => .None,
+            },
+        },
+    }
+    let .Some(tx_raw) = tx_str_opt else { return .None }
+    let .Some((h, _)) = normalize_hash32_hex(substitute_arg_str(tx_raw, args_map)) else { return .None }
+    let ix_opt: Option<u64> = match node.get("outputIndex") {
+        .Some(v) => v.as_u64(),
+        .None => match node.get("index") {
+            .Some(v) => v.as_u64(),
+            .None => match node.get("txIx") {
+                .Some(v) => v.as_u64(),
+                .None => .None,
+            },
+        },
+    }
+    let .Some(ix) = ix_opt else { return .None }
+    .Some(aorta_codec.TxInput { tx_id: aorta_types.TxId { hash: h }, index: ix })
+}
+
+priv fn parse_tx_output_node(
+    node: std.json.DocNode,
+    args_map: std.SecureMap<str, str>,
+) -> Option<aorta_codec.TxOut> {
+    if !node.is_object() {
+        return .None
+    }
+    let addr_node = match node.get("address") {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let .Some(addr_raw) = addr_node.as_str() else { return .None }
+    let .Some(addr_bytes) = parse_address_bytes(substitute_arg_str(addr_raw, args_map)) else {
+        return .None
+    }
+    let coin_val: Option<u64> = match node.get("lovelace") {
+        .Some(v) => v.as_u64(),
+        .None => match node.get("coin") {
+            .Some(v) => v.as_u64(),
+            .None => match node.get("amount") {
+                .Some(v) => v.as_u64(),
+                .None => .None,
+            },
+        },
+    }
+    let .Some(lovelace) = coin_val else { return .None }
+    let multi_asset: Vec<aorta_codec.PolicyAssets> = Vec.new()
+    if node.get("assets") is .Some(assets_n) && assets_n.is_array() {
+        for ai in 0u64..assets_n.len() {
+            let .Some(a_n) = assets_n.at(ai) else { return .None }
+            if !a_n.is_object() {
+                return .None
+            }
+            let pol_raw = match a_n.get("policyId") {
+                .Some(v) => v.as_str() ?? "",
+                .None => "",
+            }
+            let .Some(pol_hash) = aorta_codec.parse_hash28_hex(substitute_arg_str(pol_raw, args_map).trim()) else {
+                return .None
+            }
+            let name_raw = match a_n.get("assetName") {
+                .Some(v) => v.as_str() ?? "",
+                .None => "",
+            }
+            let name_trimmed = substitute_arg_str(name_raw, args_map).trim()
+            let name_bytes: Vec<u8> = if name_trimmed.is_empty() {
+                Vec.new()
+            } else {
+                let .Some(nb) = aorta_codec.parse_hex_bytes(name_trimmed) else { return .None }
+                nb
+            }
+            let qty = match a_n.get("quantity") {
+                .Some(v) => v.as_u64() ?? 0u64,
+                .None => 0u64,
+            }
+            if qty == 0u64 {
+                return .None
+            }
+            multi_asset.push(aorta_codec.PolicyAssets {
+                policy_id: aorta_types.ScriptHash { hash: pol_hash },
+                assets: [aorta_codec.AssetQuantity { name: name_bytes, quantity: qty }],
+            })
+        }
+    }
+    .Some(aorta_codec.TxOut {
+        address: addr_bytes,
+        value: aorta_codec.Value {
+            coin: aorta_types.Coin { lovelace },
+            multi_asset,
+        },
+        datum: .None,
+        script_ref: .None,
+        format: .Babbage,
+    })
+}
+
+priv struct DraftResolution {
+    pub tx: aorta_codec.ConwayTx,
+    pub funding_addr: Option<Vec<u8>>,
+    pub change_addr: Option<Vec<u8>>,
+    pub explicit_fee: Option<u64>,
+}
+
+priv fn parse_json_tir_draft(
+    json_bytes: [u8],
+    args_map: std.SecureMap<str, str>,
+    env_map: std.SecureMap<str, str>,
+) -> DraftResolution fails { jsonrpc.RpcError } {
+    let doc = try {
+        std.json.Doc.parse_bytes(json_bytes)?
+    } catch {
+        std.json.Bad { .. } => fail jsonrpc.RpcError.invalid_params("invalid JSON TIR content"),
+    }
+    let root = doc.root()
+    if !root.is_object() {
+        fail jsonrpc.RpcError.invalid_params("JSON TIR content must be an object")
+    }
+    let inputs: Vec<aorta_codec.TxInput> = Vec.new()
+    if root.get("inputs") is .Some(in_arr) {
+        if !in_arr.is_array() {
+            fail jsonrpc.RpcError.invalid_params("TIR inputs must be an array")
+        }
+        for ii in 0u64..in_arr.len() {
+            let .Some(el) = in_arr.at(ii) else {
+                fail jsonrpc.RpcError.invalid_params("invalid TIR input entry")
+            }
+            let .Some(inp) = parse_tx_input_node(el, args_map) else {
+                fail jsonrpc.RpcError.invalid_params("invalid TIR input entry")
+            }
+            inputs.push(inp)
+        }
+    }
+    let outputs: Vec<aorta_codec.TxOut> = Vec.new()
+    if root.get("outputs") is .Some(out_arr) {
+        if !out_arr.is_array() {
+            fail jsonrpc.RpcError.invalid_params("TIR outputs must be an array")
+        }
+        for oi in 0u64..out_arr.len() {
+            let .Some(el) = out_arr.at(oi) else {
+                fail jsonrpc.RpcError.invalid_params("invalid TIR output entry")
+            }
+            let .Some(txo) = parse_tx_output_node(el, args_map) else {
+                fail jsonrpc.RpcError.invalid_params("invalid TIR output entry")
+            }
+            outputs.push(txo)
+        }
+    }
+    if outputs.is_empty() {
+        fail jsonrpc.RpcError.invalid_params("TIR must contain at least one output")
+    }
+    let ref_inputs: Vec<aorta_codec.TxInput> = Vec.new()
+    if root.get("referenceInputs") is .Some(ref_arr) {
+        if !ref_arr.is_array() {
+            fail jsonrpc.RpcError.invalid_params("TIR referenceInputs must be an array")
+        }
+        for ri in 0u64..ref_arr.len() {
+            let .Some(el) = ref_arr.at(ri) else {
+                fail jsonrpc.RpcError.invalid_params("invalid TIR referenceInput entry")
+            }
+            let .Some(inp) = parse_tx_input_node(el, args_map) else {
+                fail jsonrpc.RpcError.invalid_params("invalid TIR referenceInput entry")
+            }
+            ref_inputs.push(inp)
+        }
+    }
+    let col_inputs: Vec<aorta_codec.TxInput> = Vec.new()
+    if root.get("collateral") is .Some(col_arr) {
+        if !col_arr.is_array() {
+            fail jsonrpc.RpcError.invalid_params("TIR collateral must be an array")
+        }
+        for ci in 0u64..col_arr.len() {
+            let .Some(el) = col_arr.at(ci) else {
+                fail jsonrpc.RpcError.invalid_params("invalid TIR collateral entry")
+            }
+            let .Some(inp) = parse_tx_input_node(el, args_map) else {
+                fail jsonrpc.RpcError.invalid_params("invalid TIR collateral entry")
+            }
+            col_inputs.push(inp)
+        }
+    }
+    let req_signers: Vec<aorta_types.KeyHash> = Vec.new()
+    if root.get("requiredSigners") is .Some(rs_arr) {
+        if !rs_arr.is_array() {
+            fail jsonrpc.RpcError.invalid_params("TIR requiredSigners must be an array")
+        }
+        for si in 0u64..rs_arr.len() {
+            let .Some(el) = rs_arr.at(si) else {
+                fail jsonrpc.RpcError.invalid_params("TIR requiredSigner must be hex string")
+            }
+            let .Some(rs_raw) = el.as_str() else {
+                fail jsonrpc.RpcError.invalid_params("TIR requiredSigner must be hex string")
+            }
+            let .Some(kb) = aorta_codec.parse_hex_bytes(substitute_arg_str(rs_raw, args_map).trim()) else {
+                fail jsonrpc.RpcError.invalid_params("invalid requiredSigner hex")
+            }
+            let .Ok(h28) = (try aorta_types.Hash28.from_slice(kb.view_of())) else {
+                fail jsonrpc.RpcError.invalid_params("requiredSigner must be 28 bytes")
+            }
+            req_signers.push(aorta_types.KeyHash { hash: h28 })
+        }
+    }
+    let explicit_fee: Option<u64> = match root.get("fee") {
+        .Some(v) => v.as_u64(),
+        .None => match env_map.get_cloned_str("fee") {
+            .Some(fs) => (try std.num.parse_u64(fs)).ok(),
+            .None => Option.None,
+        },
+    }
+    let ttl_opt: Option<aorta_types.SlotNo> = match root.get("ttl") {
+        .Some(v) => v.as_u64().map(|move s| aorta_types.SlotNo { raw: s }),
+        .None => match env_map.get_cloned_str("ttl") {
+            .Some(ts) => {
+                let parsed: Option<u64> = (try std.num.parse_u64(ts)).ok()
+                match parsed {
+                    .Some(s) => .Some(aorta_types.SlotNo { raw: s }),
+                    .None => Option.None,
+                }
+            }
+            .None => Option.None,
+        },
+    }
+    let vis_opt: Option<aorta_types.SlotNo> = match root.get("validityIntervalStart") {
+        .Some(v) => v.as_u64().map(|move s| aorta_types.SlotNo { raw: s }),
+        .None => match env_map.get_cloned_str("validityStart") {
+            .Some(vs) => {
+                let parsed: Option<u64> = (try std.num.parse_u64(vs)).ok()
+                match parsed {
+                    .Some(s) => .Some(aorta_types.SlotNo { raw: s }),
+                    .None => Option.None,
+                }
+            }
+            .None => Option.None,
+        },
+    }
+    let change_str_opt: Option<str> = match root.get("changeAddress") {
+        .Some(v) => v.as_str(),
+        .None => match env_map.get_cloned_str("changeAddress") {
+            .Some(s) => .Some(s),
+            .None => env_map.get_cloned_str("change_address"),
+        },
+    }
+    let change_addr: Option<Vec<u8>> = match change_str_opt {
+        .Some(s) => {
+            let .Some(b) = parse_address_bytes(substitute_arg_str(s, args_map)) else {
+                fail jsonrpc.RpcError.invalid_params("invalid changeAddress")
+            }
+            .Some(b)
+        }
+        .None => .None,
+    }
+    let funding_str_opt: Option<str> = match root.get("fundingAddress") {
+        .Some(v) => v.as_str(),
+        .None => match env_map.get_cloned_str("fundingAddress") {
+            .Some(s) => .Some(s),
+            .None => env_map.get_cloned_str("funding_address"),
+        },
+    }
+    let funding_addr: Option<Vec<u8>> = match funding_str_opt {
+        .Some(s) => {
+            let .Some(b) = parse_address_bytes(substitute_arg_str(s, args_map)) else {
+                fail jsonrpc.RpcError.invalid_params("invalid fundingAddress")
+            }
+            .Some(b)
+        }
+        .None => match change_addr {
+            .Some(ca) => .Some(ca.clone()),
+            .None => .None,
+        },
+    }
+    let body = aorta_codec.TxBody {
+        inputs,
+        outputs,
+        fee: aorta_types.Coin { lovelace: explicit_fee ?? 0u64 },
+        ttl: ttl_opt,
+        validity_interval_start: vis_opt,
+        collateral_inputs: col_inputs,
+        required_signers: req_signers,
+        reference_inputs: ref_inputs,
+    }
+    DraftResolution {
+        tx: aorta_codec.ConwayTx {
+            body,
+            witness_set: aorta_codec.TxWitnessSet.empty(),
+            is_valid: true,
+            auxiliary_data: .None,
+        },
+        funding_addr,
+        change_addr,
+        explicit_fee,
+    }
+}
+
+priv fn extract_string_secure_map(
+    node_opt: Option<std.json.DocNode>,
+    sip_key: std.crypto.SipKey,
+    field_name: str,
+) -> std.SecureMap<str, str> fails { jsonrpc.RpcError } {
+    let out = std.SecureMap.with_key<str, str>(sip_key)
+    let .Some(node) = node_opt else {
+        return out
+    }
+    if node.is_null() {
+        return out
+    }
+    if !node.is_object() {
+        fail jsonrpc.RpcError.invalid_params("${field_name} must be a JSON object")
+    }
+    let fields = node.fields()
+    while fields.next(node) is .Some(fld) {
+        let k = fld.key_str()
+        let v = fld.value
+        if v.as_str() is .Some(sv) {
+            out.insert(k, sv)
+        } else if v.as_u64() is .Some(uv) {
+            out.insert(k, "${uv}")
+        } else if v.as_i64() is .Some(iv) {
+            out.insert(k, "${iv}")
+        } else if v.as_bool() is .Some(bv) {
+            out.insert(k, if bv { "true" } else { "false" })
+        }
+    }
+    out
+}
+
+priv fn handle_trp_resolve(
+    facade: aorta_query.QueryFacade,
+    state_mut: std.sync.Shared<std.sync.Mutex<TrpState>>,
+    params_raw: [u8],
+    has_params: bool,
+) -> str needs { std.sys.Fs, std.sys.Clock } fails { jsonrpc.RpcError } {
+    if !has_params || params_raw.is_empty() {
+        fail jsonrpc.RpcError.invalid_params("trp.resolve requires params")
+    }
+    let doc = try {
+        std.json.Doc.parse_bytes(params_raw)?
+    } catch {
+        std.json.Bad { .. } => fail jsonrpc.RpcError.invalid_params("invalid JSON params"),
+    }
+    let root = doc.root()
+    if !root.is_object() {
+        fail jsonrpc.RpcError.invalid_params("params must be a JSON object")
+    }
+    let sip_key = facade.sip_key()
+    let args_map = extract_string_secure_map(root.get("args"), sip_key, "args")?
+    let env_map = extract_string_secure_map(root.get("env"), sip_key, "env")?
+
+    let tir_node = match root.get("tir") {
+        .Some(n) => n,
+        .None => fail jsonrpc.RpcError.invalid_params("missing required 'tir' field"),
+    }
+    let tip = facade.tip()
+    let pparams = facade.protocol_params()
+
+    let draft: DraftResolution = if tir_node.is_object() {
+        let content = match tir_node.get("content") {
+            .Some(v) => match v.as_str() {
+                .Some(s) => s,
+                .None => fail jsonrpc.RpcError.invalid_params("tir.content must be a string"),
+            },
+            .None => fail jsonrpc.RpcError.invalid_params("tir.content is required"),
+        }
+        let encoding = match tir_node.get("encoding") {
+            .Some(v) => match v.as_str() {
+                .Some(s) => s,
+                .None => fail jsonrpc.RpcError.invalid_params("tir.encoding must be a string"),
+            },
+            .None => "hex",
+        }
+        if tir_node.get("version") is .Some(vn) && !vn.is_null() {
+            if vn.as_str() is .None {
+                fail jsonrpc.RpcError.invalid_params("tir.version must be a string")
+            }
+        }
+        if encoding == "json" {
+            parse_json_tir_draft(std.bytes.of_str(content).view_of(), args_map, env_map)?
+        } else {
+            let .Some(tir_bytes) = decode_envelope_bytes(content, encoding) else {
+                fail jsonrpc.RpcError.invalid_params("invalid tir.content for encoding '${encoding}'")
+            }
+            if decode_tx_bytes_any(tip.current_era, tir_bytes.view_of()) is .Some(decoded_tx) {
+                let fund_opt: Option<Vec<u8>> = match env_map.get_cloned_str("fundingAddress") {
+                    .Some(s) => parse_address_bytes(s),
+                    .None => Option.None,
+                }
+                let chg_opt: Option<Vec<u8>> = match env_map.get_cloned_str("changeAddress") {
+                    .Some(s) => parse_address_bytes(s),
+                    .None => match fund_opt {
+                        .Some(fa) => .Some(fa.clone()),
+                        .None => Option.None,
+                    },
+                }
+                DraftResolution {
+                    tx: decoded_tx,
+                    funding_addr: fund_opt,
+                    change_addr: chg_opt,
+                    explicit_fee: .None,
+                }
+            } else {
+                let trim_s = match (try std.text.from_utf8_slice(tir_bytes.view_of())) {
+                    .Ok(s) => s.trim(),
+                    .Err(_) => fail jsonrpc.RpcError.invalid_params("unrecognized TIR CBOR payload"),
+                }
+                if trim_s.starts_with("{") {
+                    parse_json_tir_draft(tir_bytes.view_of(), args_map, env_map)?
+                } else {
+                    fail jsonrpc.RpcError.invalid_params("unrecognized TIR payload")
+                }
+            }
+        }
+    } else if tir_node.as_str() is .Some(hex_s) {
+        let .Some(tir_bytes) = aorta_codec.parse_hex_bytes(hex_s.trim()) else {
+            fail jsonrpc.RpcError.invalid_params("invalid hex string in tir")
+        }
+        let .Some(decoded_tx) = decode_tx_bytes_any(tip.current_era, tir_bytes.view_of()) else {
+            fail jsonrpc.RpcError.invalid_params("invalid CBOR transaction in tir")
+        }
+        DraftResolution {
+            tx: decoded_tx,
+            funding_addr: .None,
+            change_addr: .None,
+            explicit_fee: .None,
+        }
+    } else {
+        fail jsonrpc.RpcError.invalid_params("tir must be an object or hex string")
+    }
+
+    let tx = draft.tx
+    let cur_slot: u64 = match tip.tip.point {
+        .Origin => 0u64,
+        .Block { slot, .. } => slot.raw,
+    }
+    if tx.body.ttl is .None {
+        if env_map.get_cloned_str("ttl") is .Some(ttl_s) {
+            let ttl_opt: Option<u64> = (try std.num.parse_u64(ttl_s)).ok()
+            if ttl_opt is .Some(ttl_v) {
+                tx.body.ttl = .Some(aorta_types.SlotNo { raw: ttl_v })
+                tx.body.raw_bytes = Vec.new()
+            }
+        } else if tip.current_era == .Shelley {
+            tx.body.ttl = .Some(aorta_types.SlotNo { raw: cur_slot + TRP_DEFAULT_TTL_OFFSET_SLOTS })
+            tx.body.raw_bytes = Vec.new()
+        }
+    }
+
+    let added_funding_change: bool = false
+    let total_input_lovelace: u64 = 0u64
+    let ref_script_bytes: u64 = 0u64
+
+    if tx.body.inputs.is_empty() {
+        let .Some(faddr) = draft.funding_addr else {
+            fail jsonrpc.RpcError.invalid_params("tx has no inputs and no fundingAddress")
+        }
+        let candidates = try {
+            facade.search_utxos_by_address(faddr.view_of(), 256u64)?
+        } catch {
+            cause => fail jsonrpc.RpcError.new(TRP_ERR_RESOLUTION_FAILED, "failed to search UTxOs: ${format_query_error(cause)}"),
+        }
+        if candidates.is_empty() {
+            fail jsonrpc.RpcError.new(TRP_ERR_RESOLUTION_FAILED, "no UTxOs found at fundingAddress")
+        }
+        let required_out: u64 = 0u64
+        for o in tx.body.outputs {
+            required_out += o.value.coin.lovelace
+        }
+        let est_fee = draft.explicit_fee ?? 250_000u64
+        let needed = required_out + est_fee
+        for (uk, txo) in candidates {
+            tx.body.inputs.push(aorta_codec.TxInput { tx_id: uk.tx_id, index: uk.output_index })
+            total_input_lovelace += txo.value.coin.lovelace
+            if txo.script_ref is .Some(sr) {
+                ref_script_bytes += sr.len()
+            }
+            if total_input_lovelace >= needed + pparams.min_utxo_value.lovelace {
+                break
+            }
+        }
+        if total_input_lovelace < required_out {
+            fail jsonrpc.RpcError.new(TRP_ERR_RESOLUTION_FAILED, "insufficient funds at fundingAddress")
+        }
+        let chg_addr = draft.change_addr ?? faddr
+        let change_lovelace = if total_input_lovelace > required_out + est_fee {
+            total_input_lovelace - required_out - est_fee
+        } else {
+            0u64
+        }
+        if change_lovelace >= pparams.min_utxo_value.lovelace {
+            tx.body.outputs.push(aorta_codec.TxOut {
+                address: chg_addr,
+                value: aorta_codec.Value {
+                    coin: aorta_types.Coin { lovelace: change_lovelace },
+                    multi_asset: Vec.new(),
+                },
+                datum: .None,
+                script_ref: .None,
+                format: .Babbage,
+            })
+            added_funding_change = true
+        }
+        tx.body.raw_bytes = Vec.new()
+    } else {
+        let lookup_keys: Vec<aorta_ledger.LedgerUtxoKey> = Vec.with_capacity(
+            tx.body.inputs.len() + tx.body.reference_inputs.len() + tx.body.collateral_inputs.len(),
+        )
+        for inp in tx.body.inputs {
+            lookup_keys.push(aorta_ledger.LedgerUtxoKey.from_input(inp))
+        }
+        for inp in tx.body.reference_inputs {
+            lookup_keys.push(aorta_ledger.LedgerUtxoKey.from_input(inp))
+        }
+        for inp in tx.body.collateral_inputs {
+            lookup_keys.push(aorta_ledger.LedgerUtxoKey.from_input(inp))
+        }
+        let resolved_pairs = try {
+            facade.get_utxos_by_keys(lookup_keys.view_of())?
+        } catch {
+            cause => fail jsonrpc.RpcError.new(TRP_ERR_RESOLUTION_FAILED, "UTxO lookup failed: ${format_query_error(cause)}"),
+        }
+        let found_map = std.SecureMap.with_key<Vec<u8>, aorta_codec.TxOut>(sip_key)
+        for (lk, txo) in resolved_pairs {
+            let kb = std.bytes.Bytes.with_capacity(40u64)
+            kb.push_bytes(lk.tx_id.hash.bytes)
+            kb.push_u64_be(lk.output_index)
+            found_map.insert(kb.into_vec(), txo.clone())
+        }
+        for inp in tx.body.inputs {
+            let kb = std.bytes.Bytes.with_capacity(40u64)
+            kb.push_bytes(inp.tx_id.hash.bytes)
+            kb.push_u64_be(inp.index)
+            let kvec = kb.into_vec()
+            match found_map.index_of_slice_opt(kvec.view_of()) {
+                .None => fail jsonrpc.RpcError.new(
+                    TRP_ERR_RESOLUTION_FAILED,
+                    "unresolved input UTxO: ${inp.tx_id.hash.hex()}#${inp.index}",
+                ),
+                .Some(idx) => {
+                    let txo = found_map.values_view()[idx]
+                    total_input_lovelace += txo.value.coin.lovelace
+                    if txo.script_ref is .Some(sr) {
+                        ref_script_bytes += sr.len()
+                    }
+                }
+            }
+        }
+        for inp in tx.body.reference_inputs {
+            let kb = std.bytes.Bytes.with_capacity(40u64)
+            kb.push_bytes(inp.tx_id.hash.bytes)
+            kb.push_u64_be(inp.index)
+            let kvec = kb.into_vec()
+            match found_map.index_of_slice_opt(kvec.view_of()) {
+                .None => fail jsonrpc.RpcError.new(
+                    TRP_ERR_RESOLUTION_FAILED,
+                    "unresolved reference input UTxO: ${inp.tx_id.hash.hex()}#${inp.index}",
+                ),
+                .Some(idx) => {
+                    let txo = found_map.values_view()[idx]
+                    if txo.script_ref is .Some(sr) {
+                        ref_script_bytes += sr.len()
+                    }
+                }
+            }
+        }
+    }
+
+    let had_zero_fee = tx.body.fee.lovelace == 0u64
+    if !tx.witness_set.redeemers.is_empty() {
+        let needs_eval: bool = for r in tx.witness_set.redeemers {
+            if r.ex_units.mem == 0u64 && r.ex_units.steps == 0u64 {
+                break true
+            }
+        } else {
+            false
+        }
+        if needs_eval {
+            if tx.body.fee.lovelace == 0u64 {
+                let sum_outs: u64 = 0u64
+                for out_item in tx.body.outputs {
+                    sum_outs += out_item.value.coin.lovelace
+                }
+                let eval_fee: u64 = if total_input_lovelace > sum_outs {
+                    total_input_lovelace - sum_outs
+                } else {
+                    300_000u64
+                }
+                tx.body.fee = aorta_types.Coin { lovelace: eval_fee }
+                tx.body.raw_bytes = Vec.new()
+            }
+            let pre_bytes = tx.encode_for_era(tip.current_era)
+            let report = try {
+                facade.eval_tx_unsigned(pre_bytes.view_of())?
+            } catch {
+                cause => fail jsonrpc.RpcError.new(TRP_ERR_EVAL_FAILED, "script evaluation failed: ${format_query_error(cause)}"),
+            }
+            for i in 0u64..tx.witness_set.redeemers.len() {
+                let r = tx.witness_set.redeemers[i]
+                if r.ex_units.mem == 0u64 && r.ex_units.steps == 0u64 {
+                    for er in report.redeemers {
+                        if er.tag == r.tag && er.index == r.index {
+                            tx.witness_set.redeemers[i].ex_units = er.ex_units
+                            break
+                        }
+                    }
+                }
+            }
+            tx.witness_set.raw_bytes = Vec.new()
+            tx.body.raw_bytes = Vec.new()
+        }
+    }
+
+    if draft.explicit_fee is .None && (had_zero_fee || tx.body.fee.lovelace == 0u64 || added_funding_change) {
+        let total_non_change_out: u64 = 0u64
+        let out_limit = if added_funding_change { tx.body.outputs.len() - 1u64 } else { tx.body.outputs.len() }
+        for oi in 0u64..out_limit {
+            total_non_change_out += tx.body.outputs[oi].value.coin.lovelace
+        }
+        for _ in 0u64..3u64 {
+            let wire = tx.encode_for_era(tip.current_era)
+            let min_fee = aorta_ledger.compute_min_tx_fee(
+                pparams,
+                wire.len(),
+                tx.witness_set.redeemers.view_of(),
+                ref_script_bytes,
+            )
+            if added_funding_change {
+                if total_input_lovelace < total_non_change_out + min_fee {
+                    fail jsonrpc.RpcError.new(TRP_ERR_RESOLUTION_FAILED, "insufficient funds to cover min fee ${min_fee}")
+                }
+                let rem = total_input_lovelace - total_non_change_out - min_fee
+                let last_idx = tx.body.outputs.len() - 1u64
+                if rem >= pparams.min_utxo_value.lovelace {
+                    tx.body.outputs[last_idx].value.coin = aorta_types.Coin { lovelace: rem }
+                    tx.body.fee = aorta_types.Coin { lovelace: min_fee }
+                } else {
+                    let shrunk: Vec<aorta_codec.TxOut> = Vec.with_capacity(last_idx)
+                    for oi in 0u64..last_idx {
+                        shrunk.push(tx.body.outputs[oi].clone())
+                    }
+                    tx.body.outputs = move shrunk
+                    added_funding_change = false
+                    tx.body.fee = aorta_types.Coin { lovelace: total_input_lovelace - total_non_change_out }
+                }
+            } else {
+                tx.body.fee = aorta_types.Coin { lovelace: min_fee }
+            }
+            tx.body.raw_bytes = Vec.new()
+        }
+    }
+
+    let final_bytes = tx.encode_for_era(tip.current_era)
+    let tx_id = aorta_ledger.compute_tx_id(tx.body)
+    let tx_hash_hex = tx_id.hash.hex()
+    let ts_ms = now_unix_ms()
+    state_mut.with_mutex(|mut st| {
+        let _ = st.append_log(TrpLogInput {
+            timestamp_ms: ts_ms,
+            method: "trp.resolve",
+            tx_hash: tx_hash_hex.clone(),
+            status: "resolved",
+            message: "resolved tx (${final_bytes.len()} bytes, fee ${tx.body.fee.lovelace})",
+        })
+    })
+
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("hash", tx_hash_hex)
+    w.field_str("tx", std.enc.hex_str(final_bytes.view_of()))
+    w.end_object()
+    w.finish()
+}

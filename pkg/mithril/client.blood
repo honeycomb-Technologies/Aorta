@@ -167,28 +167,29 @@ pub layer MithrilHttpOverClient: MithrilHttp needs { http.Client } {
 
 pub bundle LiveMithrilHttp = { http.DnsLookup, http.Client.Live, MithrilHttpOverClient }
 
-pub fn stream_ancillary_consensus(
+priv fn stream_ancillary_into_extractor(
     url: str,
     max_compressed_bytes: u64,
-) -> ExtractedAncillaryBundle needs { MithrilHttp } fails { MithrilError } {
+    total_timeout_ms: u64,
+    idle_timeout_ms: u64,
+    mut ex: AncillaryStreamExtractor,
+) -> bool needs { MithrilHttp, std.sys.Fs } fails { MithrilError } {
     let stream: MithrilBodyStream = MithrilHttp.open_stream(
         url,
         max_compressed_bytes,
-        600_000u64,
-        30_000u64,
+        total_timeout_ms,
+        idle_timeout_ms,
     )?
     defer MithrilHttp.close_stream(move stream)
 
-    let ex = AncillaryStreamExtractor.new()
     let total_read: u64 = 0u64
     let reached_eof: bool = false
-
     loop {
         let (data, done) = MithrilHttp.read_stream(mut stream, ANCILLARY_STREAM_READ_CHUNK)?
         if !data.is_empty() {
             if data.len() > max_compressed_bytes || total_read > max_compressed_bytes - data.len() {
                 fail MithrilError.ArchiveError {
-                    message: "ancillary stream exceeded max compressed prefix ${max_compressed_bytes} bytes",
+                    message: "ancillary stream exceeded max compressed size ${max_compressed_bytes} bytes",
                 }
             }
             total_read += data.len()
@@ -201,7 +202,32 @@ pub fn stream_ancillary_consensus(
             break
         }
     }
-    ex.finish(reached_eof)?
+    reached_eof
+}
+
+pub fn stream_ancillary_consensus(
+    url: str,
+    max_compressed_bytes: u64,
+) -> ExtractedAncillaryBundle needs { MithrilHttp, std.sys.Fs } fails { MithrilError } {
+    let ex = AncillaryStreamExtractor.new(.StopBeforeTables)
+    let stream_res: Result<bool, MithrilError> = try {
+        Result.Ok(stream_ancillary_into_extractor(
+            url,
+            max_compressed_bytes,
+            600_000u64,
+            30_000u64,
+            mut ex,
+        )?)
+    } catch {
+        err => Result.Err(err),
+    }
+    match move stream_res {
+        .Ok(reached_eof) => ex.finish_bundle(reached_eof)?,
+        .Err(err) => {
+            ex.abort()
+            fail err
+        }
+    }
 }
 
 pub fn stream_ancillary_full(
@@ -213,59 +239,25 @@ pub fn stream_ancillary_full(
     MithrilHttp,
     std.sys.Fs,
 } fails { MithrilError } {
-    let stream: MithrilBodyStream = MithrilHttp.open_stream(
-        url,
-        max_compressed_bytes,
-        1_800_000u64,
-        60_000u64,
-    )?
-    defer MithrilHttp.close_stream(move stream)
-
-    let ex = AncillaryFullStreamExtractor.new(ledger_dir)
-    let total_read: u64 = 0u64
-    let stream_err: Option<MithrilError> = .None
-
-    loop {
-        let read_res: Result<(Vec<u8>, bool), MithrilError> = try {
-            Result.Ok(MithrilHttp.read_stream(mut stream, ANCILLARY_STREAM_READ_CHUNK)?)
-        } catch {
-            err => Result.Err(err),
-        }
-        let (data, done) = match move read_res {
-            .Ok(pair) => move pair,
-            .Err(err) => {
-                stream_err = .Some(err)
-                break
-            }
-        }
-        if !data.is_empty() {
-            if data.len() > max_compressed_bytes || total_read > max_compressed_bytes - data.len() {
-                stream_err = .Some(MithrilError.ArchiveError {
-                    message: "ancillary full stream exceeded max compressed size ${max_compressed_bytes} bytes",
-                })
-                break
-            }
-            total_read += data.len()
-            let push_res: Result<(), MithrilError> = try {
-                ex.push_compressed(data.view_of())?
-                Result.Ok(())
-            } catch {
-                err => Result.Err(err),
-            }
-            if push_res is .Err(err) {
-                stream_err = .Some(err)
-                break
-            }
-        }
-        if done {
-            break
+    let ex = AncillaryStreamExtractor.new(.StreamToBase { ledger_dir: ledger_dir.clone() })
+    let stream_res: Result<bool, MithrilError> = try {
+        Result.Ok(stream_ancillary_into_extractor(
+            url,
+            max_compressed_bytes,
+            1_800_000u64,
+            60_000u64,
+            mut ex,
+        )?)
+    } catch {
+        err => Result.Err(err),
+    }
+    match move stream_res {
+        .Ok(_reached_eof) => ex.finish_full(avk)?,
+        .Err(err) => {
+            ex.abort()
+            fail err
         }
     }
-    if stream_err is .Some(err) {
-        ex.abort()
-        fail err
-    }
-    ex.finish(avk)?
 }
 
 priv fn trim_trailing_slash(url: str) -> str {
@@ -503,8 +495,51 @@ priv fn resolve_ancillary_url(snapshot: CardanoDatabaseSnapshot) -> Option<str> 
 }
 
 priv fn format_chunk_url(template: str, chunk_id: u64) -> str {
-    let padded: str = format_zero_padded_u64(chunk_id, 5u64)
+    let padded: str = aorta_storage.format_zero_padded(chunk_id, 5u64)
     template.replace("{immutable_file_number}", padded)
+}
+
+priv fn import_verified_chunk_blocks(
+    blocks: [VerifiedChunkBlock],
+    byron_slots_per_epoch: u64,
+    consensus_snap_opt: Option<ConsensusLedgerSnapshot>,
+    mut imm_db_opt: Option<aorta_storage.ImmutableDb>,
+    mut blocks_verified: u64,
+    mut conway_blocks_imported: u64,
+    mut last_verified_slot: Option<u64>,
+    mut last_verified_hash_hex: Option<str>,
+    mut saw_ancillary_tip_hash: bool,
+) needs { std.sys.Fs } fails { MithrilError } {
+    for blk in blocks {
+        blocks_verified += 1u64
+        let eff_slot: u64 = blk.effective_slot(byron_slots_per_epoch) ?? blk.entry.slot_or_ebb
+        last_verified_slot = .Some(eff_slot)
+        last_verified_hash_hex = .Some(blk.entry.header_hash.hex())
+        if consensus_snap_opt is .Some(csnap) && blk.entry.header_hash == csnap.tip_hash {
+            saw_ancillary_tip_hash = true
+        }
+        match move imm_db_opt {
+            .Some(imm_db) => {
+                if !imm_db.has_hash(blk.entry.header_hash) {
+                    if blk.to_stored_block_with_byron(byron_slots_per_epoch) is .Some(sb) {
+                        try {
+                            imm_db.append_block(sb)?
+                        } catch {
+                            err => {
+                                imm_db_opt = .Some(imm_db)
+                                fail MithrilError.Storage { err }
+                            },
+                        }
+                        conway_blocks_imported += 1u64
+                    }
+                }
+                imm_db_opt = .Some(imm_db)
+            }
+            .None => {
+                imm_db_opt = .None
+            }
+        }
+    }
 }
 
 priv struct LoadedChunkResult {
@@ -1087,33 +1122,17 @@ pub fn bootstrap_cardano_db(
             chunks_reused += 1u64
         }
         files_verified += 3u64
-        for blk in loaded.blocks {
-            blocks_verified += 1u64
-            let eff_slot: u64 = blk.effective_slot(config.byron_slots_per_epoch) ?? blk.entry.slot_or_ebb
-            last_verified_slot = .Some(eff_slot)
-            last_verified_hash_hex = .Some(blk.entry.header_hash.hex())
-            if consensus_snap_opt is .Some(csnap) && blk.entry.header_hash == csnap.tip_hash {
-                saw_ancillary_tip_hash = true
-            }
-            match move imm_db_opt {
-                .Some(imm_db) => {
-                    if !imm_db.has_hash(blk.entry.header_hash) {
-                        if blk.to_stored_block_with_byron(config.byron_slots_per_epoch) is .Some(sb) {
-                            try {
-                                imm_db.append_block(sb)?
-                            } catch {
-                                err => fail MithrilError.Storage { err },
-                            }
-                            conway_blocks_imported += 1u64
-                        }
-                    }
-                    imm_db_opt = .Some(imm_db)
-                }
-                .None => {
-                    imm_db_opt = .None
-                }
-            }
-        }
+        import_verified_chunk_blocks(
+            loaded.blocks.view_of(),
+            config.byron_slots_per_epoch,
+            consensus_snap_opt,
+            mut imm_db_opt,
+            mut blocks_verified,
+            mut conway_blocks_imported,
+            mut last_verified_slot,
+            mut last_verified_hash_hex,
+            mut saw_ancillary_tip_hash,
+        )?
     }
 
     for cid in (requested_start + 1u64)..(range_end + 1u64) {
@@ -1129,33 +1148,17 @@ pub fn bootstrap_cardano_db(
             chunks_reused += 1u64
         }
         files_verified += 3u64
-        for blk in loaded.blocks {
-            blocks_verified += 1u64
-            let eff_slot: u64 = blk.effective_slot(config.byron_slots_per_epoch) ?? blk.entry.slot_or_ebb
-            last_verified_slot = .Some(eff_slot)
-            last_verified_hash_hex = .Some(blk.entry.header_hash.hex())
-            if consensus_snap_opt is .Some(csnap) && blk.entry.header_hash == csnap.tip_hash {
-                saw_ancillary_tip_hash = true
-            }
-            match move imm_db_opt {
-                .Some(imm_db) => {
-                    if !imm_db.has_hash(blk.entry.header_hash) {
-                        if blk.to_stored_block_with_byron(config.byron_slots_per_epoch) is .Some(sb) {
-                            try {
-                                imm_db.append_block(sb)?
-                            } catch {
-                                err => fail MithrilError.Storage { err },
-                            }
-                            conway_blocks_imported += 1u64
-                        }
-                    }
-                    imm_db_opt = .Some(imm_db)
-                }
-                .None => {
-                    imm_db_opt = .None
-                }
-            }
-        }
+        import_verified_chunk_blocks(
+            loaded.blocks.view_of(),
+            config.byron_slots_per_epoch,
+            consensus_snap_opt,
+            mut imm_db_opt,
+            mut blocks_verified,
+            mut conway_blocks_imported,
+            mut last_verified_slot,
+            mut last_verified_hash_hex,
+            mut saw_ancillary_tip_hash,
+        )?
     }
 
     if ancillary_reused
@@ -1198,79 +1201,20 @@ pub fn bootstrap_cardano_db(
             trio.chunk_bytes.view_of(),
             trio.secondary_bytes.view_of(),
         )?
-        for blk in trailing_blocks {
-            blocks_verified += 1u64
-            let eff_slot: u64 = blk.effective_slot(config.byron_slots_per_epoch) ?? blk.entry.slot_or_ebb
-            last_verified_slot = .Some(eff_slot)
-            last_verified_hash_hex = .Some(blk.entry.header_hash.hex())
-            match move imm_db_opt {
-                .Some(imm_db) => {
-                    if !imm_db.has_hash(blk.entry.header_hash) {
-                        if blk.to_stored_block_with_byron(config.byron_slots_per_epoch) is .Some(sb) {
-                            try {
-                                imm_db.append_block(sb)?
-                            } catch {
-                                err => fail MithrilError.Storage { err },
-                            }
-                            conway_blocks_imported += 1u64
-                        }
-                    }
-                    imm_db_opt = .Some(imm_db)
-                }
-                .None => {
-                    imm_db_opt = .None
-                }
-            }
-        }
+        import_verified_chunk_blocks(
+            trailing_blocks.view_of(),
+            config.byron_slots_per_epoch,
+            .None,
+            mut imm_db_opt,
+            mut blocks_verified,
+            mut conway_blocks_imported,
+            mut last_verified_slot,
+            mut last_verified_hash_hex,
+            mut saw_ancillary_tip_hash,
+        )?
     }
 
-    let anc_verified: bool = consensus_snap_opt is .Some(_)
-    let anc_slot: Option<u64> = match consensus_snap_opt {
-        .Some(cs) => .Some(cs.tip_slot),
-        .None => .None,
-    }
-    let anc_bno: Option<u64> = match consensus_snap_opt {
-        .Some(cs) => .Some(cs.tip_block_no),
-        .None => .None,
-    }
-    let anc_ep: Option<u64> = match consensus_snap_opt {
-        .Some(cs) => .Some(cs.epoch),
-        .None => .None,
-    }
-    let anc_hash: Option<str> = match consensus_snap_opt {
-        .Some(cs) => .Some(cs.tip_hash.hex()),
-        .None => .None,
-    }
-    let anc_pools: u64 = match consensus_snap_opt {
-        .Some(cs) => cs.current_go_pools.len(),
-        .None => 0u64,
-    }
-    let anc_pv: Option<str> = match consensus_snap_opt {
-        .Some(cs) => .Some("${cs.protocol_version.major}.${cs.protocol_version.minor}"),
-        .None => .None,
-    }
-
-    let utxo_tables_hydrated: bool = full_snap_opt is .Some(_)
-    let utxo_base_count: u64 = match full_snap_opt {
-        .Some(fs) => fs.utxo_base_count,
-        .None => 0u64,
-    }
-    let utxo_base_total_lovelace: u64 = match full_snap_opt {
-        .Some(fs) => fs.utxo_base_total_lovelace,
-        .None => 0u64,
-    }
-    let acct_base_count: u64 = match full_snap_opt {
-        .Some(fs) => fs.acct_base_count,
-        .None => 0u64,
-    }
-    let drep_base_count: u64 = match full_snap_opt {
-        .Some(fs) => fs.drep_base_count,
-        .None => 0u64,
-    }
-    let rew_base_count: u64 = match full_snap_opt {
-        .Some(fs) => fs.rew_base_count,
-        .None => 0u64,
-    }
+    let anc_metrics = AncillaryBootstrapMetrics.from_snapshots(consensus_snap_opt, full_snap_opt)
 
     let state = MithrilBootstrapState {
         snapshot_hash: snapshot.hash.clone(),
@@ -1288,19 +1232,19 @@ pub fn bootstrap_cardano_db(
         conway_blocks_imported,
         last_verified_slot,
         last_verified_hash_hex: last_verified_hash_hex.clone(),
-        ancillary_verified: anc_verified,
-        ancillary_ledger_slot: anc_slot,
-        ancillary_ledger_block_no: anc_bno,
-        ancillary_ledger_epoch: anc_ep,
-        ancillary_ledger_hash_hex: anc_hash.clone(),
-        ancillary_go_pools: anc_pools,
-        ancillary_protocol_version: anc_pv.clone(),
-        utxo_tables_hydrated,
-        utxo_base_count,
-        utxo_base_total_lovelace,
-        acct_base_count,
-        drep_base_count,
-        rew_base_count,
+        ancillary_verified: anc_metrics.ancillary_verified,
+        ancillary_ledger_slot: anc_metrics.ancillary_ledger_slot,
+        ancillary_ledger_block_no: anc_metrics.ancillary_ledger_block_no,
+        ancillary_ledger_epoch: anc_metrics.ancillary_ledger_epoch,
+        ancillary_ledger_hash_hex: anc_metrics.ancillary_ledger_hash_hex.clone(),
+        ancillary_go_pools: anc_metrics.ancillary_go_pools,
+        ancillary_protocol_version: anc_metrics.ancillary_protocol_version.clone(),
+        utxo_tables_hydrated: anc_metrics.utxo_tables_hydrated,
+        utxo_base_count: anc_metrics.utxo_base_count,
+        utxo_base_total_lovelace: anc_metrics.utxo_base_total_lovelace,
+        acct_base_count: anc_metrics.acct_base_count,
+        drep_base_count: anc_metrics.drep_base_count,
+        rew_base_count: anc_metrics.rew_base_count,
     }
     let state_json: str = encode_bootstrap_state_json(state)
     fs_write_atomic(std.path.join(mithril_dir, "state.json"), std.bytes.of_str(state_json).view_of())?
@@ -1331,20 +1275,20 @@ pub fn bootstrap_cardano_db(
         last_verified_slot,
         last_verified_hash_hex,
         mithril_dir,
-        ancillary_verified: anc_verified,
+        ancillary_verified: anc_metrics.ancillary_verified,
         ancillary_reused,
         ancillary_compressed_bytes_read,
-        ancillary_ledger_slot: anc_slot,
-        ancillary_ledger_block_no: anc_bno,
-        ancillary_ledger_epoch: anc_ep,
-        ancillary_ledger_hash_hex: anc_hash,
-        ancillary_go_pools: anc_pools,
-        ancillary_protocol_version: anc_pv,
-        utxo_tables_hydrated,
-        utxo_base_count,
-        utxo_base_total_lovelace,
-        acct_base_count,
-        drep_base_count,
-        rew_base_count,
+        ancillary_ledger_slot: anc_metrics.ancillary_ledger_slot,
+        ancillary_ledger_block_no: anc_metrics.ancillary_ledger_block_no,
+        ancillary_ledger_epoch: anc_metrics.ancillary_ledger_epoch,
+        ancillary_ledger_hash_hex: anc_metrics.ancillary_ledger_hash_hex,
+        ancillary_go_pools: anc_metrics.ancillary_go_pools,
+        ancillary_protocol_version: anc_metrics.ancillary_protocol_version,
+        utxo_tables_hydrated: anc_metrics.utxo_tables_hydrated,
+        utxo_base_count: anc_metrics.utxo_base_count,
+        utxo_base_total_lovelace: anc_metrics.utxo_base_total_lovelace,
+        acct_base_count: anc_metrics.acct_base_count,
+        drep_base_count: anc_metrics.drep_base_count,
+        rew_base_count: anc_metrics.rew_base_count,
     }
 }

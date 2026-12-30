@@ -1,0 +1,816 @@
+namespace aorta
+
+priv const NTC_WORKER_COUNT: u64 = 6u64
+priv const NTC_ACCEPT_QUEUE_CAP: u64 = 32u64
+priv const NTC_ACCEPT_TOKEN: std.sys.Token = std.sys.Token { raw: 102u64 }
+
+priv fn try_acquire_heavy_scan_permit(
+    handles: NodeQueryHandles,
+) -> Option<aorta_query.HeavyScanPermit> needs { std.sys.Clock } {
+    let lim = aorta_query.HeavyScanLimiter.from_atomic(
+        handles.heavy_scan_inflight.share(),
+        handles.max_concurrent_heavy_scans,
+        aorta_query.DEFAULT_HEAVY_SCAN_QUEUE_MS,
+        handles.heavy_scan_limit,
+    )
+    defer lim.release()
+    (try lim.acquire()).ok()
+}
+
+priv fn tx_out_matches_any_addr(tx_out: aorta_codec.TxOut, addresses: [Vec<u8>]) -> bool {
+    for target_addr in addresses {
+        if slice_eq(tx_out.address.view_of(), target_addr.view_of()) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn scan_base_utxos_filtered(
+    handles: NodeQueryHandles,
+    filter_by_addrs: bool,
+    addresses: [Vec<u8>],
+    cap_limit: u64,
+) -> Vec<(aorta_ledger.LedgerUtxoKey, aorta_codec.TxOut)> needs { std.sys.Fs } {
+    let scan_cap: u64 = if cap_limit > 0u64 {
+        cap_limit
+    } else if handles.heavy_scan_limit > 0u64 {
+        handles.heavy_scan_limit
+    } else {
+        aorta_query.DEFAULT_MAX_SCAN_ITEMS
+    }
+    if filter_by_addrs && handles.enable_live_tags && !handles.is_block_producer {
+        let addr_vec: Vec<Vec<u8>> = Vec.with_capacity(addresses.len())
+        for a in addresses {
+            let copy: Vec<u8> = Vec.with_capacity(a.len())
+            for b in a.view_of() {
+                copy.push(b)
+            }
+            addr_vec.push(copy)
+        }
+        if rpc_call(handles.cmd_sink, addr_vec, |move addrs, move reply| .QueryStateTagUtxos {
+            addresses: addrs,
+            limit: scan_cap,
+            reply,
+        }) is .Some(tag_hits) {
+            return tag_hits
+        }
+    }
+    let (mode, skip_utxos, found): (
+        aorta_ledger.LedgerMode,
+        std.Set<aorta_ledger.LedgerUtxoKey>,
+        Vec<(aorta_ledger.LedgerUtxoKey, aorta_codec.TxOut)>,
+    ) = handles.live_overlay.with_mutex(|m| {
+        let sks = m.spent.clone()
+        let out: Vec<(aorta_ledger.LedgerUtxoKey, aorta_codec.TxOut)> = Vec.new()
+        m.utxos.for_each(|k: aorta_ledger.LedgerUtxoKey, tx_out: aorta_codec.TxOut| {
+            let _ = sks.insert(k)
+            if out.len() < scan_cap {
+                if !filter_by_addrs || tx_out_matches_any_addr(tx_out, addresses) {
+                    out.push((k, tx_out.clone()))
+                }
+            }
+        })
+        (m.ledger_mode, sks, out)
+    })
+    if mode == .DiskBackedFull && found.len() < scan_cap {
+        if (try aorta_storage.ReadOnlyBaseReaders.open(handles.ledger_dir)) is .Ok(ro) {
+            if ro.utxo_base is .Some(ub) {
+                let _ = (try ub.scan_each_while(|k34: [u8], mp_bytes: [u8]| -> bool {
+                    if found.len() >= scan_cap {
+                        return false
+                    }
+                    if k34.len == 34u64 {
+                        let h: [u8; 32] = [0u8; 32]
+                        for i in 0u64..32u64 {
+                            h[i] = k34[i]
+                        }
+                        let ix: u64 = ((k34[32].to_u64()) << 8u64) | k34[33].to_u64()
+                        let lk = aorta_ledger.LedgerUtxoKey {
+                            tx_id: aorta_types.TxId { hash: aorta_types.Hash32 { bytes: h } },
+                            output_index: ix,
+                        }
+                        if !skip_utxos.contains(lk) {
+                            if (try aorta_storage.decode_base_utxo_txout(mp_bytes)) is .Ok(tx_out) {
+                                if !filter_by_addrs || tx_out_matches_any_addr(tx_out, addresses) {
+                                    let _ = skip_utxos.insert(lk)
+                                    found.push((lk, tx_out))
+                                }
+                            }
+                        }
+                    }
+                    true
+                })).ok()
+            }
+            ro.close_quiet()
+        }
+    }
+    found
+}
+
+priv fn nonblocking_query_utxos_by_txins(
+    handles: NodeQueryHandles,
+    tx_ins: [aorta_ouroboros.RawTxIn],
+) -> Vec<(aorta_ledger.LedgerUtxoKey, aorta_codec.TxOut)> needs { std.sys.Fs } {
+    let (mode, missing, found): (
+        aorta_ledger.LedgerMode,
+        Vec<aorta_ledger.LedgerUtxoKey>,
+        Vec<(aorta_ledger.LedgerUtxoKey, aorta_codec.TxOut)>,
+    ) = handles.live_overlay.with_mutex(|m| {
+        let out: Vec<(aorta_ledger.LedgerUtxoKey, aorta_codec.TxOut)> = Vec.new()
+        let rem: Vec<aorta_ledger.LedgerUtxoKey> = Vec.new()
+        for ti in tx_ins {
+            let lk = aorta_ledger.LedgerUtxoKey {
+                tx_id: ti.tx_id,
+                output_index: ti.index,
+            }
+            if m.utxos.get_cloned(lk) is .Some(tx_out) {
+                out.push((lk, tx_out))
+            } else if m.ledger_mode == .DiskBackedFull && !m.spent.contains(lk) {
+                rem.push(lk)
+            }
+        }
+        (m.ledger_mode, rem, out)
+    })
+    if mode == .DiskBackedFull && !missing.is_empty() {
+        if (try aorta_storage.ReadOnlyBaseReaders.open(handles.ledger_dir)) is .Ok(ro) {
+            if ro.utxo_base is .Some(ub) {
+                for lk in missing {
+                    let sk = aorta_storage.UtxoKey {
+                        tx_id: lk.tx_id,
+                        output_index: lk.output_index,
+                    }
+                    if aorta_storage.encode_utxo_base_key(sk) is .Some(k34) {
+                        let kbuf: Vec<u8> = Vec.with_capacity(34u64)
+                        for ki in 0u64..34u64 {
+                            kbuf.push(k34[ki])
+                        }
+                        if (try ub.get(kbuf.view_of())) is .Ok(.Some(mp_bytes)) {
+                            if (try aorta_storage.decode_base_utxo_txout(mp_bytes.view_of())) is .Ok(tx_out) {
+                                found.push((lk, tx_out))
+                            }
+                        }
+                    }
+                }
+            }
+            ro.close_quiet()
+        }
+    }
+    found
+}
+
+priv fn try_answer_local_query_nonblocking(
+    handles_opt: Option<NodeQueryHandles>,
+    query_cbor: [u8],
+    query_version: u8,
+) -> Option<Vec<u8>> needs { std.sys.Fs, std.sys.Clock } {
+    let .Some(handles) = handles_opt else {
+        return .None
+    }
+    let q_res: Result<aorta_ouroboros.HfcLocalQuery, aorta_types.CodecError> = try {
+        Result.Ok(aorta_ouroboros.HfcLocalQuery.decode_cbor_with_version(query_cbor, query_version)?)
+    } catch {
+        err => Result.Err(err),
+    }
+    let .Ok(hfc_q) = move q_res else {
+        return .None
+    }
+    match move hfc_q {
+        .GetSystemStart => {
+            let sys_ns = handles.tip_view.with_mutex(|tv| tv.system_start_ns)
+            let (year, doy, ps) = unix_ns_to_system_start(sys_ns)
+            .Some(aorta_ouroboros.encode_system_start_result(year, doy, ps))
+        }
+        .GetChainBlockNo => {
+            let bno_opt: Option<u64> = handles.tip_view.with_mutex(|tv| match tv.tip.point {
+                .Origin => .None,
+                .Block { .. } => .Some(tv.tip.block_no.raw),
+            })
+            .Some(aorta_ouroboros.encode_chain_block_no_result(bno_opt))
+        }
+        .GetChainPoint => {
+            let pt = handles.tip_view.with_mutex(|tv| tv.tip.point)
+            .Some(aorta_ouroboros.encode_chain_point_result(pt))
+        }
+        .GetCurrentEra => {
+            let cur_era = handles.tip_view.with_mutex(|tv| tv.current_era)
+            let enc = cbor.Encoder.new()
+            enc.u64(era_hfc_id(cur_era))
+            .Some(enc.finish())
+        }
+        .GetEraHistory => {
+            let eh = handles.tip_view.with_mutex(|tv| tv.era_history.clone())
+            let eras = aorta_ouroboros.era_bounds_to_hfc_summaries(eh.view_of())
+            .Some(aorta_ouroboros.encode_era_history_result(eras.view_of(), query_version))
+        }
+        .GetEraStart { era_id } => {
+            let eh = handles.tip_view.with_mutex(|tv| tv.era_history.clone())
+            let eras = aorta_ouroboros.era_bounds_to_hfc_summaries(eh.view_of())
+            let b_opt: Option<aorta_ouroboros.HfcBound> = if era_id < eras.len() {
+                .Some(eras[era_id].start)
+            } else {
+                .None
+            }
+            .Some(aorta_ouroboros.encode_era_start_result(b_opt, query_version))
+        }
+        .EraBlockQuery { era_id, cbor_wrapped, query } => {
+            let cur_era_id = handles.tip_view.with_mutex(|tv| era_hfc_id(tv.current_era))
+            if era_id != cur_era_id {
+                return .Some(aorta_ouroboros.encode_hf_mismatch_result(era_id, cur_era_id))
+            }
+            let inner_opt: Option<Vec<u8>> = match move query {
+                .GetLedgerTip => {
+                    let pt = handles.tip_view.with_mutex(|tv| tv.tip.point)
+                    let enc = cbor.Encoder.new()
+                    aorta_ouroboros.encode_point_into(mut enc, pt)
+                    .Some(enc.finish())
+                }
+                .GetEpochNo => {
+                    let ep = handles.tip_view.with_mutex(|tv| tv.current_epoch.raw)
+                    let enc = cbor.Encoder.new()
+                    enc.u64(ep)
+                    .Some(enc.finish())
+                }
+                .GetCurrentPParams => {
+                    let pp = handles.live_overlay.with_mutex(|m| m.pparams.clone())
+                    let enc = cbor.Encoder.new()
+                    encode_conway_pparams_into(pp, mut enc)
+                    .Some(enc.finish())
+                }
+                .GetUTxOByAddress { addresses } => {
+                    match try_acquire_heavy_scan_permit(handles) {
+                        .None => {
+                            let empty: [(aorta_ledger.LedgerUtxoKey, aorta_codec.TxOut); 0] = []
+                            .Some(encode_utxo_entries_cbor(empty))
+                        }
+                        .Some(permit) => {
+                            let cap = permit.max_scan_items()
+                            defer permit.release()
+                            let hits = scan_base_utxos_filtered(handles, true, addresses.view_of(), cap)
+                            .Some(encode_utxo_entries_cbor(hits.view_of()))
+                        }
+                    }
+                }
+                .GetUTxOWhole => {
+                    match try_acquire_heavy_scan_permit(handles) {
+                        .None => {
+                            let empty: [(aorta_ledger.LedgerUtxoKey, aorta_codec.TxOut); 0] = []
+                            .Some(encode_utxo_entries_cbor(empty))
+                        }
+                        .Some(permit) => {
+                            let cap = permit.max_scan_items()
+                            defer permit.release()
+                            let empty_addrs: [Vec<u8>; 0] = []
+                            let hits = scan_base_utxos_filtered(handles, false, empty_addrs, cap)
+                            .Some(encode_utxo_entries_cbor(hits.view_of()))
+                        }
+                    }
+                }
+                .GetUTxOByTxIn { tx_ins } => {
+                    match try_acquire_heavy_scan_permit(handles) {
+                        .None => {
+                            let empty: [(aorta_ledger.LedgerUtxoKey, aorta_codec.TxOut); 0] = []
+                            .Some(encode_utxo_entries_cbor(empty))
+                        }
+                        .Some(permit) => {
+                            defer permit.release()
+                            let hits = nonblocking_query_utxos_by_txins(handles, tx_ins.view_of())
+                            .Some(encode_utxo_entries_cbor(hits.view_of()))
+                        }
+                    }
+                }
+                _ => .None,
+            }
+            match move inner_opt {
+                .Some(inner_raw) => {
+                    let payload: Vec<u8> = if cbor_wrapped {
+                        aorta_ouroboros.encode_cbor_wrapped_result(inner_raw.view_of())
+                    } else {
+                        inner_raw
+                    }
+                    .Some(aorta_ouroboros.encode_hf_right_result(payload.view_of()))
+                }
+                .None => .None,
+            }
+        }
+        _ => .None,
+    }
+}
+
+priv fn decode_u64_cbor_opt(raw: [u8]) -> Option<u64> {
+    let res: Result<u64, cbor.Error> = try {
+        let dec = cbor.Decoder.new(raw, cbor.Options.standard())?
+        Result.Ok(dec.u64(raw)?)
+    } catch {
+        err => Result.Err(err),
+    }
+    match res {
+        .Ok(v) => .Some(v),
+        .Err(_) => .None,
+    }
+}
+
+priv fn rpc_get_current_era_u16(sink: std.sync.Sink<NodeCommand>) -> u16 {
+    let q = aorta_ouroboros.encode_hfc_get_current_era_query()
+    match rpc_local_query_with_version(sink, move q, 2u8) {
+        .Some(raw) => match decode_u64_cbor_opt(raw.view_of()) {
+            .Some(v) => v.to_u16(),
+            .None => 6u16,
+        },
+        .None => 6u16,
+    }
+}
+
+priv fn push_ntc_chainsync_step(
+    mut bearer: aorta_net.MuxBearer,
+    mut lcs_srv: aorta_net.ChainSyncServerSession,
+    cmd_sink: std.sync.Sink<NodeCommand>,
+    mut lcs_cursor: aorta_types.Point,
+    mut lcs_awaiting: bool,
+) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let .Some(reply) = rpc_next_header(cmd_sink, lcs_cursor) else { return false }
+    let s_res: Result<(), aorta_net.NetError> = try {
+        match move reply.step {
+            .RollForward { hfc_header_cbor, next_point, tip } => {
+                let blk_payload: Vec<u8> = match rpc_block_range(cmd_sink, next_point, next_point) {
+                    .Some(blks) if !blks.is_empty() => aorta_ouroboros.wrap_hfc_serialised_block(blks[0u64].view_of()),
+                    _ => aorta_ouroboros.wrap_hfc_serialised_block(hfc_header_cbor.view_of()),
+                }
+                lcs_cursor = next_point
+                lcs_awaiting = false
+                lcs_srv.send_roll_forward(mut bearer, move blk_payload, tip)?
+            }
+            .RollBackward { point, tip } => {
+                lcs_cursor = point
+                lcs_awaiting = false
+                lcs_srv.send_roll_backward(mut bearer, point, tip)?
+            }
+            .AtTip { .. } => {
+                if !lcs_awaiting {
+                    lcs_awaiting = true
+                    lcs_srv.send_await_reply(mut bearer)?
+                }
+            }
+        }
+        Result.Ok(())
+    } catch {
+        err => Result.Err(err),
+    }
+    s_res is .Ok(())
+}
+
+priv fn push_ntc_ltm_await_step(
+    mut bearer: aorta_net.MuxBearer,
+    mut ltm_srv: aorta_net.LocalTxMonitorServerSession,
+    cmd_sink: std.sync.Sink<NodeCommand>,
+    mut ltm_snap: Option<MempoolSnapReply>,
+    mut ltm_idx: u64,
+    mut ltm_awaiting: bool,
+) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if !ltm_awaiting {
+        return true
+    }
+    let .Some(snap) = rpc_mempool_snap(cmd_sink) else { return false }
+    let changed: bool = match ltm_snap {
+        .None => true,
+        .Some(prev) => snap.revision != prev.revision || snap.slot != prev.slot || snap.tx_count != prev.tx_count,
+    }
+    if !changed {
+        return true
+    }
+    let snap_slot = snap.slot
+    ltm_snap = .Some(snap)
+    ltm_idx = 0u64
+    ltm_awaiting = false
+    let s_res: Result<(), aorta_net.NetError> = try {
+        ltm_srv.send_acquired(mut bearer, snap_slot)?
+        Result.Ok(())
+    } catch {
+        err => Result.Err(err),
+    }
+    s_res is .Ok(())
+}
+
+priv fn handle_ntc_lsq_acquire(
+    mut bearer: aorta_net.MuxBearer,
+    mut lsq_srv: aorta_net.LocalStateQueryServerSession,
+    cmd_sink: std.sync.Sink<NodeCommand>,
+    mut lsq_pin_id: Option<u64>,
+    mut lsq_pinned_pt: Option<aorta_types.Point>,
+    target: LsqAcquireTarget,
+) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if lsq_pin_id is .Some(old_pid) {
+        rpc_lsq_release_pin(cmd_sink, old_pid)
+        lsq_pin_id = .None
+        lsq_pinned_pt = .None
+    }
+    let .Some(acq_res) = rpc_call(cmd_sink, target, |move t, move reply| .LsqAcquirePin { target: t, reply }) else {
+        return false
+    }
+    let s_res: Result<(), aorta_net.NetError> = try {
+        match acq_res {
+            .Ok((new_pid, acquired_pt)) => {
+                lsq_pin_id = .Some(new_pid)
+                lsq_pinned_pt = .Some(acquired_pt)
+                lsq_srv.send_acquired_at(mut bearer, acquired_pt)?
+            }
+            .Err(failure) => {
+                lsq_srv.send_failure(mut bearer, failure)?
+            }
+        }
+        Result.Ok(())
+    } catch {
+        err => Result.Err(err),
+    }
+    s_res is .Ok(_)
+}
+
+priv struct NtcPoolCtx {
+    magic: aorta_types.NetworkMagic,
+    cmd_sink: std.sync.Sink<NodeCommand>,
+    query_handles_opt: Option<NodeQueryHandles>,
+}
+
+priv fn ntc_pool_ctx_share(ctx: NtcPoolCtx) -> NtcPoolCtx {
+    let qh_opt: Option<NodeQueryHandles> = match ctx.query_handles_opt {
+        .Some(qh) => .Some(qh.share()),
+        .None => .None,
+    }
+    NtcPoolCtx {
+        magic: ctx.magic,
+        cmd_sink: std.sync.Sink.share(ctx.cmd_sink),
+        query_handles_opt: qh_opt,
+    }
+}
+
+priv fn ntc_pool_ctx_release(move ctx: NtcPoolCtx) {
+    let NtcPoolCtx { cmd_sink, query_handles_opt, .. } = move ctx
+    std.sync.Sink.release(move cmd_sink)
+    if move query_handles_opt is .Some(qh_rel) {
+        qh_rel.release()
+    }
+}
+
+priv fn handle_ntc_connection(
+    move fd: std.os.Fd,
+    ctx: NtcPoolCtx,
+    shutdown_flag: std.sync.Atomic<u64>,
+) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let magic = ctx.magic
+    let cmd_sink = ctx.cmd_sink
+
+    let ntc_data = aorta_ouroboros.NtcVersionData {
+        network_magic: magic,
+        query: false,
+    }
+    let offers = aorta_ouroboros.server_ntc_offers(ntc_data)
+    let accept_res: Result<(aorta_net.MuxBearer, aorta_net.NegotiatedNtc), aorta_net.NetError> = try {
+        Result.Ok(aorta_net.accept_ntc(move fd, offers.view_of(), .Some(RUNTIME_HANDSHAKE_TIMEOUT_NS))?)
+    } catch {
+        err => Result.Err(err),
+    }
+    let .Ok((bearer, neg_ntc)) = move accept_res else { return () }
+    defer aorta_net.MuxBearer.close_quiet(move bearer)
+    let query_version: u8 = if neg_ntc.version >= aorta_ouroboros.NTC_V23 { 3u8 } else { 2u8 }
+
+    let protos: [aorta_ouroboros.MiniProtocolId; 4] = [
+        .LocalChainSync,
+        .LocalTxSubmission,
+        .LocalStateQuery,
+        .LocalTxMonitor,
+    ]
+    let lcs_srv = aorta_net.ChainSyncServerSession.new_ntc().with_timeout(.Some(RUNTIME_RPC_TIMEOUT_NS))
+    let lts_srv = aorta_net.LocalTxSubmissionServerSession.new().with_timeout(.Some(RUNTIME_RPC_TIMEOUT_NS))
+    let lsq_srv = aorta_net.LocalStateQueryServerSession.new_unbounded_idle(.Some(RUNTIME_RPC_TIMEOUT_NS))
+    let ltm_srv = aorta_net.LocalTxMonitorServerSession.new().with_timeout(.Some(RUNTIME_RPC_TIMEOUT_NS))
+    let lcs_cursor: aorta_types.Point = .Origin
+    let lcs_awaiting: bool = false
+    let lsq_pin_id: Option<u64> = .None
+    let lsq_pinned_pt: Option<aorta_types.Point> = .None
+    let lsq_is_bp: bool = if ctx.query_handles_opt is .Some(h) {
+        h.is_block_producer
+    } else {
+        false
+    }
+    defer {
+        if lsq_pin_id is .Some(pid) {
+            rpc_lsq_release_pin(cmd_sink, pid)
+        }
+    }
+    let ltm_snap: Option<MempoolSnapReply> = .None
+    let ltm_idx: u64 = 0u64
+    let ltm_awaiting: bool = false
+
+    while shutdown_flag.load(.Relaxed) == 0u64 {
+        if lcs_awaiting {
+            if !push_ntc_chainsync_step(mut bearer, mut lcs_srv, cmd_sink, mut lcs_cursor, mut lcs_awaiting) {
+                break
+            }
+        }
+        if ltm_awaiting {
+            if !push_ntc_ltm_await_step(mut bearer, mut ltm_srv, cmd_sink, mut ltm_snap, mut ltm_idx, mut ltm_awaiting) {
+                break
+            }
+        }
+        let poll_ns: u64 = if lcs_awaiting || ltm_awaiting { 100_000_000u64 } else { RUNTIME_NET_STEP_NS }
+        let ready_res: Result<aorta_ouroboros.MiniProtocolId, aorta_net.NetError> = try {
+            Result.Ok(bearer.wait_ready_proto(protos, .Some(poll_ns))?)
+        } catch {
+            err => Result.Err(err),
+        }
+        let ready: aorta_ouroboros.MiniProtocolId = match ready_res {
+            .Ok(p) => p,
+            .Err(.Timeout) => continue,
+            .Err(_) => break,
+        }
+
+        match ready {
+            .LocalTxSubmission => {
+                let req_res: Result<aorta_net.LocalTxSubmitRequest, aorta_net.NetError> = try {
+                    Result.Ok(lts_srv.recv_submit(mut bearer)?)
+                } catch {
+                    err => Result.Err(err),
+                }
+                let .Ok(req) = req_res else { break }
+                match move req {
+                    .SubmitTx { era_id, tx_cbor } => {
+                        let .Some(res) = rpc_submit_tx(cmd_sink, era_id, move tx_cbor) else { break }
+                        let s_res: Result<(), aorta_net.NetError> = try {
+                            match res {
+                                .Ok(_) => lts_srv.accept(mut bearer)?,
+                                .Err(reason) => {
+                                    let cur_era_u16 = rpc_get_current_era_u16(cmd_sink)
+                                    let reject_cbor: Vec<u8> = if era_id != cur_era_u16 {
+                                        aorta_ouroboros.encode_apply_tx_err_wrong_era(era_id, cur_era_u16)
+                                    } else {
+                                        aorta_ouroboros.encode_apply_tx_err_for_era_mempool(cur_era_u16, reason)
+                                    }
+                                    lts_srv.reject(mut bearer, move reject_cbor)?
+                                }
+                            }
+                            Result.Ok(())
+                        } catch {
+                            err => Result.Err(err),
+                        }
+                        if s_res is .Err(_) { break }
+                    }
+                    .Done => {
+                        lts_srv = aorta_net.LocalTxSubmissionServerSession.new().with_timeout(.Some(RUNTIME_RPC_TIMEOUT_NS))
+                    }
+                }
+            }
+            .LocalStateQuery => {
+                let req_res: Result<aorta_net.LocalStateQueryRequest, aorta_net.NetError> = try {
+                    Result.Ok(lsq_srv.recv_request(mut bearer)?)
+                } catch {
+                    err => Result.Err(err),
+                }
+                let .Ok(req) = req_res else { break }
+                match move req {
+                    .Acquire { point } | .ReAcquire { point } => {
+                        if !handle_ntc_lsq_acquire(mut bearer, mut lsq_srv, cmd_sink, mut lsq_pin_id, mut lsq_pinned_pt, .Point { point }) {
+                            break
+                        }
+                    }
+                    .AcquireVolatileTip | .ReAcquireVolatileTip => {
+                        if !handle_ntc_lsq_acquire(mut bearer, mut lsq_srv, cmd_sink, mut lsq_pin_id, mut lsq_pinned_pt, .VolatileTip) {
+                            break
+                        }
+                    }
+                    .AcquireImmutableTip | .ReAcquireImmutableTip => {
+                        if !handle_ntc_lsq_acquire(mut bearer, mut lsq_srv, cmd_sink, mut lsq_pin_id, mut lsq_pinned_pt, .ImmutableTip) {
+                            break
+                        }
+                    }
+                    .Query { query_cbor } => {
+                        let use_nonblocking: bool = match lsq_pin_id {
+                            .None => true,
+                            .Some(_) => if lsq_is_bp {
+                                true
+                            } else if ctx.query_handles_opt is .Some(h) && lsq_pinned_pt is .Some(pinned) {
+                                h.tip_view.with_mutex(|tv| tv.tip.point == pinned)
+                            } else {
+                                false
+                            },
+                        }
+                        let nb_opt: Option<Vec<u8>> = if use_nonblocking {
+                            try_answer_local_query_nonblocking(ctx.query_handles_opt, query_cbor.view_of(), query_version)
+                        } else {
+                            .None
+                        }
+                        let resp_opt: Option<Vec<u8>> = match move nb_opt {
+                            .Some(r) => .Some(r),
+                            .None => match lsq_pin_id {
+                                .Some(pid) => rpc_call_opt(cmd_sink, query_cbor, |move qc, move reply| .LsqQueryPin {
+                                    pin_id: pid,
+                                    query_cbor: qc,
+                                    query_version,
+                                    reply,
+                                }),
+                                .None => rpc_local_query_with_version(cmd_sink, move query_cbor, query_version),
+                            },
+                        }
+                        let .Some(resp) = move resp_opt else { break }
+                        let s_res: Result<(), aorta_net.NetError> = try {
+                            lsq_srv.send_result(mut bearer, move resp)?
+                            Result.Ok(())
+                        } catch {
+                            err => Result.Err(err),
+                        }
+                        if s_res is .Err(_) { break }
+                    }
+                    .Release => {
+                        if lsq_pin_id is .Some(old_pid) {
+                            rpc_lsq_release_pin(cmd_sink, old_pid)
+                            lsq_pin_id = .None
+                            lsq_pinned_pt = .None
+                        }
+                    }
+                    .Done => {
+                        if lsq_pin_id is .Some(old_pid) {
+                            rpc_lsq_release_pin(cmd_sink, old_pid)
+                            lsq_pin_id = .None
+                            lsq_pinned_pt = .None
+                        }
+                        lsq_srv = aorta_net.LocalStateQueryServerSession.new_unbounded_idle(.Some(RUNTIME_RPC_TIMEOUT_NS))
+                    }
+                }
+            }
+            .LocalTxMonitor => {
+                let req_res: Result<aorta_net.LocalTxMonitorRequest, aorta_net.NetError> = try {
+                    Result.Ok(ltm_srv.recv_request(mut bearer)?)
+                } catch {
+                    err => Result.Err(err),
+                }
+                let .Ok(req) = req_res else { break }
+                match req {
+                    .Acquire => {
+                        let .Some(snap) = rpc_mempool_snap(cmd_sink) else { break }
+                        let should_send_now: bool = match ltm_snap {
+                            .None => true,
+                            .Some(prev) => snap.revision != prev.revision || snap.slot != prev.slot || snap.tx_count != prev.tx_count,
+                        }
+                        if should_send_now {
+                            let snap_slot = snap.slot
+                            ltm_snap = .Some(snap)
+                            ltm_idx = 0u64
+                            ltm_awaiting = false
+                            let s_res: Result<(), aorta_net.NetError> = try {
+                                ltm_srv.send_acquired(mut bearer, snap_slot)?
+                                Result.Ok(())
+                            } catch {
+                                err => Result.Err(err),
+                            }
+                            if s_res is .Err(_) { break }
+                        } else {
+                            ltm_awaiting = true
+                        }
+                    }
+                    .Release => {
+                        ltm_snap = .None
+                        ltm_idx = 0u64
+                        ltm_awaiting = false
+                    }
+                    .GetSizes => {
+                        let sizes = match ltm_snap {
+                            .Some(snap) => aorta_ouroboros.MempoolSizes {
+                                capacity: snap.capacity_bytes,
+                                size: snap.size_bytes,
+                                num_txs: snap.tx_count,
+                            },
+                            .None => aorta_ouroboros.MempoolSizes {
+                                capacity: 0u32,
+                                size: 0u32,
+                                num_txs: 0u32,
+                            },
+                        }
+                        let s_res: Result<(), aorta_net.NetError> = try {
+                            ltm_srv.send_sizes(mut bearer, sizes)?
+                            Result.Ok(())
+                        } catch {
+                            err => Result.Err(err),
+                        }
+                        if s_res is .Err(_) { break }
+                    }
+                    .NextTx => {
+                        let item_opt: Option<aorta_ouroboros.MonitoredTx> = match ltm_snap {
+                            .Some(snap) if ltm_idx < snap.txs.len() => {
+                                let (_, raw) = snap.txs[ltm_idx]
+                                ltm_idx += 1u64
+                                .Some(aorta_ouroboros.MonitoredTx { era_id: snap.era_id.to_u8(), tx_cbor: raw.clone() })
+                            }
+                            _ => .None,
+                        }
+                        let s_res: Result<(), aorta_net.NetError> = try {
+                            ltm_srv.send_next_tx(mut bearer, move item_opt)?
+                            Result.Ok(())
+                        } catch {
+                            err => Result.Err(err),
+                        }
+                        if s_res is .Err(_) { break }
+                    }
+                    .HasTx { era_id, tx_id } => {
+                        let found: bool = false
+                        if ltm_snap is .Some(snap) && era_id == snap.era_id.to_u8() {
+                            for pair in snap.txs {
+                                if pair.0 == tx_id { found = true; break }
+                            }
+                        }
+                        let s_res: Result<(), aorta_net.NetError> = try {
+                            ltm_srv.send_has_tx(mut bearer, found)?
+                            Result.Ok(())
+                        } catch {
+                            err => Result.Err(err),
+                        }
+                        if s_res is .Err(_) { break }
+                    }
+                    .GetMeasures => {
+                        let (cnt, measures): (u32, Vec<aorta_ouroboros.MempoolMeasure>) = match ltm_snap {
+                            .Some(snap) => (snap.tx_count, snap.measures.clone()),
+                            .None => (0u32, Vec.new()),
+                        }
+                        let s_res: Result<(), aorta_net.NetError> = try {
+                            ltm_srv.send_measures(mut bearer, cnt, move measures)?
+                            Result.Ok(())
+                        } catch {
+                            err => Result.Err(err),
+                        }
+                        if s_res is .Err(_) { break }
+                    }
+                    .Done => {
+                        ltm_srv = aorta_net.LocalTxMonitorServerSession.new().with_timeout(.Some(RUNTIME_RPC_TIMEOUT_NS))
+                        ltm_snap = .None
+                        ltm_idx = 0u64
+                        ltm_awaiting = false
+                    }
+                }
+            }
+            .LocalChainSync => {
+                let req_res: Result<aorta_net.ChainSyncRequest, aorta_net.NetError> = try {
+                    Result.Ok(lcs_srv.recv_request(mut bearer)?)
+                } catch {
+                    err => Result.Err(err),
+                }
+                let .Ok(req) = req_res else { break }
+                match move req {
+                    .FindIntersect { points } => {
+                        lcs_awaiting = false
+                        let .Some(reply) = rpc_find_intersect(cmd_sink, move points) else { break }
+                        let s_res: Result<(), aorta_net.NetError> = try {
+                            match reply.found {
+                                .Some(pt) => {
+                                    lcs_cursor = pt
+                                    lcs_srv.send_intersect_found(mut bearer, pt, reply.tip)?
+                                }
+                                .None => lcs_srv.send_intersect_not_found(mut bearer, reply.tip)?,
+                            }
+                            Result.Ok(())
+                        } catch {
+                            err => Result.Err(err),
+                        }
+                        if s_res is .Err(_) { break }
+                    }
+                    .RequestNext => {
+                        if !push_ntc_chainsync_step(mut bearer, mut lcs_srv, cmd_sink, mut lcs_cursor, mut lcs_awaiting) {
+                            break
+                        }
+                    }
+                    .Done => {
+                        lcs_srv = aorta_net.ChainSyncServerSession.new_ntc().with_timeout(.Some(RUNTIME_RPC_TIMEOUT_NS))
+                        lcs_cursor = .Origin
+                        lcs_awaiting = false
+                    }
+                }
+            }
+            _ => break,
+        }
+    }
+}
+
+priv fn run_ntc_unix_server(
+    move listener: std.os.Fd,
+    magic: aorta_types.NetworkMagic,
+    cmd_sink: std.sync.Sink<NodeCommand>,
+    query_handles_opt: Option<NodeQueryHandles>,
+    tuning: RuntimePowerTuning,
+    shutdown_flag: std.sync.Atomic<u64>,
+) needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+    let qh_copy: Option<NodeQueryHandles> = match query_handles_opt {
+        .Some(qh) => .Some(qh.share()),
+        .None => .None,
+    }
+    let ctx = NtcPoolCtx {
+        magic,
+        cmd_sink: std.sync.Sink.share(cmd_sink),
+        query_handles_opt: qh_copy,
+    }
+    run_fd_worker_pool(
+        move listener,
+        NTC_ACCEPT_TOKEN,
+        tuning.ntc_workers,
+        NTC_ACCEPT_QUEUE_CAP,
+        tuning.listener_poll_ns,
+        shutdown_flag,
+        .Ntc(move ctx),
+    )
+}

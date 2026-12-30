@@ -1,0 +1,729 @@
+namespace aorta_api_utxorpc
+
+priv fn build_follow_tip_response_for_event(
+    facade: aorta_query.QueryFacade,
+    ev: aorta_query.TipStreamEvent,
+    tv: aorta_query.QueryTipState,
+    slots_ep: u64,
+) -> Vec<u8> needs { std.sys.Fs, std.sys.Clock } {
+    let w = proto.Writer.new()
+    match ev.kind {
+        .Adopted => {
+            if ev.point is .Block { slot, hash } {
+                let blk_opt = (try facade.read_block_stored(hash)).ok() ?? .None
+                if blk_opt is .Some(blk) {
+                    encode_any_chain_block_from_stored(mut w, 1u32, blk, compute_timestamp_ms(tv, slot.raw), slots_ep)
+                } else {
+                    encode_any_chain_block_header_only(
+                        mut w,
+                        1u32,
+                        slot.raw,
+                        hash,
+                        ev.block_no.raw,
+                        compute_timestamp_ms(tv, slot.raw),
+                    )
+                }
+            }
+        }
+        .RolledBack => {
+            match ev.point {
+                .Origin => {
+                    encode_block_ref(mut w, 3u32, ProtoBlockRef { index: 0u64, hash: Vec.new(), timestamp: 0u64 })
+                }
+                .Block { slot, hash } => {
+                    let blk_opt = (try facade.read_block_stored(hash)).ok() ?? .None
+                    if blk_opt is .Some(blk) {
+                        encode_any_chain_block_from_stored(mut w, 2u32, blk, compute_timestamp_ms(tv, slot.raw), slots_ep)
+                    } else {
+                        encode_any_chain_block_header_only(
+                            mut w,
+                            2u32,
+                            slot.raw,
+                            hash,
+                            ev.block_no.raw,
+                            compute_timestamp_ms(tv, slot.raw),
+                        )
+                    }
+                }
+            }
+        }
+        .Compacted => {
+            encode_block_ref(mut w, 3u32, tip_to_block_ref(tv))
+        }
+    }
+    encode_block_ref(mut w, 4u32, tip_to_block_ref(tv))
+    w.finish()
+}
+
+priv fn build_follow_tip_undo_response(
+    facade: aorta_query.QueryFacade,
+    point: aorta_types.Point,
+    block_no: aorta_types.BlockNo,
+    tv: aorta_query.QueryTipState,
+    slots_ep: u64,
+) -> Vec<u8> needs { std.sys.Fs, std.sys.Clock } {
+    let w = proto.Writer.new()
+    match point {
+        .Origin => {
+            encode_block_ref(mut w, 3u32, ProtoBlockRef { index: 0u64, hash: Vec.new(), timestamp: 0u64 })
+        }
+        .Block { slot, hash } => {
+            let blk_opt = (try facade.read_block_stored(hash)).ok() ?? .None
+            if blk_opt is .Some(blk) {
+                encode_any_chain_block_from_stored(mut w, 2u32, blk, compute_timestamp_ms(tv, slot.raw), slots_ep)
+            } else {
+                encode_any_chain_block_header_only(
+                    mut w,
+                    2u32,
+                    slot.raw,
+                    hash,
+                    block_no.raw,
+                    compute_timestamp_ms(tv, slot.raw),
+                )
+            }
+        }
+    }
+    encode_block_ref(mut w, 4u32, tip_to_block_ref(tv))
+    w.finish()
+}
+
+priv fn step_follow_tip_stream(
+    facade: aorta_query.QueryFacade,
+    mut st: ActiveH2Stream,
+) needs { std.sys.Fs, std.sys.Clock } {
+    let .Some(cur) = move st.follow_tip else {
+        st.follow_tip = .None
+        return
+    }
+    let tv = facade.tip()
+    let slots_ep = byron_slots_per_epoch(facade)
+    let (latest_seq, has_gap, evs) = facade.poll_tip_events(cur.since_seq)
+    if !cur.sent_initial {
+        cur.sent_initial = true
+        if has_gap {
+            let w = proto.Writer.new()
+            let br = tip_to_block_ref(tv)
+            encode_block_ref(mut w, 3u32, br)
+            encode_block_ref(mut w, 4u32, tip_to_block_ref(tv))
+            let payload = w.finish()
+            if (try st.call.send_message(move payload)) is .Err(err) {
+                st.call.finish(err)
+                st.follow_tip = .Some(move cur)
+                return
+            }
+            cur.since_seq = latest_seq
+            cur.applied_stack.clear()
+            st.follow_tip = .Some(move cur)
+            return
+        }
+    } else if has_gap {
+        let w = proto.Writer.new()
+        encode_block_ref(mut w, 3u32, tip_to_block_ref(tv))
+        encode_block_ref(mut w, 4u32, tip_to_block_ref(tv))
+        let payload = w.finish()
+        if (try st.call.send_message(move payload)) is .Err(err) {
+            st.call.finish(err)
+            st.follow_tip = .Some(move cur)
+            return
+        }
+        cur.since_seq = latest_seq
+        cur.applied_stack.clear()
+        st.follow_tip = .Some(move cur)
+        return
+    }
+    let sent: u64 = 0u64
+    for ev in evs {
+        if ev.kind is .Compacted {
+            cur.since_seq = ev.seq
+            continue
+        }
+        if ev.kind is .Adopted {
+            let payload = build_follow_tip_response_for_event(facade, ev, tv, slots_ep)
+            if (try st.call.send_message(move payload)) is .Err(err) {
+                st.call.finish(err)
+                st.follow_tip = .Some(move cur)
+                return
+            }
+            cur.applied_stack.push(FollowTipBlockEntry { point: ev.point, block_no: ev.block_no })
+            cur.since_seq = ev.seq
+            sent += 1u64
+        } else if ev.kind is .RolledBack {
+            let anchor = ev.rolled_back_to ?? ev.point
+            let undone_any = false
+            while !cur.applied_stack.is_empty() {
+                let top_idx = cur.applied_stack.len() - 1u64
+                let top = cur.applied_stack[top_idx]
+                if top.point == anchor {
+                    break
+                }
+                let _ = cur.applied_stack.pop() ?? break
+                let undo_msg = build_follow_tip_undo_response(facade, top.point, top.block_no, tv, slots_ep)
+                if (try st.call.send_message(move undo_msg)) is .Err(err) {
+                    st.call.finish(err)
+                    st.follow_tip = .Some(move cur)
+                    return
+                }
+                undone_any = true
+                sent += 1u64
+            }
+            if !undone_any {
+                let payload = build_follow_tip_response_for_event(facade, ev, tv, slots_ep)
+                if (try st.call.send_message(move payload)) is .Err(err) {
+                    st.call.finish(err)
+                    st.follow_tip = .Some(move cur)
+                    return
+                }
+                sent += 1u64
+            }
+            cur.since_seq = ev.seq
+        }
+        if sent >= 32u64 {
+            break
+        }
+    }
+    st.follow_tip = .Some(move cur)
+}
+
+priv fn step_dump_history_stream(
+    facade: aorta_query.QueryFacade,
+    mut st: ActiveH2Stream,
+) needs { std.sys.Fs, std.sys.Clock } {
+    let .Some(cur) = move st.dump_history else {
+        st.dump_history = .None
+        return
+    }
+    if cur.done {
+        st.call.finish(grpc.Status.ok())
+        st.dump_history = .Some(move cur)
+        return
+    }
+    let batch: u32 = if cur.remaining > 0u64 && cur.remaining < 16u64 {
+        cur.remaining.to_u32()
+    } else {
+        16u32
+    }
+    let page_res: Result<(Vec<u8>, Option<ProtoBlockRef>, u64), UtxoRpcStatus> = try dump_history_page_bytes(facade, cur.next_seq, batch)
+    match move page_res {
+        .Ok((bytes, next_tok, next_seq)) => {
+            if (try st.call.send_message(move bytes)) is .Err(err) {
+                st.call.finish(err)
+                st.dump_history = .Some(move cur)
+                return
+            }
+            if next_tok is .None || next_seq <= cur.next_seq {
+                cur.done = true
+                st.call.finish(grpc.Status.ok())
+            } else {
+                cur.next_seq = next_seq
+                if cur.remaining > 0u64 {
+                    if cur.remaining <= batch.to_u64() {
+                        cur.done = true
+                        st.call.finish(grpc.Status.ok())
+                    } else {
+                        cur.remaining -= batch.to_u64()
+                    }
+                }
+            }
+        }
+        .Err(ust) => {
+            st.call.finish(status_to_grpc(ust))
+            cur.done = true
+        }
+    }
+    st.dump_history = .Some(move cur)
+}
+
+priv fn check_tx_stage(
+    facade: aorta_query.QueryFacade,
+    tx_ref: [u8],
+) -> u32 needs { std.sys.Fs, std.sys.Clock } {
+    let .Some(th) = hash32_from_slice(tx_ref) else {
+        return TX_STAGE_UNSPECIFIED
+    }
+    let mp = facade.read_mempool()
+    for mtx in mp.txs {
+        if mtx.tx_id.hash == th {
+            return TX_STAGE_MEMPOOL
+        }
+    }
+    if (try facade.sql_find_tx(th.hex())) is .Ok(.Some(_)) {
+        return TX_STAGE_CONFIRMED
+    }
+    let (_, _, evs) = facade.poll_tip_events(0u64)
+    for ev in evs {
+        if ev.kind is .Adopted {
+            for eth in ev.tx_ids {
+                if eth.hash == th {
+                    return TX_STAGE_CONFIRMED
+                }
+            }
+        }
+    }
+    TX_STAGE_ACKNOWLEDGED
+}
+
+priv fn step_wait_for_tx_stream(
+    facade: aorta_query.QueryFacade,
+    mut st: ActiveH2Stream,
+) needs { std.sys.Fs, std.sys.Clock } {
+    let .Some(cur) = move st.wait_for_tx else {
+        st.wait_for_tx = .None
+        return
+    }
+    for tx_ref in cur.refs {
+        let new_stage = check_tx_stage(facade, tx_ref.view_of())
+        let prev_stage = match cur.stages.index_of_slice_opt(tx_ref.view_of()) {
+            .Some(idx) => cur.stages.values_view()[idx],
+            .None => 0u32,
+        }
+        if new_stage != prev_stage {
+            cur.stages.insert(tx_ref.clone(), new_stage)
+            let w = proto.Writer.new()
+            w.bytes(1u32, tx_ref.view_of())
+            w.enum_i32(2u32, new_stage.to_i32())
+            if (try st.call.send_message(w.finish())) is .Err(err) {
+                st.call.finish(err)
+                st.wait_for_tx = .Some(move cur)
+                return
+            }
+            if new_stage == TX_STAGE_CONFIRMED {
+                cur.done_count += 1u64
+            }
+        }
+    }
+    if cur.done_count >= cur.refs.len() {
+        st.call.finish(grpc.Status.ok())
+    }
+    st.wait_for_tx = .Some(move cur)
+}
+
+priv fn step_watch_mempool_stream(
+    facade: aorta_query.QueryFacade,
+    mut st: ActiveH2Stream,
+) {
+    let .Some(cur) = move st.watch_mempool else {
+        st.watch_mempool = .None
+        return
+    }
+    let mp = facade.read_mempool()
+    if cur.initialized && mp.revision == cur.last_rev {
+        st.watch_mempool = .Some(move cur)
+        return
+    }
+    cur.last_rev = mp.revision
+    cur.initialized = true
+    let era = era_from_u16(mp.era_id) ?? aorta_types.Era.Conway
+    let next_active = std.SecureMap.with_key<Vec<u8>, bool>(facade.sip_key())
+    for mtx in mp.txs {
+        let tx_hash_vec = hash32_to_vec(mtx.tx_id.hash)
+        next_active.insert(tx_hash_vec, true)
+        if cur.active_hashes.index_of_slice_opt(mtx.tx_id.hash.bytes).is_some() {
+            continue
+        }
+        let ctx_opt = (try aorta_codec.ConwayTx.decode_mempool_for_era(era, mtx.raw_cbor.view_of())).ok()
+        let matches = match (cur.predicate, ctx_opt) {
+            (.Some(pred), .Some(ctx)) => tx_matches_predicate(ctx, pred),
+            (.Some(_), .None) => false,
+            (.None, _) => true,
+        }
+        if matches {
+            let w = proto.Writer.new()
+            let tpos = w.begin_message(1u32)
+            w.bytes(1u32, mtx.raw_cbor.view_of())
+            w.bytes(2u32, mtx.tx_id.hash.bytes)
+            w.enum_i32(3u32, TX_STAGE_MEMPOOL.to_i32())
+            if ctx_opt is .Some(ctx) {
+                encode_cardano_tx(mut w, 4u32, ctx, mtx.tx_id.hash)
+            }
+            w.end_message(1u32, tpos)
+            if (try st.call.send_message(w.finish())) is .Err(err) {
+                cur.active_hashes = move next_active
+                st.call.finish(err)
+                st.watch_mempool = .Some(move cur)
+                return
+            }
+        }
+    }
+    cur.active_hashes = move next_active
+    st.watch_mempool = .Some(move cur)
+}
+
+priv fn collect_matching_block_txs(
+    facade: aorta_query.QueryFacade,
+    block_hash: aorta_types.Hash32,
+    era: aorta_types.Era,
+    tx_ids: [aorta_types.TxId],
+    predicate: Option<ProtoTxPredicate>,
+) -> Vec<Vec<u8>> needs { std.sys.Fs, std.sys.Clock } {
+    let out: Vec<Vec<u8>> = Vec.new()
+    for th in tx_ids {
+        if (try facade.read_tx_cbor_in_block(block_hash, th.hash)) is .Ok(.Some(pair)) {
+            let tx_cbor = pair.1
+            let ctx_opt = (try aorta_codec.ConwayTx.decode_mempool_for_era(era, tx_cbor.view_of())).ok()
+            let ok = match (predicate, ctx_opt) {
+                (.Some(pred), .Some(ctx)) => tx_matches_predicate(ctx, pred),
+                (.Some(_), .None) => false,
+                (.None, _) => true,
+            }
+            if ok {
+                out.push(move tx_cbor)
+            }
+        }
+    }
+    out
+}
+
+priv fn clone_chain_point(cp: ProtoChainPoint) -> ProtoChainPoint {
+    ProtoChainPoint {
+        slot: cp.slot,
+        hash: clone_u8_vec(cp.hash.view_of()),
+        height: cp.height,
+        timestamp: cp.timestamp,
+    }
+}
+
+priv fn push_watch_tx_entry(
+    mut stack: Vec<WatchTxEntry>,
+    move entry: WatchTxEntry,
+) {
+    stack.push(move entry)
+    if stack.len() > aorta_query.TIP_STREAM_RING_CAP {
+        let drop_n = stack.len() - aorta_query.TIP_STREAM_RING_CAP
+        let next: Vec<WatchTxEntry> = Vec.with_capacity(aorta_query.TIP_STREAM_RING_CAP)
+        for i in drop_n..stack.len() {
+            let cur_e = stack[i]
+            let cbors_copy: Vec<Vec<u8>> = Vec.with_capacity(cur_e.tx_cbors.len())
+            for cb in cur_e.tx_cbors {
+                cbors_copy.push(clone_u8_vec(cb.view_of()))
+            }
+            next.push(WatchTxEntry {
+                point: cur_e.point,
+                era: cur_e.era,
+                cp: clone_chain_point(cur_e.cp),
+                tx_cbors: move cbors_copy,
+            })
+        }
+        stack = move next
+    }
+}
+
+priv fn step_watch_tx_stream(
+    facade: aorta_query.QueryFacade,
+    mut st: ActiveH2Stream,
+) needs { std.sys.Fs, std.sys.Clock } {
+    let .Some(cur) = move st.watch_tx else {
+        st.watch_tx = .None
+        return
+    }
+    let tv = facade.tip()
+    let (_, _, evs) = facade.poll_tip_events(cur.since_seq)
+    for ev in evs {
+        if ev.kind is .Compacted {
+            cur.since_seq = ev.seq
+            continue
+        }
+        if ev.kind is .Adopted {
+            cur.since_seq = ev.seq
+            if ev.point is .Block { slot, hash } {
+                let ts_ms = compute_timestamp_ms(tv, slot.raw)
+                let cp = ProtoChainPoint {
+                    slot: slot.raw,
+                    hash: hash32_to_vec(hash),
+                    height: ev.block_no.raw,
+                    timestamp: ts_ms,
+                }
+                let matched_cbors = collect_matching_block_txs(facade, hash, ev.era, ev.tx_ids.view_of(), cur.predicate)
+                let sent_for_block: u64 = 0u64
+                for tx_cbor in matched_cbors {
+                    let w = proto.Writer.new()
+                    encode_any_chain_tx(mut w, 1u32, ev.era, tx_cbor.view_of(), .Some(clone_chain_point(cp)))
+                    if (try st.call.send_message(w.finish())) is .Err(err) {
+                        st.call.finish(err)
+                        st.watch_tx = .Some(move cur)
+                        return
+                    }
+                    sent_for_block += 1u64
+                }
+                push_watch_tx_entry(
+                    mut cur.applied_stack,
+                    WatchTxEntry {
+                        point: ev.point,
+                        era: ev.era,
+                        cp,
+                        tx_cbors: move matched_cbors,
+                    },
+                )
+                if sent_for_block == 0u64 {
+                    let w = proto.Writer.new()
+                    encode_block_ref(mut w, 3u32, ProtoBlockRef {
+                        index: slot.raw,
+                        hash: hash32_to_vec(hash),
+                        timestamp: ts_ms,
+                    })
+                    if (try st.call.send_message(w.finish())) is .Err(err) {
+                        st.call.finish(err)
+                        st.watch_tx = .Some(move cur)
+                        return
+                    }
+                }
+            }
+        } else if ev.kind is .RolledBack {
+            cur.since_seq = ev.seq
+            let anchor = ev.rolled_back_to ?? ev.point
+            let undone_any = false
+            let emitted_for_rb: u64 = 0u64
+            while !cur.applied_stack.is_empty() {
+                let top_idx = cur.applied_stack.len() - 1u64
+                if cur.applied_stack[top_idx].point == anchor {
+                    break
+                }
+                let .Ok(entry) = (try cur.applied_stack.pop()) else {
+                    break
+                }
+                undone_any = true
+                for tx_cbor in entry.tx_cbors {
+                    let w = proto.Writer.new()
+                    encode_any_chain_tx(mut w, 2u32, entry.era, tx_cbor.view_of(), .Some(clone_chain_point(entry.cp)))
+                    if (try st.call.send_message(w.finish())) is .Err(err) {
+                        st.call.finish(err)
+                        st.watch_tx = .Some(move cur)
+                        return
+                    }
+                    emitted_for_rb += 1u64
+                }
+            }
+            if !undone_any && !ev.tx_ids.is_empty() {
+                if ev.point is .Block { slot, hash } {
+                    let ts_ms = compute_timestamp_ms(tv, slot.raw)
+                    let cp = ProtoChainPoint {
+                        slot: slot.raw,
+                        hash: hash32_to_vec(hash),
+                        height: ev.block_no.raw,
+                        timestamp: ts_ms,
+                    }
+                    let matched_cbors = collect_matching_block_txs(facade, hash, ev.era, ev.tx_ids.view_of(), cur.predicate)
+                    for tx_cbor in matched_cbors {
+                        let w = proto.Writer.new()
+                        encode_any_chain_tx(mut w, 2u32, ev.era, tx_cbor.view_of(), .Some(clone_chain_point(cp)))
+                        if (try st.call.send_message(w.finish())) is .Err(err) {
+                            st.call.finish(err)
+                            st.watch_tx = .Some(move cur)
+                            return
+                        }
+                        emitted_for_rb += 1u64
+                    }
+                }
+            }
+            if emitted_for_rb == 0u64 {
+                if anchor is .Block { slot, hash } {
+                    let w = proto.Writer.new()
+                    encode_block_ref(mut w, 3u32, ProtoBlockRef {
+                        index: slot.raw,
+                        hash: hash32_to_vec(hash),
+                        timestamp: compute_timestamp_ms(tv, slot.raw),
+                    })
+                    if (try st.call.send_message(w.finish())) is .Err(err) {
+                        st.call.finish(err)
+                        st.watch_tx = .Some(move cur)
+                        return
+                    }
+                }
+            }
+        }
+    }
+    st.watch_tx = .Some(move cur)
+}
+
+priv fn initialize_stream_call(
+    facade: aorta_query.QueryFacade,
+    mut st: ActiveH2Stream,
+    req_bytes: [u8],
+) needs { std.sys.Fs, std.sys.Clock } {
+    match st.kind {
+        .Unary => {
+            let res = handle_utxorpc_unary(facade, st.service, st.method, req_bytes)
+            match move res {
+                .Ok(resp) => {
+                    if (try st.call.send_message(move resp)) is .Err(err) {
+                        st.call.finish(err)
+                    } else {
+                        st.call.finish(grpc.Status.ok())
+                    }
+                }
+                .Err(ust) => st.call.finish(status_to_grpc(ust)),
+            }
+        }
+        .Reflection => {
+            match (try handle_reflection_unary(req_bytes)) {
+                .Ok(resp) => {
+                    if (try st.call.send_message(move resp)) is .Err(err) {
+                        st.call.finish(err)
+                    }
+                }
+                .Err(ust) => st.call.finish(status_to_grpc(ust)),
+            }
+        }
+        .FollowTip => {
+            let req = match (try decode_follow_tip_request(req_bytes)) {
+                .Ok(r) => r,
+                .Err(_) => {
+                    st.call.finish(grpc.Status.invalid_argument("invalid FollowTipRequest"))
+                    return
+                }
+            }
+            let since_seq: u64 = 0u64
+            let (latest_seq, _, evs) = facade.poll_tip_events(0u64)
+            let init_stack: Vec<FollowTipBlockEntry> = Vec.new()
+            if !req.intersect.is_empty() {
+                let matched_seq: Option<u64> = .None
+                for br in req.intersect {
+                    for ev in evs {
+                        if ev.point is .Block { hash, .. } {
+                            if slice_eq_u8(hash.bytes, br.hash.view_of()) {
+                                matched_seq = .Some(ev.seq)
+                            }
+                        }
+                    }
+                }
+                since_seq = matched_seq ?? latest_seq
+                for ev in evs {
+                    if ev.seq <= since_seq {
+                        if ev.kind is .Adopted {
+                            init_stack.push(FollowTipBlockEntry { point: ev.point, block_no: ev.block_no })
+                        } else if ev.kind is .RolledBack {
+                            let anchor = ev.rolled_back_to ?? ev.point
+                            while !init_stack.is_empty() {
+                                let top = init_stack[init_stack.len() - 1u64]
+                                if top.point == anchor {
+                                    break
+                                }
+                                let _ = init_stack.pop() ?? break
+                            }
+                        }
+                    }
+                }
+            } else {
+                since_seq = 0u64
+            }
+            st.follow_tip = .Some(FollowTipCursor { since_seq, sent_initial: false, applied_stack: init_stack })
+            step_follow_tip_stream(facade, mut st)
+        }
+        .DumpHistory => {
+            let req = match (try decode_dump_history_request(req_bytes)) {
+                .Ok(r) => r,
+                .Err(_) => {
+                    st.call.finish(grpc.Status.invalid_argument("invalid DumpHistoryRequest"))
+                    return
+                }
+            }
+            let start_seq = resolve_dump_start_seq(facade, req.start_token)
+            st.dump_history = .Some(DumpHistoryCursor {
+                next_seq: start_seq,
+                remaining: req.max_items.to_u64(),
+                done: false,
+            })
+            step_dump_history_stream(facade, mut st)
+        }
+        .WaitForTx => {
+            let req = match (try decode_wait_for_tx_request(req_bytes)) {
+                .Ok(r) => r,
+                .Err(_) => {
+                    st.call.finish(grpc.Status.invalid_argument("invalid WaitForTxRequest"))
+                    return
+                }
+            }
+            if req.refs.is_empty() {
+                st.call.finish(grpc.Status.invalid_argument("WaitForTxRequest requires refs"))
+                return
+            }
+            st.wait_for_tx = .Some(WaitForTxCursor {
+                refs: req.refs,
+                stages: std.SecureMap.with_key<Vec<u8>, u32>(facade.sip_key()),
+                done_count: 0u64,
+            })
+            step_wait_for_tx_stream(facade, mut st)
+        }
+        .WatchMempool => {
+            let req = match (try decode_watch_mempool_request(req_bytes)) {
+                .Ok(r) => r,
+                .Err(_) => {
+                    st.call.finish(grpc.Status.invalid_argument("invalid WatchMempoolRequest"))
+                    return
+                }
+            }
+            st.watch_mempool = .Some(WatchMempoolCursor {
+                last_rev: 0u64,
+                initialized: false,
+                active_hashes: std.SecureMap.with_key<Vec<u8>, bool>(facade.sip_key()),
+                predicate: req.predicate,
+            })
+            step_watch_mempool_stream(facade, mut st)
+        }
+        .WatchTx => {
+            let req = match (try decode_watch_tx_request(req_bytes)) {
+                .Ok(r) => r,
+                .Err(_) => {
+                    st.call.finish(grpc.Status.invalid_argument("invalid WatchTxRequest"))
+                    return
+                }
+            }
+            let (latest_seq, _, evs) = facade.poll_tip_events(0u64)
+            let tv = facade.tip()
+            let since_seq: u64 = 0u64
+            let init_stack: Vec<WatchTxEntry> = Vec.new()
+            if !req.intersect.is_empty() {
+                let matched_seq: Option<u64> = .None
+                for br in req.intersect {
+                    for ev in evs {
+                        if ev.point is .Block { hash, .. } {
+                            if slice_eq_u8(hash.bytes, br.hash.view_of()) {
+                                matched_seq = .Some(ev.seq)
+                            }
+                        }
+                    }
+                }
+                since_seq = matched_seq ?? latest_seq
+                for ev in evs {
+                    if ev.seq <= since_seq {
+                        if ev.kind is .Adopted {
+                            if ev.point is .Block { slot, hash } {
+                                let cp = ProtoChainPoint {
+                                    slot: slot.raw,
+                                    hash: hash32_to_vec(hash),
+                                    height: ev.block_no.raw,
+                                    timestamp: compute_timestamp_ms(tv, slot.raw),
+                                }
+                                let matched_cbors = collect_matching_block_txs(facade, hash, ev.era, ev.tx_ids.view_of(), req.predicate)
+                                push_watch_tx_entry(
+                                    mut init_stack,
+                                    WatchTxEntry {
+                                        point: ev.point,
+                                        era: ev.era,
+                                        cp,
+                                        tx_cbors: move matched_cbors,
+                                    },
+                                )
+                            }
+                        } else if ev.kind is .RolledBack {
+                            let anchor = ev.rolled_back_to ?? ev.point
+                            while !init_stack.is_empty() {
+                                let top_idx = init_stack.len() - 1u64
+                                if init_stack[top_idx].point == anchor {
+                                    break
+                                }
+                                let _ = init_stack.pop() ?? break
+                            }
+                        }
+                    }
+                }
+            }
+            st.watch_tx = .Some(WatchTxCursor {
+                since_seq,
+                predicate: req.predicate,
+                initialized: true,
+                applied_stack: move init_stack,
+            })
+            step_watch_tx_stream(facade, mut st)
+        }
+    }
+}

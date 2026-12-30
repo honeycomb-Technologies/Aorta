@@ -1,0 +1,211 @@
+namespace aorta_query
+
+pub enum DecodedBlockTxKind {
+    Byron(aorta_codec.ByronTxAux),
+    ShelleyPlus { era: aorta_types.Era, tx: aorta_codec.ConwayTx },
+}
+
+pub struct DecodedBlockTx {
+    pub tx_index: u64,
+    pub tx_id: aorta_types.Hash32,
+    pub raw_cbor: Vec<u8>,
+    pub kind: DecodedBlockTxKind,
+}
+
+pub fn decode_stored_era_block(
+    blk: aorta_storage.StoredBlock,
+) -> aorta_codec.EraBlock fails { QueryError } {
+    let env: aorta_codec.EraBlockEnvelope = try {
+        aorta_codec.EraBlockEnvelope.decode(blk.raw_envelope.view_of())?
+    } catch {
+        cause => fail .Codec { cause },
+    }
+    try {
+        aorta_codec.EraBlock.decode_from_envelope(env)?
+    } catch {
+        cause => fail .Codec { cause },
+    }
+}
+
+priv fn collect_shelley_plus_txs(
+    era: aorta_types.Era,
+    tx_bodies: [aorta_codec.TxBody],
+    tx_witnesses: [aorta_codec.TxWitnessSet],
+    aux_data: [aorta_codec.AuxDataEntry],
+    invalid_txs: [u64],
+) -> Vec<DecodedBlockTx> {
+    let invalid_set = std.Set.new<u64>()
+    for idx in invalid_txs {
+        let _ = invalid_set.insert(idx)
+    }
+    let out: Vec<DecodedBlockTx> = Vec.with_capacity(tx_bodies.len())
+    for i in 0u64..tx_bodies.len() {
+        let body = tx_bodies[i].clone()
+        let tx_id = body.tx_id()
+        let wit = if i < tx_witnesses.len() {
+            tx_witnesses[i].clone()
+        } else {
+            aorta_codec.TxWitnessSet.empty()
+        }
+        let aux_opt: Option<Vec<u8>> = .None
+        for aux in aux_data {
+            if aux.tx_index == i {
+                aux_opt = .Some(aux.raw_bytes.clone())
+                break
+            }
+        }
+        let ctx = aorta_codec.ConwayTx {
+            body,
+            witness_set: wit,
+            is_valid: !invalid_set.contains(i),
+            auxiliary_data: aux_opt,
+        }
+        let raw_cbor = ctx.encode_for_era(era)
+        out.push(DecodedBlockTx {
+            tx_index: i,
+            tx_id,
+            raw_cbor,
+            kind: .ShelleyPlus { era, tx: ctx },
+        })
+    }
+    out
+}
+
+pub fn decode_era_block_txs(
+    eb: aorta_codec.EraBlock,
+) -> Vec<DecodedBlockTx> {
+    match eb {
+        .ByronEbb(_) => Vec.new(),
+        .ByronMain(mb) => {
+            let out: Vec<DecodedBlockTx> = Vec.with_capacity(mb.txs.len())
+            for i in 0u64..mb.txs.len() {
+                let tx_aux = mb.txs[i].clone()
+                let tx_id = tx_aux.tx.tx_id().hash
+                let raw_cbor = if !tx_aux.raw_bytes.is_empty() {
+                    tx_aux.raw_bytes.clone()
+                } else {
+                    tx_aux.encode()
+                }
+                out.push(DecodedBlockTx {
+                    tx_index: i,
+                    tx_id,
+                    raw_cbor,
+                    kind: .Byron(tx_aux),
+                })
+            }
+            out
+        }
+        .PostByron { era, block } => collect_shelley_plus_txs(
+            era,
+            block.tx_bodies.view_of(),
+            block.tx_witnesses.view_of(),
+            block.aux_data.view_of(),
+            block.invalid_txs.view_of(),
+        ),
+        .PqDijkstra(pq) => collect_shelley_plus_txs(
+            .Dijkstra,
+            pq.tx_bodies.view_of(),
+            pq.tx_witnesses.view_of(),
+            pq.aux_data.view_of(),
+            pq.invalid_txs.view_of(),
+        ),
+    }
+}
+
+pub fn decode_stored_block_txs(
+    blk: aorta_storage.StoredBlock,
+) -> Vec<DecodedBlockTx> fails { QueryError } {
+    let eb = decode_stored_era_block(blk)?
+    decode_era_block_txs(eb)
+}
+
+pub fn QueryFacade.read_block_stored(
+    f: QueryFacade,
+    hash: aorta_types.Hash32,
+) -> Option<aorta_storage.StoredBlock> needs { std.sys.Fs, std.sys.Clock } fails { QueryError } {
+    let cfg = facade_config_ref(f)
+    if f.locate_block(hash) is .Some(loc) {
+        if loc.is_immutable {
+            let blk = try {
+                aorta_storage.read_immutable_block_at(
+                    cfg.imm_dir,
+                    loc.chunk_no,
+                    loc.chunk_offset,
+                    loc.block_len,
+                )?
+            } catch {
+                cause => fail .Storage { cause },
+            }
+            return .Some(blk)
+        }
+    }
+    if fs_exists_quiet(cfg.sqlite_path) {
+        let hex = hash.hex()
+        if f.sql_find_block_by_hash(hex)? is .Some(row) {
+            if row.chunk_no >= 0i64 && row.block_len > 0i64 && row.chunk_offset >= 0i64 {
+                let blk = try {
+                    aorta_storage.read_immutable_block_at(
+                        cfg.imm_dir,
+                        row.chunk_no.to_u64(),
+                        row.chunk_offset.to_u64(),
+                        row.block_len.to_u32(),
+                    )?
+                } catch {
+                    cause => fail .Storage { cause },
+                }
+                return .Some(blk)
+            }
+        }
+    }
+    if fs_exists_quiet(cfg.vol_dir) {
+        let vol_res: Result<aorta_storage.VolatileDb, aorta_storage.StorageError> = try {
+            Result.Ok(aorta_storage.VolatileDb.open(
+                cfg.vol_dir,
+                cfg.volatile_max_blocks_per_file,
+            )?)
+        } catch {
+            cause => Result.Err(cause),
+        }
+        if vol_res is .Ok(vol) {
+            let blk_opt: Option<aorta_storage.StoredBlock> = try {
+                vol.get_block(hash)?
+            } catch {
+                cause => fail .Storage { cause },
+            }
+            if blk_opt is .Some(blk) {
+                return .Some(blk)
+            }
+        }
+    }
+    .None
+}
+
+pub fn QueryFacade.read_block_cbor(
+    f: QueryFacade,
+    hash: aorta_types.Hash32,
+) -> Option<Vec<u8>> needs { std.sys.Fs, std.sys.Clock } fails { QueryError } {
+    let .Some(blk) = f.read_block_stored(hash)? else { return .None }
+    .Some(blk.raw_envelope)
+}
+
+pub fn extract_tx_cbor_from_stored_block(
+    blk: aorta_storage.StoredBlock,
+    tx_hash: aorta_types.Hash32,
+) -> Option<(u64, Vec<u8>)> fails { QueryError } {
+    let txs = decode_stored_block_txs(blk)?
+    for item in move txs {
+        if item.tx_id == tx_hash {
+            return .Some((item.tx_index, item.raw_cbor))
+        }
+    }
+    .None
+}
+
+pub fn QueryFacade.read_tx_cbor_in_block(
+    f: QueryFacade,
+    block_hash: aorta_types.Hash32,
+    tx_hash: aorta_types.Hash32,
+) -> Option<(u64, Vec<u8>)> needs { std.sys.Fs, std.sys.Clock } fails { QueryError } {
+    let .Some(blk) = f.read_block_stored(block_hash)? else { return .None }
+    extract_tx_cbor_from_stored_block(blk, tx_hash)?
+}

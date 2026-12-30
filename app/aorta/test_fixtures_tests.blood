@@ -1,0 +1,1697 @@
+namespace aorta
+
+priv fn http_request_once(port: u16, req: str) -> str needs { std.sys.Net } fails { NodeError } {
+    let addr = try {
+        std.sys.SocketAddr.parse_ip("127.0.0.1", port)?
+    } catch {
+        err => fail NodeError.Io { message: "bad ip: ${err}" },
+    }
+    let fd = try {
+        std.sys.Net.connect(addr, .None)?
+    } catch {
+        err => fail NodeError.Io { message: "connect failed: ${err}" },
+    }
+    defer std.sys.Net.close_quiet(move fd)
+    try {
+        std.sys.Net.send(fd, std.bytes.of_str(req).view_of())?
+    } catch {
+        err => fail NodeError.Io { message: "send failed: ${err}" },
+    }
+    let out = std.bytes.Bytes.with_capacity(4_096u64)
+    loop {
+        let before: u64 = out.len()
+        let n = try {
+            std.sys.Net.recv_upto(fd, mut out, 4_096u64)?
+        } catch {
+            err => fail NodeError.Io { message: "recv failed: ${err}" },
+        }
+        if n == 0u64 || out.len() == before {
+            break
+        }
+    }
+    try {
+        out.into_str()?
+    } catch {
+        err => fail NodeError.Io { message: "utf8 failed: ${err}" },
+    }
+}
+
+priv fn http_get_once(port: u16, path: str) -> str needs { std.sys.Net } fails { NodeError } {
+    http_request_once(port, "GET ${path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")?
+}
+
+priv fn try_http_get_once(port: u16, path: str) -> Result<str, NodeError> needs { std.sys.Net } {
+    try {
+        Result.Ok(http_get_once(port, path)?)
+    } catch {
+        err => Result.Err(err),
+    }
+}
+
+priv fn build_devnet_signed_tx(
+    input_tx_id: aorta_types.TxId,
+    input_idx: u64,
+    input_lovelace: u64,
+    send_lovelace: u64,
+    fee_lovelace: u64,
+    dest_addr: [u8],
+    change_addr: [u8],
+    ttl_slot: u64,
+    signer_seed: aorta_crypto.SecretSeed,
+    signer_pk: aorta_crypto.Ed25519PublicKey,
+) -> aorta_codec.ConwayTx fails { aorta_crypto.CryptoError } {
+    let change_lovelace: u64 = input_lovelace - send_lovelace - fee_lovelace
+    let dest_vec: Vec<u8> = Vec.with_capacity(dest_addr.len())
+    for b in dest_addr { dest_vec.push(b) }
+    let change_vec: Vec<u8> = Vec.with_capacity(change_addr.len())
+    for b in change_addr { change_vec.push(b) }
+
+    let body = aorta_codec.TxBody {
+        inputs: [aorta_codec.TxInput { tx_id: input_tx_id, index: input_idx }],
+        outputs: [
+            aorta_codec.TxOut {
+                address: dest_vec,
+                value: aorta_codec.Value.lovelace(send_lovelace),
+                datum: .None,
+                script_ref: .None,
+                format: .Babbage,
+            },
+            aorta_codec.TxOut {
+                address: change_vec,
+                value: aorta_codec.Value.lovelace(change_lovelace),
+                datum: .None,
+                script_ref: .None,
+                format: .Babbage,
+            },
+        ],
+        fee: aorta_types.Coin { lovelace: fee_lovelace },
+        ttl: .Some(aorta_types.SlotNo { raw: ttl_slot }),
+        certs: [],
+        withdrawals: [],
+        auxiliary_data_hash: .None,
+        validity_interval_start: .None,
+        mint: [],
+        script_data_hash: .None,
+        collateral_inputs: [],
+        required_signers: [],
+        network_id: .Some(0u8),
+        collateral_return: .None,
+        total_collateral: .None,
+        reference_inputs: [],
+        voting_procedures: [],
+        proposal_procedures: [],
+        current_treasury_value: .None,
+        treasury_donation: .None,
+    }
+    sign_conway_tx(body, empty_tx_witness_set(), signer_seed, signer_pk)?
+}
+
+priv fn build_signed_ada_transfer_tx(
+    input_tx_id: aorta_types.TxId,
+    input_idx: u64,
+    input_lovelace: u64,
+    send_lovelace: u64,
+    fee_lovelace: u64,
+    dest_addr: [u8],
+    change_addr: [u8],
+    ttl_slot: u64,
+    signer_seed: aorta_crypto.SecretSeed,
+    signer_pk: aorta_crypto.Ed25519PublicKey,
+) -> aorta_codec.ConwayTx fails { aorta_crypto.CryptoError, aorta_types.CodecError } {
+    let tx = build_devnet_signed_tx(
+        input_tx_id,
+        input_idx,
+        input_lovelace,
+        send_lovelace,
+        fee_lovelace,
+        dest_addr,
+        change_addr,
+        ttl_slot,
+        signer_seed,
+        signer_pk,
+    )?
+    let wire = tx.encode()
+    aorta_codec.ConwayTx.decode(wire.view_of())?
+}
+
+priv fn test_pause_ms(ms: u64) {
+    let ch = std.sync.Channel.new<u8>(1u64)
+    let _ = ch.recv_timeout(ms * 1_000_000u64)
+    std.sync.Channel.close_drain(move ch, |move _x| {})
+}
+
+priv fn wait_for_socket_ready(sock_path: str, max_wait_ms: u64) -> bool needs { std.sys.Fs } {
+    let waited: u64 = 0u64
+    while waited < max_wait_ms {
+        let ex: Result<bool, std.sys.IoError> = try {
+            Result.Ok(std.sys.Fs.exists(sock_path)?)
+        } catch {
+            err => Result.Err(err),
+        }
+        if ex is .Ok(true) {
+            return true
+        }
+        test_pause_ms(25u64)
+        waited += 25u64
+    }
+    false
+}
+
+priv fn wait_for_http_body(port: u16, path: str, needle: str, max_wait_ms: u64) -> Result<str, NodeError> needs { std.sys.Net } {
+    let waited: u64 = 0u64
+    let last_err: NodeError = NodeError.Io { message: "http wait timeout" }
+    while waited < max_wait_ms {
+        let r: Result<str, NodeError> = try {
+            Result.Ok(http_get_once(port, path)?)
+        } catch {
+            err => Result.Err(err),
+        }
+        match move r {
+            .Ok(body) => {
+                if body.contains(needle) {
+                    return Result.Ok(body)
+                }
+                last_err = NodeError.Io { message: body }
+            }
+            .Err(e) => {
+                last_err = e
+            }
+        }
+        test_pause_ms(30u64)
+        waited += 30u64
+    }
+    Result.Err(last_err)
+}
+
+priv fn wait_for_http_contains(port: u16, path: str, needle: str, max_wait_ms: u64) -> bool needs { std.sys.Net } {
+    wait_for_http_body(port, path, needle, max_wait_ms) is .Ok(_)
+}
+
+priv fn wait_for_query_contains(
+    args: QueryArgs,
+    needle: str,
+    max_wait_ms: u64,
+) -> Option<str> needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock } {
+    let waited: u64 = 0u64
+    while waited < max_wait_ms {
+        let r: Result<str, NodeError> = try {
+            Result.Ok(run_query(args)?)
+        } catch {
+            err => Result.Err(err),
+        }
+        if r is .Ok(out) && out.contains(needle) {
+            return .Some(out)
+        }
+        test_pause_ms(40u64)
+        waited += 40u64
+    }
+    .None
+}
+
+priv fn wait_for_query_not_contains(
+    args: QueryArgs,
+    forbidden: str,
+    max_wait_ms: u64,
+) -> Option<str> needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock } {
+    let waited: u64 = 0u64
+    while waited < max_wait_ms {
+        let r: Result<str, NodeError> = try {
+            Result.Ok(run_query(args)?)
+        } catch {
+            err => Result.Err(err),
+        }
+        if r is .Ok(out) && !out.contains(forbidden) {
+            return .Some(out)
+        }
+        test_pause_ms(40u64)
+        waited += 40u64
+    }
+    .None
+}
+
+priv fn run_query_retry(
+    args: QueryArgs,
+) -> str needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock } fails { NodeError } {
+    let attempt: u64 = 0u64
+    loop {
+        let r: Result<str, NodeError> = try {
+            Result.Ok(run_query(args)?)
+        } catch {
+            err => Result.Err(err),
+        }
+        match r {
+            .Ok(out) => return out.clone(),
+            .Err(NodeError.Io { .. }) | .Err(NodeError.Net { .. }) if attempt < 40u64 => {
+                attempt += 1u64
+                test_pause_ms(200u64)
+            }
+            .Err(err) => fail err,
+        }
+    }
+}
+
+priv fn run_probe_peer_retry(
+    args: ProbePeerArgs,
+) -> ProbePeerReport needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock } fails { NodeError } {
+    let attempt: u64 = 0u64
+    loop {
+        let r: Result<ProbePeerReport, NodeError> = try {
+            Result.Ok(run_probe_peer(args)?)
+        } catch {
+            err => Result.Err(err),
+        }
+        match r {
+            .Ok(rep) => return rep.clone(),
+            .Err(NodeError.Io { .. }) | .Err(NodeError.Net { .. }) if attempt < 40u64 => {
+                attempt += 1u64
+                test_pause_ms(200u64)
+            }
+            .Err(err) => fail err,
+        }
+    }
+}
+
+priv fn parse_tip_block_no(out: str) -> Option<u64> {
+    let key: str = "\"block_no\":"
+    let start: u64 = out.find(key) catch { NotFound => return .None }
+    let idx: u64 = start + key.len()
+    let n: u64 = out.len()
+    let digits_seen: bool = false
+    let acc: u64 = 0u64
+    while idx < n {
+        let b: u8 = out.byte(idx)
+        if b < 0x30u8 || b > 0x39u8 {
+            break
+        }
+        digits_seen = true
+        let d: u64 = (b - 0x30u8).to_u64()
+        if acc > (18_446_744_073_709_551_615u64 - d) / 10u64 {
+            return .None
+        }
+        acc = acc * 10u64 + d
+        idx += 1u64
+    }
+    if digits_seen {
+        .Some(acc)
+    } else {
+        .None
+    }
+}
+
+priv fn wait_for_tip_block_at_least(
+    socket_path: str,
+    magic: aorta_types.NetworkMagic,
+    min_block_no: u64,
+    max_wait_ms: u64,
+) -> bool needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock } {
+    let waited: u64 = 0u64
+    while waited < max_wait_ms {
+        let r: Result<str, NodeError> = try {
+            Result.Ok(run_query(QueryArgs {
+                socket_path: socket_path.clone(),
+                magic,
+                kind: .Tip,
+                timeout_ms: 15_000u64,
+            })?)
+        } catch {
+            err => Result.Err(err),
+        }
+        if r is .Ok(out) {
+            if parse_tip_block_no(out) is .Some(bno) && bno >= min_block_no {
+                return true
+            }
+        }
+        test_pause_ms(40u64)
+        waited += 40u64
+    }
+    false
+}
+
+priv fn stored_block_from_envelope(
+    envelope_wire: Vec<u8>,
+) -> aorta_storage.StoredBlock fails { NodeError } {
+    let env = try {
+        aorta_codec.EraBlockEnvelope.decode(envelope_wire.view_of())?
+    } catch {
+        err => fail NodeError.Codec { err },
+    }
+    let blk = try {
+        aorta_codec.ConwayBlock.decode(env.block_bytes.view_of())?
+    } catch {
+        err => fail NodeError.Codec { err },
+    }
+    let summary = header_summary_from_header_for_era(.Conway, blk.header)
+    let meta = aorta_storage.StoredBlockMeta {
+        point: aorta_types.Point.Block { slot: summary.slot, hash: summary.hash },
+        prev_hash: summary.prev_hash,
+        block_no: summary.block_no,
+        era: .Conway,
+        is_ebb: false,
+        body_size: blk.header.body.block_body_size,
+    }
+    aorta_storage.StoredBlock.new(meta, envelope_wire.clone())
+}
+
+priv fn test_push_mempack_varlen(mut dst: Vec<u8>, v: u64) {
+    let chunks: Vec<u8> = Vec.new()
+    let rem: u64 = v
+    chunks.push((rem & 0x7fu64).to_u8())
+    rem = rem >> 7u64
+    while rem > 0u64 {
+        chunks.push((rem & 0x7fu64).to_u8())
+        rem = rem >> 7u64
+    }
+    let idx: u64 = chunks.len()
+    while idx > 0u64 {
+        idx -= 1u64
+        let b: u8 = if idx > 0u64 { chunks[idx] | 0x80u8 } else { chunks[idx] }
+        dst.push(b)
+    }
+}
+
+priv fn test_encode_mempack_ada_txout(addr: [u8], coin: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new()
+    out.push(0x00u8)
+    test_push_mempack_varlen(mut out, addr.len())
+    for i in 0u64..addr.len() {
+        out.push(addr[i])
+    }
+    out.push(0x00u8)
+    test_push_mempack_varlen(mut out, coin)
+    out
+}
+
+priv fn test_full_pparams_from_ledger(pp: aorta_ledger.ProtocolParams) -> aorta_mithril.FullSnapshotProtocolParams {
+    aorta_mithril.FullSnapshotProtocolParams {
+        min_fee_a: pp.min_fee_a,
+        min_fee_b: pp.min_fee_b,
+        max_block_body_size: pp.max_block_body_size,
+        max_tx_size: pp.max_tx_size,
+        max_block_header_size: pp.max_block_header_size,
+        key_deposit: pp.key_deposit,
+        pool_deposit: pp.pool_deposit,
+        e_max: pp.e_max,
+        n_opt: pp.n_opt,
+        a0: pp.a0.clone(),
+        rho: pp.rho.clone(),
+        tau: pp.tau.clone(),
+        coins_per_utxo_byte: pp.coins_per_utxo_byte,
+        collateral_percentage: pp.collateral_percentage,
+        max_collateral_inputs: pp.max_collateral_inputs,
+        max_tx_ex_units: pp.max_tx_ex_units,
+        max_block_ex_units: pp.max_block_ex_units,
+        max_value_size: pp.max_value_size,
+        min_pool_cost: pp.min_pool_cost,
+        protocol_version: pp.protocol_version,
+        price_mem: pp.price_mem.clone(),
+        price_step: pp.price_step.clone(),
+        cost_model_v1: pp.cost_model_v1.clone(),
+        cost_model_v2: pp.cost_model_v2.clone(),
+        cost_model_v3: pp.cost_model_v3.clone(),
+        gov_action_deposit: pp.gov_action_deposit,
+        drep_deposit: pp.drep_deposit,
+        drep_activity: pp.drep_activity,
+        gov_action_lifetime: pp.gov_action_lifetime,
+        committee_min_size: pp.committee_min_size,
+        committee_max_term_length: pp.committee_max_term_length,
+        min_fee_ref_script_cost_per_byte: pp.min_fee_ref_script_cost_per_byte.clone(),
+        pool_voting_thresholds: pp.pool_voting_thresholds.clone(),
+        drep_voting_thresholds: pp.drep_voting_thresholds.clone(),
+    }
+}
+
+priv fn empty_tx_witness_set() -> aorta_codec.TxWitnessSet {
+    aorta_codec.TxWitnessSet {
+        vkey_witnesses: [],
+        native_scripts: [],
+        bootstrap_witnesses: [],
+        plutus_v1_scripts: [],
+        plutus_data: [],
+        redeemers: [],
+        plutus_v2_scripts: [],
+        plutus_v3_scripts: [],
+    }
+}
+
+priv fn sign_conway_tx(
+    body: aorta_codec.TxBody,
+    move witness_set: aorta_codec.TxWitnessSet,
+    signer_seed: aorta_crypto.SecretSeed,
+    signer_pk: aorta_crypto.Ed25519PublicKey,
+) -> aorta_codec.ConwayTx fails { aorta_crypto.CryptoError } {
+    let body_raw: Vec<u8> = body.encode()
+    let tx_id = aorta_crypto.blake2b_256(body_raw.view_of())
+    let sig = aorta_crypto.ed25519_sign(signer_seed, tx_id.bytes)?
+    let vkeys = Vec.with_capacity<aorta_codec.VkeyWitness>(witness_set.vkey_witnesses.len() + 1u64)
+    for w in witness_set.vkey_witnesses {
+        vkeys.push(w.clone())
+    }
+    vkeys.push(aorta_codec.VkeyWitness { vkey: signer_pk.bytes, signature: sig.bytes })
+    let signed_ws = aorta_codec.TxWitnessSet { vkey_witnesses: move vkeys, ..witness_set }
+    aorta_codec.ConwayTx {
+        body: body.clone(),
+        witness_set: signed_ws,
+        is_valid: true,
+        auxiliary_data: .None,
+    }
+}
+
+priv fn p25_write_network_shelley_and_config(
+    out_dir: str,
+    network_id: str,
+    magic: u32,
+    system_start: str,
+    alonzo_path: str,
+    conway_path: str,
+    bootstrap_path: str,
+) -> (str, str) needs { std.sys.Fs } fails { NodeError } {
+    let sh_path = "${out_dir}/shelley-${magic}.json"
+    let by_path = "${out_dir}/byron-${magic}.json"
+    let cfg_path = "${out_dir}/config-${magic}.json"
+    let by_json = "{\"startTime\":1506203091,\"nonAvvmBalances\":{},\"blockVersionData\":{\"scriptVersion\":0,\"slotDuration\":\"20000\",\"maxBlockSize\":\"2000000\",\"maxHeaderSize\":\"2000000\",\"maxTxSize\":\"4096\",\"maxProposalSize\":\"700\",\"mpcThd\":\"200000\",\"heavyDelThd\":\"300000\",\"updateVoteThd\":\"100000\",\"updateProposalThd\":\"100000\",\"updateImplicit\":\"10000\",\"softforkRule\":{\"initThd\":\"900000\",\"minThd\":\"600000\",\"thdDecrement\":\"100000\"},\"txFeePolicy\":{\"summand\":\"0\",\"multiplier\":\"439460\"},\"unlockStakeEpoch\":\"184467\"},\"protocolConsts\":{\"k\":2160,\"protocolMagic\":${magic}},\"avvmDistr\":{}}\n"
+    try {
+        std.sys.Fs.write(by_path, std.bytes.of_str(by_json))?
+    } catch {
+        e => fail NodeError.Io { message: "write byron: ${e}" },
+    }
+    let by_h = aorta_crypto.blake2b_256(std.bytes.of_str(by_json).view_of()).hex()
+    let sh_json = "{\"activeSlotsCoeff\":0.75,\"epochLength\":432000,\"genDelegs\":{},\"initialFunds\":{},\"maxKESEvolutions\":62,\"maxLovelaceSupply\":45000000000000000,\"networkId\":\"${network_id}\",\"networkMagic\":${magic},\"protocolParams\":{\"protocolVersion\":{\"minor\":0,\"major\":10},\"decentralisationParam\":0,\"eMax\":18,\"extraEntropy\":{\"tag\":\"NeutralNonce\"},\"maxTxSize\":16384,\"maxBlockBodySize\":90112,\"maxBlockHeaderSize\":1100,\"minFeeA\":44,\"minFeeB\":155381,\"poolDeposit\":500000000,\"keyDeposit\":2000000,\"nOpt\":150,\"rho\":0.003,\"tau\":0.2,\"a0\":0.3},\"securityParam\":2160,\"slotLength\":1,\"slotsPerKESPeriod\":1000000000,\"systemStart\":\"${system_start}\",\"updateQuorum\":5}\n"
+    try {
+        std.sys.Fs.write(sh_path, std.bytes.of_str(sh_json))?
+    } catch {
+        e => fail NodeError.Io { message: "write shelley: ${e}" },
+    }
+    let sh_h = aorta_crypto.blake2b_256(std.bytes.of_str(sh_json).view_of()).hex()
+    let al_raw = try {
+        std.sys.Fs.read(alonzo_path)?
+    } catch {
+        e => fail NodeError.Io { message: "read alonzo: ${e}" },
+    }
+    let co_raw = try {
+        std.sys.Fs.read(conway_path)?
+    } catch {
+        e => fail NodeError.Io { message: "read conway: ${e}" },
+    }
+    let al_h = aorta_crypto.blake2b_256(al_raw.view_of()).hex()
+    let co_h = aorta_crypto.blake2b_256(co_raw.view_of()).hex()
+    let req_magic = if magic == 764_824_073u32 { "RequiresNoMagic" } else { "RequiresMagic" }
+    let sh_hf_ep: u64 = if magic == 764_824_073u32 { 208u64 } else { 4u64 }
+    let cfg_json = "{\"Configuration\":{\"Protocol\":{\"Protocol\":\"Cardano\",\"RequiresNetworkMagic\":\"${req_magic}\",\"ByronGenesisFile\":\"${by_path}\",\"ByronGenesisHash\":\"${by_h}\",\"TestShelleyHardForkAtEpoch\":${sh_hf_ep},\"ShelleyGenesisFile\":\"${sh_path}\",\"ShelleyGenesisHash\":\"${sh_h}\",\"AlonzoGenesisFile\":\"${alonzo_path}\",\"AlonzoGenesisHash\":\"${al_h}\",\"ConwayGenesisFile\":\"${conway_path}\",\"ConwayGenesisHash\":\"${co_h}\",\"BootstrapStakeFile\":\"${bootstrap_path}\"},\"Consensus\":{\"ConsensusMode\":\"PraosMode\"}}}\n"
+    try {
+        std.sys.Fs.write(cfg_path, std.bytes.of_str(cfg_json))?
+    } catch {
+        e => fail NodeError.Io { message: "write config: ${e}" },
+    }
+    (cfg_path, sh_path)
+}
+
+priv fn p31_bytes_to_vec(bs: [u8]) -> Vec<u8> {
+    let out = Vec.with_capacity(bs.len())
+    for i in 0u64..bs.len() {
+        out.push(bs[i])
+    }
+    out
+}
+
+priv fn forge_devnet_chain_from_origin(
+    config_path: str,
+    topology_path: str,
+    db_path: str,
+    p: DevnetPoolManifest,
+    start_slot: u64,
+    min_slot_gap: u64,
+    target_blocks: u64,
+    max_scan_slot: u64,
+) -> Vec<(u64, Vec<u8>)>
+    needs {
+        std.sys.Host,
+    }
+    fails { NodeError }
+{
+    let m = std.sync.Shared.new_mutex(NodeMetrics.new(true))
+    defer std.sync.Shared.release_mutex(move m)
+    let args = RunArgs {
+        validate_db: false,
+        slot_length_ms: .Some(100u64),
+        system_start_now: true,
+        disable_peer_sync: true,
+        ..test_bp_run_args(
+            config_path,
+            topology_path,
+            db_path,
+            .LocalFiles { paths: test_pool_key_paths(p) },
+        )
+    }
+    let bp = NodeCore.open(args, m.share(), NodeLogger.new(.Error, .Json))?
+    defer bp.close()
+    let out_blocks: Vec<(u64, Vec<u8>)> = Vec.new()
+    let last_forged_slot: u64 = 0u64
+    let s: u64 = if start_slot == 0u64 { 1u64 } else { start_slot }
+    while s <= max_scan_slot && out_blocks.len() < target_blocks {
+        if last_forged_slot == 0u64 || s >= last_forged_slot + min_slot_gap {
+            let (next_bp, tick_out) = bp.on_slot_tick(aorta_types.SlotNo { raw: s })
+            bp = move next_bp
+            if tick_out is .ForgedAndAdopted { slot, envelope_wire, .. } {
+                last_forged_slot = slot.raw
+                out_blocks.push((slot.raw, envelope_wire))
+            }
+        }
+        s += 1u64
+    }
+    out_blocks
+}
+
+priv fn w4_replace_json_str_field(json_txt: str, field_name: str, new_val: str) -> str {
+    let needle = "\"${field_name}\":\""
+    let r_pos: Result<u64, std.NotFound> = try { Result.Ok(json_txt.find(needle)?) } catch { e => Result.Err(e) }
+    let pos: u64 = match r_pos {
+        .Ok(p) => p,
+        .Err(_) => return json_txt.clone(),
+    }
+    let raw_vec: Vec<u8> = std.bytes.of_str(json_txt)
+    let raw: [u8] = raw_vec.view_of()
+    let val_start = pos + needle.len()
+    let q: u64 = val_start
+    while q < raw.len() && raw[q] != 0x22u8 {
+        q += 1u64
+    }
+    if q >= raw.len() {
+        return json_txt.clone()
+    }
+    let val_vec = std.bytes.of_str(new_val)
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(raw[0u64..val_start])
+    out.push_bytes(val_vec.view_of())
+    out.push_bytes(raw[q..raw.len()])
+    try {
+        std.text.from_utf8_slice(out.view_of())?
+    } catch {
+        std.Malformed { .. } => json_txt.clone(),
+    }
+}
+
+priv fn m2b_make_signed_devnet_tx(
+    cold_skey_path: str,
+    utxo_idx: u64,
+    out_lovelace: u64,
+) -> aorta_codec.ConwayTx
+    needs { std.sys.Fs }
+    fails { aorta_keys.KeyError, aorta_crypto.CryptoError }
+{
+    let seed = aorta_keys.load_cold_skey_file(cold_skey_path)?
+    defer seed.wipe()
+    let vk = aorta_crypto.ed25519_public_key(seed)?
+    let kh = aorta_crypto.blake2b_224(vk.bytes)
+    let addr: Vec<u8> = Vec.with_capacity(29u64)
+    addr.push(0x60u8)
+    for b in kh.bytes {
+        addr.push(b)
+    }
+    let gen_txid = aorta_types.TxId {
+        hash: aorta_types.Hash32 { bytes: [0x11u8; 32] },
+    }
+    let fee_val: u64 = 100_000_000_000u64 - out_lovelace
+    let body = aorta_codec.TxBody {
+        inputs: [aorta_codec.TxInput { tx_id: gen_txid, index: utxo_idx }],
+        outputs: [aorta_codec.TxOut {
+            address: addr,
+            value: aorta_codec.Value.lovelace(out_lovelace),
+        }],
+        fee: aorta_types.Coin { lovelace: fee_val },
+    }
+    let body_hash = aorta_crypto.blake2b_256(body.encode().view_of())
+    let sig = aorta_crypto.ed25519_sign(seed, body_hash.bytes)?
+    aorta_codec.ConwayTx {
+        body,
+        witness_set: aorta_codec.TxWitnessSet {
+            vkey_witnesses: [aorta_codec.VkeyWitness { vkey: vk.bytes, signature: sig.bytes }],
+            redeemers_as_map: true,
+        },
+        is_valid: true,
+        auxiliary_data: .None,
+    }
+}
+
+priv fn m10_point_slot(pt: aorta_types.Point) -> u64 {
+    match pt {
+        .Origin => 0u64,
+        .Block { slot, .. } => slot.raw,
+    }
+}
+
+priv fn m10_forge_next_conway_block(
+    mut ledger: aorta_ledger.LedgerState,
+    paths: aorta_keys.KeyPaths,
+    start_slot: u64,
+    txs: [aorta_codec.ConwayTx],
+) -> aorta_forger.ForgedBlock
+    needs { std.sys.Fs }
+    fails { aorta_forger.ForgerError, aorta_keys.KeyError, aorta_ledger.LedgerError }
+{
+    let creds_scan = aorta_keys.PoolCredentials.load_from_files(paths, aorta_types.KesPeriod { raw: 0u64 })?
+    let scan_res: Result<Option<aorta_types.SlotNo>, aorta_forger.ForgerError> = try {
+        let chosen_slot_opt: Option<aorta_types.SlotNo> = .None
+        let s: u64 = start_slot
+        while s < start_slot + 500u64 {
+            let cand = aorta_types.SlotNo { raw: s }
+            if aorta_forger.check_pool_leadership_for_slot(ledger, creds_scan, cand)? is .Some(_) {
+                chosen_slot_opt = .Some(cand)
+                break
+            }
+            s += 1u64
+        }
+        Result.Ok(chosen_slot_opt)
+    } catch {
+        e => Result.Err(e),
+    }
+    creds_scan.wipe()
+    let .Some(chosen_slot) = scan_res? else {
+        fail aorta_forger.ForgerError.NotLeader
+    }
+    let creds_forge = aorta_keys.PoolCredentials.load_from_files(paths, aorta_types.KesPeriod { raw: 0u64 })?
+    let pctx = aorta_forger.ParentContext {
+        active_tip: ledger.tip,
+        parent_ledger: ledger.clone(),
+        rival_at_same_slot: .None,
+    }
+    let (creds_after, forge_res) = aorta_forger.forge_block_from_context_local(
+        move creds_forge,
+        pctx,
+        chosen_slot,
+        txs,
+    )?
+    creds_after.wipe()
+    let fb = forge_res?
+    let env = try {
+        aorta_codec.EraBlockEnvelope.decode(fb.envelope_wire.view_of())?
+    } catch {
+        _ => fail aorta_ledger.LedgerError.CodecFailure,
+    }
+    let eblk = try {
+        aorta_codec.EraBlock.decode_from_envelope(env)?
+    } catch {
+        _ => fail aorta_ledger.LedgerError.CodecFailure,
+    }
+    let _ = aorta_ledger.apply_era_block(mut ledger, eblk, true)?
+    fb
+}
+
+priv fn m10_setup_disk_backed_full_node_with_epoch(
+    root_dir: str,
+    security_k: u64,
+    epoch_length: u64,
+    base_port: u16,
+) -> (DevnetManifest, str, NodeCore, std.sync.Shared<std.sync.Mutex<NodeMetrics>>, aorta_ledger.LedgerState, aorta_types.KeyHash, aorta_types.PoolId)
+    needs {
+        std.sys.Fs,
+        std.sys.Clock,
+        std.sys.Stdio,
+        std.sys.Unix,
+        std.sys.Net,
+        std.sys.Random,
+    }
+    fails {
+        std.sys.IoError,
+        NodeError,
+        std.Malformed,
+        aorta_crypto.CryptoError,
+        aorta_types.CodecError,
+        aorta_storage.StorageError,
+        aorta_mithril.MithrilError,
+        aorta_keys.KeyError,
+    }
+{
+    let magic = aorta_types.NetworkMagic { raw: 42u32 }
+    let manifest = run_devnet_init(DevnetInitArgs {
+        out_dir: root_dir.clone(),
+        pools: 2u64,
+        magic,
+        slot_length_ms: 1_000u64,
+        epoch_length,
+        slots_per_kes_period: 1_000u64,
+        base_port,
+    })?
+    let p0 = manifest.pools[0].clone()
+    let _sh_hash = patch_devnet_shelley_start(
+        manifest.shelley_genesis_path,
+        manifest.pools,
+        600_000_000_000i64,
+        .Some(security_k),
+    )?
+
+    let cold0_seed = aorta_keys.load_cold_skey_file(p0.cold_skey_path)?
+    defer cold0_seed.wipe()
+    let cold0_pk = aorta_crypto.ed25519_public_key(cold0_seed)?
+    let p0_kh = aorta_types.KeyHash { hash: aorta_crypto.blake2b_224(cold0_pk.bytes) }
+    let p0_base_addr = aorta_ledger.encode_base_address(0u8, .Key(p0_kh), .Key(p0_kh))
+    let p0_pid = aorta_types.PoolId { hash: p0_kh.hash }
+
+    let m_gen = std.sync.Shared.new_mutex(NodeMetrics.new(true))
+    let gen_args = RunArgs { disable_peer_sync: true, ..test_local_bp_run_args(p0, p0.db_path) }
+    let gen_core_res: Result<NodeCore, NodeError> = try {
+        Result.Ok(NodeCore.open(gen_args, m_gen.share(), NodeLogger.new(.Error, .Json))?)
+    } catch {
+        e => Result.Err(e),
+    }
+    let gen_core: NodeCore = match move gen_core_res {
+        .Ok(c) => c,
+        .Err(e) => {
+            std.sync.Shared.release_mutex(move m_gen)
+            fail e
+        }
+    }
+    gen_core.ledger.pparams.protocol_version = aorta_types.ProtocolVersion { major: 11u64, minor: 0u64 }
+    gen_core.ledger.pparams.max_block_body_size = 90_112u64
+    gen_core.ledger.praos_params.max_block_body_size = 90_112u64
+
+    let b0_wire_opt: Option<Vec<u8>> = .None
+    let snap_ledger_opt: Option<aorta_ledger.LedgerState> = .None
+    for s in 1u64..40u64 {
+        let (next_core, out) = gen_core.on_slot_tick(aorta_types.SlotNo { raw: s })
+        gen_core = move next_core
+        if out is .ForgedAndAdopted { .. } {
+            let last_hash = gen_core.canonical_chain[gen_core.canonical_chain.len() - 1u64].hash
+            b0_wire_opt = gen_core.volatile_envelopes.get_cloned(last_hash)
+            snap_ledger_opt = .Some(gen_core.ledger.clone())
+            break
+        }
+    }
+    let .Some(b0_wire) = b0_wire_opt else {
+        gen_core.close()
+        std.sync.Shared.release_mutex(move m_gen)
+        fail NodeError.InvalidState { message: "b0 forge failed" }
+    }
+    let .Some(snap_ledger) = snap_ledger_opt else {
+        gen_core.close()
+        std.sync.Shared.release_mutex(move m_gen)
+        fail NodeError.InvalidState { message: "snap_ledger missing" }
+    }
+    gen_core.close()
+    std.sync.Shared.release_mutex(move m_gen)
+
+    let .Block { slot: snap_slot, hash: snap_hash } = snap_ledger.tip.point else {
+        fail NodeError.InvalidState { message: "snap_ledger at Origin" }
+    }
+    let snap_db = std.path.join(root_dir, "snap-db")
+    let ledger_dir = std.path.join(snap_db, "ledger")
+    std.sys.Fs.make_dir_all(ledger_dir)?
+
+    let utxo_sha = aorta_types.Hash32 { bytes: [0xbbu8; 32] }
+    let state_sha = aorta_types.Hash32 { bytes: [0xaau8; 32] }
+    let base_txid_1 = aorta_types.TxId { hash: aorta_types.Hash32 { bytes: [0x11u8; 32] } }
+    let k1 = aorta_codec.encode_mempack_txin(aorta_codec.TxInput { tx_id: base_txid_1, index: 0u64 })?
+    let v1 = test_encode_mempack_ada_txout(p0_base_addr.view_of(), 50_000_000_000u64)
+    let ub_meta = write_sorted_base_single(
+        ledger_dir,
+        aorta_storage.UTXO_BASE_STEM,
+        snap_slot.raw,
+        34u32,
+        utxo_sha,
+        k1,
+        v1.view_of(),
+        50_000_000_000u64,
+    )?
+
+    let acct0_k = aorta_ledger.encode_credential_key29(.Key(p0_kh))
+    let acct0_v = aorta_ledger.encode_stake_account(aorta_ledger.StakeAccount {
+        registered: true,
+        deposit: aorta_types.Coin { lovelace: 2_000_000u64 },
+        reward_balance: aorta_types.Coin { lovelace: 3_000_000u64 },
+        delegated_pool: .Some(p0_pid),
+        delegated_drep: .Some(.KeyHash(p0_kh)),
+    })
+    let ab_meta = write_sorted_base_single(
+        ledger_dir,
+        aorta_storage.ACCT_BASE_STEM,
+        snap_slot.raw,
+        29u32,
+        state_sha,
+        acct0_k,
+        acct0_v.view_of(),
+        0u64,
+    )?
+
+    let drep0_v = aorta_ledger.encode_drep_record(aorta_ledger.DRepRecord {
+        deposit: aorta_types.Coin { lovelace: 500_000_000u64 },
+        expiry_epoch: aorta_types.EpochNo { raw: 50u64 },
+        anchor: .None,
+    })
+    let db_meta = write_sorted_base_single(
+        ledger_dir,
+        aorta_storage.DREP_BASE_STEM,
+        snap_slot.raw,
+        29u32,
+        state_sha,
+        acct0_k,
+        drep0_v.view_of(),
+        0u64,
+    )?
+
+    let rew_empty: Vec<(Vec<u8>, Vec<u8>, u64)> = Vec.new()
+    let _rb_meta = write_sorted_base(
+        ledger_dir,
+        aorta_storage.REW_BASE_STEM,
+        snap_slot.raw,
+        29u32,
+        state_sha,
+        rew_empty.view_of(),
+    )?
+
+    let csnap = test_consensus_snapshot_from_ledger(
+        snap_ledger,
+        "snap-m10-test",
+        "avk-m10",
+        state_sha.hex(),
+        .None,
+        snap_ledger.tip.block_no.raw,
+        snap_hash,
+    )
+    let fsnap = test_full_snapshot_from_ledger(
+        snap_ledger,
+        move csnap,
+        utxo_sha.hex(),
+        ub_meta,
+        ab_meta,
+        db_meta,
+        0u64,
+        0u64,
+    )
+    aorta_mithril.save_full_snapshot(snap_db, fsnap)?
+    let imm_blocks = Vec.with_capacity<Vec<u8>>(1u64)
+    imm_blocks.push(b0_wire)
+    append_immutable_raw_blocks(snap_db, imm_blocks.view_of())?
+
+    let m_snap = std.sync.Shared.new_mutex(NodeMetrics.new(true))
+    let open_res: Result<NodeCore, NodeError> = try {
+        Result.Ok(NodeCore.open(
+            RunArgs { disable_peer_sync: true, ..test_local_bp_run_args(p0, snap_db) },
+            m_snap.share(),
+            NodeLogger.new(.Error, .Json),
+        )?)
+    } catch {
+        e => Result.Err(e),
+    }
+    let core: NodeCore = match move open_res {
+        .Ok(c) => c,
+        .Err(e) => {
+            std.sync.Shared.release_mutex(move m_snap)
+            fail e
+        }
+    }
+    let base_ledger = core.ledger.clone()
+    (manifest, snap_db, move core, move m_snap, move base_ledger, p0_kh, p0_pid)
+}
+
+priv fn m10_setup_disk_backed_full_node(
+    root_dir: str,
+    security_k: u64,
+) -> (DevnetManifest, str, NodeCore, std.sync.Shared<std.sync.Mutex<NodeMetrics>>, aorta_ledger.LedgerState, aorta_types.KeyHash, aorta_types.PoolId)
+    needs {
+        std.sys.Fs,
+        std.sys.Clock,
+        std.sys.Stdio,
+        std.sys.Unix,
+        std.sys.Net,
+        std.sys.Random,
+    }
+    fails {
+        std.sys.IoError,
+        NodeError,
+        std.Malformed,
+        aorta_crypto.CryptoError,
+        aorta_types.CodecError,
+        aorta_storage.StorageError,
+        aorta_mithril.MithrilError,
+        aorta_keys.KeyError,
+    }
+{
+    m10_setup_disk_backed_full_node_with_epoch(root_dir, security_k, 200u64, 40050u16)?
+}
+
+priv fn test_pool_key_paths(p: DevnetPoolManifest) -> aorta_keys.KeyPaths {
+    aorta_keys.KeyPaths {
+        vrf_skey_path: p.vrf_skey_path.clone(),
+        kes_skey_path: p.kes_skey_path.clone(),
+        opcert_path: p.opcert_path.clone(),
+    }
+}
+
+priv fn test_relay_run_args(
+    config_path: str,
+    topology_path: str,
+    database_path: str,
+) -> RunArgs {
+    RunArgs {
+        config_path: config_path.clone(),
+        topology_path: topology_path.clone(),
+        database_path: database_path.clone(),
+        socket_path: .None,
+        host_addr: "127.0.0.1",
+        port: 0u16,
+        credentials: .Relay,
+        metrics_addr: .None,
+        log_level: .Error,
+        log_format: .Json,
+        validate_db: false,
+        max_slots: .None,
+        slot_length_ms: .None,
+        system_start_now: false,
+        disable_peer_sync: true,
+    }
+}
+
+priv fn test_bp_run_args(
+    config_path: str,
+    topology_path: str,
+    database_path: str,
+    move credentials: CredentialMode,
+) -> RunArgs {
+    RunArgs {
+        credentials,
+        validate_db: true,
+        disable_peer_sync: false,
+        ..test_relay_run_args(config_path, topology_path, database_path)
+    }
+}
+
+priv fn test_local_bp_run_args(
+    p: DevnetPoolManifest,
+    database_path: str,
+) -> RunArgs {
+    test_bp_run_args(
+        p.config_path,
+        p.topology_path,
+        database_path,
+        .LocalFiles { paths: test_pool_key_paths(p) },
+    )
+}
+
+priv fn patch_devnet_shelley_start(
+    shelley_genesis_path: str,
+    pools: [DevnetPoolManifest],
+    offset_ns: i64,
+    security_k: Option<u64>,
+) -> str needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
+    let past_start = std.time.format_rfc3339(std.time.Timestamp {
+        ns: std.sys.Clock.wall().ns - offset_ns,
+    })
+    let sh_txt = std.sys.Fs.read_text(shelley_genesis_path)?
+    let sh_k = match security_k {
+        .Some(k) => sh_txt
+            .replace("\"securityParam\":3,", "\"securityParam\":${k},")
+            .replace("\"securityParam\":20,", "\"securityParam\":${k},"),
+        .None => sh_txt,
+    }
+    let sh_patched = w4_replace_json_str_field(sh_k, "systemStart", past_start)
+    std.sys.write_text(shelley_genesis_path, sh_patched)?
+    let sh_bytes = std.sys.Fs.read_regular_bounded(shelley_genesis_path, GENESIS_MAX_FILE_BYTES)?
+    let sh_hash = aorta_crypto.blake2b_256(sh_bytes.view_of()).hex()
+    for p in pools {
+        let cfg_raw = std.sys.Fs.read_text(p.config_path)?
+        std.sys.write_text(p.config_path, w4_replace_json_str_field(cfg_raw, "ShelleyGenesisHash", sh_hash))?
+    }
+    sh_hash
+}
+
+priv fn patch_single_config_shelley_start(
+    shelley_genesis_path: str,
+    config_path: str,
+    offset_ns: i64,
+) -> str needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
+    let past_start = std.time.format_rfc3339(std.time.Timestamp {
+        ns: std.sys.Clock.wall().ns - offset_ns,
+    })
+    let sh_txt = w4_replace_json_str_field(std.sys.Fs.read_text(shelley_genesis_path)?, "systemStart", past_start)
+    std.sys.write_text(shelley_genesis_path, sh_txt)?
+    let sh_bytes = std.sys.Fs.read_regular_bounded(shelley_genesis_path, GENESIS_MAX_FILE_BYTES)?
+    let sh_hash = aorta_crypto.blake2b_256(sh_bytes.view_of()).hex()
+    let cfg_raw = std.sys.Fs.read_text(config_path)?
+    std.sys.write_text(config_path, w4_replace_json_str_field(cfg_raw, "ShelleyGenesisHash", sh_hash))?
+    sh_hash
+}
+
+priv fn write_sorted_base(
+    ledger_dir: str,
+    stem: str,
+    slot: u64,
+    key_len: u32,
+    sha: aorta_types.Hash32,
+    entries: [(Vec<u8>, Vec<u8>, u64)],
+) -> aorta_storage.SortedBaseMeta needs { std.sys.Fs } fails { aorta_storage.StorageError } {
+    let w = aorta_storage.SortedBaseWriter.create(ledger_dir, stem, slot, key_len)?
+    let push_res: Result<(), aorta_storage.StorageError> = try {
+        for e in entries {
+            w.push_entry(e.0.view_of(), e.1.view_of(), e.2)?
+        }
+        Result.Ok(())
+    } catch {
+        err => Result.Err(err),
+    }
+    if push_res is .Err(err) {
+        w.abort()
+        fail err
+    }
+    w.finish(sha)?
+}
+
+priv fn write_sorted_base_single(
+    ledger_dir: str,
+    stem: str,
+    slot: u64,
+    key_len: u32,
+    sha: aorta_types.Hash32,
+    key: [u8],
+    val: [u8],
+    coin: u64,
+) -> aorta_storage.SortedBaseMeta needs { std.sys.Fs } fails { aorta_storage.StorageError } {
+    let w = aorta_storage.SortedBaseWriter.create(ledger_dir, stem, slot, key_len)?
+    let push_res: Result<(), aorta_storage.StorageError> = try {
+        w.push_entry(key, val, coin)?
+        Result.Ok(())
+    } catch {
+        err => Result.Err(err),
+    }
+    if push_res is .Err(err) {
+        w.abort()
+        fail err
+    }
+    w.finish(sha)?
+}
+
+priv fn test_consensus_snapshot_from_ledger(
+    snap_ledger: aorta_ledger.LedgerState,
+    snapshot_hash: str,
+    ancillary_vkey_fingerprint: str,
+    state_file_sha256: str,
+    epoch_override: Option<u64>,
+    tip_block_no: u64,
+    tip_hash: aorta_types.Hash32,
+) -> aorta_mithril.ConsensusLedgerSnapshot {
+    let go_pools: Vec<aorta_mithril.ConsensusSnapshotPoolEntry> = Vec.new()
+    let next_pools: Vec<aorta_mithril.ConsensusSnapshotPoolEntry> = Vec.new()
+    for entry in snap_ledger.snapshots.go.pool_stakes {
+        let (pid, stk) = entry
+        let vrf_kh = match aorta_ledger.pool_vrf_hash(snap_ledger.snapshots.go, pid) {
+            .Some(v) => v,
+            .None => aorta_types.VrfKeyHash { hash: aorta_types.Hash32 { bytes: [0u8; 32] } },
+        }
+        go_pools.push(aorta_mithril.ConsensusSnapshotPoolEntry { pool_id: pid, stake: stk, vrf_key_hash: vrf_kh })
+        next_pools.push(aorta_mithril.ConsensusSnapshotPoolEntry { pool_id: pid, stake: stk, vrf_key_hash: vrf_kh })
+    }
+    let ocert_ctrs: Vec<(aorta_types.PoolId, u64)> = Vec.new()
+    for kv in snap_ledger.pools.entries() {
+        if kv.1.last_ocert_counter is .Some(seq) {
+            ocert_ctrs.push((kv.0, seq))
+        }
+    }
+    let snap_slot = match snap_ledger.tip.point {
+        .Origin => 0u64,
+        .Block { slot, .. } => slot.raw,
+    }
+    let epoch = match epoch_override {
+        .Some(ep) => ep,
+        .None => snap_ledger.current_epoch.raw,
+    }
+    aorta_mithril.ConsensusLedgerSnapshot {
+        snapshot_hash: snapshot_hash.clone(),
+        ancillary_vkey_fingerprint: ancillary_vkey_fingerprint.clone(),
+        state_file_path: "ledger/${snap_slot}/state",
+        state_file_sha256: state_file_sha256.clone(),
+        epoch,
+        tip_slot: snap_slot,
+        tip_block_no,
+        tip_hash,
+        epoch_nonce: snap_ledger.nonce_state.epoch_nonce,
+        evolving_nonce: snap_ledger.nonce_state.evolving_nonce,
+        candidate_nonce: snap_ledger.nonce_state.candidate_nonce,
+        last_epoch_block_nonce: snap_ledger.nonce_state.prev_epoch_last_block_nonce,
+        lab_nonce: snap_ledger.nonce_state.last_applied_block_nonce,
+        current_go_total_stake: snap_ledger.snapshots.go.total_active_stake,
+        current_go_pools: go_pools,
+        next_set_total_stake: snap_ledger.snapshots.go.total_active_stake,
+        next_set_pools: next_pools,
+        ocert_counters: ocert_ctrs,
+        protocol_version: aorta_types.ProtocolVersion { major: 11u64, minor: 0u64 },
+        max_block_body_size: 90_112u64,
+        max_tx_size: 16_384u64,
+        max_block_header_size: 1_100u64,
+        min_fee_a: 44u64,
+        min_fee_b: 155_381u64,
+        coins_per_utxo_byte: 4_310u64,
+        max_tx_ex_units: aorta_codec.ExUnits { mem: 16_500_000u64, steps: 10_000_000_000u64 },
+        max_block_ex_units: aorta_codec.ExUnits { mem: 72_000_000u64, steps: 20_000_000_000u64 },
+        max_value_size: 5_000u64,
+        collateral_percentage: 150u64,
+        max_collateral_inputs: 3u64,
+    }
+}
+
+priv fn test_full_snapshot_from_ledger(
+    snap_ledger: aorta_ledger.LedgerState,
+    move consensus: aorta_mithril.ConsensusLedgerSnapshot,
+    tables_file_sha256: str,
+    ub_meta: aorta_storage.SortedBaseMeta,
+    ab_meta: aorta_storage.SortedBaseMeta,
+    db_meta: aorta_storage.SortedBaseMeta,
+    rew_base_count: u64,
+    rew_base_epoch: u64,
+) -> aorta_mithril.FullLedgerSnapshot {
+    let snap_pools: Vec<aorta_mithril.FullSnapshotPoolEntry> = Vec.new()
+    for kv in snap_ledger.pools.entries() {
+        snap_pools.push(aorta_mithril.FullSnapshotPoolEntry {
+            params: kv.1.params.clone(),
+            retiring_epoch: kv.1.retiring_epoch,
+            deposit: kv.1.deposit,
+        })
+    }
+    let tip_slot = consensus.tip_slot
+    aorta_mithril.FullLedgerSnapshot {
+        consensus,
+        tables_file_path: "ledger/${tip_slot}/tables",
+        tables_file_sha256: tables_file_sha256.clone(),
+        treasury: snap_ledger.treasury.treasury,
+        reserves: snap_ledger.treasury.reserves,
+        fee_pot: snap_ledger.treasury.fee_pot,
+        pparams: test_full_pparams_from_ledger(snap_ledger.pparams),
+        pools: snap_pools,
+        committee: aorta_mithril.FullSnapshotCommittee {
+            members: snap_ledger.committee.members.clone(),
+            hot_keys: snap_ledger.committee.hot_keys.clone(),
+            resigned: snap_ledger.committee.resigned.clone(),
+            quorum: snap_ledger.committee.quorum.clone(),
+        },
+        constitution: snap_ledger.constitution.clone(),
+        utxo_base_count: ub_meta.entry_count,
+        utxo_base_total_lovelace: ub_meta.total_lovelace,
+        acct_base_count: ab_meta.entry_count,
+        drep_base_count: db_meta.entry_count,
+        rew_base_count,
+        rew_base_epoch,
+    }
+}
+
+priv fn append_immutable_raw_blocks(
+    snap_db: str,
+    raw_blocks: [Vec<u8>],
+) needs { std.sys.Fs } fails { aorta_storage.StorageError, NodeError } {
+    let imm_dir = std.path.join(snap_db, "immutable")
+    let imm_db = aorta_storage.ImmutableDb.open(
+        imm_dir,
+        aorta_storage.ChainDbConfig.default_config().slots_per_chunk,
+    )?
+    for raw in raw_blocks {
+        let sb = stored_block_from_envelope(raw)?
+        imm_db.append_block(sb)?
+    }
+}
+
+priv fn write_genesis_and_reopen_cfgs(
+    out_dir: str,
+    src_config_path: str,
+    td_path: str,
+) -> (str, str) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let gen_cfg = std.sys.Fs.read_text(src_config_path)?
+        .replace("PraosMode", "GenesisMode")
+        .replace("../../genesis/", "${td_path}/genesis/")
+    let sync_cfg = std.path.join(out_dir, "sync-cfg.json")
+    std.sys.write_text(sync_cfg, gen_cfg)?
+    let no_boot_cfg = gen_cfg
+        .replace("\"BootstrapStakeFile\":\"${td_path}/genesis/bootstrap.json\",", "")
+        .replace(",\"BootstrapStakeFile\":\"${td_path}/genesis/bootstrap.json\"", "")
+    let reopen_cfg = std.path.join(out_dir, "reopen-cfg.json")
+    std.sys.write_text(reopen_cfg, no_boot_cfg)?
+    (sync_cfg, reopen_cfg)
+}
+
+priv fn setup_origin_disk_sync_fixture(
+    sync_args: RunArgs,
+    move metrics: std.sync.Shared<std.sync.Mutex<NodeMetrics>>,
+    block0_raw: [u8],
+) -> NodeCore
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio }
+    fails { NodeError, aorta_storage.StorageError }
+{
+    let core = NodeCore.open(sync_args, move metrics, NodeLogger.new(.Error, .Json))?
+    let seed_entries: Vec<(aorta_storage.UtxoKey, Vec<u8>, u64)> = Vec.new()
+    core.ledger.utxos.for_each(|uk: aorta_ledger.LedgerUtxoKey, tx_out: aorta_codec.TxOut| {
+        seed_entries.push((
+            aorta_storage.UtxoKey { tx_id: uk.tx_id, output_index: uk.output_index },
+            tx_out.encode(),
+            tx_out.value.coin.lovelace,
+        ))
+    })
+    let seed_accts: Vec<(Vec<u8>, Option<Vec<u8>>)> = Vec.new()
+    core.ledger.accounts.for_each(|cred: aorta_codec.Credential, acc: aorta_ledger.StakeAccount| {
+        seed_accts.push((
+            p31_bytes_to_vec(aorta_ledger.encode_credential_key29(cred)),
+            .Some(aorta_ledger.encode_stake_account(acc)),
+        ))
+    })
+    core.ledger.mode = .DiskBackedFull
+    if (try core.chain_db.ledger.seed_existing_origin(seed_entries.view_of(), core.ledger.era_history.view_of(), false)) is .Err(se) {
+        core.close()
+        fail se
+    }
+    core.ledger.evict_disk_cache(seed_entries.len())
+    let init_cp = encode_ledger_checkpoint_cbor(core.ledger, core.chain_db, .Origin, 0u64)
+    if (try aorta_storage.write_ledger_checkpoint(core.chain_db.ledger.dir(), init_cp.view_of())) is .Err(ce) {
+        core.close()
+        fail ce
+    }
+    let env0 = match (try aorta_codec.EraBlockEnvelope.decode(block0_raw)) {
+        .Ok(e) => e,
+        .Err(ce) => {
+            core.close()
+            fail NodeError.Codec { err: ce }
+        },
+    }
+    let eblk0 = match (try aorta_codec.EraBlock.decode_from_envelope(env0)) {
+        .Ok(b) => b,
+        .Err(ce) => {
+            core.close()
+            fail NodeError.Codec { err: ce }
+        },
+    }
+    let sum0 = header_summary_from_era_block(eblk0, core.ledger.byron_params.slots_per_epoch)
+    let raw_hdr0 = era_block_raw_header(eblk0)
+    let hfc0 = wrap_era_hfc_header(env0.era, env0.is_ebb, raw_hdr0.view_of())
+    prefill_era_block_for_apply(mut core.ledger, mut core.chain_db, eblk0, false, .Persist)
+    let app0 = match (try aorta_ledger.apply_era_block(mut core.ledger, eblk0, true)) {
+        .Ok(a) => a,
+        .Err(le) => {
+            core.close()
+            fail NodeError.Ledger { err: le }
+        },
+    }
+    let d0 = bridge_ledger_storage_delta(app0.storage_delta)
+    for sa in move seed_accts {
+        d0.account_updates.push(move sa)
+    }
+    let sb0 = aorta_storage.StoredBlock {
+        meta: aorta_storage.StoredBlockMeta {
+            point: aorta_types.Point.Block { slot: sum0.slot, hash: sum0.hash },
+            prev_hash: sum0.prev_hash,
+            block_no: sum0.block_no,
+            era: core.ledger.current_era,
+            is_ebb: sum0.is_ebb,
+            body_size: block0_raw.len(),
+        },
+        raw_envelope: p31_bytes_to_vec(block0_raw),
+    }
+    if (try core.chain_db.put_volatile_block(sb0)) is .Err(pe) {
+        core.close()
+        fail NodeError.Storage { err: pe }
+    }
+    if (try core.chain_db.apply_ledger_delta(d0)) is .Err(ae) {
+        core.close()
+        fail NodeError.Storage { err: ae }
+    }
+    core.ledger.evict_disk_cache(committed_utxo_count_or(core.chain_db, core.ledger.disk_utxo_count))
+    let _ = (try core.selector.try_extend_tip(sum0)).ok()
+    core.canonical_chain.push(CanonicalBlockRecord {
+        point: aorta_types.Point.Block { slot: sum0.slot, hash: sum0.hash },
+        hash: sum0.hash,
+        prev_hash: sum0.prev_hash,
+        block_no: sum0.block_no,
+        hfc_header_cbor: hfc0,
+        summary: sum0,
+    })
+    core
+}
+
+priv fn ntc_lsq_query_once(
+    sock_path: str,
+    magic: aorta_types.NetworkMagic,
+    move query_cbor: Vec<u8>,
+) -> Result<Vec<u8>, aorta_net.NetError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Unix } {
+    try {
+        let offers = aorta_ouroboros.server_ntc_offers(aorta_ouroboros.NtcVersionData {
+            network_magic: magic,
+            query: false,
+        })
+        let bearer = aorta_net.MuxBearer.connect_unix(sock_path)?
+        defer aorta_net.MuxBearer.close_quiet(move bearer)
+        let _neg = aorta_net.ntc_handshake_client(mut bearer, offers.view_of(), .Some(5_000_000_000u64))?
+        let lsq = aorta_net.LocalStateQueryClientSession.new().with_timeout(.Some(5_000_000_000u64))
+        let acq = lsq.acquire_volatile_tip(mut bearer)?
+        if !(acq is .Acquired) {
+            fail aorta_net.NetError.ProtocolError { err: .UnexpectedMessage }
+        }
+        let resp = lsq.query(mut bearer, move query_cbor)?
+        lsq.release(mut bearer)?
+        lsq.done(mut bearer)?
+        Result.Ok(resp)
+    } catch {
+        err => Result.Err(err),
+    }
+}
+
+priv fn serve_ntc_lsq_until_release(
+    ntc_listener: std.os.Fd,
+    magic: aorta_types.NetworkMagic,
+    mut core: NodeCore,
+    conn_count: u64,
+    require_v24: bool,
+) -> Result<(), str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Unix, std.sys.Fs } {
+    for _ in 0u64..conn_count {
+        let acc_res: Result<std.os.Fd, std.sys.IoError> = try {
+            Result.Ok(std.sys.Unix.accept(ntc_listener)?)
+        } catch {
+            e => Result.Err(e),
+        }
+        let conn_fd = match move acc_res {
+            .Ok(fd) => fd,
+            .Err(e) => return .Err("accept: ${e}"),
+        }
+        let inner: Result<(), aorta_net.NetError> = try {
+            let sb = aorta_net.MuxBearer.from_unix_accepted(move conn_fd)?
+            defer sb.close_quiet()
+            let ntc_offers = aorta_ouroboros.server_ntc_offers(aorta_ouroboros.NtcVersionData {
+                network_magic: magic,
+                query: false,
+            })
+            let neg = aorta_net.ntc_handshake_server(mut sb, ntc_offers.view_of(), .Some(5_000_000_000u64))?
+            if require_v24 && neg.version != aorta_ouroboros.NTC_V24 {
+                fail aorta_net.NetError.ProtocolError { err: .UnexpectedMessage }
+            }
+            let qv: u8 = if neg.version >= aorta_ouroboros.NTC_V23 { 3u8 } else { 2u8 }
+            let lsq_s = aorta_net.LocalStateQueryServerSession.new().with_timeout(.Some(5_000_000_000u64))
+            let req_acq = lsq_s.recv_request(mut sb)?
+            if !(req_acq is .AcquireVolatileTip) {
+                fail aorta_net.NetError.ProtocolError { err: .UnexpectedMessage }
+            }
+            lsq_s.send_acquired(mut sb)?
+            loop {
+                let req = lsq_s.recv_request(mut sb)?
+                match move req {
+                    .Query { query_cbor } => {
+                        let rep = core.on_local_query_for_version(query_cbor.view_of(), qv)
+                        lsq_s.send_result(mut sb, move rep)?
+                    }
+                    .Release => {
+                        let _ = lsq_s.recv_request(mut sb)?
+                        break
+                    }
+                    _ => fail aorta_net.NetError.ProtocolError { err: .UnexpectedMessage },
+                }
+            }
+            Result.Ok(())
+        } catch {
+            e => Result.Err(e),
+        }
+        if inner is .Err(e) {
+            return .Err("net: ${e}")
+        }
+    }
+    .Ok(())
+}
+
+priv fn write_minimal_dijkstra_v5_config(cfg_dir: str) -> (str, aorta_types.Hash32) needs { std.sys.Fs } fails { std.sys.IoError, ConfigError } {
+    let sh_raw = std.sys.Fs.read_regular_bounded("pkg/codec/fixtures/preview-shelley-genesis.json", GENESIS_MAX_FILE_BYTES)?
+    let al_raw = std.sys.Fs.read_regular_bounded("pkg/codec/fixtures/preview-alonzo-genesis.json", GENESIS_MAX_FILE_BYTES)?
+    let cw_raw = std.sys.Fs.read_regular_bounded("pkg/codec/fixtures/preview-conway-genesis.json", GENESIS_MAX_FILE_BYTES)?
+    let d_raw = std.sys.Fs.read_regular_bounded("deploy/preview-dijkstra-genesis.json", GENESIS_MAX_FILE_BYTES)?
+    std.sys.Fs.write(std.path.join(cfg_dir, "shelley-genesis.json"), sh_raw.into_vec())?
+    std.sys.Fs.write(std.path.join(cfg_dir, "alonzo-genesis.json"), al_raw.into_vec())?
+    std.sys.Fs.write(std.path.join(cfg_dir, "conway-genesis.json"), cw_raw.into_vec())?
+    let base_v4 = "{\"ShelleyGenesisFile\":\"shelley-genesis.json\",\"AlonzoGenesisFile\":\"alonzo-genesis.json\",\"ConwayGenesisFile\":\"conway-genesis.json\",\"RequiresNetworkMagic\":\"RequiresMagic\",\"ConsensusMode\":\"GenesisMode\"}"
+    std.sys.write_text(std.path.join(cfg_dir, "config.json"), base_v4)?
+    upgrade_preview_config_dir(cfg_dir, d_raw.view_of(), 5u64)?
+}
+
+priv fn test_slot_clock(
+    system_start_ns: i64,
+    epoch_length: u64,
+    shelley_start_slot: u64,
+    shelley_start_epoch: u64,
+    shelley_start_ns: i64,
+) -> SlotClock {
+    SlotClock {
+        system_start_ns,
+        slot_length_ns: 1_000_000_000u64,
+        epoch_length,
+        slots_per_kes_period: 129_600u64,
+        shelley_start_slot,
+        shelley_start_epoch,
+        shelley_start_ns,
+        byron_slot_length_ns: 20_000_000_000u64,
+    }
+}
+
+priv fn test_byron_genesis(
+    protocol_magic: u64,
+    k: u64,
+    start_time: i64,
+    requires_magic: bool,
+) -> aorta_codec.ByronGenesis {
+    aorta_codec.ByronGenesis {
+        start_time,
+        k,
+        protocol_magic,
+        requires_magic,
+        slot_duration_ms: 20_000u64,
+        max_block_size: 2_000_000u64,
+        max_tx_size: 4_096u64,
+        fee_summand_nano: 0u64,
+        fee_multiplier_nano: 439_460u64,
+        non_avvm_balances: [],
+        avvm_distr: [],
+    }
+}
+
+priv fn setup_byron_offset_slot_clock(
+    out_dir: str,
+    network_id: str,
+    magic: u32,
+    system_start: str,
+    alonzo_path: str,
+    conway_path: str,
+    bootstrap_path: str,
+) -> (str, str, SlotClock) needs { std.sys.Fs } fails { NodeError, std.sys.IoError, ConfigError } {
+    std.sys.Fs.make_dir_all(out_dir)?
+    let (cfg_path, sh_path) = p25_write_network_shelley_and_config(
+        out_dir,
+        network_id,
+        magic,
+        system_start,
+        alonzo_path,
+        conway_path,
+        bootstrap_path,
+    )?
+    let cfg = NodeConfig.load_file(cfg_path)?
+    let geneses = load_geneses(cfg)?
+    let clk = SlotClock.from_config_and_geneses_with_overrides(cfg, geneses, .None, .None)?
+    (cfg_path, sh_path, clk)
+}
+
+priv fn drain_fd_channel(move fd_ch: std.sync.Channel<std.os.Fd>) needs { std.sys.Net } {
+    std.sync.Channel.close_drain(move fd_ch, |move fd| std.sys.Net.close_quiet(move fd))
+}
+
+priv fn drain_kes_agent_channel(move ch: std.sync.Channel<aorta_keys.KesAgentServer>) needs { std.sys.Net } {
+    std.sync.Channel.close_drain(move ch, |move s| s.close())
+}
+
+priv fn drain_summary_channel(move ch: std.sync.Channel<Result<NodeRunSummary, NodeError>>) {
+    std.sync.Channel.close_drain(move ch, |move _x| {})
+}
+
+@inline
+priv fn with_ephemeral_metrics_server<T, E>(
+    move metrics: std.sync.Shared<std.sync.Mutex<NodeMetrics>>,
+    sqlite_db_path: Option<str>,
+    f: u16 -> T from { f } fails E,
+) -> T
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Fs, std.tasks.Tasks }
+    fails { std.sys.IoError, E }
+{
+    defer std.sync.Shared.release_mutex(move metrics)
+    let (listener, port) = bind_ephemeral_listener_with_port()?
+    let fd_ch = std.sync.Channel.new<std.os.Fd>(1u64)
+    defer drain_fd_channel(move fd_ch)
+    push_fd_quiet(fd_ch, move listener)
+    fd_ch.close()
+    let stop = std.sync.Atomic.new(0u64)
+    scope {
+        let srv_task = fork {
+            let m = metrics.share()
+            defer std.sync.Shared.release_mutex(move m)
+            if fd_ch.try_recv() is .Ok(lfd) {
+                run_metrics_http_server(move lfd, m, sqlite_db_path.clone(), stop)
+            }
+        }
+        defer {
+            stop.store(1u64, .Relaxed)
+            std.tasks.Task.join_ok(move srv_task)
+        }
+        f(port)?
+    }
+}
+
+@inline
+priv fn with_background_kes_agent<T, E>(
+    kes_sock: str,
+    opcert_path: str,
+    kes_skey_path: str,
+    f: str -> T from { f } fails E,
+) -> T
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Unix, std.sys.Net, std.sys.Poll, std.tasks.Tasks }
+    fails { aorta_keys.KeyError, E }
+{
+    let loaded_oc = aorta_keys.load_opcert_file(opcert_path)?
+    let kes_sk = aorta_keys.load_kes_skey_file(kes_skey_path, 0u64)?
+    let srv = aorta_keys.KesAgentServer.bind(
+        kes_sock,
+        move kes_sk,
+        loaded_oc.opcert,
+        loaded_oc.cold_vkey,
+        aorta_keys.PeerPolicy.current_process(),
+    )?
+    let srv_ch = std.sync.Channel.new<aorta_keys.KesAgentServer>(1u64)
+    defer drain_kes_agent_channel(move srv_ch)
+    match srv_ch.send(move srv) {
+        .Ok(()) => {},
+        .Err(.Full { item }) => item.close(),
+        .Err(.Closed { item }) => item.close(),
+    }
+    srv_ch.close()
+    scope {
+        let agent_task = fork {
+            if srv_ch.try_recv() is .Ok(agent_srv) {
+                let s_res: Result<aorta_keys.KesAgentServer, aorta_keys.KeyError> = try {
+                    Result.Ok(agent_srv.serve_until_shutdown()?)
+                } catch {
+                    err => Result.Err(err),
+                }
+                if move s_res is .Ok(done_srv) {
+                    done_srv.close()
+                }
+            }
+        }
+        defer {
+            let cli = aorta_keys.KesAgentClient.new(kes_sock, aorta_keys.PeerPolicy.current_process())
+            let _sd: Result<(), aorta_keys.KeyError> = try {
+                cli.shutdown()?
+                Result.Ok(())
+            } catch {
+                err => Result.Err(err),
+            }
+            let _ = _sd is .Ok(_)
+            std.tasks.Task.join_ok(move agent_task)
+        }
+        f(kes_sock.clone())?
+    }
+}
+
+@inline
+priv fn run_live_3node_devnet<T, E>(
+    args0: RunArgs,
+    args1: RunArgs,
+    args_relay: RunArgs,
+    sock0: str,
+    sock1: str,
+    sockr: str,
+    f: std.sync.Atomic<u64> -> T from { f } fails E,
+) -> (T, Result<NodeRunSummary, NodeError>, Result<NodeRunSummary, NodeError>, Result<NodeRunSummary, NodeError>)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Random, std.sys.Signals, std.tasks.Tasks }
+    fails { NodeError, E }
+{
+    let stop_all = std.sync.Atomic.new(0u64)
+    let res0_ch = std.sync.Channel.new<Result<NodeRunSummary, NodeError>>(1u64)
+    let res1_ch = std.sync.Channel.new<Result<NodeRunSummary, NodeError>>(1u64)
+    let resr_ch = std.sync.Channel.new<Result<NodeRunSummary, NodeError>>(1u64)
+    defer drain_summary_channel(move res0_ch)
+    defer drain_summary_channel(move res1_ch)
+    defer drain_summary_channel(move resr_ch)
+    let out: T = scope {
+        let t0 = fork {
+            let r: Result<NodeRunSummary, NodeError> = try {
+                Result.Ok(run_node_with_shutdown(args0, stop_all)?)
+            } catch {
+                err => Result.Err(err),
+            }
+            let _ = res0_ch.send(move r)
+        }
+        let t1 = fork {
+            let r: Result<NodeRunSummary, NodeError> = try {
+                Result.Ok(run_node_with_shutdown(args1, stop_all)?)
+            } catch {
+                err => Result.Err(err),
+            }
+            let _ = res1_ch.send(move r)
+        }
+        let tr = fork {
+            let r: Result<NodeRunSummary, NodeError> = try {
+                Result.Ok(run_node_with_shutdown(args_relay, stop_all)?)
+            } catch {
+                err => Result.Err(err),
+            }
+            let _ = resr_ch.send(move r)
+        }
+        defer {
+            stop_all.store(1u64, .Relaxed)
+            std.tasks.Task.join_ok(move t0)
+            std.tasks.Task.join_ok(move t1)
+            std.tasks.Task.join_ok(move tr)
+        }
+        if !wait_for_socket_ready(sock0, 60_000u64) {
+            fail NodeError.Io { message: "pool-0 socket not ready" }
+        }
+        if !wait_for_socket_ready(sock1, 60_000u64) {
+            fail NodeError.Io { message: "pool-1 socket not ready" }
+        }
+        if !wait_for_socket_ready(sockr, 60_000u64) {
+            fail NodeError.Io { message: "relay socket not ready" }
+        }
+        f(stop_all)?
+    }
+    let r0: Result<NodeRunSummary, NodeError> = match res0_ch.try_recv() {
+        .Ok(r) => r,
+        .Err(_) => Result.Err(NodeError.Io { message: "pool-0 missing" }),
+    }
+    let r1: Result<NodeRunSummary, NodeError> = match res1_ch.try_recv() {
+        .Ok(r) => r,
+        .Err(_) => Result.Err(NodeError.Io { message: "pool-1 missing" }),
+    }
+    let rr: Result<NodeRunSummary, NodeError> = match resr_ch.try_recv() {
+        .Ok(r) => r,
+        .Err(_) => Result.Err(NodeError.Io { message: "relay missing" }),
+    }
+    (out, r0, r1, rr)
+}
+
+priv fn bind_ephemeral_listener_with_port() -> (std.os.Fd, u16) needs { std.sys.Net } fails { std.sys.IoError } {
+    let addr = std.sys.SocketAddr.localhost(0u16)
+    let listener = std.sys.Net.listen(addr, std.sys.ListenOptions { backlog: 16 })?
+    let port_res: Result<u16, std.sys.IoError> = try {
+        Result.Ok(std.sys.Net.local_port(listener)?)
+    } catch {
+        err => Result.Err(err),
+    }
+    match port_res {
+        .Ok(port) => (move listener, port),
+        .Err(err) => {
+            std.sys.Net.close_quiet(move listener)
+            fail err
+        },
+    }
+}
+
+test "test_fixtures_tests smoke: shared RunArgs builders, SlotClock, and ephemeral listener helper" {
+    let relay = test_relay_run_args("cfg.json", "topo.json", "db")
+    assert relay.credentials is .Relay
+    assert relay.disable_peer_sync
+    let bp = test_bp_run_args("cfg.json", "topo.json", "db", .Relay)
+    assert bp.validate_db
+    assert !bp.disable_peer_sync
+    let clk = test_slot_clock(1_666_656_000_000_000_000i64, 86_400u64, 0u64, 0u64, 1_666_656_000_000_000_000i64)
+    assert clk.epoch_length == 86_400u64
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let metrics = std.sync.Shared.new_mutex(NodeMetrics.new(false))
+        defer std.sync.Shared.release_mutex(move metrics)
+        let h_resp = with_ephemeral_metrics_server<str, NodeError>(metrics.share(), .None, |port| {
+            http_get_once(port, "/healthz")?
+        })?
+        assert h_resp.contains("HTTP/1.1 200 OK")
+    }
+}
