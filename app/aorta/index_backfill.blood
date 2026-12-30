@@ -261,6 +261,7 @@ priv fn backfill_init_origin_ledger(
 }
 
 priv fn backfill_flush_batch(
+    stmts: SqliteBackfillStmts,
     mut batch: SqliteReplayBatch,
     force_chunked_accounts: bool,
 ) needs { sql.Db } fails { sql.Error } {
@@ -269,14 +270,14 @@ priv fn backfill_flush_batch(
     }
     if force_chunked_accounts || batch.account_epoch_logs.len() >= 50_000u64 {
         let acct_logs = std.mem.take(mut batch.account_epoch_logs)
-        sqlite_index_commit_account_epoch_logs_chunked(acct_logs.view_of(), 50_000u64)?
+        sqlite_index_commit_account_epoch_logs_chunked_prepared(stmts.account_epoch_log_upsert, acct_logs.view_of(), 50_000u64)?
         if !batch.is_empty() {
-            let _ = sqlite_index_commit_batch(batch)?
+            let _ = sqlite_index_commit_backfill_batch(stmts, batch)?
         }
         batch.clear()
         return ()
     }
-    let _ = sqlite_index_commit_batch(batch)?
+    let _ = sqlite_index_commit_backfill_batch(stmts, batch)?
     batch.clear()
 }
 
@@ -445,6 +446,7 @@ pub fn run_index_backfill(args: IndexArgs) -> str needs { std.sys.Fs, std.sys.Cl
     backfill_remove_if_exists(stage_path)
     backfill_remove_if_exists("${stage_path}-wal")
     backfill_remove_if_exists("${stage_path}-shm")
+    backfill_remove_if_exists("${stage_path}-journal")
 
     let start_ns = std.perf.now_ns()
     let total_blocks: u64 = 0u64
@@ -464,24 +466,27 @@ pub fn run_index_backfill(args: IndexArgs) -> str needs { std.sys.Fs, std.sys.Cl
                 sql.sqlite.Open(stage_path, .{ readers: 0u64, busy_ms: 30_000u64, trusted: true })
             } {
                 let body_res: Result<(), NodeError> = try {
-            let init_sql_res: Result<(), sql.Error> = try {
+            let init_sql_res: Result<SqliteBackfillStmts, sql.Error> = try {
+                let _ = sql.exec("PRAGMA journal_mode=DELETE", [])?
+                let _ = sql.exec("PRAGMA locking_mode=EXCLUSIVE", [])?
                 let _ = sql.exec("PRAGMA synchronous=OFF", [])?
-                let _ = sql.exec("PRAGMA wal_autocheckpoint=0", [])?
-                let _ = sql.exec("PRAGMA cache_size=-131072", [])?
+                let _ = sql.exec("PRAGMA cache_size=-262144", [])?
                 sqlite_index_init_tables_only()?
+                let prepared = SqliteBackfillStmts.prepare()?
                 let b0 = SqliteReplayBatch.new()
                 push_initial_epoch0_to_batch(mut b0, ledger)
-                let _ = sqlite_index_commit_batch(b0)?
-                Result.Ok(())
+                let _ = sqlite_index_commit_backfill_batch(prepared, b0)?
+                Result.Ok(prepared)
             } catch {
                 err => Result.Err(err),
             }
-            if init_sql_res is .Err(err) {
-                fail .InvalidState { message: "staging sqlite init failed: ${err}" }
+            let stmts = match init_sql_res {
+                .Ok(s) => s,
+                .Err(err) => fail .InvalidState { message: "staging sqlite init failed: ${err}" },
             }
 
             let batch = SqliteReplayBatch.new()
-            let batch_limit = if args.batch_blocks == 0u64 { 4_096u64 } else { args.batch_blocks }
+            let batch_limit = if args.batch_blocks == 0u64 { 16_384u64 } else { args.batch_blocks }
             let imm_idx: u64 = 0u64
             let imm_total = imm_db.block_count()
             while imm_idx < imm_total {
@@ -530,7 +535,7 @@ pub fn run_index_backfill(args: IndexArgs) -> str needs { std.sys.Fs, std.sys.Cl
                     }
                     if batch.blocks.len() >= batch_limit || batch.account_epoch_logs.len() >= 50_000u64 {
                         let fl_res: Result<(), sql.Error> = try {
-                            backfill_flush_batch(mut batch, false)?
+                            backfill_flush_batch(stmts, mut batch, false)?
                             Result.Ok(())
                         } catch {
                             err => Result.Err(err),
@@ -582,7 +587,7 @@ pub fn run_index_backfill(args: IndexArgs) -> str needs { std.sys.Fs, std.sys.Cl
                 }
                 if batch.blocks.len() >= batch_limit || batch.account_epoch_logs.len() >= 50_000u64 {
                     let fl_res: Result<(), sql.Error> = try {
-                        backfill_flush_batch(mut batch, false)?
+                        backfill_flush_batch(stmts, mut batch, false)?
                         Result.Ok(())
                     } catch {
                         err => Result.Err(err),
@@ -618,7 +623,7 @@ pub fn run_index_backfill(args: IndexArgs) -> str needs { std.sys.Fs, std.sys.Cl
             }
 
             let fin_res: Result<(), sql.Error> = try {
-                backfill_flush_batch(mut batch, true)?
+                backfill_flush_batch(stmts, mut batch, true)?
                 let live_fees = if ledger.current_era == .Byron {
                     cur_epoch_byron_fees
                 } else {
@@ -635,6 +640,8 @@ pub fn run_index_backfill(args: IndexArgs) -> str needs { std.sys.Fs, std.sys.Cl
                 meta_set_str("tip_chain_seq", "${final_cseq}")?
                 sqlite_index_create_secondary_indexes()?
                 let _ = (try { sqlite_index_post_epoch_analyze()? }).ok()
+                let _ = sql.exec("PRAGMA locking_mode=NORMAL", [])?
+                let _ = sql.exec("PRAGMA journal_mode=WAL", [])?
                 let _ = sql.exec("PRAGMA wal_autocheckpoint=4000", [])?
                 let _ = sql.exec("PRAGMA synchronous=NORMAL", [])?
                 let _ = sql.exec("PRAGMA wal_checkpoint(TRUNCATE)", [])?
@@ -670,6 +677,7 @@ pub fn run_index_backfill(args: IndexArgs) -> str needs { std.sys.Fs, std.sys.Cl
         fail err
     }
 
+    backfill_remove_if_exists("${stage_path}-journal")
     backfill_remove_if_exists("${final_path}-wal")
     backfill_remove_if_exists("${final_path}-shm")
     let ren_res: Result<(), std.sys.IoError> = try {
