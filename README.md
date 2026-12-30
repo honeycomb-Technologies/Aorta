@@ -2,27 +2,35 @@
 
 Aorta is a Cardano node, block producer, and query server written in [Blood](https://blood-lang.org). It compiles to one native binary with no garbage collector, linear handles for sockets, files, and keys, and typed capability grants across 21 workspace packages. Dynamic linkage uses only `libc` and `libm`.
 
-Inside the binary you get Praos VRF and KES consensus, Genesis `.Origin` sync from Byron through Conway and Dijkstra, Mithril UTxO-HD snapshot bootstrap, full-duplex NtN and NtC networking with `PeerGovernor` and `TxSubmission2`, Plutus V1, V2, and V3 evaluation through [Nash](https://github.com/rvcas/nash) (`pkg/uplc`), embedded SQLite chain indexing through [Spatter](https://github.com/rvcas/spatter) over Blood's pure-Blood `bsqlite` WAL engine, Dolos-compatible query servers, out-of-process KES isolation, a background Mithril SPO signer, and a built-in web dashboard.
+Inside the binary you get Praos VRF and KES consensus, Genesis `.Origin` sync from Byron through Conway with experimental pre-activation Dijkstra support, Mithril UTxO-HD snapshot bootstrap, full-duplex NtN and NtC networking with `PeerGovernor` and `TxSubmission2`, Plutus V1, V2, and V3 evaluation through [Nash](https://github.com/rvcas/nash) (`pkg/uplc`), embedded SQLite chain indexing through [Spatter](https://github.com/rvcas/spatter) over Blood's pure-Blood `bsqlite` WAL engine, Dolos-compatible query servers, out-of-process KES isolation, a background Mithril SPO signer, and a built-in web dashboard.
 
-All cryptography is pure Blood with zero C crypto libraries. Classical primitives cover Ed25519, Praos VRF-03, `Sum6KES`, `secp256k1`, `BLS12-381`, Blake2b, and SHA-256. Post-quantum primitives in `pkg/pq` cover FIPS 204 ML-DSA-65, FN-DSA-512, `HashedCompactSum6` KES, and `LaV-128-FS` VRF for Dijkstra and `QuantumDingo` (magic `165`).
+All cryptography is pure Blood with zero C crypto libraries. Active Cardano networks (`Mainnet`, `Preprod`, and `Preview`) use classical primitives only: Ed25519, Praos VRF-03, `Sum6KES`, `secp256k1`, `BLS12-381`, Blake2b, and SHA-256. Proposed, unactivated CIP-0206 Plutus V4 verification builtins and experimental `QuantumDingo` devnet research prototypes live separately in `pkg/pq` and are not active on Cardano `Mainnet`, `Preprod`, or `Preview`.
+
+## Status and security notice
+
+- **Unaudited software and cryptography.** Aorta compiles with pre-alpha Blood (`v0.0.26`), whose runtime and TLS stack are unaudited. The pure-Blood cryptographic packages (`pkg/crypto` and `pkg/pq`) are independent implementations that have not received an independent cryptographic or side-channel security audit. Do not rely on Aorta to secure high-value Mainnet funds.
+- **No post-quantum protocol status on Cardano.** Nothing on Cardano is post-quantum at the protocol level today. Do not describe Aorta or its devnet builds as post-quantum Cardano.
+- **Separate standards work from devnet experiments.** `pkg/pq` holds two distinct groups of code. One group wires unactivated CIP-0206 Plutus V4 verification builtins for NIST-finalized FIPS 204 (`ML-DSA`) and FIPS 205 (`SLH-DSA`). The other group implements experimental `QuantumDingo` devnet consensus prototypes using pre-release `FN-DSA-512` (draft FIPS 206, not finalized by NIST) and unstandardized `LaV-128-FS` (from `blinklabs-io/gouroboros/internal/lav`, with no standard and no published security proof).
+
+See [SECURITY.md](SECURITY.md) for scope details and vulnerability reporting.
 
 ## Install from release
 
 Download the latest Linux x86_64 archive and checksum file from [GitHub Releases](https://github.com/honeycomb-Technologies/Aorta/releases), verify the SHA-256 hash, and extract `aorta`.
 
 ```sh
-ver=v0.2.0
+ver=v0.2.14
 pkg="aorta-${ver}-linux-x86_64"
 base="https://github.com/honeycomb-Technologies/Aorta/releases/download/${ver}"
 curl -fsSL "${base}/${pkg}.tar.gz" -o "${pkg}.tar.gz"
-curl -fsSL "${base}/SHA256SUMS.txt" -o SHA256SUMS.txt
-grep "  ${pkg}.tar.gz$" SHA256SUMS.txt | sha256sum -c -
+curl -fsSL "${base}/${pkg}.tar.gz.sha256" -o "${pkg}.tar.gz.sha256"
+sha256sum -c "${pkg}.tar.gz.sha256"
 tar -xzf "${pkg}.tar.gz"
 install -m 0755 "${pkg}/aorta" ./aorta
 ./aorta --version
 ```
 
-The same release publishes `AortaNode-v0.2.0-android-arm64.apk` for ARM64 Android 9 or newer devices. Verify it against the matching line in `SHA256SUMS.txt`.
+The Linux release workflow publishes `aorta-<tag>-linux-x86_64.tar.gz` and `aorta-<tag>-linux-x86_64.tar.gz.sha256`. Build the ARM64 Android APK (`android/AortaNode.apk`) locally with `bash android/build-apk.sh`.
 
 ## Build from source
 
@@ -221,30 +229,41 @@ Register a pool on-chain over the NtC Unix socket (`--dry-run` builds the transa
 
 When block-producer credentials are loaded on a verified public network, Aorta runs a background Mithril SPO signer that registers STM keys and signs epochs. Pass `--no-mithril-signer` to disable it, `--mithril-signer-aggregator-url <URL>` to target another aggregator, or `--mithril-signer-interval-ms <MS>` to adjust polling (default `60000`, minimum `100`). Send `SIGHUP` to reload keys and `topology.json` without restarting.
 
-## Post-quantum and QuantumDingo
+## Experimental research cryptography and QuantumDingo devnet
 
-Aorta implements pure-Blood post-quantum cryptography with zero C FFI across wallet keys, pool credentials, consensus headers, ledger validation, Plutus V4 built-ins, live block forging, and API projection on `QuantumDingo` (network magic `165`) and Dijkstra devnets.
+> **Warning.** Nothing on Cardano is post-quantum at the protocol level yet, and none of the schemes in `pkg/pq/` are active on Cardano `Mainnet`, `Preprod`, or `Preview`. Combining a pre-release signature scheme (`FN-DSA-512`) with an experimental VRF (`LaV-128-FS`) that lacks a published security proof produces a devnet research build, not post-quantum security. Every pure-Blood implementation in `pkg/pq/` is unaudited, including constant-time execution and floating-point side-channel behavior.
 
-### Cryptographic suite in `pkg/pq/`
+Aorta separates proposed CIP-0206 Plutus V4 verification builtins from experimental `QuantumDingo` (network magic `165`) devnet consensus prototypes inside `pkg/pq/`.
 
-- CIP-0206 v1 framing (`pkg/pq/object.blood`) encodes public keys, signatures, and VRF proofs as `0x01 || alg_id_u16 || kind_u8 || body` with strict length and algorithm-family checks.
-- FIPS 204 `ML-DSA-44` (`0x0001`), `ML-DSA-65` (`0x0002`), and `ML-DSA-87` (`0x0003`) (`pkg/pq/ml_dsa.blood`) provide key generation, deterministic and hedged signing, and verification.
-- FIPS 205 `SLH-DSA-SHA2-128s` (`0x0004`) (`pkg/pq/slh_dsa.blood`) verifies stateless hash-based FORS and 7-layer XMSS hypertree signatures.
-- `FN-DSA-512` (`0xF001`) (`pkg/pq/fn_dsa.blood`, `pkg/pq/fn_dsa_kgen.blood`, `pkg/pq/fn_dsa_sign.blood`) provides NTRU tower key generation from 32-byte seeds, Gaussian signing, verification, and `FnDsa512VoteList` (`0xF301`) framing.
-- Depth-6 forward-secure KES `HashedCompactSum6KesFnDsa512` (`0xF102`) (`pkg/pq/kes.blood`) provides 64 periods with a 608-byte linear secret key that volatile-zeroes on evolution and wipe, a 32-byte Merkle root verification key, and 1,755-byte signatures, alongside `Sum6KesFnDsa512` (`0xF101`), `Sum6KesMlDsa44` (`0xF103`), and `HashedCompactSum6KesMlDsa44` (`0xF104`) tags.
-- Ring-lattice VRF `LaV-128-FS` (`0xF202`) (`pkg/pq/lav.blood`) runs with secret rank `40`, public rank `48`, CRT and NTT arithmetic, 6,144-byte public keys, and 128-byte VRF outputs for post-quantum Praos leader election and epoch nonce evolution.
+### Proposed CIP-0206 Plutus V4 builtins (unactivated, unaudited)
 
-### Plutus V4, consensus, ledger, forging, and APIs
+[CIP-0206](https://github.com/cardano-foundation/CIPs/blob/master/CIP-0206/README.md) (`Status: Proposed`, not yet activated on Cardano) defines versioned framing `0x01 || alg_id_u16 || kind_u8 || body` strictly for `kind = 0x01` (public key) and `kind = 0x02` (signature) across four NIST-finalized identifiers:
 
-- `pkg/plutus/cek.blood` adds `verifyMlDsaSignature` (built-in tag `106`) and `verifySlhDsaSignature` (built-in tag `107`), gated to Plutus V4 at major protocol version `13` and newer.
-- `pkg/codec/pq_header.blood` and `pkg/codec/genesis.blood` decode and encode `PqDijkstra` blocks (`PqEraBlock`), `PqVrfCert`, `PqOperationalCert` (direct cold signatures and stateful `opcertReuse` cold-key introduction), `pq_vkey_witnesses`, and Shelley `pqCrypto` genesis parameters (`vrfParamsSeed`, `leiosVotes`, `kes`, `opcertReuse`).
-- `pkg/consensus/header_verify.blood` verifies post-quantum headers (`validate_pq_header`), enforcing `opcertReuse` state via `introduced_opcerts`.
-- `pkg/ledger/apply.blood`, `pkg/ledger/state.blood`, and `pkg/ledger/tx_validate.blood` seed `LaV-128-FS` public parameters from genesis, apply `PqDijkstra` blocks (`apply_pq_dijkstra_block`), and validate `pq_vkey_witnesses` against Blake2b-224 hashes of CIP-0206 public-key objects.
-- `pkg/forger/forge.blood` mints post-quantum blocks (`forge_pq_block_from_context_local`), and `pkg/query/`, `pkg/api_minibf/`, and `pkg/api_utxorpc/` project `PqDijkstra` blocks across NtC queries, MiniBF HTTP endpoints, and UTxO RPC `v1beta`.
+- `0x0001` FIPS 204 `ML-DSA-44`
+- `0x0002` FIPS 204 `ML-DSA-65`
+- `0x0003` FIPS 204 `ML-DSA-87`
+- `0x0004` FIPS 205 `SLH-DSA-SHA2-128s`
 
-### Run post-quantum commands on QuantumDingo
+`pkg/pq/object.blood`, `pkg/pq/ml_dsa.blood`, and `pkg/pq/slh_dsa.blood` implement these schemes and framing checks. `pkg/uplc/src/builtins.blood` and `pkg/plutus/cek.blood` wire `verifyMlDsaSignature` (built-in tag `106`) and `verifySlhDsaSignature` (built-in tag `107`), gated to Plutus V4 at major protocol version `13` and newer, which is inactive on current Cardano networks. `pkg/pq/pq_tests.blood` checks the CIP-0206 test vectors; the pure-Blood implementation has not received an independent security audit.
 
-`pq-wallet-keygen` accepts `--network <quantum-dingo|preview|preprod|mainnet>` or `--magic <U32>` with optional `--network-id <0|1>`. `pq-pool-keygen` accepts `--vrf-params-seed <64-HEX>`, either `--kes-period <N>` or `--socket-path <PATH>`, and optional `--magic <U32>` (default `165`), `--slots-per-kes-period <N>` (default `129600`), and `--timeout-ms <MS>`.
+### Experimental QuantumDingo devnet consensus prototypes (pre-standard, unstandardized, research only)
+
+Identifiers in `0xF000` through `0xFFFF` and `kind = 0x03` (`VrfProof`) are private-use extensions for `QuantumDingo` (magic `165`) devnet interoperability. They are **not** part of CIP-0206.
+
+- `FN-DSA-512` (`0xF001`, `pkg/pq/fn_dsa.blood`, `pkg/pq/fn_dsa_kgen.blood`, `pkg/pq/fn_dsa_sign.blood`) is ported from [`pornin/go-fn-dsa` `v0.3.0`](https://github.com/pornin/go-fn-dsa/tree/v0.3.0/fndsa), a pre-release implementation of draft FIPS 206 that NIST has not finalized and that does not guarantee backward compatibility or wire stability. Signing uses floating-point arithmetic and has not been side-channel audited.
+- `LaV-128-FS` VRF (`0xF202`, `pkg/pq/lav.blood`) is ported from [`blinklabs-io/gouroboros/internal/lav`](https://github.com/blinklabs-io/gouroboros/tree/30c41160dd48/internal/lav), a private and unstable internal Go package, with **no standard** and **no published security proof**. It runs with secret rank `40`, public rank `48`, CRT and NTT arithmetic, 6,144-byte public keys, and 128-byte VRF outputs solely for experimental devnet leader election research.
+- `HashedCompactSum6KesFnDsa512` (`0xF102`, `pkg/pq/kes.blood`) and private-use tags `Sum6KesFnDsa512` (`0xF101`), `Sum6KesMlDsa44` (`0xF103`), `HashedCompactSum6KesMlDsa44` (`0xF104`), and `FnDsa512VoteList` (`0xF301`) are ported from [`blinklabs-io/gouroboros/kes/sum_leaf.go`](https://github.com/blinklabs-io/gouroboros/blob/30c41160dd48/kes/sum_leaf.go) for experimental `QuantumDingo` devnet block signing and Leios vote framing. They are neither standardized nor audited. `HashedCompactSum6KesFnDsa512` uses 64 periods with a 608-byte linear secret key that volatile-zeroes on evolution and wipe, a 32-byte Merkle root verification key, and 1,755-byte signatures.
+
+### Experimental devnet consensus, ledger, forging, and API wiring
+
+- `pkg/codec/pq_header.blood` and `pkg/codec/genesis.blood` decode and encode experimental `PqDijkstra` devnet blocks (`PqEraBlock`), `PqVrfCert`, `PqOperationalCert` (direct cold signatures and stateful `opcertReuse` cold-key introduction), `pq_vkey_witnesses`, and Shelley `pqCrypto` genesis parameters (`vrfParamsSeed`, `leiosVotes`, `kes`, `opcertReuse`).
+- `pkg/consensus/header_verify.blood` verifies experimental `PqDijkstra` devnet headers (`validate_pq_header`), enforcing `opcertReuse` state via `introduced_opcerts`.
+- `pkg/ledger/apply.blood`, `pkg/ledger/state.blood`, and `pkg/ledger/tx_validate.blood` seed `LaV-128-FS` public parameters from devnet genesis, apply `PqDijkstra` blocks (`apply_pq_dijkstra_block`), and validate `pq_vkey_witnesses` against Blake2b-224 hashes of versioned public-key objects.
+- `pkg/forger/forge.blood` mints experimental `PqDijkstra` devnet blocks (`forge_pq_block_from_context_local`), and `pkg/query/`, `pkg/api_minibf/`, and `pkg/api_utxorpc/` project `PqDijkstra` blocks across NtC queries, MiniBF HTTP endpoints, and UTxO RPC `v1beta`.
+
+### Run experimental QuantumDingo devnet commands
+
+`pq-wallet-keygen` generates unaudited `ML-DSA-44` devnet wallet keys and accepts `--network <quantum-dingo|preview|preprod|mainnet>` or `--magic <U32>` with optional `--network-id <0|1>`. `pq-pool-keygen` generates unaudited pre-standard `FN-DSA-512`, `HashedCompactSum6`, and unstandardized `LaV-128-FS` devnet pool keys (not usable on `Mainnet`, `Preprod`, or `Preview`) and accepts `--vrf-params-seed <64-HEX>`, either `--kes-period <N>` or `--socket-path <PATH>`, and optional `--magic <U32>` (default `165`), `--slots-per-kes-period <N>` (default `129600`), and `--timeout-ms <MS>`.
 
 ```sh
 ./aorta pq-wallet-keygen --keys-dir .local-quantum-dingo/wallet --network quantum-dingo
@@ -342,7 +361,7 @@ When `--metrics-addr` is set, Aorta serves:
 `android/` packages Aorta as an ARM64 Android APK (`org.aorta.node`) supporting Preview, Preprod, and Mainnet with `5G Burst` (default), `Eco`, `Balanced`, and `Performance` power profiles.
 
 ```sh
-adb install -r AortaNode-v0.2.0-android-arm64.apk
+adb install -r android/AortaNode.apk
 bash android/build-apk.sh
 python3 android/preview_here.py --port 19180
 ```
