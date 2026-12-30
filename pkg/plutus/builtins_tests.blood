@@ -1,5 +1,85 @@
 namespace aorta_plutus
 
+priv struct EvalValOutcome {
+    pub result: Result<uplc.Val, PlutusError>,
+    pub consumed: ExBudget,
+    pub remaining: ExBudget,
+    pub logs: Vec<str>,
+}
+
+priv enum BiArg {
+    Int(i64),
+    BigInt(std.bigint.BigInt),
+    Bytes(Vec<u8>),
+    Str(str),
+    Bool(bool),
+    Data(PlutusData),
+    IntList(Vec<i64>),
+}
+
+priv struct BiEval {
+    pub arena: uplc.VmArena,
+    pub result: Result<uplc.Val, PlutusError>,
+}
+
+priv fn eval_program_val(
+    ast: uplc.ProgramAst,
+    mut arena: uplc.VmArena,
+    version: PlutusVersion,
+    cost_model: CostModel,
+    budget: ExBudget,
+) -> EvalValOutcome {
+    let prep_res: Result<uplc.ProgramIR, PlutusError> = try {
+        validate_program_for_protocol(ast, version, cost_model.protocol_major)?
+        let ir = uplc.compile_ir(ast, true)
+        .Ok { value: move ir }
+    } catch {
+        e => .Err { error: e },
+    }
+    match move prep_res {
+        .Err { error } => EvalValOutcome {
+            result: .Err { error: error },
+            consumed: ExBudget.zero(),
+            remaining: budget,
+            logs: Vec.new<str>(),
+        },
+        .Ok { value: ir } => {
+            let u_rem = to_uplc_budget(budget)
+            let run_res: Result<uplc.EvalResult, uplc.EvalError> = provide { uplc.PureCrypto } {
+                try {
+                    .Ok { value: uplc.run_ir_tracked(ir, mut arena, to_uplc_budget(budget), cost_model.inner, mut u_rem)? }
+                } catch {
+                    e => .Err { error: e },
+                }
+            }
+            let logs = arena.logs.clone()
+            match run_res {
+                .Ok { value: res } => EvalValOutcome {
+                    result: .Ok { value: res.value },
+                    consumed: ExBudget { cpu: res.spent.cpu, mem: res.spent.mem },
+                    remaining: ExBudget { cpu: res.remaining.cpu, mem: res.remaining.mem },
+                    logs: move logs,
+                },
+                .Err { error } => {
+                    let mapped = map_eval_error(error)
+                    let rem = if mapped == .OutOfBudget {
+                        ExBudget.zero()
+                    } else {
+                        ExBudget { cpu: u_rem.cpu, mem: u_rem.mem }
+                    }
+                    let spent = ExBudget.consumed(budget, rem)
+                    EvalValOutcome {
+                        result: .Err { error: mapped },
+                        consumed: spent,
+                        remaining: rem,
+                        logs: move logs,
+                    }
+                },
+            }
+        },
+    }
+}
+
 priv fn bi_hex(s: str) -> Vec<u8> {
     if s.len() == 0u64 {
         return Vec.new<u8>()
@@ -7,308 +87,307 @@ priv fn bi_hex(s: str) -> Vec<u8> {
     std.enc.hex_decode_vec(s) ?? Vec.new<u8>()
 }
 
+priv fn bi_arg_to_val(move arg: BiArg, mut arena: uplc.VmArena) -> uplc.Val {
+    match move arg {
+        .Int(n) => arena.intern_i64(n),
+        .BigInt(b) => arena.intern_bigint(move b),
+        .Bytes(bs) => arena.intern_bytes(bs.view_of()),
+        .Str(s) => arena.intern_str(s),
+        .Bool(b) => uplc.Val.from_bool(b),
+        .Data(d) => uplc.Val.from_data(plutus_data_to_arena(d, mut arena)),
+        .IntList(xs) => {
+            let vals = Vec.with_capacity<uplc.Val>(xs.len())
+            for x in xs {
+                vals.push(arena.intern_i64(x))
+            }
+            arena.mk_list_from_vals(uplc.TY_INTEGER, vals.view_of())
+        },
+    }
+}
+
 priv fn eval_bi_v(
     version: PlutusVersion,
-    b: BuiltinFn,
-    move args: Vec<Constant>,
-) -> Result<Value, PlutusError> {
+    b: u8,
+    move args: Vec<BiArg>,
+) -> BiEval {
     let arena = uplc.VmArena.new()
-    let a = uplc.ProgramAst.new(uplc.Version.v1_0_0())
-    let cur = a.add_builtin(b.to_flat_id())
-    let fc: u8 = b.force_count()
-    for _ in 0..fc {
-        cur = a.add_force(cur)
-    }
-    for i in 0..args.len() {
-        let arg_v = lower_constant(args[i], mut arena) catch {
-            e => return .Err { error: e },
-        }
-        let arg_t = a.add_const(arg_v)
-        cur = a.add_apply(cur, arg_t)
-    }
     let uplc_ver = match version {
         .V4 => uplc.Version.v1_2_0(),
         .V3 => uplc.Version.v1_1_0(),
         .V1 | .V2 => uplc.Version.v1_0_0(),
     }
-    a.version = uplc_ver
+    let a = uplc.ProgramAst.new(uplc_ver)
+    let cur = a.add_builtin(b)
+    let fc: u8 = uplc.builtin_forces(b)
+    for _ in 0..fc {
+        cur = a.add_force(cur)
+    }
+    for arg in move args {
+        let arg_v = bi_arg_to_val(move arg, mut arena)
+        let arg_t = a.add_const(arg_v)
+        cur = a.add_apply(cur, arg_t)
+    }
     a.root = cur
     let cm = CostModel.default_for(version)
-    let out = evaluate_program(a, mut arena, version, cm, ExBudget.default_tx())
-    move out.result
+    let out = eval_program_val(a, mut arena, version, cm, ExBudget.default_tx())
+    BiEval { arena, result: move out.result }
 }
 
-priv fn eval_bi1(b: BuiltinFn, move x: Constant) -> Result<Value, PlutusError> {
-    let args = Vec.new<Constant>()
-    args.push(move x)
-    eval_bi_v(.V3, b, move args)
+priv fn eval_bi1(b: u8, move x: BiArg) -> BiEval {
+    eval_bi_v(.V3, b, [move x])
 }
 
-priv fn eval_bi2(b: BuiltinFn, move x: Constant, move y: Constant) -> Result<Value, PlutusError> {
-    let args = Vec.new<Constant>()
-    args.push(move x)
-    args.push(move y)
-    eval_bi_v(.V3, b, move args)
+priv fn eval_bi2(b: u8, move x: BiArg, move y: BiArg) -> BiEval {
+    eval_bi_v(.V3, b, [move x, move y])
 }
 
-priv fn eval_bi3(
-    b: BuiltinFn,
-    move x: Constant,
-    move y: Constant,
-    move z: Constant,
-) -> Result<Value, PlutusError> {
-    let args = Vec.new<Constant>()
-    args.push(move x)
-    args.push(move y)
-    args.push(move z)
-    eval_bi_v(.V3, b, move args)
+priv fn eval_bi3(b: u8, move x: BiArg, move y: BiArg, move z: BiArg) -> BiEval {
+    eval_bi_v(.V3, b, [move x, move y, move z])
 }
 
-priv fn assert_int_val(move res: Result<Value, PlutusError>, expected: i64) {
+priv fn assert_int_val(arena: uplc.VmArena, move res: Result<uplc.Val, PlutusError>, expected: i64) {
     match move res {
-        .Ok { value } => match value {
-            .Constant(.Integer(n)) => assert n == std.bigint.BigInt.from_i64(expected),
-            _ => assert false,
+        .Ok { value } => {
+            assert value.is_int()
+            assert arena.val_to_bigint(value) == std.bigint.BigInt.from_i64(expected)
         },
         .Err { .. } => assert false,
     }
 }
 
-priv fn assert_bool_val(move res: Result<Value, PlutusError>, expected: bool) {
+priv fn assert_bool_val(move res: Result<uplc.Val, PlutusError>, expected: bool) {
     match move res {
-        .Ok { value } => match value {
-            .Constant(.Bool(b)) => assert b == expected,
-            _ => assert false,
+        .Ok { value } => {
+            assert value.tag() == uplc.VAL_BOOL
+            assert value.as_bool() == expected
         },
         .Err { .. } => assert false,
     }
 }
 
-priv fn assert_bs_hex(move res: Result<Value, PlutusError>, expected_hex: str) {
+priv fn assert_bs_hex(arena: uplc.VmArena, move res: Result<uplc.Val, PlutusError>, expected_hex: str) {
     match move res {
-        .Ok { value } => match value {
-            .Constant(.ByteString(bs)) => assert std.enc.hex_str(bs.view_of()) == expected_hex,
-            _ => assert false,
+        .Ok { value } => {
+            assert value.tag() == uplc.VAL_BYTESTRING
+            assert std.enc.hex_str(arena.bytes_of(value)) == expected_hex
         },
         .Err { .. } => assert false,
     }
 }
 
-priv fn assert_err_kind(move res: Result<Value, PlutusError>, expected: PlutusError) {
-    match move res {
+priv fn assert_bi_int(move r: BiEval, expected: i64) {
+    assert_int_val(r.arena, move r.result, expected)
+}
+
+priv fn assert_bi_bool(move r: BiEval, expected: bool) {
+    assert_bool_val(move r.result, expected)
+}
+
+priv fn assert_bi_bs(move r: BiEval, expected_hex: str) {
+    assert_bs_hex(r.arena, move r.result, expected_hex)
+}
+
+priv fn assert_bi_str(move r: BiEval, expected: str) {
+    match move r.result {
+        .Ok { value } => {
+            assert value.tag() == uplc.VAL_STRING
+            assert r.arena.str_of(value) == expected
+        },
+        .Err { .. } => assert false,
+    }
+}
+
+priv fn assert_bi_err(move r: BiEval, expected: PlutusError) {
+    match move r.result {
         .Err { error } => assert error == expected,
         .Ok { .. } => assert false,
     }
 }
 
-priv fn ci(n: i64) -> Constant {
-    .Integer(std.bigint.BigInt.from_i64(n))
+priv fn ci(mut arena: uplc.VmArena, n: i64) -> uplc.Val {
+    arena.intern_i64(n)
 }
 
-priv fn cbs(hex: str) -> Constant {
-    .ByteString(bi_hex(hex))
+priv fn cbs(mut arena: uplc.VmArena, hex: str) -> uplc.Val {
+    arena.intern_bytes(bi_hex(hex).view_of())
+}
+
+priv fn bi_bs(hex: str) -> BiArg {
+    .Bytes(bi_hex(hex))
 }
 
 test "Integer arithmetic: divideInteger/modInteger (floor) vs quotientInteger/remainderInteger (trunc)" {
-    assert_int_val(eval_bi2(.AddInteger, ci(19i64), ci(-5i64)), 14i64)
-    assert_int_val(eval_bi2(.SubtractInteger, ci(10i64), ci(25i64)), -15i64)
-    assert_int_val(eval_bi2(.MultiplyInteger, ci(-7i64), ci(6i64)), -42i64)
+    assert_bi_int(eval_bi2(uplc.BI_ADD_INTEGER, .Int(19i64), .Int(-5i64)), 14i64)
+    assert_bi_int(eval_bi2(uplc.BI_SUBTRACT_INTEGER, .Int(10i64), .Int(25i64)), -15i64)
+    assert_bi_int(eval_bi2(uplc.BI_MULTIPLY_INTEGER, .Int(-7i64), .Int(6i64)), -42i64)
 
-    assert_int_val(eval_bi2(.DivideInteger, ci(7i64), ci(3i64)), 2i64)
-    assert_int_val(eval_bi2(.ModInteger, ci(7i64), ci(3i64)), 1i64)
-    assert_int_val(eval_bi2(.QuotientInteger, ci(7i64), ci(3i64)), 2i64)
-    assert_int_val(eval_bi2(.RemainderInteger, ci(7i64), ci(3i64)), 1i64)
+    assert_bi_int(eval_bi2(uplc.BI_DIVIDE_INTEGER, .Int(7i64), .Int(3i64)), 2i64)
+    assert_bi_int(eval_bi2(uplc.BI_MOD_INTEGER, .Int(7i64), .Int(3i64)), 1i64)
+    assert_bi_int(eval_bi2(uplc.BI_QUOTIENT_INTEGER, .Int(7i64), .Int(3i64)), 2i64)
+    assert_bi_int(eval_bi2(uplc.BI_REMAINDER_INTEGER, .Int(7i64), .Int(3i64)), 1i64)
 
-    assert_int_val(eval_bi2(.DivideInteger, ci(-7i64), ci(3i64)), -3i64)
-    assert_int_val(eval_bi2(.ModInteger, ci(-7i64), ci(3i64)), 2i64)
-    assert_int_val(eval_bi2(.QuotientInteger, ci(-7i64), ci(3i64)), -2i64)
-    assert_int_val(eval_bi2(.RemainderInteger, ci(-7i64), ci(3i64)), -1i64)
+    assert_bi_int(eval_bi2(uplc.BI_DIVIDE_INTEGER, .Int(-7i64), .Int(3i64)), -3i64)
+    assert_bi_int(eval_bi2(uplc.BI_MOD_INTEGER, .Int(-7i64), .Int(3i64)), 2i64)
+    assert_bi_int(eval_bi2(uplc.BI_QUOTIENT_INTEGER, .Int(-7i64), .Int(3i64)), -2i64)
+    assert_bi_int(eval_bi2(uplc.BI_REMAINDER_INTEGER, .Int(-7i64), .Int(3i64)), -1i64)
 
-    assert_int_val(eval_bi2(.DivideInteger, ci(7i64), ci(-3i64)), -3i64)
-    assert_int_val(eval_bi2(.ModInteger, ci(7i64), ci(-3i64)), -2i64)
-    assert_int_val(eval_bi2(.QuotientInteger, ci(7i64), ci(-3i64)), -2i64)
-    assert_int_val(eval_bi2(.RemainderInteger, ci(7i64), ci(-3i64)), 1i64)
+    assert_bi_int(eval_bi2(uplc.BI_DIVIDE_INTEGER, .Int(7i64), .Int(-3i64)), -3i64)
+    assert_bi_int(eval_bi2(uplc.BI_MOD_INTEGER, .Int(7i64), .Int(-3i64)), -2i64)
+    assert_bi_int(eval_bi2(uplc.BI_QUOTIENT_INTEGER, .Int(7i64), .Int(-3i64)), -2i64)
+    assert_bi_int(eval_bi2(uplc.BI_REMAINDER_INTEGER, .Int(7i64), .Int(-3i64)), 1i64)
 
-    assert_int_val(eval_bi2(.DivideInteger, ci(-7i64), ci(-3i64)), 2i64)
-    assert_int_val(eval_bi2(.ModInteger, ci(-7i64), ci(-3i64)), -1i64)
-    assert_int_val(eval_bi2(.QuotientInteger, ci(-7i64), ci(-3i64)), 2i64)
-    assert_int_val(eval_bi2(.RemainderInteger, ci(-7i64), ci(-3i64)), -1i64)
+    assert_bi_int(eval_bi2(uplc.BI_DIVIDE_INTEGER, .Int(-7i64), .Int(-3i64)), 2i64)
+    assert_bi_int(eval_bi2(uplc.BI_MOD_INTEGER, .Int(-7i64), .Int(-3i64)), -1i64)
+    assert_bi_int(eval_bi2(uplc.BI_QUOTIENT_INTEGER, .Int(-7i64), .Int(-3i64)), 2i64)
+    assert_bi_int(eval_bi2(uplc.BI_REMAINDER_INTEGER, .Int(-7i64), .Int(-3i64)), -1i64)
 
-    assert_int_val(eval_bi2(.DivideInteger, ci(-6i64), ci(3i64)), -2i64)
-    assert_int_val(eval_bi2(.ModInteger, ci(-6i64), ci(3i64)), 0i64)
+    assert_bi_int(eval_bi2(uplc.BI_DIVIDE_INTEGER, .Int(-6i64), .Int(3i64)), -2i64)
+    assert_bi_int(eval_bi2(uplc.BI_MOD_INTEGER, .Int(-6i64), .Int(3i64)), 0i64)
 
-    assert_err_kind(eval_bi2(.DivideInteger, ci(5i64), ci(0i64)), .BuiltinError)
-    assert_err_kind(eval_bi2(.ModInteger, ci(5i64), ci(0i64)), .BuiltinError)
-    assert_err_kind(eval_bi2(.QuotientInteger, ci(5i64), ci(0i64)), .BuiltinError)
-    assert_err_kind(eval_bi2(.RemainderInteger, ci(5i64), ci(0i64)), .BuiltinError)
+    assert_bi_err(eval_bi2(uplc.BI_DIVIDE_INTEGER, .Int(5i64), .Int(0i64)), .BuiltinError)
+    assert_bi_err(eval_bi2(uplc.BI_MOD_INTEGER, .Int(5i64), .Int(0i64)), .BuiltinError)
+    assert_bi_err(eval_bi2(uplc.BI_QUOTIENT_INTEGER, .Int(5i64), .Int(0i64)), .BuiltinError)
+    assert_bi_err(eval_bi2(uplc.BI_REMAINDER_INTEGER, .Int(5i64), .Int(0i64)), .BuiltinError)
 
-    assert_bool_val(eval_bi2(.EqualsInteger, ci(42i64), ci(42i64)), true)
-    assert_bool_val(eval_bi2(.LessThanInteger, ci(-5i64), ci(3i64)), true)
-    assert_bool_val(eval_bi2(.LessThanEqualsInteger, ci(3i64), ci(3i64)), true)
-    assert_bool_val(eval_bi2(.LessThanInteger, ci(3i64), ci(3i64)), false)
+    assert_bi_bool(eval_bi2(uplc.BI_EQUALS_INTEGER, .Int(42i64), .Int(42i64)), true)
+    assert_bi_bool(eval_bi2(uplc.BI_LESS_THAN_INTEGER, .Int(-5i64), .Int(3i64)), true)
+    assert_bi_bool(eval_bi2(uplc.BI_LESS_THAN_EQUALS_INTEGER, .Int(3i64), .Int(3i64)), true)
+    assert_bi_bool(eval_bi2(uplc.BI_LESS_THAN_INTEGER, .Int(3i64), .Int(3i64)), false)
 }
 
 test "ByteString and String builtins including V1/V2 vs V3 consByteString and strict UTF-8" {
-    let a_v1 = Vec.new<Constant>()
-    a_v1.push(ci(-1i64))
-    a_v1.push(cbs("aa"))
-    assert_bs_hex(eval_bi_v(.V1, .ConsByteString, move a_v1), "ffaa")
+    assert_bi_bs(eval_bi_v(.V1, uplc.BI_CONS_BYTESTRING, [.Int(-1i64), bi_bs("aa")]), "ffaa")
+    assert_bi_bs(eval_bi_v(.V2, uplc.BI_CONS_BYTESTRING, [.Int(258i64), bi_bs("bb")]), "02bb")
 
-    let a_v2 = Vec.new<Constant>()
-    a_v2.push(ci(258i64))
-    a_v2.push(cbs("bb"))
-    assert_bs_hex(eval_bi_v(.V2, .ConsByteString, move a_v2), "02bb")
+    assert_bi_bs(eval_bi2(uplc.BI_CONS_BYTESTRING, .Int(0i64), bi_bs("ff")), "00ff")
+    assert_bi_bs(eval_bi2(uplc.BI_CONS_BYTESTRING, .Int(255i64), bi_bs("00")), "ff00")
+    assert_bi_err(eval_bi2(uplc.BI_CONS_BYTESTRING, .Int(-1i64), bi_bs("aa")), .BuiltinError)
+    assert_bi_err(eval_bi2(uplc.BI_CONS_BYTESTRING, .Int(256i64), bi_bs("aa")), .BuiltinError)
 
-    assert_bs_hex(eval_bi2(.ConsByteString, ci(0i64), cbs("ff")), "00ff")
-    assert_bs_hex(eval_bi2(.ConsByteString, ci(255i64), cbs("00")), "ff00")
-    assert_err_kind(eval_bi2(.ConsByteString, ci(-1i64), cbs("aa")), .BuiltinError)
-    assert_err_kind(eval_bi2(.ConsByteString, ci(256i64), cbs("aa")), .BuiltinError)
+    assert_bi_bs(eval_bi2(uplc.BI_APPEND_BYTESTRING, bi_bs("dead"), bi_bs("beef")), "deadbeef")
+    assert_bi_bs(eval_bi3(uplc.BI_SLICE_BYTESTRING, .Int(1i64), .Int(2i64), bi_bs("aabbccdd")), "bbcc")
+    assert_bi_bs(eval_bi3(uplc.BI_SLICE_BYTESTRING, .Int(-5i64), .Int(2i64), bi_bs("aabbcc")), "aabb")
+    assert_bi_bs(eval_bi3(uplc.BI_SLICE_BYTESTRING, .Int(1i64), .Int(0i64), bi_bs("aabb")), "")
+    assert_bi_bs(eval_bi3(uplc.BI_SLICE_BYTESTRING, .Int(10i64), .Int(2i64), bi_bs("aabb")), "")
+    assert_bi_int(eval_bi1(uplc.BI_LENGTH_OF_BYTESTRING, bi_bs("010203")), 3i64)
+    assert_bi_int(eval_bi2(uplc.BI_INDEX_BYTESTRING, bi_bs("0a141e"), .Int(1i64)), 20i64)
+    assert_bi_err(eval_bi2(uplc.BI_INDEX_BYTESTRING, bi_bs("0a"), .Int(1i64)), .BuiltinError)
+    assert_bi_err(eval_bi2(uplc.BI_INDEX_BYTESTRING, bi_bs("0a"), .Int(-1i64)), .BuiltinError)
+    assert_bi_bool(eval_bi2(uplc.BI_EQUALS_BYTESTRING, bi_bs("abcd"), bi_bs("abcd")), true)
+    assert_bi_bool(eval_bi2(uplc.BI_LESS_THAN_BYTESTRING, bi_bs("01ff"), bi_bs("0200")), true)
+    assert_bi_bool(eval_bi2(uplc.BI_LESS_THAN_EQUALS_BYTESTRING, bi_bs("02"), bi_bs("02")), true)
 
-    assert_bs_hex(eval_bi2(.AppendByteString, cbs("dead"), cbs("beef")), "deadbeef")
-    assert_bs_hex(eval_bi3(.SliceByteString, ci(1i64), ci(2i64), cbs("aabbccdd")), "bbcc")
-    assert_bs_hex(eval_bi3(.SliceByteString, ci(-5i64), ci(2i64), cbs("aabbcc")), "aabb")
-    assert_bs_hex(eval_bi3(.SliceByteString, ci(1i64), ci(0i64), cbs("aabb")), "")
-    assert_bs_hex(eval_bi3(.SliceByteString, ci(10i64), ci(2i64), cbs("aabb")), "")
-    assert_int_val(eval_bi1(.LengthOfByteString, cbs("010203")), 3i64)
-    assert_int_val(eval_bi2(.IndexByteString, cbs("0a141e"), ci(1i64)), 20i64)
-    assert_err_kind(eval_bi2(.IndexByteString, cbs("0a"), ci(1i64)), .BuiltinError)
-    assert_err_kind(eval_bi2(.IndexByteString, cbs("0a"), ci(-1i64)), .BuiltinError)
-    assert_bool_val(eval_bi2(.EqualsByteString, cbs("abcd"), cbs("abcd")), true)
-    assert_bool_val(eval_bi2(.LessThanByteString, cbs("01ff"), cbs("0200")), true)
-    assert_bool_val(eval_bi2(.LessThanEqualsByteString, cbs("02"), cbs("02")), true)
-
-    match eval_bi2(.AppendString, .String("hello "), .String("Plutus")) {
-        .Ok { value } => match value {
-            .Constant(.String(s)) => assert s == "hello Plutus",
-            _ => assert false,
-        },
-        .Err { .. } => assert false,
-    }
-    assert_bool_val(eval_bi2(.EqualsString, .String("cardano"), .String("cardano")), true)
-    assert_bs_hex(eval_bi1(.EncodeUtf8, .String("ABC")), "414243")
-    match eval_bi1(.DecodeUtf8, cbs("63617264616e6f")) {
-        .Ok { value } => match value {
-            .Constant(.String(s)) => assert s == "cardano",
-            _ => assert false,
-        },
-        .Err { .. } => assert false,
-    }
-    assert_err_kind(eval_bi1(.DecodeUtf8, cbs("fffe")), .BuiltinError)
-    assert_err_kind(eval_bi1(.DecodeUtf8, cbs("c0af")), .BuiltinError)
+    assert_bi_str(eval_bi2(uplc.BI_APPEND_STRING, .Str("hello "), .Str("Plutus")), "hello Plutus")
+    assert_bi_bool(eval_bi2(uplc.BI_EQUALS_STRING, .Str("cardano"), .Str("cardano")), true)
+    assert_bi_bs(eval_bi1(uplc.BI_ENCODE_UTF8, .Str("ABC")), "414243")
+    assert_bi_str(eval_bi1(uplc.BI_DECODE_UTF8, bi_bs("63617264616e6f")), "cardano")
+    assert_bi_err(eval_bi1(uplc.BI_DECODE_UTF8, bi_bs("fffe")), .BuiltinError)
+    assert_bi_err(eval_bi1(uplc.BI_DECODE_UTF8, bi_bs("c0af")), .BuiltinError)
 }
 
 test "CIP-0087 integerToByteString and byteStringToInteger big-endian and little-endian" {
-    assert_bs_hex(eval_bi3(.IntegerToByteString, .Bool(true), ci(0i64), ci(0i64)), "")
-    assert_bs_hex(eval_bi3(.IntegerToByteString, .Bool(false), ci(0i64), ci(0i64)), "")
-    assert_bs_hex(eval_bi3(.IntegerToByteString, .Bool(true), ci(4i64), ci(0i64)), "00000000")
-    assert_bs_hex(eval_bi3(.IntegerToByteString, .Bool(false), ci(4i64), ci(0i64)), "00000000")
+    assert_bi_bs(eval_bi3(uplc.BI_INTEGER_TO_BYTESTRING, .Bool(true), .Int(0i64), .Int(0i64)), "")
+    assert_bi_bs(eval_bi3(uplc.BI_INTEGER_TO_BYTESTRING, .Bool(false), .Int(0i64), .Int(0i64)), "")
+    assert_bi_bs(eval_bi3(uplc.BI_INTEGER_TO_BYTESTRING, .Bool(true), .Int(4i64), .Int(0i64)), "00000000")
+    assert_bi_bs(eval_bi3(uplc.BI_INTEGER_TO_BYTESTRING, .Bool(false), .Int(4i64), .Int(0i64)), "00000000")
 
-    assert_bs_hex(eval_bi3(.IntegerToByteString, .Bool(true), ci(0i64), ci(0x010203i64)), "010203")
-    assert_bs_hex(eval_bi3(.IntegerToByteString, .Bool(false), ci(0i64), ci(0x010203i64)), "030201")
-    assert_bs_hex(eval_bi3(.IntegerToByteString, .Bool(true), ci(5i64), ci(0x0102i64)), "0000000102")
-    assert_bs_hex(eval_bi3(.IntegerToByteString, .Bool(false), ci(5i64), ci(0x0102i64)), "0201000000")
+    assert_bi_bs(eval_bi3(uplc.BI_INTEGER_TO_BYTESTRING, .Bool(true), .Int(0i64), .Int(0x010203i64)), "010203")
+    assert_bi_bs(eval_bi3(uplc.BI_INTEGER_TO_BYTESTRING, .Bool(false), .Int(0i64), .Int(0x010203i64)), "030201")
+    assert_bi_bs(eval_bi3(uplc.BI_INTEGER_TO_BYTESTRING, .Bool(true), .Int(5i64), .Int(0x0102i64)), "0000000102")
+    assert_bi_bs(eval_bi3(uplc.BI_INTEGER_TO_BYTESTRING, .Bool(false), .Int(5i64), .Int(0x0102i64)), "0201000000")
 
-    assert_err_kind(eval_bi3(.IntegerToByteString, .Bool(true), ci(0i64), ci(-1i64)), .BuiltinError)
-    assert_err_kind(eval_bi3(.IntegerToByteString, .Bool(true), ci(-1i64), ci(1i64)), .BuiltinError)
-    assert_err_kind(eval_bi3(.IntegerToByteString, .Bool(true), ci(8193i64), ci(1i64)), .BuiltinError)
-    assert_err_kind(eval_bi3(.IntegerToByteString, .Bool(true), ci(1i64), ci(256i64)), .BuiltinError)
+    assert_bi_err(eval_bi3(uplc.BI_INTEGER_TO_BYTESTRING, .Bool(true), .Int(0i64), .Int(-1i64)), .BuiltinError)
+    assert_bi_err(eval_bi3(uplc.BI_INTEGER_TO_BYTESTRING, .Bool(true), .Int(-1i64), .Int(1i64)), .BuiltinError)
+    assert_bi_err(eval_bi3(uplc.BI_INTEGER_TO_BYTESTRING, .Bool(true), .Int(8193i64), .Int(1i64)), .BuiltinError)
+    assert_bi_err(eval_bi3(uplc.BI_INTEGER_TO_BYTESTRING, .Bool(true), .Int(1i64), .Int(256i64)), .BuiltinError)
 
-    assert_int_val(eval_bi2(.ByteStringToInteger, .Bool(true), cbs("")), 0i64)
-    assert_int_val(eval_bi2(.ByteStringToInteger, .Bool(false), cbs("")), 0i64)
-    assert_int_val(eval_bi2(.ByteStringToInteger, .Bool(true), cbs("010203")), 0x010203i64)
-    assert_int_val(eval_bi2(.ByteStringToInteger, .Bool(false), cbs("030201")), 0x010203i64)
+    assert_bi_int(eval_bi2(uplc.BI_BYTESTRING_TO_INTEGER, .Bool(true), bi_bs("")), 0i64)
+    assert_bi_int(eval_bi2(uplc.BI_BYTESTRING_TO_INTEGER, .Bool(false), bi_bs("")), 0i64)
+    assert_bi_int(eval_bi2(uplc.BI_BYTESTRING_TO_INTEGER, .Bool(true), bi_bs("010203")), 0x010203i64)
+    assert_bi_int(eval_bi2(uplc.BI_BYTESTRING_TO_INTEGER, .Bool(false), bi_bs("030201")), 0x010203i64)
 }
 
 test "CIP-0122 and CIP-0123 bitwise builtins (pad/truncate, bit indexing, shift/rotate, popcount, ffs)" {
-    assert_bs_hex(eval_bi3(.AndByteString, .Bool(true), cbs("0f"), cbs("ffaa")), "0faa")
-    assert_bs_hex(eval_bi3(.AndByteString, .Bool(false), cbs("0f"), cbs("ffaa")), "0f")
-    assert_bs_hex(eval_bi3(.OrByteString, .Bool(true), cbs("01"), cbs("10aa")), "11aa")
-    assert_bs_hex(eval_bi3(.OrByteString, .Bool(false), cbs("01"), cbs("10aa")), "11")
-    assert_bs_hex(eval_bi3(.XorByteString, .Bool(true), cbs("ff"), cbs("0faa")), "f0aa")
-    assert_bs_hex(eval_bi3(.XorByteString, .Bool(false), cbs("ff"), cbs("0faa")), "f0")
-    assert_bs_hex(eval_bi1(.ComplementByteString, cbs("00ff5a")), "ff00a5")
+    assert_bi_bs(eval_bi3(uplc.BI_AND_BYTESTRING, .Bool(true), bi_bs("0f"), bi_bs("ffaa")), "0faa")
+    assert_bi_bs(eval_bi3(uplc.BI_AND_BYTESTRING, .Bool(false), bi_bs("0f"), bi_bs("ffaa")), "0f")
+    assert_bi_bs(eval_bi3(uplc.BI_OR_BYTESTRING, .Bool(true), bi_bs("01"), bi_bs("10aa")), "11aa")
+    assert_bi_bs(eval_bi3(uplc.BI_OR_BYTESTRING, .Bool(false), bi_bs("01"), bi_bs("10aa")), "11")
+    assert_bi_bs(eval_bi3(uplc.BI_XOR_BYTESTRING, .Bool(true), bi_bs("ff"), bi_bs("0faa")), "f0aa")
+    assert_bi_bs(eval_bi3(uplc.BI_XOR_BYTESTRING, .Bool(false), bi_bs("ff"), bi_bs("0faa")), "f0")
+    assert_bi_bs(eval_bi1(uplc.BI_COMPLEMENT_BYTESTRING, bi_bs("00ff5a")), "ff00a5")
 
-    assert_bool_val(eval_bi2(.ReadBit, cbs("0102"), ci(0i64)), false)
-    assert_bool_val(eval_bi2(.ReadBit, cbs("0102"), ci(1i64)), true)
-    assert_bool_val(eval_bi2(.ReadBit, cbs("0102"), ci(8i64)), true)
-    assert_bool_val(eval_bi2(.ReadBit, cbs("0102"), ci(15i64)), false)
-    assert_err_kind(eval_bi2(.ReadBit, cbs("0102"), ci(16i64)), .BuiltinError)
-    assert_err_kind(eval_bi2(.ReadBit, cbs("0102"), ci(-1i64)), .BuiltinError)
+    assert_bi_bool(eval_bi2(uplc.BI_READ_BIT, bi_bs("0102"), .Int(0i64)), false)
+    assert_bi_bool(eval_bi2(uplc.BI_READ_BIT, bi_bs("0102"), .Int(1i64)), true)
+    assert_bi_bool(eval_bi2(uplc.BI_READ_BIT, bi_bs("0102"), .Int(8i64)), true)
+    assert_bi_bool(eval_bi2(uplc.BI_READ_BIT, bi_bs("0102"), .Int(15i64)), false)
+    assert_bi_err(eval_bi2(uplc.BI_READ_BIT, bi_bs("0102"), .Int(16i64)), .BuiltinError)
+    assert_bi_err(eval_bi2(uplc.BI_READ_BIT, bi_bs("0102"), .Int(-1i64)), .BuiltinError)
 
-    let ixs = Vec.new<Constant>()
-    ixs.push(ci(0i64))
-    ixs.push(ci(8i64))
-    ixs.push(ci(15i64))
-    assert_bs_hex(eval_bi3(.WriteBits, cbs("0000"), Constant.list(.Integer, move ixs), .Bool(true)), "8101")
-    let ixs2 = Vec.new<Constant>()
-    ixs2.push(ci(8i64))
-    assert_bs_hex(eval_bi3(.WriteBits, cbs("8101"), Constant.list(.Integer, move ixs2), .Bool(false)), "8001")
-    let bad_ixs = Vec.new<Constant>()
-    bad_ixs.push(ci(16i64))
-    assert_err_kind(eval_bi3(.WriteBits, cbs("0000"), Constant.list(.Integer, move bad_ixs), .Bool(true)), .BuiltinError)
+    assert_bi_bs(eval_bi3(uplc.BI_WRITE_BITS, bi_bs("0000"), .IntList([0i64, 8i64, 15i64]), .Bool(true)), "8101")
+    assert_bi_bs(eval_bi3(uplc.BI_WRITE_BITS, bi_bs("8101"), .IntList([8i64]), .Bool(false)), "8001")
+    assert_bi_err(eval_bi3(uplc.BI_WRITE_BITS, bi_bs("0000"), .IntList([16i64]), .Bool(true)), .BuiltinError)
 
-    assert_bs_hex(eval_bi2(.ReplicateByte, ci(4i64), ci(0xabu64.to_i64())), "abababab")
-    assert_bs_hex(eval_bi2(.ReplicateByte, ci(0i64), ci(0xffi64)), "")
-    assert_err_kind(eval_bi2(.ReplicateByte, ci(-1i64), ci(0i64)), .BuiltinError)
-    assert_err_kind(eval_bi2(.ReplicateByte, ci(8193i64), ci(0i64)), .BuiltinError)
-    assert_err_kind(eval_bi2(.ReplicateByte, ci(2i64), ci(256i64)), .BuiltinError)
+    assert_bi_bs(eval_bi2(uplc.BI_REPLICATE_BYTE, .Int(4i64), .Int(0xabu64.to_i64())), "abababab")
+    assert_bi_bs(eval_bi2(uplc.BI_REPLICATE_BYTE, .Int(0i64), .Int(0xffi64)), "")
+    assert_bi_err(eval_bi2(uplc.BI_REPLICATE_BYTE, .Int(-1i64), .Int(0i64)), .BuiltinError)
+    assert_bi_err(eval_bi2(uplc.BI_REPLICATE_BYTE, .Int(8193i64), .Int(0i64)), .BuiltinError)
+    assert_bi_err(eval_bi2(uplc.BI_REPLICATE_BYTE, .Int(2i64), .Int(256i64)), .BuiltinError)
 
-    assert_bs_hex(eval_bi2(.ShiftByteString, cbs("0001"), ci(1i64)), "0002")
-    assert_bs_hex(eval_bi2(.ShiftByteString, cbs("0001"), ci(8i64)), "0100")
-    assert_bs_hex(eval_bi2(.ShiftByteString, cbs("8000"), ci(-1i64)), "4000")
-    assert_bs_hex(eval_bi2(.ShiftByteString, cbs("8000"), ci(-9i64)), "0040")
-    assert_bs_hex(eval_bi2(.ShiftByteString, cbs("ffff"), ci(16i64)), "0000")
-    assert_bs_hex(eval_bi2(.ShiftByteString, cbs("ffff"), ci(std.i64.MIN)), "0000")
+    assert_bi_bs(eval_bi2(uplc.BI_SHIFT_BYTESTRING, bi_bs("0001"), .Int(1i64)), "0002")
+    assert_bi_bs(eval_bi2(uplc.BI_SHIFT_BYTESTRING, bi_bs("0001"), .Int(8i64)), "0100")
+    assert_bi_bs(eval_bi2(uplc.BI_SHIFT_BYTESTRING, bi_bs("8000"), .Int(-1i64)), "4000")
+    assert_bi_bs(eval_bi2(uplc.BI_SHIFT_BYTESTRING, bi_bs("8000"), .Int(-9i64)), "0040")
+    assert_bi_bs(eval_bi2(uplc.BI_SHIFT_BYTESTRING, bi_bs("ffff"), .Int(16i64)), "0000")
+    assert_bi_bs(eval_bi2(uplc.BI_SHIFT_BYTESTRING, bi_bs("ffff"), .Int(std.i64.MIN)), "0000")
 
-    assert_bs_hex(eval_bi2(.RotateByteString, cbs("8001"), ci(1i64)), "0003")
-    assert_bs_hex(eval_bi2(.RotateByteString, cbs("0001"), ci(-1i64)), "8000")
-    assert_bs_hex(eval_bi2(.RotateByteString, cbs("1234"), ci(8i64)), "3412")
-    assert_bs_hex(eval_bi2(.RotateByteString, cbs("1234"), ci(std.i64.MIN)), "1234")
+    assert_bi_bs(eval_bi2(uplc.BI_ROTATE_BYTESTRING, bi_bs("8001"), .Int(1i64)), "0003")
+    assert_bi_bs(eval_bi2(uplc.BI_ROTATE_BYTESTRING, bi_bs("0001"), .Int(-1i64)), "8000")
+    assert_bi_bs(eval_bi2(uplc.BI_ROTATE_BYTESTRING, bi_bs("1234"), .Int(8i64)), "3412")
+    assert_bi_bs(eval_bi2(uplc.BI_ROTATE_BYTESTRING, bi_bs("1234"), .Int(std.i64.MIN)), "1234")
 
-    assert_int_val(eval_bi1(.CountSetBits, cbs("")), 0i64)
-    assert_int_val(eval_bi1(.CountSetBits, cbs("ff01")), 9i64)
-    assert_int_val(eval_bi1(.FindFirstSetBit, cbs("")), -1i64)
-    assert_int_val(eval_bi1(.FindFirstSetBit, cbs("0000")), -1i64)
-    assert_int_val(eval_bi1(.FindFirstSetBit, cbs("0100")), 8i64)
-    assert_int_val(eval_bi1(.FindFirstSetBit, cbs("0080")), 7i64)
+    assert_bi_int(eval_bi1(uplc.BI_COUNT_SET_BITS, bi_bs("")), 0i64)
+    assert_bi_int(eval_bi1(uplc.BI_COUNT_SET_BITS, bi_bs("ff01")), 9i64)
+    assert_bi_int(eval_bi1(uplc.BI_FIND_FIRST_SET_BIT, bi_bs("")), -1i64)
+    assert_bi_int(eval_bi1(uplc.BI_FIND_FIRST_SET_BIT, bi_bs("0000")), -1i64)
+    assert_bi_int(eval_bi1(uplc.BI_FIND_FIRST_SET_BIT, bi_bs("0100")), 8i64)
+    assert_bi_int(eval_bi1(uplc.BI_FIND_FIRST_SET_BIT, bi_bs("0080")), 7i64)
 }
 
 priv fn eval_expmod(
-    move x: Constant,
-    move y: Constant,
-    move z: Constant,
+    move x: BiArg,
+    move y: BiArg,
+    move z: BiArg,
     protocol_major: u64,
-) -> Result<Value, PlutusError> {
+) -> BiEval {
     let arena = uplc.VmArena.new()
     let a = uplc.ProgramAst.new(uplc.Version.v1_1_0())
-    let vx = lower_constant(x, mut arena) catch { e => return .Err { error: e } }
-    let vy = lower_constant(y, mut arena) catch { e => return .Err { error: e } }
-    let vz = lower_constant(z, mut arena) catch { e => return .Err { error: e } }
-    let t0 = a.add_apply(a.add_builtin(BuiltinFn.ExpModInteger.to_flat_id()), a.add_const(vx))
+    let vx = bi_arg_to_val(move x, mut arena)
+    let vy = bi_arg_to_val(move y, mut arena)
+    let vz = bi_arg_to_val(move z, mut arena)
+    let t0 = a.add_apply(a.add_builtin(uplc.BI_EXP_MOD_INTEGER), a.add_const(vx))
     let t1 = a.add_apply(t0, a.add_const(vy))
     let cur = a.add_apply(t1, a.add_const(vz))
     a.root = cur
     let cm = CostModel.default_for_protocol(.V3, protocol_major)
-    let out = evaluate_program(a, mut arena, .V3, cm, ExBudget.default_tx())
-    move out.result
+    let out = eval_program_val(a, mut arena, .V3, cm, ExBudget.default_tx())
+    BiEval { arena, result: move out.result }
 }
 
 test "CIP-0109 expModInteger positive, zero, negative modular inverse, and error cases" {
-    assert_err_kind(eval_expmod(ci(2i64), ci(10i64), ci(1000i64), 10u64), .BuiltinNotAvailableInVersion)
-    assert_int_val(eval_expmod(ci(2i64), ci(10i64), ci(1000i64), 11u64), 24i64)
-    assert_int_val(eval_expmod(ci(-2i64), ci(3i64), ci(5i64), 11u64), 2i64)
-    assert_int_val(eval_expmod(ci(0i64), ci(0i64), ci(7i64), 11u64), 1i64)
-    assert_int_val(eval_expmod(ci(5i64), ci(0i64), ci(1i64), 11u64), 0i64)
-    assert_int_val(eval_expmod(ci(0i64), ci(-1i64), ci(1i64), 11u64), 0i64)
-    assert_int_val(eval_expmod(ci(3i64), ci(-1i64), ci(7i64), 11u64), 5i64)
-    assert_int_val(eval_expmod(ci(3i64), ci(-2i64), ci(7i64), 11u64), 4i64)
-    assert_int_val(eval_expmod(ci(-3i64), ci(-1i64), ci(7i64), 11u64), 2i64)
-    assert_err_kind(eval_expmod(ci(2i64), ci(-1i64), ci(4i64), 11u64), .BuiltinError)
-    assert_err_kind(eval_expmod(ci(0i64), ci(-1i64), ci(5i64), 11u64), .BuiltinError)
-    assert_err_kind(eval_expmod(ci(2i64), ci(3i64), ci(0i64), 11u64), .BuiltinError)
-    assert_err_kind(eval_expmod(ci(2i64), ci(3i64), ci(-7i64), 11u64), .BuiltinError)
+    assert_bi_err(eval_expmod(.Int(2i64), .Int(10i64), .Int(1000i64), 10u64), .BuiltinNotAvailableInVersion)
+    assert_bi_int(eval_expmod(.Int(2i64), .Int(10i64), .Int(1000i64), 11u64), 24i64)
+    assert_bi_int(eval_expmod(.Int(-2i64), .Int(3i64), .Int(5i64), 11u64), 2i64)
+    assert_bi_int(eval_expmod(.Int(0i64), .Int(0i64), .Int(7i64), 11u64), 1i64)
+    assert_bi_int(eval_expmod(.Int(5i64), .Int(0i64), .Int(1i64), 11u64), 0i64)
+    assert_bi_int(eval_expmod(.Int(0i64), .Int(-1i64), .Int(1i64), 11u64), 0i64)
+    assert_bi_int(eval_expmod(.Int(3i64), .Int(-1i64), .Int(7i64), 11u64), 5i64)
+    assert_bi_int(eval_expmod(.Int(3i64), .Int(-2i64), .Int(7i64), 11u64), 4i64)
+    assert_bi_int(eval_expmod(.Int(-3i64), .Int(-1i64), .Int(7i64), 11u64), 2i64)
+    assert_bi_err(eval_expmod(.Int(2i64), .Int(-1i64), .Int(4i64), 11u64), .BuiltinError)
+    assert_bi_err(eval_expmod(.Int(0i64), .Int(-1i64), .Int(5i64), 11u64), .BuiltinError)
+    assert_bi_err(eval_expmod(.Int(2i64), .Int(3i64), .Int(0i64), 11u64), .BuiltinError)
+    assert_bi_err(eval_expmod(.Int(2i64), .Int(3i64), .Int(-7i64), 11u64), .BuiltinError)
     let huge = std.bigint.BigInt.one().shl(8191u64)
-    assert_err_kind(eval_expmod(.Integer(huge.clone()), ci(2i64), ci(5i64), 11u64), .BuiltinError)
-    assert_err_kind(eval_expmod(ci(2i64), ci(2i64), .Integer(move huge), 11u64), .BuiltinError)
+    assert_bi_err(eval_expmod(.BigInt(huge.clone()), .Int(2i64), .Int(5i64), 11u64), .BuiltinError)
+    assert_bi_err(eval_expmod(.Int(2i64), .Int(2i64), .BigInt(move huge), 11u64), .BuiltinError)
 }
-
