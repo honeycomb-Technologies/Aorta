@@ -143,14 +143,13 @@ pub struct MempoolConfig {
 }
 
 pub fn MempoolConfig.from_pparams(pp: aorta_ledger.ProtocolParams) -> MempoolConfig {
-    MempoolConfig {
+    let cfg = MempoolConfig {
         capacity_bytes: saturating_mul_u64(pp.max_block_body_size, 2u64),
-        max_tx_bytes: pp.max_tx_size,
-        max_ex_units: aorta_codec.ExUnits {
-            mem: saturating_mul_u64(pp.max_block_ex_units.mem, 2u64),
-            steps: saturating_mul_u64(pp.max_block_ex_units.steps, 2u64),
-        },
+        max_tx_bytes: 0u64,
+        max_ex_units: zero_ex_units(),
     }
+    refresh_limits_from_pparams(mut cfg, pp)
+    cfg
 }
 
 @derive(Eq)
@@ -276,6 +275,78 @@ pub fn Mempool.new(
     }
 }
 
+@derive(Copy)
+priv struct AdmittedTxOutcome {
+    pub next_total_bytes: u64,
+    pub next_total_ex: aorta_codec.ExUnits,
+    pub tx_ex: aorta_codec.ExUnits,
+    pub fee: aorta_types.Coin,
+}
+
+priv fn refresh_limits_from_pparams(
+    mut config: MempoolConfig,
+    pp: aorta_ledger.ProtocolParams,
+) {
+    config.max_tx_bytes = pp.max_tx_size
+    config.max_ex_units = aorta_codec.ExUnits {
+        mem: saturating_mul_u64(pp.max_block_ex_units.mem, 2u64),
+        steps: saturating_mul_u64(pp.max_block_ex_units.steps, 2u64),
+    }
+}
+
+priv fn try_admit_tx_on_working_state(
+    mut working_state: aorta_ledger.LedgerState,
+    config: MempoolConfig,
+    cur_total_bytes: u64,
+    cur_total_ex: aorta_codec.ExUnits,
+    slot: aorta_types.SlotNo,
+    tx: aorta_codec.ConwayTx,
+    wire_size: u64,
+) -> AdmittedTxOutcome fails { MempoolError } {
+    if wire_size > config.max_tx_bytes {
+        fail .TxTooLarge
+    }
+    let .Some(next_total_bytes) = checked_add_u64(cur_total_bytes, wire_size) else {
+        fail .CapacityExceeded
+    }
+    if next_total_bytes > config.capacity_bytes {
+        fail .CapacityExceeded
+    }
+
+    let .Some(decl_ex) = declared_tx_ex_units(tx) else {
+        fail .ExUnitsExceeded
+    }
+    let .Some(next_decl_ex) = checked_add_ex_units(cur_total_ex, decl_ex) else {
+        fail .ExUnitsExceeded
+    }
+    if !ex_units_fits(next_decl_ex, config.max_ex_units) {
+        fail .ExUnitsExceeded
+    }
+
+    let staged = working_state.clone()
+    let tx_res = try {
+        aorta_ledger.validate_and_apply_tx(mut staged, tx, tx.size_for_fee(), slot)?
+    } catch {
+        err => fail .LedgerRejected(err),
+    }
+
+    let tx_ex = max_ex_units_pair(decl_ex, tx_res.consumed_ex_units)
+    let .Some(next_total_ex) = checked_add_ex_units(cur_total_ex, tx_ex) else {
+        fail .ExUnitsExceeded
+    }
+    if !ex_units_fits(next_total_ex, config.max_ex_units) {
+        fail .ExUnitsExceeded
+    }
+
+    working_state = move staged
+    AdmittedTxOutcome {
+        next_total_bytes,
+        next_total_ex,
+        tx_ex,
+        fee: tx_res.fee_collected,
+    }
+}
+
 pub fn Mempool.add_tx(
     mut mp: Mempool,
     tx: aorta_codec.ConwayTx,
@@ -293,46 +364,20 @@ pub fn Mempool.add_tx(
     }
     let wire_size = effective_bytes.len()
 
-    if wire_size > mp.config.max_tx_bytes {
-        fail .TxTooLarge
-    }
-    let .Some(next_total_bytes) = checked_add_u64(mp.total_bytes, wire_size) else {
-        fail .CapacityExceeded
-    }
-    if next_total_bytes > mp.config.capacity_bytes {
-        fail .CapacityExceeded
-    }
-
-    let .Some(decl_ex) = declared_tx_ex_units(tx) else {
-        fail .ExUnitsExceeded
-    }
-    let .Some(next_decl_ex) = checked_add_ex_units(mp.total_ex_units, decl_ex) else {
-        fail .ExUnitsExceeded
-    }
-    if !ex_units_fits(next_decl_ex, mp.config.max_ex_units) {
-        fail .ExUnitsExceeded
-    }
-
-    let staged = mp.working_state.clone()
-    let tx_res = try {
-        aorta_ledger.validate_and_apply_tx(mut staged, tx, tx.size_for_fee(), mp.eval_slot)?
-    } catch {
-        err => fail .LedgerRejected(err),
-    }
-
-    let tx_ex = max_ex_units_pair(decl_ex, tx_res.consumed_ex_units)
-    let .Some(next_total_ex) = checked_add_ex_units(mp.total_ex_units, tx_ex) else {
-        fail .ExUnitsExceeded
-    }
-    if !ex_units_fits(next_total_ex, mp.config.max_ex_units) {
-        fail .ExUnitsExceeded
-    }
+    let admitted = try_admit_tx_on_working_state(
+        mut mp.working_state,
+        mp.config,
+        mp.total_bytes,
+        mp.total_ex_units,
+        mp.eval_slot,
+        tx,
+        wire_size,
+    )?
 
     let seq = mp.next_seq
     mp.next_seq = mp.next_seq + 1u64
-    mp.working_state = move staged
-    mp.total_bytes = next_total_bytes
-    mp.total_ex_units = next_total_ex
+    mp.total_bytes = admitted.next_total_bytes
+    mp.total_ex_units = admitted.next_total_ex
     mp.revision = mp.revision + 1u64
 
     let entry = MempoolEntry {
@@ -341,8 +386,8 @@ pub fn Mempool.add_tx(
         tx: tx.clone(),
         raw_bytes: move effective_bytes,
         wire_size,
-        ex_units: tx_ex,
-        fee: tx_res.fee_collected,
+        ex_units: admitted.tx_ex,
+        fee: admitted.fee,
     }
     mp.entries.push(entry.clone())
     entry
@@ -356,11 +401,7 @@ priv fn revalidate_entries(
 ) -> RevalidationSummary {
     let new_working = new_base_ledger.clone()
     new_working.prune_undo_to(0u64)
-    mp.config.max_tx_bytes = new_base_ledger.pparams.max_tx_size
-    mp.config.max_ex_units = aorta_codec.ExUnits {
-        mem: saturating_mul_u64(new_base_ledger.pparams.max_block_ex_units.mem, 2u64),
-        steps: saturating_mul_u64(new_base_ledger.pparams.max_block_ex_units.steps, 2u64),
-    }
+    refresh_limits_from_pparams(mut mp.config, new_base_ledger.pparams)
     let new_entries: Vec<MempoolEntry> = Vec.with_capacity(mp.entries.len())
     let new_total_bytes: u64 = 0u64
     let new_total_ex = zero_ex_units()
@@ -374,73 +415,32 @@ priv fn revalidate_entries(
             continue
         }
 
-        if entry.wire_size > mp.config.max_tx_bytes {
-            evicted = evicted + 1u64
-            evicted_tx_ids.push(entry.tx_id)
-            continue
-        }
-        let .Some(next_bytes) = checked_add_u64(new_total_bytes, entry.wire_size) else {
-            evicted = evicted + 1u64
-            evicted_tx_ids.push(entry.tx_id)
-            continue
-        }
-        if next_bytes > mp.config.capacity_bytes {
-            evicted = evicted + 1u64
-            evicted_tx_ids.push(entry.tx_id)
-            continue
-        }
-        let .Some(decl_ex) = declared_tx_ex_units(entry.tx) else {
-            evicted = evicted + 1u64
-            evicted_tx_ids.push(entry.tx_id)
-            continue
-        }
-        let .Some(next_decl_ex) = checked_add_ex_units(new_total_ex, decl_ex) else {
-            evicted = evicted + 1u64
-            evicted_tx_ids.push(entry.tx_id)
-            continue
-        }
-        if !ex_units_fits(next_decl_ex, mp.config.max_ex_units) {
-            evicted = evicted + 1u64
-            evicted_tx_ids.push(entry.tx_id)
-            continue
-        }
-
-        let candidate_state = new_working.clone()
-        let replay_res: Result<aorta_ledger.TxValidationResult, aorta_ledger.LedgerError> = try {
-            .Ok(aorta_ledger.validate_and_apply_tx(
-                mut candidate_state,
-                entry.tx,
-                entry.tx.size_for_fee(),
+        let admit_res: Result<AdmittedTxOutcome, MempoolError> = try {
+            .Ok(try_admit_tx_on_working_state(
+                mut new_working,
+                mp.config,
+                new_total_bytes,
+                new_total_ex,
                 new_slot,
+                entry.tx,
+                entry.wire_size,
             )?)
         } catch {
             err => .Err(err),
         }
 
-        match replay_res {
-            .Ok(tx_res) => {
-                let tx_ex = max_ex_units_pair(decl_ex, tx_res.consumed_ex_units)
-                let .Some(next_ex) = checked_add_ex_units(new_total_ex, tx_ex) else {
-                    evicted = evicted + 1u64
-                    evicted_tx_ids.push(entry.tx_id)
-                    continue
-                }
-                if !ex_units_fits(next_ex, mp.config.max_ex_units) {
-                    evicted = evicted + 1u64
-                    evicted_tx_ids.push(entry.tx_id)
-                    continue
-                }
-                new_working = move candidate_state
-                new_total_bytes = next_bytes
-                new_total_ex = next_ex
+        match admit_res {
+            .Ok(admitted) => {
+                new_total_bytes = admitted.next_total_bytes
+                new_total_ex = admitted.next_total_ex
                 new_entries.push(MempoolEntry {
                     seq: entry.seq,
                     tx_id: entry.tx_id,
                     tx: entry.tx,
                     raw_bytes: entry.raw_bytes,
                     wire_size: entry.wire_size,
-                    ex_units: tx_ex,
-                    fee: tx_res.fee_collected,
+                    ex_units: admitted.tx_ex,
+                    fee: admitted.fee,
                 })
                 kept = kept + 1u64
             },
@@ -524,11 +524,7 @@ pub fn Mempool.sync_empty_metadata(
         return
     }
     let changed = mp.base_tip != base_tip || mp.eval_slot != new_slot
-    mp.config.max_tx_bytes = pparams.max_tx_size
-    mp.config.max_ex_units = aorta_codec.ExUnits {
-        mem: saturating_mul_u64(pparams.max_block_ex_units.mem, 2u64),
-        steps: saturating_mul_u64(pparams.max_block_ex_units.steps, 2u64),
-    }
+    refresh_limits_from_pparams(mut mp.config, pparams)
     mp.base_tip = base_tip
     mp.eval_slot = new_slot
     mp.working_state.tip = base_tip

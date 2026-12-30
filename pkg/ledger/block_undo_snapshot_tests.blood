@@ -1,0 +1,1771 @@
+namespace aorta_ledger
+
+test "LedgerState.from_geneses initializes UTxOs, reserves conservation, committee, and address codecs" {
+    let sample = b"cardano-conway-ledger-test"
+    assert aorta_crypto.blake2b_256(sample).hex() == "b4a8d14d6452114c429bec9c219636ba89d5c21e9eb3fc7bcd43e5cadadb2dc8"
+    assert aorta_crypto.blake2b_224(sample).hex() == "db524396f0a9be1fefeae5b85be1dc7a63ccb16beb4eeab0036e8ffd"
+
+    let pay_kh = aorta_types.KeyHash { hash: aorta_types.Hash28 { bytes: [0x11u8; 28] } }
+    let stk_kh = aorta_types.KeyHash { hash: aorta_types.Hash28 { bytes: [0x22u8; 28] } }
+    let sc_h = aorta_types.ScriptHash { hash: aorta_types.Hash28 { bytes: [0x33u8; 28] } }
+
+    let base_addr = encode_base_address(0u8, .Key(pay_kh), .Key(stk_kh))
+    let base_info = parse_address(base_addr.view_of())?
+    assert base_info.addr_type == 0u8
+    assert base_info.network_id == 0u8
+    assert base_info.payment == .Some(.Key(pay_kh))
+    assert base_info.staking == .Some(.Key(stk_kh))
+    assert !base_info.is_reward && !base_info.is_byron
+
+    let ent_script = encode_enterprise_address(1u8, .Script(sc_h))
+    let ent_info = parse_address(ent_script.view_of())?
+    assert ent_info.addr_type == 7u8
+    assert ent_info.network_id == 1u8
+    assert ent_info.payment == .Some(.Script(sc_h))
+    assert ent_info.staking is .None
+
+    let rew_addr = encode_reward_account(0u8, .Key(stk_kh))
+    let (rnet, rcred) = parse_reward_account(rew_addr.view_of())?
+    assert rnet == 0u8 && rcred == .Key(stk_kh)
+
+    let addr_hex = std.enc.hex_str(base_addr.view_of())
+    let max_supply: u64 = 45_000_000_000_000_000u64
+    let init_ada: u64 = 10_000_000_000u64
+    let sg = t_shelley_genesis(addr_hex, init_ada, max_supply, 1_000u64)
+    let ag = t_alonzo_genesis()
+    let cg = t_conway_genesis(Vec.new(), rational.Rational.zero())
+
+    let st = LedgerState.from_geneses(sg, ag, cg)?
+    assert st.utxos.len() == 1u64
+    assert st.pparams.coins_per_utxo_byte.lovelace == 4_310u64
+    assert st.treasury.reserves.lovelace == max_supply - init_ada
+    assert total_lovelace_in_ledger(st) == max_supply
+
+    let expected_txid = aorta_types.TxId { hash: aorta_crypto.blake2b_256(base_addr.view_of()) }
+    let init_key = LedgerUtxoKey { tx_id: expected_txid, output_index: 0u64 }
+    let .Some(utxo) = st.utxos.get_view(init_key) else { assert false; return }
+    assert utxo.value.coin.lovelace == init_ada
+}
+
+test "Full apply_block with real Praos header_sig validation, atomic staging, and rollback_to restoration" {
+    let cold_seed = t_make_seed(0x41u8)
+    defer cold_seed.wipe()
+    let (cold_pk, _) = t_key_hash_from_seed(cold_seed)?
+    let pool_id = aorta_crypto.pool_id_from_vkey(cold_pk)
+
+    let vrf_seed = t_make_seed(0x42u8)
+    let (vrf_pk, vrf_sk) = aorta_crypto.vrf_keypair_from_seed(move vrf_seed)?
+    defer vrf_sk.wipe()
+    let vrf_kh = aorta_crypto.vrf_key_hash(vrf_pk)
+
+    let kes_seed = t_make_seed(0x43u8)
+    let kes_sk = aorta_crypto.Sum6KesSecretKey.from_seed(move kes_seed)?
+    defer kes_sk.wipe()
+
+    let alice_seed = t_make_seed(0x44u8)
+    defer alice_seed.wipe()
+    let (_, alice_kh) = t_key_hash_from_seed(alice_seed)?
+
+    let bob_seed = t_make_seed(0x45u8)
+    defer bob_seed.wipe()
+    let (_, bob_kh) = t_key_hash_from_seed(bob_seed)?
+
+    let alice_base = encode_base_address(0u8, .Key(alice_kh), .Key(alice_kh))
+    let bob_ent = encode_enterprise_address(0u8, .Key(bob_kh))
+    let alice_rew = encode_reward_account(0u8, .Key(alice_kh))
+
+    let max_supply: u64 = 100_000_000_000u64
+    let init_ada: u64 = 50_000_000_000u64
+    let sg = t_shelley_genesis(std.enc.hex_str(alice_base.view_of()), init_ada, max_supply, 1_000u64)
+    let st = LedgerState.from_geneses(sg, t_alonzo_genesis(), t_conway_genesis(Vec.new(), rational.Rational.zero()))?
+    let init_txid = aorta_types.TxId { hash: aorta_crypto.blake2b_256(alice_base.view_of()) }
+
+    let pool_params = aorta_codec.PoolParams {
+        operator: pool_id,
+        vrf_keyhash: vrf_kh,
+        pledge: aorta_types.Coin { lovelace: 1_000_000u64 },
+        cost: aorta_types.Coin { lovelace: 340_000_000u64 },
+        margin: aorta_codec.UnitInterval { numerator: 1u64, denominator: 20u64 },
+        reward_account: alice_rew,
+        pool_owners: [alice_kh],
+        relays: Vec.new(),
+        pool_metadata: .None,
+    }
+    let reg_fee: u64 = 400_000u64
+    let rem1: u64 = init_ada - 500_000_000u64 - 2_000_000u64 - reg_fee
+    let reg_body = aorta_codec.TxBody {
+        inputs: [aorta_codec.TxInput { tx_id: init_txid, index: 0u64 }],
+        outputs: [aorta_codec.TxOut { address: alice_base.clone(), value: aorta_codec.Value.lovelace(rem1) }],
+        fee: aorta_types.Coin { lovelace: reg_fee },
+        certs: [
+            .PoolRegistration { params: pool_params },
+            .AccountRegStakeDelegation {
+                credential: .Key(alice_kh),
+                pool_id,
+                deposit: aorta_types.Coin { lovelace: 2_000_000u64 },
+            },
+        ],
+    }
+    let reg_tx = aorta_codec.ConwayTx {
+        body: reg_body.clone(),
+        witness_set: aorta_codec.TxWitnessSet {
+            vkey_witnesses: [
+                t_sign_tx_body(reg_body, alice_seed)?,
+                t_sign_tx_body(reg_body, cold_seed)?,
+            ],
+        },
+        is_valid: true,
+    }
+    let reg_res = validate_and_apply_tx(mut st, reg_tx, reg_tx.encode_wire().len(), aorta_types.SlotNo { raw: 5u64 })?
+    tick_epoch(mut st, aorta_types.EpochNo { raw: 3u64 })
+    assert total_lovelace_in_ledger(st) == max_supply
+
+    let snap_before_b0 = st.clone()
+
+    let win_slot0: u64 = 0u64
+    let win_cert0: Option<aorta_codec.VrfCert> = .None
+    for s in 3_000u64..4_000u64 {
+        match aorta_consensus.check_slot_leadership(
+            aorta_types.SlotNo { raw: s },
+            st.nonce_state.epoch_nonce,
+            vrf_sk,
+            pool_stake(st.snapshots.go, pool_id),
+            go_total_active_stake(st),
+            st.praos_params.active_slots_coeff,
+        )? {
+            .Leader { vrf_cert, .. } => {
+                win_slot0 = s
+                win_cert0 = .Some(vrf_cert)
+                break
+            },
+            .NotLeader => {},
+        }
+    }
+    let .Some(cert0) = win_cert0 else { assert false; return }
+
+    let fee0: u64 = 300_000u64
+    let pay_bob: u64 = 5_000_000u64
+    let change0: u64 = rem1 - pay_bob - fee0
+    let tx0_body = aorta_codec.TxBody {
+        inputs: [aorta_codec.TxInput { tx_id: reg_res.tx_id, index: 0u64 }],
+        outputs: [
+            aorta_codec.TxOut { address: bob_ent.clone(), value: aorta_codec.Value.lovelace(pay_bob) },
+            aorta_codec.TxOut { address: alice_base.clone(), value: aorta_codec.Value.lovelace(change0) },
+        ],
+        fee: aorta_types.Coin { lovelace: fee0 },
+    }
+    let tx0_id = compute_tx_id(tx0_body)
+    let tx0_wit = aorta_codec.TxWitnessSet { vkey_witnesses: [t_sign_tx_body(tx0_body, alice_seed)?] }
+
+    let tx1_body = aorta_codec.TxBody {
+        inputs: [aorta_codec.TxInput { tx_id: tx0_id, index: 1u64 }],
+        outputs: [
+            aorta_codec.TxOut { address: bob_ent.clone(), value: aorta_codec.Value.lovelace(2_000_000u64) },
+            aorta_codec.TxOut { address: alice_base.clone(), value: aorta_codec.Value.lovelace(change0 - 2_000_000u64 - fee0) },
+        ],
+        fee: aorta_types.Coin { lovelace: fee0 },
+    }
+    let tx1_wit = aorta_codec.TxWitnessSet { vkey_witnesses: [t_sign_tx_body(tx1_body, alice_seed)?] }
+
+    let block0 = forge_signed_conway_block(
+        cold_seed,
+        vrf_pk,
+        kes_sk,
+        cert0.clone(),
+        0u64,
+        win_slot0,
+        .None,
+        0u64,
+        3u64,
+        [tx0_body.clone(), tx1_body.clone()],
+        [tx0_wit.clone(), tx1_wit.clone()],
+        Vec.new(),
+    )?
+
+    let bad_tx1_wit = aorta_codec.TxWitnessSet.empty()
+    let bad_block = forge_signed_conway_block(
+        cold_seed,
+        vrf_pk,
+        kes_sk,
+        cert0.clone(),
+        0u64,
+        win_slot0,
+        .None,
+        0u64,
+        3u64,
+        [tx0_body.clone(), tx1_body.clone()],
+        [tx0_wit.clone(), bad_tx1_wit],
+        Vec.new(),
+    )?
+    let bad_res: Result<AppliedBlock, LedgerError> = try {
+        .Ok(apply_block(mut st, bad_block, true)?)
+    } catch {
+        err => .Err(err),
+    }
+    assert bad_res is .Err(.MissingVKeyWitness)
+    assert st == snap_before_b0
+
+    let bad_hash_block = block0.clone()
+    bad_hash_block.header.body.block_body_hash.bytes[0] =
+        bad_hash_block.header.body.block_body_hash.bytes[0] ^ 0xffu8
+    let bh_res: Result<AppliedBlock, LedgerError> = try {
+        .Ok(apply_block(mut st, bad_hash_block, true)?)
+    } catch {
+        err => .Err(err),
+    }
+    assert bh_res is .Err(.BlockBodyHashMismatch)
+    assert st == snap_before_b0
+
+    let applied0 = apply_block(mut st, block0, true)?
+    assert applied0.tx_count == 2u64
+    assert applied0.invalid_tx_count == 0u64
+    assert !applied0.storage_delta.epoch_changed
+    assert applied0.storage_delta.spent.len() == 1u64
+    assert applied0.storage_delta.created.len() == 3u64
+    assert st.tip.point == .Block { slot: aorta_types.SlotNo { raw: win_slot0 }, hash: applied0.header_hash }
+    let .Some(pool_after_b0) = st.pools.get_view(pool_id) else { assert false; return }
+    assert pool_after_b0.last_ocert_counter == .Some(0u64)
+    assert pool_after_b0.blocks_minted_in_epoch == 1u64
+    assert total_lovelace_in_ledger(st) == max_supply
+
+    let snap_after_b0 = st.clone()
+
+    let next_ep_nonce = st.nonce_state.tick_epoch(aorta_types.EpochNo { raw: 4u64 }).epoch_nonce
+    let win_slot1: u64 = 0u64
+    let win_cert1: Option<aorta_codec.VrfCert> = .None
+    for s in 4_000u64..5_000u64 {
+        match aorta_consensus.check_slot_leadership(
+            aorta_types.SlotNo { raw: s },
+            next_ep_nonce,
+            vrf_sk,
+            pool_stake(st.snapshots.set, pool_id),
+            st.snapshots.set.total_active_stake,
+            st.praos_params.active_slots_coeff,
+        )? {
+            .Leader { vrf_cert, .. } => {
+                win_slot1 = s
+                win_cert1 = .Some(vrf_cert)
+                break
+            },
+            .NotLeader => {},
+        }
+    }
+    let .Some(cert1) = win_cert1 else { assert false; return }
+
+    let kes_seed2 = t_make_seed(0x43u8)
+    let kes_sk_ep4_0 = aorta_crypto.Sum6KesSecretKey.from_seed(move kes_seed2)?
+    let .Some(kes_sk_ep4_1) = kes_sk_ep4_0.evolve()? else { assert false; return }
+    defer kes_sk_ep4_1.wipe()
+
+    let block1 = forge_signed_conway_block(
+        cold_seed,
+        vrf_pk,
+        kes_sk_ep4_1,
+        cert1,
+        1u64,
+        win_slot1,
+        .Some(applied0.header_hash),
+        1u64,
+        3u64,
+        Vec.new(),
+        Vec.new(),
+        Vec.new(),
+    )?
+    let applied1 = apply_block(mut st, block1, true)?
+    assert applied1.storage_delta.epoch_changed
+    assert st.current_epoch.raw == 4u64
+    assert total_lovelace_in_ledger(st) == max_supply
+
+    let bad_pt = aorta_types.Point.Block {
+        slot: aorta_types.SlotNo { raw: 9_999u64 },
+        hash: aorta_types.Hash32 { bytes: [0xeeu8; 32] },
+    }
+    let rb_err: Result<u64, LedgerError> = try { .Ok(rollback_to(mut st, bad_pt)?) } catch { e => .Err(e) }
+    assert rb_err is .Err(.NoUndoAvailable)
+
+    let unwound1 = rollback_to(mut st, snap_after_b0.tip.point)?
+    assert unwound1 == 1u64
+    assert st == snap_after_b0
+    assert total_lovelace_in_ledger(st) == max_supply
+
+    let unwound0 = rollback_to(mut st, .Origin)?
+    assert unwound0 == 1u64
+    assert st == snap_before_b0
+    assert total_lovelace_in_ledger(st) == max_supply
+}
+
+test "ConsensusSnapshot mode enforces full Praos consensus, skips UTxO txs, rotates snapshots across epoch rollover, and rolls back cleanly" {
+    let shelley = t_shelley_genesis("", 0u64, 100_000_000_000u64, 100u64)
+    let st = LedgerState.from_geneses(
+        shelley,
+        t_alonzo_genesis(),
+        t_conway_genesis(Vec.new(), rational.Rational.zero()),
+    )?
+    st.praos_params.active_slots_coeff = t_rat(1i64, 1i64)
+
+    let cold_a = t_make_seed(0xA1u8)
+    defer cold_a.wipe()
+    let (cold_pk_a, _) = t_key_hash_from_seed(cold_a)?
+    let pool_a = aorta_crypto.pool_id_from_vkey(cold_pk_a)
+    let vrf_seed_a = t_make_seed(0xA2u8)
+    let (vrf_pk_a, vrf_sk_a) = aorta_crypto.vrf_keypair_from_seed(move vrf_seed_a)?
+    defer vrf_sk_a.wipe()
+    let vrf_kh_a = aorta_crypto.vrf_key_hash(vrf_pk_a)
+    let kes_seed_a = t_make_seed(0xA3u8)
+    let kes_sk_a = aorta_crypto.Sum6KesSecretKey.from_seed(move kes_seed_a)?
+    defer kes_sk_a.wipe()
+
+    let cold_b = t_make_seed(0xB1u8)
+    defer cold_b.wipe()
+    let (cold_pk_b, _) = t_key_hash_from_seed(cold_b)?
+    let pool_b = aorta_crypto.pool_id_from_vkey(cold_pk_b)
+    let vrf_seed_b = t_make_seed(0xB2u8)
+    let (vrf_pk_b, vrf_sk_b) = aorta_crypto.vrf_keypair_from_seed(move vrf_seed_b)?
+    defer vrf_sk_b.wipe()
+    let vrf_kh_b = aorta_crypto.vrf_key_hash(vrf_pk_b)
+    let kes_seed_b = t_make_seed(0xB3u8)
+    let kes_sk_b = aorta_crypto.Sum6KesSecretKey.from_seed(move kes_seed_b)?
+    defer kes_sk_b.wipe()
+
+    let anchor_hash = aorta_types.Hash32 { bytes: [0x44u8; 32] }
+    let anchor_slot: u64 = 152_050u64
+    let anchor_block_no: u64 = 4_987_892u64
+    let ep1520_nonce = aorta_consensus.Nonce.Hash(aorta_types.Hash32 { bytes: [0x11u8; 32] })
+    let evolving_0 = aorta_consensus.Nonce.Hash(aorta_types.Hash32 { bytes: [0x22u8; 32] })
+    let candidate_0 = aorta_consensus.Nonce.Hash(aorta_types.Hash32 { bytes: [0x33u8; 32] })
+    let prev_ep_blk_0 = aorta_consensus.Nonce.Hash(aorta_types.Hash32 { bytes: [0x55u8; 32] })
+    let lab_0 = aorta_consensus.Nonce.Hash(aorta_types.Hash32 { bytes: [0x66u8; 32] })
+
+    let seed = ConsensusSnapshotSeed {
+        epoch: aorta_types.EpochNo { raw: 1520u64 },
+        tip: aorta_types.Tip {
+            point: aorta_types.Point.Block {
+                slot: aorta_types.SlotNo { raw: anchor_slot },
+                hash: anchor_hash,
+            },
+            block_no: aorta_types.BlockNo { raw: anchor_block_no },
+        },
+        nonce_state: aorta_consensus.EpochNonceState {
+            epoch: aorta_types.EpochNo { raw: 1520u64 },
+            epoch_nonce: ep1520_nonce,
+            evolving_nonce: evolving_0,
+            candidate_nonce: candidate_0,
+            prev_epoch_last_block_nonce: prev_ep_blk_0,
+            last_applied_block_nonce: lab_0,
+        },
+        current_go: StakeSnapshot {
+            pool_stakes: [(pool_a, 1_000_000_000u64)],
+            pool_vrf_hashes: [(pool_a, vrf_kh_a)],
+            total_active_stake: 1_000_000_000u64,
+        },
+        next_set: StakeSnapshot {
+            pool_stakes: [(pool_b, 2_000_000_000u64)],
+            pool_vrf_hashes: [(pool_b, vrf_kh_b)],
+            total_active_stake: 2_000_000_000u64,
+        },
+        ocert_counters: [(pool_a, 7u64), (pool_b, 3u64)],
+        protocol_version: aorta_types.ProtocolVersion { major: 11u64, minor: 0u64 },
+        max_block_body_size: 90_112u64,
+        max_tx_size: 16_384u64,
+        max_block_header_size: 1_100u64,
+        min_fee_a: aorta_types.Coin { lovelace: 44u64 },
+        min_fee_b: aorta_types.Coin { lovelace: 155_381u64 },
+        coins_per_utxo_byte: aorta_types.Coin { lovelace: 4_310u64 },
+        max_tx_ex_units: aorta_codec.ExUnits { mem: 16_500_000u64, steps: 10_000_000_000u64 },
+        max_block_ex_units: aorta_codec.ExUnits { mem: 72_000_000u64, steps: 20_000_000_000u64 },
+        max_value_size: 5_000u64,
+        collateral_percentage: 150u64,
+        max_collateral_inputs: 3u64,
+    }
+    st.hydrate_consensus_snapshot(seed)
+
+    assert st.mode == .ConsensusSnapshot
+    assert st.pparams.protocol_version == aorta_types.ProtocolVersion { major: 11u64, minor: 0u64 }
+    assert st.praos_params.max_block_body_size == 90_112u64
+    assert go_total_active_stake(st) == 1_000_000_000u64
+
+    let slot1 = aorta_types.SlotNo { raw: 152_060u64 }
+    let kes_p1: u64 = slot1.raw / st.praos_params.slots_per_kes_period
+    let vrf_in1 = aorta_consensus.mk_vrf_input(slot1, ep1520_nonce)
+    let vrf_proof1 = aorta_crypto.vrf03_prove(vrf_sk_a, vrf_in1.bytes)?
+    let .Some(vrf_out1) = aorta_crypto.vrf03_proof_to_hash(vrf_proof1) else { assert false; return }
+    let vrf_cert1 = aorta_codec.VrfCert { output: vrf_out1.bytes, proof: vrf_proof1.bytes }
+
+    let phantom_tx = aorta_codec.TxBody {
+        inputs: [aorta_codec.TxInput {
+            tx_id: aorta_types.TxId { hash: aorta_types.Hash32 { bytes: [0x99u8; 32] } },
+            index: 0u64,
+        }],
+        outputs: [],
+        fee: aorta_types.Coin { lovelace: 200_000u64 },
+    }
+    let blk1 = forge_signed_conway_block(
+        cold_a,
+        vrf_pk_a,
+        kes_sk_a,
+        vrf_cert1,
+        anchor_block_no + 1u64,
+        slot1.raw,
+        .Some(anchor_hash),
+        8u64,
+        kes_p1,
+        [phantom_tx],
+        [aorta_codec.TxWitnessSet {}],
+        Vec.new(),
+    )?
+    let app1 = apply_block(mut st, blk1, true)?
+    assert app1.tx_count == 1u64
+    assert st.tip.block_no.raw == anchor_block_no + 1u64
+    let .Some(pa_rec) = st.pools.get_view(pool_a) else { assert false; return }
+    assert pa_rec.last_ocert_counter == .Some(8u64)
+
+    let slot_bad = aorta_types.SlotNo { raw: 152_070u64 }
+    let kes_p_bad: u64 = slot_bad.raw / st.praos_params.slots_per_kes_period
+    let vrf_in_bad = aorta_consensus.mk_vrf_input(slot_bad, ep1520_nonce)
+    let vrf_proof_bad = aorta_crypto.vrf03_prove(vrf_sk_a, vrf_in_bad.bytes)?
+    let .Some(vrf_out_bad) = aorta_crypto.vrf03_proof_to_hash(vrf_proof_bad) else { assert false; return }
+    let bad_blk = forge_signed_conway_block(
+        cold_a,
+        vrf_pk_a,
+        kes_sk_a,
+        aorta_codec.VrfCert { output: vrf_out_bad.bytes, proof: vrf_proof_bad.bytes },
+        anchor_block_no + 2u64,
+        slot_bad.raw,
+        .Some(app1.header_hash),
+        10u64,
+        kes_p_bad,
+        Vec.new(),
+        Vec.new(),
+        Vec.new(),
+    )?
+    let bad_res: Result<AppliedBlock, LedgerError> = try {
+        Result.Ok(apply_block(mut st, bad_blk, true)?)
+    } catch {
+        e => Result.Err(e),
+    }
+    assert bad_res is .Err(.ConsensusFailure)
+    assert st.tip.block_no.raw == anchor_block_no + 1u64
+
+    let expected_ep1521_nonce = aorta_consensus.Nonce.combine(
+        st.nonce_state.candidate_nonce,
+        st.nonce_state.prev_epoch_last_block_nonce,
+    )
+    let slot2 = aorta_types.SlotNo { raw: 152_110u64 }
+    let kes_p2: u64 = slot2.raw / st.praos_params.slots_per_kes_period
+    let vrf_in2 = aorta_consensus.mk_vrf_input(slot2, expected_ep1521_nonce)
+    let vrf_proof2 = aorta_crypto.vrf03_prove(vrf_sk_b, vrf_in2.bytes)?
+    let .Some(vrf_out2) = aorta_crypto.vrf03_proof_to_hash(vrf_proof2) else { assert false; return }
+    let blk2 = forge_signed_conway_block(
+        cold_b,
+        vrf_pk_b,
+        kes_sk_b,
+        aorta_codec.VrfCert { output: vrf_out2.bytes, proof: vrf_proof2.bytes },
+        anchor_block_no + 2u64,
+        slot2.raw,
+        .Some(app1.header_hash),
+        4u64,
+        kes_p2,
+        Vec.new(),
+        Vec.new(),
+        Vec.new(),
+    )?
+    let app2 = apply_block(mut st, blk2, true)?
+    assert app2.storage_delta.epoch_changed
+    assert st.current_epoch.raw == 1521u64
+    assert go_total_active_stake(st) == 2_000_000_000u64
+    assert st.nonce_state.epoch_nonce == expected_ep1521_nonce
+
+    let rolled = rollback_to(
+        mut st,
+        aorta_types.Point.Block { slot: slot1, hash: app1.header_hash },
+    )?
+    assert rolled == 1u64
+    assert st.current_epoch.raw == 1520u64
+    assert go_total_active_stake(st) == 1_000_000_000u64
+    assert st.nonce_state.epoch_nonce == ep1520_nonce
+}
+
+test "Account/DRep storage codecs round-trip all DRep variants and pd_valid_range converts slots to POSIX milliseconds" {
+    let kh = aorta_types.KeyHash { hash: aorta_types.Hash28 { bytes: [0x11u8; 28] } }
+    let sh = aorta_types.ScriptHash { hash: aorta_types.Hash28 { bytes: [0x22u8; 28] } }
+    let pid = aorta_types.PoolId { hash: aorta_types.Hash28 { bytes: [0x33u8; 28] } }
+
+    let k_key = encode_credential_key29(.Key(kh))
+    assert k_key[0u64] == 0u8
+    assert decode_credential_key29(k_key)? == .Key(kh)
+    let k_scr = encode_credential_key29(.Script(sh))
+    assert k_scr[0u64] == 1u8
+    assert decode_credential_key29(k_scr)? == .Script(sh)
+
+    let dreps: Vec<Option<aorta_codec.DRep>> = [
+        .None,
+        .Some(.KeyHash(kh)),
+        .Some(.ScriptHash(sh)),
+        .Some(.AlwaysAbstain),
+        .Some(.AlwaysNoConfidence),
+    ]
+    for dr in dreps {
+        let acc = StakeAccount {
+            registered: true,
+            deposit: aorta_types.Coin { lovelace: 2_000_000u64 },
+            reward_balance: aorta_types.Coin { lovelace: 123_456_789u64 },
+            delegated_pool: .Some(pid),
+            delegated_drep: dr,
+        }
+        let enc = encode_stake_account(acc)
+        let dec = decode_stake_account(enc.view_of())?
+        assert dec == acc
+    }
+
+    let rec_with = DRepRecord {
+        deposit: aorta_types.Coin { lovelace: 500_000_000u64 },
+        expiry_epoch: aorta_types.EpochNo { raw: 1550u64 },
+        anchor: .Some(aorta_codec.Anchor {
+            url: "https://preview.example.org/drep.json",
+            data_hash: aorta_types.Hash32 { bytes: [0x44u8; 32] },
+        }),
+    }
+    assert decode_drep_record(encode_drep_record(rec_with).view_of())? == rec_with
+    let rec_none = DRepRecord {
+        deposit: aorta_types.Coin { lovelace: 500_000_000u64 },
+        expiry_epoch: aorta_types.EpochNo { raw: 1551u64 },
+        anchor: .None,
+    }
+    assert decode_drep_record(encode_drep_record(rec_none).view_of())? == rec_none
+
+    let st = LedgerState.from_geneses(
+        t_shelley_genesis("", 0u64, 100_000_000_000u64, 100u64),
+        t_alonzo_genesis(),
+        t_conway_genesis(Vec.new(), rational.Rational.zero()),
+    )?
+    assert st.system_start_ms == 1_666_656_000_000i64
+    assert st.slot_length_ms == 1000u64
+    let vr = pd_valid_range(
+        .Some(aorta_types.SlotNo { raw: 100u64 }),
+        .Some(aorta_types.SlotNo { raw: 250u64 }),
+        st.system_start_ms,
+        st.slot_length_ms,
+    )
+    let expected = pd_constr(0u64, [
+        pd_constr(0u64, [pd_constr(1u64, [pd_int_i64(1_666_656_100_000i64)]), pd_bool(true)]),
+        pd_constr(0u64, [pd_constr(1u64, [pd_int_i64(1_666_656_250_000i64)]), pd_bool(false)]),
+    ])
+    assert vr == expected
+}
+
+test "DiskBackedFull mode hydrates FullSnapshotSeed, validates prefilled UTxOs/accounts/DReps, enforces double-spend tombstones, emits storage deltas, preserves snapshots across epoch rollover, and rolls back" {
+    let shelley = t_shelley_genesis("", 0u64, 100_000_000_000u64, 100u64)
+    let st = LedgerState.from_geneses(
+        shelley,
+        t_alonzo_genesis(),
+        t_conway_genesis(Vec.new(), rational.Rational.zero()),
+    )?
+    st.praos_params.active_slots_coeff = t_rat(1i64, 1i64)
+
+    let cold_a = t_make_seed(0x61u8)
+    defer cold_a.wipe()
+    let (cold_pk_a, _) = t_key_hash_from_seed(cold_a)?
+    let pool_a = aorta_crypto.pool_id_from_vkey(cold_pk_a)
+    let vrf_seed_a = t_make_seed(0x62u8)
+    let (vrf_pk_a, vrf_sk_a) = aorta_crypto.vrf_keypair_from_seed(move vrf_seed_a)?
+    defer vrf_sk_a.wipe()
+    let vrf_kh_a = aorta_crypto.vrf_key_hash(vrf_pk_a)
+    let kes_seed_a = t_make_seed(0x63u8)
+    let kes_sk_a = aorta_crypto.Sum6KesSecretKey.from_seed(move kes_seed_a)?
+    defer kes_sk_a.wipe()
+
+    let cold_b = t_make_seed(0x71u8)
+    defer cold_b.wipe()
+    let (cold_pk_b, _) = t_key_hash_from_seed(cold_b)?
+    let pool_b = aorta_crypto.pool_id_from_vkey(cold_pk_b)
+    let vrf_seed_b = t_make_seed(0x72u8)
+    let (vrf_pk_b, vrf_sk_b) = aorta_crypto.vrf_keypair_from_seed(move vrf_seed_b)?
+    defer vrf_sk_b.wipe()
+    let vrf_kh_b = aorta_crypto.vrf_key_hash(vrf_pk_b)
+    let kes_seed_b = t_make_seed(0x73u8)
+    let kes_sk_b = aorta_crypto.Sum6KesSecretKey.from_seed(move kes_seed_b)?
+    defer kes_sk_b.wipe()
+
+    let alice_seed = t_make_seed(0x81u8)
+    defer alice_seed.wipe()
+    let (_, alice_kh) = t_key_hash_from_seed(alice_seed)?
+    let alice_addr = encode_enterprise_address(0u8, .Key(alice_kh))
+    let alice_cred = aorta_codec.Credential.Key(alice_kh)
+    let alice_rew_addr = encode_reward_account(0u8, alice_cred)
+
+    let bob_kh = aorta_types.KeyHash { hash: aorta_types.Hash28 { bytes: [0x82u8; 28] } }
+    let bob_addr = encode_enterprise_address(0u8, .Key(bob_kh))
+
+    let drep_seed = t_make_seed(0x83u8)
+    defer drep_seed.wipe()
+    let (_, drep_kh) = t_key_hash_from_seed(drep_seed)?
+    let drep_cred = aorta_codec.Credential.Key(drep_kh)
+
+    let anchor_slot = aorta_types.SlotNo { raw: 152_050u64 }
+    let anchor_hash = aorta_types.Hash32 { bytes: [0x55u8; 32] }
+    let anchor_bno = 4_987_892u64
+    let ep1520_nonce = aorta_consensus.Nonce.Hash(aorta_types.Hash32 { bytes: [0xa1u8; 32] })
+    let cand_nonce = aorta_consensus.Nonce.Hash(aorta_types.Hash32 { bytes: [0xa2u8; 32] })
+    let prev_blk_nonce = aorta_consensus.Nonce.Hash(aorta_types.Hash32 { bytes: [0xa3u8; 32] })
+
+    let full_pp = st.pparams.clone()
+    full_pp.protocol_version = aorta_types.ProtocolVersion { major: 11u64, minor: 0u64 }
+    full_pp.max_block_body_size = 90_112u64
+
+    let c_seed = ConsensusSnapshotSeed {
+        epoch: aorta_types.EpochNo { raw: 1520u64 },
+        tip: aorta_types.Tip {
+            point: .Block { slot: anchor_slot, hash: anchor_hash },
+            block_no: aorta_types.BlockNo { raw: anchor_bno },
+        },
+        nonce_state: aorta_consensus.EpochNonceState {
+            epoch_nonce: ep1520_nonce,
+            evolving_nonce: cand_nonce,
+            candidate_nonce: cand_nonce,
+            last_applied_block_nonce: prev_blk_nonce,
+            prev_epoch_last_block_nonce: prev_blk_nonce,
+            epoch: aorta_types.EpochNo { raw: 1520u64 },
+        },
+        current_go: StakeSnapshot {
+            pool_stakes: [(pool_a, 1_000_000_000u64)],
+            pool_vrf_hashes: [(pool_a, vrf_kh_a)],
+            total_active_stake: 1_000_000_000u64,
+        },
+        next_set: StakeSnapshot {
+            pool_stakes: [(pool_b, 2_000_000_000u64)],
+            pool_vrf_hashes: [(pool_b, vrf_kh_b)],
+            total_active_stake: 2_000_000_000u64,
+        },
+        ocert_counters: [(pool_a, 7u64), (pool_b, 3u64)],
+        protocol_version: full_pp.protocol_version,
+        max_block_body_size: full_pp.max_block_body_size,
+        max_tx_size: full_pp.max_tx_size,
+        max_block_header_size: full_pp.max_block_header_size,
+        min_fee_a: full_pp.min_fee_a,
+        min_fee_b: full_pp.min_fee_b,
+        coins_per_utxo_byte: full_pp.coins_per_utxo_byte,
+        max_tx_ex_units: full_pp.max_tx_ex_units,
+        max_block_ex_units: full_pp.max_block_ex_units,
+        max_value_size: full_pp.max_value_size,
+        collateral_percentage: full_pp.collateral_percentage,
+        max_collateral_inputs: full_pp.max_collateral_inputs,
+    }
+
+    let seed = FullSnapshotSeed {
+        consensus: move c_seed,
+        treasury: aorta_types.Coin { lovelace: 7_000_000_000u64 },
+        reserves: aorta_types.Coin { lovelace: 8_000_000_000u64 },
+        fee_pot: aorta_types.Coin { lovelace: 1_000_000u64 },
+        pparams: move full_pp,
+        pools: [
+            PoolRecord {
+                params: snapshot_placeholder_pool_params(pool_a, vrf_kh_a),
+                retiring_epoch: .None,
+                last_ocert_counter: .None,
+                blocks_minted_in_epoch: 0u64,
+                deposit: aorta_types.Coin { lovelace: 500_000_000u64 },
+            },
+            PoolRecord {
+                params: snapshot_placeholder_pool_params(pool_b, vrf_kh_b),
+                retiring_epoch: .None,
+                last_ocert_counter: .None,
+                blocks_minted_in_epoch: 0u64,
+                deposit: aorta_types.Coin { lovelace: 500_000_000u64 },
+            },
+        ],
+        committee: CommitteeState.empty(),
+        constitution: st.constitution.clone(),
+        utxo_base_count: 3_205_496u64,
+        utxo_base_total_lovelace: 29_991_822_969_130_829u64,
+        acct_base_count: 113_261u64,
+        drep_base_count: 9_429u64,
+    }
+    st.hydrate_full_snapshot(seed)
+    assert st.mode == .DiskBackedFull
+    assert st.live_utxo_count() == 3_205_496u64
+    assert st.utxos.is_empty()
+    assert st.pparams.protocol_version.major == 11u64
+
+    let disk_key = LedgerUtxoKey {
+        tx_id: aorta_types.TxId { hash: aorta_types.Hash32 { bytes: [0x90u8; 32] } },
+        output_index: 1u64,
+    }
+    let disk_utxo = aorta_codec.TxOut {
+        address: alice_addr.clone(),
+        value: aorta_codec.Value.lovelace(10_000_000u64),
+    }
+    let disk_acct = StakeAccount {
+        registered: true,
+        deposit: aorta_types.Coin { lovelace: 2_000_000u64 },
+        reward_balance: aorta_types.Coin { lovelace: 500_000u64 },
+        delegated_pool: .Some(pool_a),
+        delegated_drep: .Some(.AlwaysAbstain),
+    }
+    let disk_drep = DRepRecord {
+        deposit: aorta_types.Coin { lovelace: 500_000_000u64 },
+        expiry_epoch: aorta_types.EpochNo { raw: 1525u64 },
+        anchor: .None,
+    }
+
+    let fee_amt = 250_000u64
+    let tx_body = aorta_codec.TxBody {
+        inputs: [aorta_codec.TxInput { tx_id: disk_key.tx_id, index: disk_key.output_index }],
+        outputs: [
+            aorta_codec.TxOut {
+                address: bob_addr.clone(),
+                value: aorta_codec.Value.lovelace(10_250_000u64),
+            },
+        ],
+        fee: aorta_types.Coin { lovelace: fee_amt },
+        certs: [aorta_codec.Certificate.DRepUpdate { credential: drep_cred, anchor: .None }],
+        withdrawals: [aorta_codec.Withdrawal {
+            reward_account: alice_rew_addr.clone(),
+            coin: aorta_types.Coin { lovelace: 500_000u64 },
+        }],
+    }
+    let tx_wit = aorta_codec.TxWitnessSet {
+        vkey_witnesses: [
+            t_sign_tx_body(tx_body, alice_seed)?,
+            t_sign_tx_body(tx_body, drep_seed)?,
+        ],
+    }
+    let tx = aorta_codec.ConwayTx {
+        body: tx_body.clone(),
+        witness_set: tx_wit.clone(),
+        is_valid: true,
+    }
+
+    let keys = collect_tx_disk_keys(tx)
+    assert keys.utxos.len() == 1u64 && keys.utxos[0u64] == disk_key
+    assert keys.accounts.len() == 1u64 && keys.accounts[0u64] == alice_cred
+    assert keys.dreps.len() == 1u64 && keys.dreps[0u64] == drep_cred
+
+    assert st.needs_disk_utxo(disk_key)
+    st.prefill_disk_utxo(disk_key, disk_utxo)
+    st.prefill_disk_account(alice_cred, disk_acct)
+    st.prefill_disk_drep(drep_cred, disk_drep)
+
+    let slot1 = aorta_types.SlotNo { raw: 152_060u64 }
+    let kes_p1 = slot1.raw / st.praos_params.slots_per_kes_period
+    let vrf_in1 = aorta_consensus.mk_vrf_input(slot1, ep1520_nonce)
+    let vrf_proof1 = aorta_crypto.vrf03_prove(vrf_sk_a, vrf_in1.bytes)?
+    let .Some(vrf_out1) = aorta_crypto.vrf03_proof_to_hash(vrf_proof1) else { assert false; return }
+    let blk1 = forge_signed_conway_block(
+        cold_a,
+        vrf_pk_a,
+        kes_sk_a,
+        aorta_codec.VrfCert { output: vrf_out1.bytes, proof: vrf_proof1.bytes },
+        anchor_bno + 1u64,
+        slot1.raw,
+        .Some(anchor_hash),
+        8u64,
+        kes_p1,
+        [tx_body],
+        [tx_wit],
+        Vec.new(),
+    )?
+    let app1 = apply_block(mut st, blk1, true)?
+    assert app1.tx_count == 1u64
+    assert app1.storage_delta.spent.len() == 1u64 && app1.storage_delta.spent[0u64] == disk_key
+    assert app1.storage_delta.created.len() == 1u64
+    assert app1.storage_delta.account_updates.len() == 1u64
+    assert app1.storage_delta.drep_updates.len() == 1u64
+
+    assert !st.needs_disk_utxo(disk_key)
+    st.prefill_disk_utxo(disk_key, disk_utxo)
+    assert !st.utxos.contains(disk_key)
+
+    st.evict_disk_cache(3_205_496u64)
+    assert st.utxos.is_empty() && st.accounts.is_empty() && st.dreps.is_empty()
+    assert st.live_utxo_count() == 3_205_496u64
+
+    let expected_ep1521_nonce = aorta_consensus.Nonce.combine(
+        st.nonce_state.candidate_nonce,
+        st.nonce_state.prev_epoch_last_block_nonce,
+    )
+    let slot2 = aorta_types.SlotNo { raw: 152_110u64 }
+    let kes_p2 = slot2.raw / st.praos_params.slots_per_kes_period
+    let vrf_in2 = aorta_consensus.mk_vrf_input(slot2, expected_ep1521_nonce)
+    let vrf_proof2 = aorta_crypto.vrf03_prove(vrf_sk_b, vrf_in2.bytes)?
+    let .Some(vrf_out2) = aorta_crypto.vrf03_proof_to_hash(vrf_proof2) else { assert false; return }
+    let blk2 = forge_signed_conway_block(
+        cold_b,
+        vrf_pk_b,
+        kes_sk_b,
+        aorta_codec.VrfCert { output: vrf_out2.bytes, proof: vrf_proof2.bytes },
+        anchor_bno + 2u64,
+        slot2.raw,
+        .Some(app1.header_hash),
+        4u64,
+        kes_p2,
+        Vec.new(),
+        Vec.new(),
+        Vec.new(),
+    )?
+    let app2 = apply_block(mut st, blk2, true)?
+    assert app2.storage_delta.epoch_changed
+    assert st.current_epoch.raw == 1521u64
+    assert go_total_active_stake(st) == 2_000_000_000u64
+
+    let rolled = rollback_to(
+        mut st,
+        aorta_types.Point.Block { slot: slot1, hash: app1.header_hash },
+    )?
+    assert rolled == 1u64
+    assert st.current_epoch.raw == 1520u64
+    assert go_total_active_stake(st) == 1_000_000_000u64
+
+    let created_key = app1.storage_delta.created[0u64].0
+    let rolled2 = rollback_to(
+        mut st,
+        aorta_types.Point.Block { slot: anchor_slot, hash: anchor_hash },
+    )?
+    assert rolled2 == 1u64
+    assert st.utxos.contains(disk_key)
+    assert !st.utxos.contains(created_key)
+    assert !st.needs_disk_utxo(created_key)
+    st.prefill_disk_utxo(created_key, disk_utxo)
+    assert !st.utxos.contains(created_key)
+    assert st.live_utxo_count() == 3_205_496u64
+}
+
+test "hydrate_consensus_snapshot and hydrate_full_snapshot derive current_era from protocol_version.major across Byron origin" {
+    assert era_for_protocol_major(0u64) == .Byron
+    assert era_for_protocol_major(1u64) == .Byron
+    assert era_for_protocol_major(2u64) == .Shelley
+    assert era_for_protocol_major(3u64) == .Allegra
+    assert era_for_protocol_major(4u64) == .Mary
+    assert era_for_protocol_major(5u64) == .Alonzo
+    assert era_for_protocol_major(6u64) == .Alonzo
+    assert era_for_protocol_major(7u64) == .Babbage
+    assert era_for_protocol_major(8u64) == .Babbage
+    assert era_for_protocol_major(9u64) == .Conway
+    assert era_for_protocol_major(10u64) == .Conway
+    assert era_for_protocol_major(11u64) == .Conway
+    assert era_for_protocol_major(12u64) == .Dijkstra
+
+    let seed_byron = t_make_seed(0xC1u8)
+    defer seed_byron.wipe()
+    let pk_byron = aorta_crypto.ed25519_public_key(seed_byron)?
+    let byron_addr = aorta_codec.build_byron_redeem_address(pk_byron.bytes, .None)
+
+    let byron_gen = aorta_codec.ByronGenesis {
+        start_time: 1_506_203_091i64,
+        k: 2160u64,
+        protocol_magic: 764824073u64,
+        requires_magic: false,
+        slot_duration_ms: 20_000u64,
+        max_block_size: 2_000_000u64,
+        max_tx_size: 4096u64,
+        fee_summand_nano: 0u64,
+        fee_multiplier_nano: 1_000_000_000u64,
+        non_avvm_balances: [
+            aorta_codec.ByronNonAvvmEntry {
+                address_raw: byron_addr,
+                address_b58: "nonavvm0",
+                coin: aorta_types.Coin { lovelace: 10_000_000u64 },
+            },
+        ],
+        avvm_distr: Vec.new(),
+    }
+
+    let max_supply: u64 = 45_000_000_000_000_000u64
+    let sg = t_shelley_genesis("", 0u64, max_supply, 432_000u64)
+    let ag = t_alonzo_genesis()
+    let cg = t_conway_genesis(Vec.new(), rational.Rational.zero())
+
+    let st = LedgerState.from_byron_origin(byron_gen, sg, ag, cg, .Some(208u64))?
+    assert st.current_era == .Byron
+
+    let full_pp = ProtocolParams.from_geneses(sg, ag, cg)
+    full_pp.protocol_version = aorta_types.ProtocolVersion { major: 11u64, minor: 0u64 }
+
+    let c_seed = ConsensusSnapshotSeed {
+        epoch: aorta_types.EpochNo { raw: 675u64 },
+        tip: aorta_types.Tip {
+            point: .Block {
+                slot: aorta_types.SlotNo { raw: 206_582_359u64 },
+                hash: aorta_types.Hash32 { bytes: [0x11u8; 32] },
+            },
+            block_no: aorta_types.BlockNo { raw: 14_372_385u64 },
+        },
+        nonce_state: aorta_consensus.EpochNonceState.genesis(aorta_consensus.Nonce.Neutral),
+        current_go: StakeSnapshot.empty(),
+        next_set: StakeSnapshot.empty(),
+        ocert_counters: Vec.new(),
+        protocol_version: full_pp.protocol_version,
+        max_block_body_size: full_pp.max_block_body_size,
+        max_tx_size: full_pp.max_tx_size,
+        max_block_header_size: full_pp.max_block_header_size,
+        min_fee_a: full_pp.min_fee_a,
+        min_fee_b: full_pp.min_fee_b,
+        coins_per_utxo_byte: full_pp.coins_per_utxo_byte,
+        max_tx_ex_units: full_pp.max_tx_ex_units,
+        max_block_ex_units: full_pp.max_block_ex_units,
+        max_value_size: full_pp.max_value_size,
+        collateral_percentage: full_pp.collateral_percentage,
+        max_collateral_inputs: full_pp.max_collateral_inputs,
+    }
+
+    st.hydrate_consensus_snapshot(c_seed.clone())
+    assert st.current_era == .Conway
+    assert st.avvm_utxos.is_empty()
+
+    let st2 = LedgerState.from_byron_origin(byron_gen, sg, ag, cg, .Some(208u64))?
+    assert st2.current_era == .Byron
+    let f_seed = FullSnapshotSeed {
+        consensus: c_seed,
+        treasury: aorta_types.Coin { lovelace: 0u64 },
+        reserves: aorta_types.Coin { lovelace: 0u64 },
+        fee_pot: aorta_types.Coin { lovelace: 0u64 },
+        pparams: full_pp,
+        pools: Vec.new(),
+        committee: CommitteeState.empty(),
+        constitution: st2.constitution.clone(),
+        utxo_base_count: 1u64,
+        utxo_base_total_lovelace: 1u64,
+        acct_base_count: 1u64,
+        drep_base_count: 0u64,
+    }
+    st2.hydrate_full_snapshot(f_seed)
+    assert st2.current_era == .Conway
+    assert st2.avvm_utxos.is_empty()
+}
+
+test "hydrate_full_snapshot preserves bls_key_state, recomputes bls_key_hashes, and encode_pool_record emits 6-element CBOR" {
+    let st = LedgerState.from_geneses(
+        t_shelley_genesis("", 0u64, 45_000_000_000_000_000u64, 432_000u64),
+        t_alonzo_genesis(),
+        t_conway_genesis(Vec.new(), rational.Rational.zero()),
+    )?
+    let pool_seed = t_make_seed(0xc1u8)
+    defer pool_seed.wipe()
+    let (pool_pk, owner_kh) = t_key_hash_from_seed(pool_seed)?
+    let pid = aorta_crypto.pool_id_from_vkey(pool_pk)
+    let rew = encode_reward_account(0u8, .Key(owner_kh))
+
+    let bls_sk = std.bigint.BigInt.from_u64(777u64)
+    let bls_pk = aorta_crypto.bls12_381_leios_pubkey_from_sk(bls_sk)
+    let bls_pop = aorta_crypto.bls12_381_leios_sign_pop(bls_sk)?
+    let bls_key = t_mk_bls(bls_pk, bls_pop)
+    let bls_hash = aorta_crypto.blake2b_256(bls_key.bls_pubkey.view_of())
+    let bks = BlsKeyState {
+        key_192: bls_key.bls_pubkey.clone(),
+        key_hash: bls_hash,
+        registered_in: aorta_types.EpochNo { raw: 4u64 },
+    }
+    let rec = PoolRecord {
+        params: t_mk_pool_params(pid, 0x33u8, rew, owner_kh, .Some(bls_key)),
+        retiring_epoch: .None,
+        last_ocert_counter: .Some(2u64),
+        blocks_minted_in_epoch: 1u64,
+        deposit: aorta_types.Coin { lovelace: 500_000_000u64 },
+        bls_key_state: .Some(bks.clone()),
+    }
+
+    let seed = FullSnapshotSeed {
+        consensus: ConsensusSnapshotSeed {
+            epoch: aorta_types.EpochNo { raw: 5u64 },
+            tip: st.tip,
+            nonce_state: st.nonce_state.clone(),
+            current_go: StakeSnapshot.empty(),
+            next_set: StakeSnapshot.empty(),
+            ocert_counters: [(pid, 2u64)],
+            protocol_version: aorta_types.ProtocolVersion { major: 12u64, minor: 0u64 },
+            max_block_body_size: st.pparams.max_block_body_size,
+            max_tx_size: st.pparams.max_tx_size,
+            max_block_header_size: st.pparams.max_block_header_size,
+            min_fee_a: st.pparams.min_fee_a,
+            min_fee_b: st.pparams.min_fee_b,
+            coins_per_utxo_byte: st.pparams.coins_per_utxo_byte,
+            max_tx_ex_units: st.pparams.max_tx_ex_units,
+            max_block_ex_units: st.pparams.max_block_ex_units,
+            max_value_size: st.pparams.max_value_size,
+            collateral_percentage: st.pparams.collateral_percentage,
+            max_collateral_inputs: st.pparams.max_collateral_inputs,
+            next_mark: StakeSnapshot.empty(),
+        },
+        treasury: st.treasury.treasury,
+        reserves: st.treasury.reserves,
+        fee_pot: st.treasury.fee_pot,
+        pparams: st.pparams.clone(),
+        pools: [rec.clone()],
+        committee: st.committee.clone(),
+        constitution: st.constitution.clone(),
+        utxo_base_count: 0u64,
+        utxo_base_total_lovelace: 0u64,
+        acct_base_count: 0u64,
+        drep_base_count: 0u64,
+    }
+    seed.pparams.protocol_version = aorta_types.ProtocolVersion { major: 12u64, minor: 0u64 }
+    st.hydrate_full_snapshot(seed)
+
+    let .Some(loaded_rec) = st.pools.get_cloned(pid) else {
+        assert false
+        return
+    }
+    assert loaded_rec.bls_key_state == .Some(bks)
+    assert loaded_rec.params.bls_key is .Some(_)
+    assert st.bls_key_hashes.contains(bls_hash)
+
+    let enc_rec = encode_pool_record(loaded_rec)
+    let dec = cbor.Decoder.new(enc_rec.view_of(), cbor.Options.standard())?
+    let .Some(arr_n) = dec.array(enc_rec.view_of())? else {
+        assert false
+        return
+    }
+    assert arr_n == 6u64
+    let cert = aorta_codec.Certificate.decode_from_era(.Dijkstra, mut dec, enc_rec.view_of())?
+    assert cert is .PoolRegistration { .. }
+    dec.skip(enc_rec.view_of())?
+    dec.skip(enc_rec.view_of())?
+    let _ = dec.u64(enc_rec.view_of())?
+    let _ = dec.u64(enc_rec.view_of())?
+    let .Some(bks_n) = dec.array(enc_rec.view_of())? else {
+        assert false
+        return
+    }
+    assert bks_n == 3u64
+    let dec_k192 = dec.bytes(enc_rec.view_of())?
+    let dec_kh = dec.bytes(enc_rec.view_of())?
+    let dec_reg = dec.u64(enc_rec.view_of())?
+    assert dec_k192 == bls_pk_vec_from_arr(bls_pk)
+    assert dec_kh.len() == 32u64
+    assert dec_reg == 4u64
+}
+
+priv fn bls_pk_vec_from_arr(pk: [u8; 192]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(192u64)
+    for b in pk { out.push(b) }
+    out
+}
+
+test "M5b.7: StrippedUndoRequiresDisk on stripped undo_stack and DiskUndoFrame restore_from_disk_undo" {
+    let alice_seed = t_make_seed(0x6du8)
+    defer alice_seed.wipe()
+    let (_, alice_kh) = t_key_hash_from_seed(alice_seed)?
+    let alice_cred = aorta_codec.Credential.Key(alice_kh)
+    let alice_addr = encode_enterprise_address(0u8, alice_cred)
+
+    let pool_seed = t_make_seed(0x6eu8)
+    defer pool_seed.wipe()
+    let (pool_pk, _) = t_key_hash_from_seed(pool_seed)?
+    let pool_id = aorta_crypto.pool_id_from_vkey(pool_pk)
+    let (vrf_pk, vrf_sk) = aorta_crypto.vrf_keypair_from_seed(t_make_seed(0x6fu8))?
+    defer vrf_sk.wipe()
+    let kes_sk = aorta_crypto.Sum6KesSecretKey.from_seed(t_make_seed(0x70u8))?
+    defer kes_sk.wipe()
+
+    let max_supply: u64 = 100_000_000_000u64
+    let st = LedgerState.from_geneses(
+        t_shelley_genesis("", 0u64, max_supply, 1_000u64),
+        t_alonzo_genesis(),
+        t_conway_genesis(Vec.new(), rational.Rational.zero()),
+    )?
+    st.mode = .DiskBackedFull
+    let k0 = LedgerUtxoKey { tx_id: aorta_types.TxId { hash: aorta_types.Hash32 { bytes: [0xf4u8; 32] } }, output_index: 0u64 }
+    let u0 = aorta_codec.TxOut { address: alice_addr.clone(), value: aorta_codec.Value.lovelace(20_000_000u64) }
+    st.utxos.insert(k0, u0.clone())
+    st.disk_utxo_count = 1u64
+    st.treasury.reserves = aorta_types.Coin { lovelace: max_supply - 20_000_000u64 }
+
+    let prev_tip0 = st.tip
+    let b1_body = aorta_codec.TxBody {
+        inputs: [aorta_codec.TxInput { tx_id: k0.tx_id, index: 0u64 }],
+        outputs: [aorta_codec.TxOut { address: alice_addr.clone(), value: aorta_codec.Value.lovelace(19_500_000u64) }],
+        fee: aorta_types.Coin { lovelace: 500_000u64 },
+    }
+    let blk1 = forge_signed_conway_block(
+        pool_seed, vrf_pk, kes_sk, aorta_codec.VrfCert { output: [0x11u8; 64], proof: [0x22u8; 80] },
+        0u64, 10u64, .None, 0u64, 0u64,
+        [b1_body.clone()], [aorta_codec.TxWitnessSet { vkey_witnesses: [t_sign_tx_body(b1_body, alice_seed)?] }], Vec.new(),
+    )?
+    let app1 = apply_block(mut st, blk1, false)?
+    let created1 = app1.storage_delta.created[0u64].0
+
+    let blk2 = forge_signed_conway_block(
+        pool_seed, vrf_pk, kes_sk, aorta_codec.VrfCert { output: [0x13u8; 64], proof: [0x14u8; 80] },
+        1u64, 20u64, .Some(app1.header_hash), 0u64, 0u64,
+        Vec.new(), Vec.new(), Vec.new(),
+    )?
+    let app2 = apply_block(mut st, blk2, false)?
+    let blk3 = forge_signed_conway_block(
+        pool_seed, vrf_pk, kes_sk, aorta_codec.VrfCert { output: [0x15u8; 64], proof: [0x16u8; 80] },
+        2u64, 30u64, .Some(app2.header_hash), 0u64, 0u64,
+        Vec.new(), Vec.new(), Vec.new(),
+    )?
+    let _ = apply_block(mut st, blk3, false)?
+
+    st.compact_disk_undo_tail(2u64)
+    assert st.undo_stack[0u64].stripped_for_disk
+    let rb_err: Result<u64, LedgerError> = try { .Ok(rollback_to(mut st, prev_tip0.point)?) } catch { e => .Err(e) }
+    assert rb_err is .Err(.StrippedUndoRequiresDisk)
+    assert st.undo_stack.len() == 3u64
+
+    let _ = rollback_to(mut st, app1.storage_delta.point)?
+    assert st.tip.point == app1.storage_delta.point
+
+    let frame1 = DiskUndoFrame {
+        point: app1.storage_delta.point,
+        prev_tip: prev_tip0,
+        spent_utxos: [(k0, u0)],
+        created_utxos: [created1],
+    }
+    st.restore_from_disk_undo(move frame1)?
+    assert st.tip == prev_tip0
+    assert st.utxos.contains(k0)
+    assert !st.utxos.contains(created1)
+    assert st.treasury.fee_pot.lovelace == 0u64
+
+    let enc_pool = encode_pool_record(PoolRecord {
+        params: t_mk_pool_params(pool_id, 0x31u8, encode_reward_account(0u8, alice_cred), alice_kh, .None),
+        retiring_epoch: .Some(aorta_types.EpochNo { raw: 9u64 }),
+        last_ocert_counter: .Some(4u64),
+        blocks_minted_in_epoch: 3u64,
+        deposit: aorta_types.Coin { lovelace: 500_000_000u64 },
+    })
+    let dec_pool = decode_pool_record(enc_pool.view_of())?
+    assert dec_pool.blocks_minted_in_epoch == 3u64
+    assert dec_pool.last_ocert_counter == .Some(4u64)
+}
+
+test "Crit 2b: compact_disk_undo_tail preserves epoch/gov/eb metadata and restore_from_disk_undo restores exact LedgerState" {
+    let alice_seed = t_make_seed(0x71u8)
+    defer alice_seed.wipe()
+    let (_, alice_kh) = t_key_hash_from_seed(alice_seed)?
+    let alice_cred = aorta_codec.Credential.Key(alice_kh)
+    let alice_addr = encode_base_address(0u8, alice_cred, alice_cred)
+    let alice_rew = encode_reward_account(0u8, alice_cred)
+
+    let drep_seed = t_make_seed(0x72u8)
+    defer drep_seed.wipe()
+    let (_, drep_kh) = t_key_hash_from_seed(drep_seed)?
+    let drep_cred = aorta_codec.Credential.Key(drep_kh)
+
+    let pool_seed = t_make_seed(0x73u8)
+    defer pool_seed.wipe()
+    let (pool_pk, _) = t_key_hash_from_seed(pool_seed)?
+    let pool_id = aorta_crypto.pool_id_from_vkey(pool_pk)
+    let (vrf_pk, vrf_sk) = aorta_crypto.vrf_keypair_from_seed(t_make_seed(0x74u8))?
+    defer vrf_sk.wipe()
+    let kes_sk = aorta_crypto.Sum6KesSecretKey.from_seed(t_make_seed(0x75u8))?
+    defer kes_sk.wipe()
+
+    let max_supply: u64 = 10_000_000_000_000u64
+    let sg = t_shelley_genesis("", 0u64, max_supply, 100u64)
+    let cg = t_conway_genesis(Vec.new(), rational.Rational.zero())
+    cg.gov_action_deposit = aorta_types.Coin { lovelace: 100_000_000u64 }
+    let st = LedgerState.from_geneses(sg, t_alonzo_genesis(), cg)?
+    st.mode = .DiskBackedFull
+
+    let k0 = LedgerUtxoKey { tx_id: aorta_types.TxId { hash: aorta_types.Hash32 { bytes: [0xc1u8; 32] } }, output_index: 0u64 }
+    let u0 = aorta_codec.TxOut { address: alice_addr.clone(), value: aorta_codec.Value.lovelace(500_000_000_000u64) }
+    st.utxos.insert(k0, u0)
+    st.disk_utxo_count = 1u64
+    st.pools.insert(pool_id, PoolRecord {
+        params: t_mk_pool_params(pool_id, 0x32u8, alice_rew, alice_kh, .None),
+        retiring_epoch: .None,
+        last_ocert_counter: .None,
+        blocks_minted_in_epoch: 0u64,
+        deposit: aorta_types.Coin { lovelace: 500_000_000u64 },
+        bls_key_state: .None,
+    })
+    st.dreps.insert(drep_cred, DRepRecord {
+        deposit: aorta_types.Coin { lovelace: 500_000_000u64 },
+        expiry_epoch: aorta_types.EpochNo { raw: 20u64 },
+        anchor: .None,
+    })
+    st.accounts.insert(alice_cred, StakeAccount {
+        registered: true,
+        deposit: aorta_types.Coin { lovelace: 2_000_000u64 },
+        reward_balance: aorta_types.Coin { lovelace: 0u64 },
+        delegated_pool: .Some(pool_id),
+        delegated_drep: .Some(.KeyHash(drep_kh)),
+    })
+    st.treasury.reserves = aorta_types.Coin { lovelace: max_supply - 501_002_000_000u64 }
+
+    let pre_state = st.clone()
+    let frames: Vec<DiskUndoFrame> = Vec.new()
+
+    let new_const = aorta_codec.Constitution {
+        anchor: aorta_codec.Anchor { url: "https://example.org/r1", data_hash: aorta_types.Hash32 { bytes: [0x99u8; 32] } },
+        guardrails_script_hash: .None,
+    }
+    let b1_body = aorta_codec.TxBody {
+        inputs: [aorta_codec.TxInput { tx_id: k0.tx_id, index: 0u64 }],
+        outputs: [aorta_codec.TxOut { address: alice_addr.clone(), value: aorta_codec.Value.lovelace(499_897_500_000u64) }],
+        fee: aorta_types.Coin { lovelace: 500_000u64 },
+        proposal_procedures: [aorta_codec.ProposalProcedure {
+            deposit: aorta_types.Coin { lovelace: 100_000_000u64 },
+            reward_account: alice_rew.clone(),
+            gov_action: .NewConstitution { prev_action_id: .None, constitution: new_const.clone() },
+            anchor: aorta_codec.Anchor { url: "https://example.org/p1", data_hash: aorta_types.Hash32 { bytes: [0x44u8; 32] } },
+        }],
+        treasury_donation: .Some(aorta_types.Coin { lovelace: 2_000_000u64 }),
+    }
+    let b1_tx_id = compute_tx_id(b1_body)
+    let prop_id = aorta_codec.GovActionId { tx_id: b1_tx_id, index: 0u64 }
+    let blk1 = forge_signed_conway_block(
+        pool_seed, vrf_pk, kes_sk, aorta_codec.VrfCert { output: [0x21u8; 64], proof: [0x31u8; 80] },
+        0u64, 10u64, .None, 0u64, 0u64,
+        [b1_body.clone()],
+        [aorta_codec.TxWitnessSet { vkey_witnesses: [t_sign_tx_body(b1_body, alice_seed)?] }],
+        Vec.new(),
+    )?
+    let app1 = apply_block(mut st, blk1, false)?
+    let u1 = st.undo_stack[st.undo_stack.len() - 1u64].clone()
+    let sp1: Vec<(LedgerUtxoKey, aorta_codec.TxOut)> = Vec.new()
+    let cr1: Vec<LedgerUtxoKey> = Vec.new()
+    for tu in u1.tx_utxo_undos {
+        for s in tu.spent { sp1.push(s.clone()) }
+        for c in tu.created { cr1.push(c) }
+    }
+    frames.push(DiskUndoFrame {
+        point: app1.storage_delta.point,
+        prev_tip: u1.prev_tip,
+        spent_utxos: move sp1,
+        created_utxos: move cr1,
+        prev_pools: u1.prev_pools,
+        prev_accounts: u1.prev_accounts,
+        prev_dreps: u1.prev_dreps,
+        epoch_changed: app1.storage_delta.epoch_changed,
+        prev_last_is_ebb: u1.prev_last_is_ebb,
+    })
+
+    let b2_body = aorta_codec.TxBody {
+        inputs: [aorta_codec.TxInput { tx_id: b1_tx_id, index: 0u64 }],
+        outputs: [aorta_codec.TxOut { address: alice_addr, value: aorta_codec.Value.lovelace(499_897_000_000u64) }],
+        fee: aorta_types.Coin { lovelace: 500_000u64 },
+        voting_procedures: [aorta_codec.VoterVotes {
+            voter: .DRepKeyHash(drep_kh),
+            votes: [aorta_codec.GovActionVote {
+                action_id: prop_id,
+                procedure: aorta_codec.VotingProcedure { vote: .Yes, anchor: .None },
+            }],
+        }],
+    }
+    let blk2 = forge_signed_conway_block(
+        pool_seed, vrf_pk, kes_sk, aorta_codec.VrfCert { output: [0x22u8; 64], proof: [0x32u8; 80] },
+        1u64, 20u64, .Some(app1.header_hash), 0u64, 0u64,
+        [b2_body.clone()],
+        [aorta_codec.TxWitnessSet {
+            vkey_witnesses: [t_sign_tx_body(b2_body, alice_seed)?, t_sign_tx_body(b2_body, drep_seed)?],
+        }],
+        Vec.new(),
+    )?
+    let app2 = apply_block(mut st, blk2, false)?
+    let u2 = st.undo_stack[st.undo_stack.len() - 1u64].clone()
+    let sp2: Vec<(LedgerUtxoKey, aorta_codec.TxOut)> = Vec.new()
+    let cr2: Vec<LedgerUtxoKey> = Vec.new()
+    for tu in u2.tx_utxo_undos {
+        for s in tu.spent { sp2.push(s.clone()) }
+        for c in tu.created { cr2.push(c) }
+    }
+    frames.push(DiskUndoFrame {
+        point: app2.storage_delta.point,
+        prev_tip: u2.prev_tip,
+        spent_utxos: move sp2,
+        created_utxos: move cr2,
+        prev_pools: u2.prev_pools,
+        prev_accounts: u2.prev_accounts,
+        prev_dreps: u2.prev_dreps,
+        epoch_changed: app2.storage_delta.epoch_changed,
+        prev_last_is_ebb: u2.prev_last_is_ebb,
+    })
+
+    let prev_hh = app2.header_hash
+    let slots: [u64; 9] = [105u64, 115u64, 125u64, 135u64, 145u64, 155u64, 165u64, 205u64, 215u64]
+    for idx in 0u64..9u64 {
+        let slot_v = slots[idx]
+        if slot_v == 105u64 || slot_v == 205u64 {
+            let drep_st: std.Map<aorta_codec.Credential, u64> = std.Map.new()
+            drep_st.insert(drep_cred, 499_997_000_000u64)
+            st.prefill_disk_epoch_rollover(move DiskEpochRolloverInput {
+                disk_pool_stakes: std.Map.new(),
+                disk_drep_stakes: move drep_st,
+                disk_always_no_conf_stake: 0u64,
+                disk_owners_stake_by_pool: std.Map.new(),
+                targeted_accounts: std.Map.new(),
+                overlay_utxo_stakes: std.Map.new(),
+            })
+        }
+        let blk = forge_signed_conway_block(
+            pool_seed, vrf_pk, kes_sk, aorta_codec.VrfCert { output: [0x23u8 + idx.to_u8(); 64], proof: [0x33u8 + idx.to_u8(); 80] },
+            idx + 2u64, slot_v, .Some(prev_hh), 0u64, 0u64,
+            Vec.new(), Vec.new(), Vec.new(),
+        )?
+        let app = apply_block(mut st, blk, false)?
+        let uk = st.undo_stack[st.undo_stack.len() - 1u64].clone()
+        let spk: Vec<(LedgerUtxoKey, aorta_codec.TxOut)> = Vec.new()
+        let crk: Vec<LedgerUtxoKey> = Vec.new()
+        for tu in uk.tx_utxo_undos {
+            for s in tu.spent { spk.push(s.clone()) }
+            for c in tu.created { crk.push(c) }
+        }
+        frames.push(DiskUndoFrame {
+            point: app.storage_delta.point,
+            prev_tip: uk.prev_tip,
+            spent_utxos: move spk,
+            created_utxos: move crk,
+            prev_pools: uk.prev_pools,
+            prev_accounts: uk.prev_accounts,
+            prev_dreps: uk.prev_dreps,
+            epoch_changed: app.storage_delta.epoch_changed,
+            prev_last_is_ebb: uk.prev_last_is_ebb,
+        })
+        prev_hh = app.header_hash
+    }
+
+    assert st.undo_stack.len() == 11u64
+    assert st.current_epoch.raw == 2u64
+    assert st.constitution == new_const
+    assert st.proposals.is_empty()
+    assert st.utxos_donation.lovelace == 0u64
+
+    st.compact_disk_undo_tail(8u64)
+    assert st.undo_stack[0u64].stripped_for_disk
+    assert st.undo_stack[1u64].stripped_for_disk
+    assert st.undo_stack[2u64].stripped_for_disk
+    assert !st.undo_stack[3u64].stripped_for_disk
+    assert !st.undo_stack[2u64].pre_epoch_snapshot.is_empty()
+    assert st.undo_stack[0u64].prev_proposals.is_some()
+
+    let fi = frames.len()
+    while fi > 0u64 {
+        fi = fi - 1u64
+        if (try { frames.pop()? }) is .Ok(fr) {
+            st.restore_from_disk_undo(move fr)?
+        }
+    }
+    assert st.tip == pre_state.tip
+    assert st.current_epoch == pre_state.current_epoch
+    assert st.snapshots == pre_state.snapshots
+    assert st.proposals == pre_state.proposals
+    assert st.committee == pre_state.committee
+    assert st.constitution == pre_state.constitution
+    assert st.utxos_donation == pre_state.utxos_donation
+    assert st.num_dormant_epochs == pre_state.num_dormant_epochs
+    assert st.pulser_drep_stakes == pre_state.pulser_drep_stakes
+    assert st.pulser_always_no_conf_stake == pre_state.pulser_always_no_conf_stake
+    assert st.pulser_dreps_snapshot == pre_state.pulser_dreps_snapshot
+    assert st.pulser_initialized == pre_state.pulser_initialized
+    assert st.utxos == pre_state.utxos
+    assert st.accounts == pre_state.accounts
+    assert st.pools == pre_state.pools
+    assert st.dreps == pre_state.dreps
+    assert st.treasury == pre_state.treasury
+    assert st.nonce_state == pre_state.nonce_state
+}
+
+test "ADR-7 FullSnapshotSeed hydrates ssStakeSet as active Praos stake and rotates 1523->1524->1525 without 1-epoch lag" {
+    let pool_id = aorta_types.PoolId { hash: aorta_types.Hash28 { bytes: [0x8du8; 28] } }
+    let other_pool = aorta_types.PoolId { hash: aorta_types.Hash28 { bytes: [0x51u8; 28] } }
+    let vrf_kh = aorta_types.VrfKeyHash { hash: aorta_types.Hash32 { bytes: [0xc6u8; 32] } }
+    let other_vrf = aorta_types.VrfKeyHash { hash: aorta_types.Hash32 { bytes: [0x22u8; 32] } }
+
+    let mark_total: u64 = 7_721_660_662_897_802u64
+    let set_total: u64 = 7_720_254_593_130_648u64
+    let go_total: u64 = 1_771_850_555_808_183u64
+    let my_stake_1523: u64 = 1_009_497_815_403u64
+    let my_stake_1524: u64 = 1_019_497_633_358u64
+
+    let mark_snap = StakeSnapshot {
+        pool_stakes: [(pool_id, my_stake_1523), (other_pool, mark_total - my_stake_1523)],
+        pool_vrf_hashes: [(pool_id, vrf_kh), (other_pool, other_vrf)],
+        total_active_stake: mark_total,
+        pool_params: Vec.new(),
+        snap_gen_id: 1u64,
+        members: Vec.new(),
+    }
+    let set_snap = StakeSnapshot {
+        pool_stakes: [(pool_id, my_stake_1523), (other_pool, set_total - my_stake_1523)],
+        pool_vrf_hashes: [(pool_id, vrf_kh), (other_pool, other_vrf)],
+        total_active_stake: set_total,
+        pool_params: Vec.new(),
+        snap_gen_id: 2u64,
+        members: Vec.new(),
+    }
+    let go_snap = StakeSnapshot {
+        pool_stakes: [(other_pool, go_total)],
+        pool_vrf_hashes: [(other_pool, other_vrf)],
+        total_active_stake: go_total,
+        pool_params: Vec.new(),
+        snap_gen_id: 3u64,
+        members: Vec.new(),
+    }
+
+    let sg = t_shelley_genesis("", 0u64, 45_000_000_000_000_000u64, 86_400u64)
+    let cg = t_conway_genesis(Vec.new(), t_rat(1, 2))
+    let st = LedgerState.from_geneses(sg, t_alonzo_genesis(), cg)?
+    let fseed = FullSnapshotSeed {
+        consensus: ConsensusSnapshotSeed {
+            epoch: aorta_types.EpochNo { raw: 1523u64 },
+            tip: aorta_types.Tip {
+                point: .Block {
+                    slot: aorta_types.SlotNo { raw: 131_656_313u64 },
+                    hash: aorta_types.Hash32 { bytes: [0x11u8; 32] },
+                },
+                block_no: aorta_types.BlockNo { raw: 4_998_369u64 },
+            },
+            nonce_state: aorta_consensus.EpochNonceState.genesis(.Neutral),
+            current_go: go_snap.clone(),
+            next_set: set_snap.clone(),
+            next_mark: mark_snap.clone(),
+            ocert_counters: Vec.new(),
+            protocol_version: aorta_types.ProtocolVersion { major: 11u64, minor: 0u64 },
+            max_block_body_size: 90_112u64,
+            max_tx_size: 16_384u64,
+            max_block_header_size: 1_100u64,
+            min_fee_a: aorta_types.Coin { lovelace: 44u64 },
+            min_fee_b: aorta_types.Coin { lovelace: 155_381u64 },
+            coins_per_utxo_byte: aorta_types.Coin { lovelace: 4_310u64 },
+            max_tx_ex_units: aorta_codec.ExUnits { mem: 16_500_000u64, steps: 10_000_000_000u64 },
+            max_block_ex_units: aorta_codec.ExUnits { mem: 72_000_000u64, steps: 20_000_000_000u64 },
+            max_value_size: 5_000u64,
+            collateral_percentage: 150u64,
+            max_collateral_inputs: 3u64,
+        },
+        treasury: aorta_types.Coin { lovelace: 7_449_514_824_575_144u64 },
+        reserves: aorta_types.Coin { lovelace: 7_209_617_278_611_684u64 },
+        fee_pot: aorta_types.Coin { lovelace: 0u64 },
+        pparams: st.pparams.clone(),
+        pools: [
+            PoolRecord {
+                params: aorta_codec.PoolParams {
+                    operator: pool_id,
+                    vrf_keyhash: vrf_kh,
+                    pledge: aorta_types.Coin { lovelace: 0u64 },
+                    cost: aorta_types.Coin { lovelace: 340_000_000u64 },
+                    margin: aorta_codec.UnitInterval { numerator: 0u64, denominator: 1u64 },
+                    reward_account: encode_reward_account(0u8, .Key(aorta_types.KeyHash { hash: pool_id.hash })),
+                    pool_owners: Vec.new(),
+                    relays: Vec.new(),
+                    pool_metadata: .None,
+                },
+                retiring_epoch: .None,
+                last_ocert_counter: .None,
+                blocks_minted_in_epoch: 0u64,
+                deposit: aorta_types.Coin { lovelace: 500_000_000u64 },
+            },
+            PoolRecord {
+                params: aorta_codec.PoolParams {
+                    operator: other_pool,
+                    vrf_keyhash: other_vrf,
+                    pledge: aorta_types.Coin { lovelace: 0u64 },
+                    cost: aorta_types.Coin { lovelace: 340_000_000u64 },
+                    margin: aorta_codec.UnitInterval { numerator: 0u64, denominator: 1u64 },
+                    reward_account: encode_reward_account(0u8, .Key(aorta_types.KeyHash { hash: other_pool.hash })),
+                    pool_owners: Vec.new(),
+                    relays: Vec.new(),
+                    pool_metadata: .None,
+                },
+                retiring_epoch: .None,
+                last_ocert_counter: .None,
+                blocks_minted_in_epoch: 0u64,
+                deposit: aorta_types.Coin { lovelace: 500_000_000u64 },
+            },
+        ],
+        committee: CommitteeState.empty(),
+        constitution: st.constitution.clone(),
+        utxo_base_count: 0u64,
+        utxo_base_total_lovelace: 0u64,
+        acct_base_count: 0u64,
+        drep_base_count: 0u64,
+        prev_go: go_snap.clone(),
+    }
+    st.hydrate_full_snapshot(fseed)
+
+    assert go_total_active_stake(st) == set_total
+    let .Some(pci_1523) = pool_consensus_info(st, pool_id) else { assert false; return }
+    assert pci_1523.stake == my_stake_1523
+    assert st.prev_go_snapshot.total_active_stake == go_total
+
+    let ps_1524: std.Map<aorta_types.PoolId, u64> = std.Map.new()
+    ps_1524.insert(pool_id, my_stake_1524)
+    ps_1524.insert(other_pool, mark_total - my_stake_1523)
+    st.prefill_disk_epoch_rollover(move DiskEpochRolloverInput {
+        disk_pool_stakes: move ps_1524,
+        disk_drep_stakes: std.Map.new(),
+        disk_always_no_conf_stake: 0u64,
+        disk_owners_stake_by_pool: std.Map.new(),
+        targeted_accounts: std.Map.new(),
+        overlay_utxo_stakes: std.Map.new(),
+    })
+    tick_epoch(mut st, aorta_types.EpochNo { raw: 1524u64 })
+    assert go_total_active_stake(st) == mark_total
+    assert st.prev_go_snapshot.total_active_stake == set_total
+    assert pool_stake(st.snapshots.mark, pool_id) == my_stake_1524
+    assert pool_stake(st.snapshots.set, pool_id) == my_stake_1523
+
+    let ps_1525: std.Map<aorta_types.PoolId, u64> = std.Map.new()
+    ps_1525.insert(pool_id, my_stake_1524)
+    ps_1525.insert(other_pool, mark_total - my_stake_1523)
+    st.prefill_disk_epoch_rollover(move DiskEpochRolloverInput {
+        disk_pool_stakes: move ps_1525,
+        disk_drep_stakes: std.Map.new(),
+        disk_always_no_conf_stake: 0u64,
+        disk_owners_stake_by_pool: std.Map.new(),
+        targeted_accounts: std.Map.new(),
+        overlay_utxo_stakes: std.Map.new(),
+    })
+    tick_epoch(mut st, aorta_types.EpochNo { raw: 1525u64 })
+    let .Some(pci_1525) = pool_consensus_info(st, pool_id) else { assert false; return }
+    assert pci_1525.stake == my_stake_1524
+    assert st.prev_go_snapshot.total_active_stake == mark_total
+}
+
+test "preverify_era_block_crypto matches apply_era_block on valid and tampered PostByron blocks" {
+    let seed_pay = t_make_seed(0xe1u8)
+    defer seed_pay.wipe()
+    let (_, kh_pay) = t_key_hash_from_seed(seed_pay)?
+    let pay_addr = encode_enterprise_address(0u8, .Key(kh_pay))
+    let pay_hex = std.enc.hex_str(pay_addr.view_of())
+    let sh_gen = t_shelley_genesis(pay_hex, 2_000_000_000_000u64, 10_000_000_000_000u64, 200u64)
+
+    let st_a = LedgerState.from_origin_geneses(
+        .None,
+        sh_gen,
+        t_alonzo_genesis(),
+        t_conway_genesis(Vec.new(), rational.Rational.zero()),
+        .None,
+        .Shelley,
+        .None,
+    )?
+    let st_b = st_a.clone()
+    let init_txid = aorta_types.TxId { hash: aorta_crypto.blake2b_256(pay_addr.view_of()) }
+    let tx_body = aorta_codec.TxBody {
+        inputs: [aorta_codec.TxInput { tx_id: init_txid, index: 0u64 }],
+        outputs: [aorta_codec.TxOut {
+            address: pay_addr,
+            value: aorta_codec.Value.lovelace(1_999_999_500_000u64),
+            format: .Legacy,
+        }],
+        fee: aorta_types.Coin { lovelace: 500_000u64 },
+        ttl: .Some(aorta_types.SlotNo { raw: 50u64 }),
+    }
+    let valid_wit = t_sign_tx_body(tx_body, seed_pay)?
+    let blk = t_make_post_byron_block(
+        .Shelley,
+        5u64,
+        0u64,
+        .None,
+        [tx_body.clone()],
+        [aorta_codec.TxWitnessSet { vkey_witnesses: [valid_wit.clone()] }],
+        [],
+    )
+    let pv_ok = preverify_era_block_crypto(blk, .None, st_a.praos_params)
+    assert pv_ok.body_hash_and_size.is_some()
+    assert pv_ok.post_byron_txs.is_some()
+
+    let app_pv = apply_era_block_with_preverified(mut st_a, blk, false, .Some(pv_ok))?
+    let app_std = apply_era_block(mut st_b, blk, false)?
+    assert app_pv.header_hash == app_std.header_hash
+    assert app_pv.slot == app_std.slot
+    assert app_pv.block_no == app_std.block_no
+    assert app_pv.tx_count == app_std.tx_count
+    assert st_a.tip == st_b.tip
+    assert st_a.utxos.len() == st_b.utxos.len()
+
+    let bad_sig = valid_wit.signature
+    bad_sig[0u64] = bad_sig[0u64] ^ 0xffu8
+    let bad_wit = aorta_codec.VkeyWitness {
+        vkey: valid_wit.vkey,
+        signature: bad_sig,
+    }
+    let bad_sig_blk = t_make_post_byron_block(
+        .Shelley,
+        5u64,
+        0u64,
+        .None,
+        [tx_body.clone()],
+        [aorta_codec.TxWitnessSet { vkey_witnesses: [bad_wit] }],
+        [],
+    )
+    let st_bad_a = LedgerState.from_origin_geneses(
+        .None,
+        sh_gen,
+        t_alonzo_genesis(),
+        t_conway_genesis(Vec.new(), rational.Rational.zero()),
+        .None,
+        .Shelley,
+        .None,
+    )?
+    let st_bad_b = st_bad_a.clone()
+    let pv_bad_sig = preverify_era_block_crypto(bad_sig_blk, .None, st_bad_a.praos_params)
+    let res_sig_pv: Result<AppliedBlock, LedgerError> = try { Result.Ok(apply_era_block_with_preverified(mut st_bad_a, bad_sig_blk, false, .Some(pv_bad_sig))?) } catch { e => Result.Err(e) }
+    let res_sig_std: Result<AppliedBlock, LedgerError> = try { Result.Ok(apply_era_block(mut st_bad_b, bad_sig_blk, false)?) } catch { e => Result.Err(e) }
+    assert res_sig_pv.is_err()
+    assert res_sig_std.is_err()
+    assert res_sig_pv.err() == res_sig_std.err()
+
+    let bad_body_blk = match t_make_post_byron_block(
+        .Shelley,
+        5u64,
+        0u64,
+        .None,
+        [tx_body],
+        [aorta_codec.TxWitnessSet { vkey_witnesses: [valid_wit] }],
+        [],
+    ) {
+        .PostByron { era, block } => {
+            block.header.body.block_body_hash.bytes[0u64] = block.header.body.block_body_hash.bytes[0u64] ^ 0x01u8
+            aorta_codec.EraBlock.PostByron { era, block }
+        },
+        other => other,
+    }
+    let st_bh_a = LedgerState.from_origin_geneses(
+        .None,
+        sh_gen,
+        t_alonzo_genesis(),
+        t_conway_genesis(Vec.new(), rational.Rational.zero()),
+        .None,
+        .Shelley,
+        .None,
+    )?
+    let st_bh_b = st_bh_a.clone()
+    let pv_bad_bh = preverify_era_block_crypto(bad_body_blk, .None, st_bh_a.praos_params)
+    let res_bh_pv: Result<AppliedBlock, LedgerError> = try { Result.Ok(apply_era_block_with_preverified(mut st_bh_a, bad_body_blk, false, .Some(pv_bad_bh))?) } catch { e => Result.Err(e) }
+    let res_bh_std: Result<AppliedBlock, LedgerError> = try { Result.Ok(apply_era_block(mut st_bh_b, bad_body_blk, false)?) } catch { e => Result.Err(e) }
+    assert res_bh_pv.is_err()
+    assert res_bh_std.is_err()
+    assert res_bh_pv.err() == res_bh_std.err()
+}
+
+test "hydrate_full_snapshot drops retired placeholder pools while keeping ocert_counters for re-registration" {
+    let op_seed = t_make_seed(0x61u8)
+    defer op_seed.wipe()
+    let (_, op_kh) = t_key_hash_from_seed(op_seed)?
+    let retired_pid = aorta_types.PoolId { hash: op_kh.hash }
+    let vrf_kh = aorta_types.VrfKeyHash { hash: t2_hash32(0x42u8) }
+    let alice_seed = t_make_seed(0x62u8)
+    defer alice_seed.wipe()
+    let (_, alice_kh) = t_key_hash_from_seed(alice_seed)?
+    let alice_addr = encode_enterprise_address(1u8, .Key(alice_kh))
+    let alice_rew = encode_reward_account(1u8, .Key(alice_kh))
+
+    let sh = t_shelley_genesis("", 0u64, 45_000_000_000_000_000u64, 432_000u64)
+    sh.network_magic = aorta_types.MAINNET_MAGIC
+    sh.network_id = .Mainnet
+    let st = LedgerState.from_geneses(sh, t_alonzo_genesis(), t_conway_genesis(Vec.new(), rational.Rational.zero()))?
+    let snap = StakeSnapshot {
+        total_active_stake: 100u64,
+        pool_stakes: [(retired_pid, 100u64)],
+        pool_vrf_hashes: [(retired_pid, vrf_kh)],
+    }
+    let zombie_rec = PoolRecord {
+        params: snapshot_placeholder_pool_params(retired_pid, vrf_kh),
+        retiring_epoch: .None,
+        last_ocert_counter: .Some(0u64),
+        blocks_minted_in_epoch: 0u64,
+        deposit: aorta_types.Coin { lovelace: 0u64 },
+    }
+    let seed = FullSnapshotSeed {
+        consensus: ConsensusSnapshotSeed {
+            epoch: aorta_types.EpochNo { raw: 211u64 },
+            tip: aorta_types.Tip { point: .Origin, block_no: aorta_types.BlockNo { raw: 4_556_964u64 } },
+            nonce_state: st.nonce_state.clone(),
+            current_go: snap.clone(),
+            next_set: snap.clone(),
+            next_mark: snap,
+            ocert_counters: [(retired_pid, 0u64)],
+            protocol_version: aorta_types.ProtocolVersion { major: 2u64, minor: 0u64 },
+            max_block_body_size: 65_536u64,
+            max_tx_size: 16_384u64,
+            max_block_header_size: 1_100u64,
+            min_fee_a: aorta_types.Coin { lovelace: 44u64 },
+            min_fee_b: aorta_types.Coin { lovelace: 155_381u64 },
+            coins_per_utxo_byte: aorta_types.Coin { lovelace: 0u64 },
+            max_tx_ex_units: aorta_codec.ExUnits { mem: 0u64, steps: 0u64 },
+            max_block_ex_units: aorta_codec.ExUnits { mem: 0u64, steps: 0u64 },
+            max_value_size: 0u64,
+            collateral_percentage: 0u64,
+            max_collateral_inputs: 0u64,
+        },
+        pparams: st.pparams.clone(),
+        treasury: aorta_types.Coin { lovelace: 0u64 },
+        reserves: aorta_types.Coin { lovelace: 10_000_000_000u64 },
+        fee_pot: aorta_types.Coin { lovelace: 0u64 },
+        pools: [zombie_rec],
+        committee: CommitteeState.empty(),
+        constitution: st.constitution.clone(),
+        proposals: Vec.new(),
+        utxo_base_count: 1u64,
+        utxo_base_total_lovelace: 1_000_000_000u64,
+        acct_base_count: 0u64,
+        drep_base_count: 0u64,
+        rew_base_epoch: 0u64,
+        base_rewards_applied: false,
+        rew_delta_t: 0i64,
+        rew_delta_r: 0i64,
+        rew_delta_f: 0i64,
+        has_rew_deltas: false,
+        num_dormant_epochs: 0u64,
+        gov_roots_known: false,
+        last_gov_param_change: .None,
+        last_gov_hard_fork: .None,
+        last_gov_committee: .None,
+        last_gov_constitution: .None,
+        prev_go: StakeSnapshot.empty(),
+        prev_epoch_blocks: Vec.new(),
+        prev_epoch_fee_pot: 0u64,
+        utxos_donation: aorta_types.Coin { lovelace: 0u64 },
+        pulser_drep_stakes: std.Map.new(),
+        pulser_always_no_conf_stake: 0u64,
+        pulser_dreps_snapshot: std.Map.new(),
+        pulser_proposals: .None,
+        pulser_initialized: false,
+    }
+    st.hydrate_full_snapshot(seed)
+    assert !st.pools.contains(retired_pid)
+    let .Some(pci) = pool_consensus_info(st, retired_pid) else {
+        assert false
+        return
+    }
+    assert pci.last_ocert_counter == .Some(0u64)
+
+    let in_txid = aorta_types.TxId { hash: t2_hash32(0x77u8) }
+    st.utxos.insert(
+        LedgerUtxoKey { tx_id: in_txid, output_index: 0u64 },
+        aorta_codec.TxOut {
+            address: alice_addr.clone(),
+            value: aorta_codec.Value.lovelace(1_000_000_000u64),
+            datum: .None,
+            script_ref: .None,
+            format: .Legacy,
+        },
+    )
+    let params = aorta_codec.PoolParams {
+        operator: retired_pid,
+        vrf_keyhash: vrf_kh,
+        pledge: aorta_types.Coin { lovelace: 0u64 },
+        cost: aorta_types.Coin { lovelace: 340_000_000u64 },
+        margin: aorta_codec.UnitInterval { numerator: 1u64, denominator: 100u64 },
+        reward_account: alice_rew,
+        pool_owners: [alice_kh],
+        relays: Vec.new(),
+        pool_metadata: .None,
+    }
+    let body = aorta_codec.TxBody {
+        inputs: [aorta_codec.TxInput { tx_id: in_txid, index: 0u64 }],
+        outputs: [aorta_codec.TxOut {
+            address: alice_addr,
+            value: aorta_codec.Value.lovelace(499_800_000u64),
+            datum: .None,
+            script_ref: .None,
+            format: .Legacy,
+        }],
+        fee: aorta_types.Coin { lovelace: 200_000u64 },
+        ttl: .Some(aorta_types.SlotNo { raw: 5_900_000u64 }),
+        certs: [aorta_codec.Certificate.PoolRegistration { params }],
+    }
+    let vkey_wits: Vec<aorta_codec.VkeyWitness> = [t_sign_tx_body(body, alice_seed)?, t_sign_tx_body(body, op_seed)?]
+    let tx = aorta_codec.ConwayTx {
+        body,
+        witness_set: aorta_codec.TxWitnessSet {
+            vkey_witnesses: move vkey_wits,
+        },
+        is_valid: true,
+    }
+    let _ = validate_and_apply_tx(mut st, tx, tx.encode_wire().len(), aorta_types.SlotNo { raw: 5_825_044u64 })?
+    assert st.pools.contains(retired_pid)
+}
