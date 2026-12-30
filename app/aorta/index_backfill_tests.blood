@@ -140,6 +140,41 @@ test "index backfill verifies checkpoint parity, populates all 18 tables, swaps 
             assert sql.scalar<str>("SELECT v FROM meta WHERE k='expanded_from_height'", [])? == "0"
             assert sql.scalar<str>("PRAGMA journal_mode", [])? == "wal"
             assert sql.scalar<i64>("PRAGMA page_size", [])? == 65536i64
+            sqlite_index_init()?
+            let _ = sql.exec(
+                "INSERT OR REPLACE INTO blocks(height, slot, epoch, hash, prev_hash, tx_count, forged, adopted_unix_ms, chain_seq, block_no, is_ebb, chunk_no, chunk_offset, block_len) VALUES(10, 100, 2, 'aa11', '0000', 1, 0, 0, 10, 10, 0, -1, 0, 0)",
+                [],
+            )?
+            let _ = sql.exec(
+                "INSERT OR REPLACE INTO txs(tx_hash, block_height, slot, tx_index) VALUES('deadbeef', 10, 100, 0)",
+                [],
+            )?
+            let dup_tx: Result<i64, sql.Error> = try {
+                .Ok(sql.exec(
+                    "INSERT INTO txs(tx_hash, block_height, slot, tx_index) VALUES('deadbeef', 11, 101, 0)",
+                    [],
+                )?)
+            } catch {
+                err => .Err(err),
+            }
+            assert dup_tx is .Err(.UniqueViolation)
+            let _ = sql.exec(
+                "INSERT OR REPLACE INTO utxos(tx_id, tx_ix, address, coin, created_height, spent_height, spent_tx, created_chain_seq, spent_chain_seq) VALUES('deadbeef', 0, '00', 1000, 10, NULL, NULL, 10, NULL)",
+                [],
+            )?
+            let _ = sql.exec(
+                "INSERT OR IGNORE INTO addr_txs(addr, chain_seq, tx_index, tx_hash, slot) VALUES('00', 10, 0, 'deadbeef', 100)",
+                [],
+            )?
+            let _ = sql.exec(
+                "INSERT OR IGNORE INTO addr_txs(addr, chain_seq, tx_index, tx_hash, slot) VALUES('00', 10, 0, 'deadbeef', 100)",
+                [],
+            )?
+            assert sql.scalar<i64>("SELECT COUNT(*) FROM addr_txs WHERE tx_hash='deadbeef'", [])? == 1i64
+            let _ = sql.exec("DELETE FROM addr_txs WHERE tx_hash='deadbeef'", [])?
+            let _ = sql.exec("DELETE FROM utxos WHERE tx_id='deadbeef'", [])?
+            let _ = sql.exec("DELETE FROM txs WHERE tx_hash='deadbeef'", [])?
+            let _ = sql.exec("DELETE FROM blocks WHERE hash='aa11'", [])?
         }
 
         let bad_led = ref_led.clone()
@@ -159,6 +194,80 @@ test "index backfill verifies checkpoint parity, populates all 18 tables, swaps 
         assert bad_res is .Err(_)
         provide { sql.sqlite.Open(idx_path, .{ readers: 1u64, busy_ms: 5_000u64, trusted: true }) } {
             assert sql.scalar<i64>("SELECT COUNT(*) FROM blocks", [])? == 3i64
+        }
+    }
+}
+
+test "backfill RAM UTxO resolution emits spent and unspent rows with unique PK index" {
+    provide { std.sys.Host } {
+        provide { sql.sqlite.Memory } {
+            sqlite_index_init_tables_for_backfill()?
+            let stmts = SqliteBackfillStmts.prepare()?
+            let mem = BackfillMemState.new()
+            let batch = SqliteReplayBatch.new()
+            let exp1 = ExpandedBlockPayload {
+                spent_inputs: Vec.new(),
+                created_utxos: [
+                    ExpandedUtxoRow { tx_id: "tx1", tx_ix: 0i64, address_hex: "aa", coin: 500i64 },
+                    ExpandedUtxoRow { tx_id: "tx1", tx_ix: 1i64, address_hex: "bb", coin: 700i64 },
+                ],
+                native_assets: Vec.new(),
+                scripts: Vec.new(),
+                datums: Vec.new(),
+            }
+            let exp2 = ExpandedBlockPayload {
+                spent_inputs: [
+                    ExpandedSpentRef { tx_id: "tx1", tx_ix: 0i64, spent_tx: "tx2" },
+                ],
+                created_utxos: [
+                    ExpandedUtxoRow { tx_id: "tx2", tx_ix: 0i64, address_hex: "cc", coin: 450i64 },
+                ],
+                native_assets: Vec.new(),
+                scripts: Vec.new(),
+                datums: Vec.new(),
+            }
+            batch.push_block(SqliteBatchBlockRow {
+                chain_seq: 1u64,
+                block_no: .Some(1u64),
+                is_ebb: false,
+                slot: 10u64,
+                epoch: 0u64,
+                hash_hex: "h1",
+                prev_hash_hex: "",
+                tx_hashes: ["tx1"],
+                forged: false,
+                adopted_unix_ms: 0u64,
+                expanded_opt: .Some(exp1),
+            })
+            batch.push_block(SqliteBatchBlockRow {
+                chain_seq: 2u64,
+                block_no: .Some(2u64),
+                is_ebb: false,
+                slot: 20u64,
+                epoch: 0u64,
+                hash_hex: "h2",
+                prev_hash_hex: "h1",
+                tx_hashes: ["tx2"],
+                forged: false,
+                adopted_unix_ms: 0u64,
+                expanded_opt: .Some(exp2),
+            })
+            let unspent_cnt: u64 = 0u64
+            sql.tx_write(|tx| {
+                provide { sql.InTx(tx.id()) } {
+                    let _ = sqlite_index_write_backfill_batch_in_active_tx(stmts, batch, mut mem)?
+                    unspent_cnt = sqlite_index_flush_unspent_utxos_in_active_tx(stmts, mem)?
+                }
+            })?
+            assert unspent_cnt == 2u64
+            let _ = sql.exec("CREATE UNIQUE INDEX IF NOT EXISTS idx_utxos_pk ON utxos(tx_id, tx_ix)", [])?
+            assert sql.scalar<i64>("SELECT COUNT(*) FROM utxos", [])? == 3i64
+            assert sql.scalar<i64>("SELECT spent_height FROM utxos WHERE tx_id='tx1' AND tx_ix=0", [])? == 2i64
+            assert sql.scalar<str>("SELECT spent_tx FROM utxos WHERE tx_id='tx1' AND tx_ix=0", [])? == "tx2"
+            assert sql.scalar<i64>("SELECT spent_chain_seq FROM utxos WHERE tx_id='tx1' AND tx_ix=0", [])? == 2i64
+            assert sql.scalar<Option<i64>>("SELECT spent_height FROM utxos WHERE tx_id='tx1' AND tx_ix=1", [])? is .None
+            assert sql.scalar<i64>("SELECT coin FROM utxos WHERE tx_id='tx2' AND tx_ix=0", [])? == 450i64
+            assert sql.scalar<Option<i64>>("SELECT spent_height FROM utxos WHERE tx_id='tx2' AND tx_ix=0", [])? is .None
         }
     }
 }
