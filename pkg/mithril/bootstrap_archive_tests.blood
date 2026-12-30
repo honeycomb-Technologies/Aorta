@@ -1,0 +1,943 @@
+namespace aorta_mithril
+
+priv fn test_make_conway_block_envelope(
+    block_no: u64,
+    slot: u64,
+    prev_hash: Option<aorta_types.Hash32>,
+) -> (Vec<u8>, u16, u16, aorta_types.Hash32) fails { aorta_types.CodecError } {
+    let hb = aorta_codec.HeaderBody {
+        block_number: aorta_types.BlockNo { raw: block_no },
+        slot: aorta_types.SlotNo { raw: slot },
+        prev_hash,
+        issuer_vkey: [0x33u8; 32],
+        vrf_vkey: [0x44u8; 32],
+        vrf_result: aorta_codec.VrfCert { output: [0x55u8; 64], proof: [0x66u8; 80] },
+        block_body_size: 4u64,
+        block_body_hash: aorta_types.Hash32 { bytes: [0x77u8; 32] },
+        operational_cert: aorta_codec.OperationalCert {
+            hot_vkey: [0x88u8; 32],
+            sequence_number: 1u64,
+            kes_period: aorta_types.KesPeriod { raw: 0u64 },
+            cold_signature: [0x99u8; 64],
+        },
+        protocol_version: aorta_types.ProtocolVersion { major: 10u64, minor: 0u64 },
+    }
+    let hdr = aorta_codec.Header.from_signed(move hb, [0xaau8; 448])
+    let hdr_hash = aorta_crypto.blake2b_256(hdr.raw_header.view_of())
+    let hdr_size: u16 = hdr.raw_header.len().to_u16()
+
+    let blk_cbor = std.bytes.Bytes.with_capacity(hdr.raw_header.len() + 8u64)
+    blk_cbor.push_byte(0x85u8)
+    blk_cbor.push_bytes(hdr.raw_header.view_of())
+    blk_cbor.push_byte(0x80u8)
+    blk_cbor.push_byte(0x80u8)
+    blk_cbor.push_byte(0xa0u8)
+    blk_cbor.push_byte(0x80u8)
+
+    let env = aorta_codec.EraBlockEnvelope {
+        era: .Conway,
+        is_ebb: false,
+        block_bytes: blk_cbor.into_vec(),
+    }
+    let env_wire = env.encode()?
+    (env_wire, 3u16, hdr_size, hdr_hash)
+}
+
+priv fn test_build_secondary_entry(
+    block_offset: u64,
+    header_offset: u16,
+    header_size: u16,
+    crc32: u32,
+    header_hash: aorta_types.Hash32,
+    slot_or_ebb: u64,
+) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(56u64)
+    b.push_u64_be(block_offset)
+    b.push_u16_be(header_offset)
+    b.push_u16_be(header_size)
+    b.push_u32_be(crc32)
+    b.push_bytes(header_hash.bytes)
+    b.push_u64_be(slot_or_ebb)
+    b.into_vec()
+}
+
+priv fn test_pack_tar_zst(files: [(str, Vec<u8>)]) -> Vec<u8> fails { tar.Error } {
+    let tar_out: Vec<u8> = Vec.new()
+    let w = tar.Writer.new()
+    for f in files {
+        let h = tar.Header.file(f.0, f.1.len())
+        w.write_entry(h, f.1.view_of(), mut tar_out)?
+    }
+    w.finish(mut tar_out)?
+    std.compress.zstd.compress(tar_out.view_of())
+}
+
+priv fn test_http_stub(routes: std.Map<str, Vec<u8>>) -> http.ClientStubConfig {
+    let entries: Vec<(str, Vec<u8>)> = Vec.new()
+    routes.for_each(|url: str, body: Vec<u8>| {
+        entries.push((url.clone(), body.clone()))
+    })
+    let cfg = http.ClientStubConfig.empty().with_chunk_size(4_096u64)
+    for entry in entries {
+        cfg = cfg.with_route(http.StubRoute.ok(
+            .Get,
+            .Url { url: entry.0.clone() },
+            200u16,
+            http.ClientHeaders.new(),
+            entry.1.clone(),
+        ))
+    }
+    cfg
+}
+
+priv fn test_sign_ancillary_manifest(
+    seed: aorta_crypto.SecretSeed,
+    entries: [(str, str)],
+) -> Vec<u8> fails { MithrilError } {
+    let sorted: Vec<(str, str)> = Vec.with_capacity(entries.len())
+    for p in entries {
+        sorted.push((p.0.clone(), p.1.clone()))
+    }
+    sorted.sort_by(|a: (str, str), b: (str, str)| -> std.Ordering {
+        std.text.cmp(a.0, b.0)
+    })
+    let msg = std.bytes.Bytes.new()
+    for p in sorted {
+        msg.push_str(p.0)
+        msg.push_str(p.1)
+    }
+    let digest: aorta_types.Hash32 = aorta_crypto.sha256(msg.view_of())
+    let sig: aorta_crypto.Ed25519Signature = try {
+        aorta_crypto.ed25519_sign(seed, digest.bytes)?
+    } catch { err => fail MithrilError.Crypto { err } }
+
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"data\":{")
+    for i in 0u64..sorted.len() {
+        if i > 0u64 { out.push_str(",") }
+        out.push_str("\"${sorted[i].0}\":\"${sorted[i].1}\"")
+    }
+    out.push_str("},\"signature\":\"${std.enc.hex_str(sig.bytes)}\"}")
+    out.into_vec()
+}
+
+test "Immutable tar.zst extraction and secondary CRC-32 + Blake2b-256 verification detect tampering and path traversal" {
+    let (blk0, hoff0, hsz0, hhash0) = test_make_conway_block_envelope(1u64, 100u64, .None)?
+    let (blk1, hoff1, hsz1, hhash1) = test_make_conway_block_envelope(2u64, 120u64, .Some(hhash0))?
+
+    let chunk_buf = std.bytes.Bytes.with_capacity(blk0.len() + blk1.len())
+    chunk_buf.push_bytes(blk0.view_of())
+    chunk_buf.push_bytes(blk1.view_of())
+    let chunk_bytes = chunk_buf.into_vec()
+
+    let sec_buf = std.bytes.Bytes.with_capacity(112u64)
+    sec_buf.push_bytes(test_build_secondary_entry(0u64, hoff0, hsz0, crc32_ieee(blk0.view_of()), hhash0, 100u64).view_of())
+    sec_buf.push_bytes(test_build_secondary_entry(blk0.len(), hoff1, hsz1, crc32_ieee(blk1.view_of()), hhash1, 120u64).view_of())
+    let sec_bytes = sec_buf.into_vec()
+    let pri_bytes: Vec<u8> = [0x00u8, 0x01u8, 0x00u8, 0x00u8]
+
+    let zst = test_pack_tar_zst([
+        ("00000.chunk", chunk_bytes.clone()),
+        ("00000.primary", pri_bytes.clone()),
+        ("00000.secondary", sec_bytes.clone()),
+    ])?
+    let trio = extract_immutable_trio_tar_zst(0u64, zst.view_of())?
+    assert trio.chunk_bytes.len() == chunk_bytes.len()
+    assert trio.secondary_bytes.len() == 112u64
+
+    let blocks = parse_and_verify_chunk_blocks(0u64, trio.chunk_bytes.view_of(), trio.secondary_bytes.view_of())?
+    assert blocks.len() == 2u64
+    assert blocks[0u64].era == .Conway
+    assert blocks[0u64].entry.slot_or_ebb == 100u64
+    assert blocks[0u64].entry.header_hash == hhash0
+    assert blocks[1u64].entry.slot_or_ebb == 120u64
+    assert blocks[1u64].prev_hash == .Some(hhash0)
+
+    let bad_chunk = chunk_bytes.clone()
+    bad_chunk[bad_chunk.len() - 1u64] = bad_chunk[bad_chunk.len() - 1u64] ^ 0x01u8
+    let r_crc: Result<Vec<VerifiedChunkBlock>, MithrilError> = try {
+        Result.Ok(parse_and_verify_chunk_blocks(0u64, bad_chunk.view_of(), sec_bytes.view_of())?)
+    } catch { err => Result.Err(err) }
+    assert r_crc is .Err(.SecondaryIndexCorrupt { .. })
+
+    let bad_sec = sec_bytes.clone()
+    bad_sec[16u64] = bad_sec[16u64] ^ 0x80u8
+    let r_hdr: Result<Vec<VerifiedChunkBlock>, MithrilError> = try {
+        Result.Ok(parse_and_verify_chunk_blocks(0u64, chunk_bytes.view_of(), bad_sec.view_of())?)
+    } catch { err => Result.Err(err) }
+    assert r_hdr is .Err(.SecondaryIndexCorrupt { .. })
+
+    let evil_zst = test_pack_tar_zst([
+        ("00001.chunk", chunk_bytes.clone()),
+        ("00000.primary", pri_bytes.clone()),
+        ("00000.secondary", sec_bytes.clone()),
+    ])?
+    let r_evil: Result<ExtractedImmutableTrio, MithrilError> = try {
+        Result.Ok(extract_immutable_trio_tar_zst(0u64, evil_zst.view_of())?)
+    } catch { err => Result.Err(err) }
+    assert r_evil is .Err(.ArchiveError { .. })
+
+    let sym_out: Vec<u8> = Vec.new()
+    let sym_w = tar.Writer.new()
+    sym_w.write_entry(tar.Header.symlink("00000.chunk", "other_file"), [], mut sym_out)?
+    sym_w.finish(mut sym_out)?
+    let sym_zst = std.compress.zstd.compress(sym_out.view_of())
+    let r_sym: Result<ExtractedImmutableTrio, MithrilError> = try {
+        Result.Ok(extract_immutable_trio_tar_zst(0u64, sym_zst.view_of())?)
+    } catch { err => Result.Err(err) }
+    assert r_sym is .Err(.ArchiveError { .. })
+}
+
+test "Offline end-to-end bootstrap verifies chain + MMR + chunks, hydrates ChainDb, is idempotent, and self-heals corruption" {
+    provide { std.sys.MemFs } {
+        let gen_raw: [u8; 32] = [0x51u8; 32]
+        let gen_seed = aorta_crypto.SecretSeed.from_mut_bytes(mut gen_raw)
+        defer gen_seed.wipe()
+        let gen_pk = aorta_crypto.ed25519_public_key(gen_seed)?
+        let gen_vk = GenesisVerificationKey { ed25519: gen_pk, schnorr_bytes: .None }
+
+        let s0 = test_make_bls_signer(701u64, 600u64, "pool-a")
+        let s1 = test_make_bls_signer(702u64, 250u64, "pool-b")
+        let s2 = test_make_bls_signer(703u64, 150u64, "pool-c")
+        let tree = test_build_tree3(s0, s1, s2)
+        let params = test_params(3u64, 64u64, 1i64, 2i64)?
+        let avk_hex = test_avk_hex_json(tree.avk)
+        let params_hash = compute_protocol_parameters_hash(params)
+
+        let (b0, ho0, hs0, hh0) = test_make_conway_block_envelope(1u64, 100u64, .None)?
+        let (b1, ho1, hs1, hh1) = test_make_conway_block_envelope(2u64, 22_000u64, .Some(hh0))?
+
+        let sec0 = test_build_secondary_entry(0u64, ho0, hs0, crc32_ieee(b0.view_of()), hh0, 100u64)
+        let sec1 = test_build_secondary_entry(0u64, ho1, hs1, crc32_ieee(b1.view_of()), hh1, 22_000u64)
+        let pri0: Vec<u8> = [0x01u8, 0x00u8]
+        let pri1: Vec<u8> = [0x02u8, 0x00u8]
+
+        let tar0 = test_pack_tar_zst([
+            ("00000.chunk", b0.clone()),
+            ("00000.primary", pri0.clone()),
+            ("00000.secondary", sec0.clone()),
+        ])?
+        let tar1 = test_pack_tar_zst([
+            ("00001.chunk", b1.clone()),
+            ("00001.primary", pri1.clone()),
+            ("00001.secondary", sec1.clone()),
+        ])?
+
+        let d_0c = aorta_crypto.sha256(b0.view_of()).hex()
+        let d_0p = aorta_crypto.sha256(pri0.view_of()).hex()
+        let d_0s = aorta_crypto.sha256(sec0.view_of()).hex()
+        let d_1c = aorta_crypto.sha256(b1.view_of()).hex()
+        let d_1p = aorta_crypto.sha256(pri1.view_of()).hex()
+        let d_1s = aorta_crypto.sha256(sec1.view_of()).hex()
+
+        let dig_map: std.Map<str, str> = std.Map.new()
+        dig_map.insert("00000.chunk", d_0c.clone())
+        dig_map.insert("00000.primary", d_0p.clone())
+        dig_map.insert("00000.secondary", d_0s.clone())
+        dig_map.insert("00001.chunk", d_1c.clone())
+        dig_map.insert("00001.primary", d_1p.clone())
+        dig_map.insert("00001.secondary", d_1s.clone())
+        let (merkle_root, entry_cnt) = compute_cardano_db_merkle_root(dig_map, 1u64)?
+        assert entry_cnt == 6u64
+
+        let digests_json: str = "[{\"immutable_file_name\":\"00000.chunk\",\"digest\":\"${d_0c}\"},{\"immutable_file_name\":\"00000.primary\",\"digest\":\"${d_0p}\"},{\"immutable_file_name\":\"00000.secondary\",\"digest\":\"${d_0s}\"},{\"immutable_file_name\":\"00001.chunk\",\"digest\":\"${d_1c}\"},{\"immutable_file_name\":\"00001.primary\",\"digest\":\"${d_1p}\"},{\"immutable_file_name\":\"00001.secondary\",\"digest\":\"${d_1s}\"}]"
+        let digests_zst = test_pack_tar_zst([("digests.json", std.bytes.of_str(digests_json))])?
+
+        let cert_gen = test_make_genesis_cert(5u64, params, tree.avk, gen_seed)?
+        let cert_ep6 = test_make_standard_cert(
+            cert_gen.hash,
+            6u64,
+            .MithrilStakeDistribution { epoch: 6u64 },
+            params,
+            tree,
+            s0,
+            s1,
+            s2,
+            1u8,
+            [
+                ProtocolMessagePart { key: .NextAggregateVerificationKey, value: avk_hex.clone() },
+                ProtocolMessagePart { key: .NextProtocolParameters, value: params_hash.clone() },
+                ProtocolMessagePart { key: .CurrentEpoch, value: "6" },
+            ],
+        )?
+        let cert_tip = test_make_standard_cert(
+            cert_ep6.hash,
+            7u64,
+            .CardanoDatabase { beacon: CardanoDbBeacon { epoch: 7u64, immutable_file_number: 1u64 } },
+            params,
+            tree,
+            s0,
+            s1,
+            s2,
+            5u8,
+            [
+                ProtocolMessagePart { key: .CurrentEpoch, value: "7" },
+                ProtocolMessagePart { key: .CardanoDatabaseMerkleRoot, value: merkle_root.clone() },
+            ],
+        )?
+
+        let base = "https://mock.mithril.test/aggregator"
+        let snap_hash = "snap-mock-0001"
+        let snap_list_json: str = "[{\"hash\":\"${snap_hash}\",\"merkle_root\":\"${merkle_root}\",\"beacon\":{\"epoch\":7,\"immutable_file_number\":1},\"certificate_hash\":\"${cert_tip.hash}\",\"total_db_size_uncompressed\":1024,\"cardano_node_version\":\"10.5.3\",\"created_at\":\"2026-01-02T00:00:05Z\"}]"
+        let snap_detail_json: str = "{\"hash\":\"${snap_hash}\",\"merkle_root\":\"${merkle_root}\",\"beacon\":{\"epoch\":7,\"immutable_file_number\":1},\"certificate_hash\":\"${cert_tip.hash}\",\"total_db_size_uncompressed\":1024,\"digests\":{\"size_uncompressed\":512,\"locations\":[{\"type\":\"cloud_storage\",\"uri\":\"https://cdn.test/digests.tar.zst\",\"compression_algorithm\":\"zstandard\"}]},\"immutables\":{\"average_size_uncompressed\":512,\"locations\":[{\"type\":\"cloud_storage\",\"uri\":{\"Template\":\"https://cdn.test/{immutable_file_number}.tar.zst\"},\"compression_algorithm\":\"zstandard\"}]},\"cardano_node_version\":\"10.5.3\",\"created_at\":\"2026-01-02T00:00:05Z\"}"
+
+        let routes: std.Map<str, Vec<u8>> = std.Map.new()
+        routes.insert("${base}/artifact/cardano-database", std.bytes.of_str(snap_list_json))
+        routes.insert("${base}/artifact/cardano-database/${snap_hash}", std.bytes.of_str(snap_detail_json))
+        routes.insert("${base}/certificate/${cert_tip.hash}", std.bytes.of_str(test_cert_to_json(cert_tip)))
+        routes.insert("${base}/certificate/${cert_ep6.hash}", std.bytes.of_str(test_cert_to_json(cert_ep6)))
+        routes.insert("${base}/certificate/${cert_gen.hash}", std.bytes.of_str(test_cert_to_json(cert_gen)))
+        routes.insert("https://cdn.test/digests.tar.zst", digests_zst)
+        routes.insert("https://cdn.test/00000.tar.zst", tar0)
+        routes.insert("https://cdn.test/00001.tar.zst", tar1)
+
+        let cfg = MithrilClientConfig {
+            aggregator_url: base,
+            genesis_vkey: gen_vk,
+            snapshot_selector: "latest",
+            chunk_selection: .Full,
+            import_chaindb: true,
+            slots_per_chunk: aorta_storage.DEFAULT_SLOTS_PER_CHUNK,
+            ancillary_vkey: .None,
+        }
+        let db_dir = "/mithril-e2e-db"
+
+        provide { http.Client.Stub(test_http_stub(routes)), MithrilHttpOverClient } {
+            let rep1 = bootstrap_cardano_db(db_dir, cfg)?
+            assert rep1.verify.chain_length == 3u64
+            assert rep1.verify.digests_verified
+            assert rep1.verify.digest_entries_count == 6u64
+            assert rep1.chunks_downloaded == 2u64
+            assert rep1.chunks_reused == 0u64
+            assert rep1.files_verified == 6u64
+            assert rep1.blocks_verified == 2u64
+            assert rep1.conway_blocks_imported == 2u64
+            assert rep1.last_verified_slot == .Some(22_000u64)
+
+            let cdb = aorta_storage.ChainDb.open(db_dir, aorta_storage.ChainDbConfig.default_config())?
+            defer cdb.close_quiet()
+            cdb.verify_components_integrity()?
+            let vi_res: Result<(), aorta_storage.StorageError> = try {
+                cdb.verify_integrity()?
+                .Ok(())
+            } catch {
+                err => .Err(err),
+            }
+            assert vi_res is .Err(.IntegrityError)
+            assert cdb.immutable.block_count() == 2u64
+            assert cdb.immutable.tip().point == aorta_types.Point.Block {
+                slot: aorta_types.SlotNo { raw: 22_000u64 },
+                hash: hh1,
+            }
+
+            let st_opt = load_bootstrap_state(db_dir)?
+            let .Some(st) = st_opt else { assert false; return }
+            assert st.snapshot_hash == snap_hash
+            assert st.chunks_verified == 2u64
+            assert st.conway_blocks_imported == 2u64
+
+            let rep2 = bootstrap_cardano_db(db_dir, cfg)?
+            assert rep2.chunks_downloaded == 0u64
+            assert rep2.chunks_reused == 2u64
+            assert rep2.conway_blocks_imported == 0u64
+            assert rep2.blocks_verified == 2u64
+
+            let cached_c1 = std.path.join(std.path.join(std.path.join(db_dir, "mithril"), "immutable"), "00001.chunk")
+            std.sys.Fs.write(cached_c1, [0xdeu8, 0xadu8])?
+            let rep3 = bootstrap_cardano_db(db_dir, cfg)?
+            assert rep3.chunks_downloaded == 1u64
+            assert rep3.chunks_reused == 1u64
+            assert rep3.conway_blocks_imported == 0u64
+            let healed = std.sys.Fs.read(cached_c1)?
+            assert healed.len() == b1.len()
+        }
+
+        let bad_routes = routes.clone()
+        let bad_b1 = b1.clone()
+        bad_b1[0u64] = bad_b1[0u64] ^ 0xffu8
+        let bad_tar1 = test_pack_tar_zst([
+            ("00001.chunk", bad_b1),
+            ("00001.primary", pri1),
+            ("00001.secondary", sec1),
+        ])?
+        bad_routes.insert("https://cdn.test/00001.tar.zst", bad_tar1)
+        provide { http.Client.Stub(test_http_stub(bad_routes)), MithrilHttpOverClient } {
+            let db_dir_bad = "/mithril-e2e-bad"
+            let res_bad: Result<BootstrapReport, MithrilError> = try {
+                Result.Ok(bootstrap_cardano_db(db_dir_bad, cfg)?)
+            } catch { err => Result.Err(err) }
+            assert res_bad is .Err(.DigestMismatch { .. })
+            let bad_path = std.path.join(std.path.join(std.path.join(db_dir_bad, "mithril"), "immutable"), "00001.chunk")
+            let read_bad: Result<Vec<u8>, std.sys.IoError> = try {
+                Result.Ok(std.sys.Fs.read(bad_path)?)
+            } catch { err => Result.Err(err) }
+            assert read_bad is .Err(_)
+        }
+    }
+}
+
+test "Ancillary verification key, Ed25519 manifest, streaming early-stop before tables, ExtLedgerState 10.x/11.x parsing, and cached snapshot self-heal" {
+    provide { std.sys.MemFs } {
+        let prev_avk = AncillaryVerificationKey.parse_hex(MithrilNetwork.default_ancillary_vkey_hex(.Preview))?
+        let prep_avk = AncillaryVerificationKey.parse_hex(MithrilNetwork.default_ancillary_vkey_hex(.Preprod))?
+        let main_avk = AncillaryVerificationKey.parse_hex(MithrilNetwork.default_ancillary_vkey_hex(.Mainnet))?
+        assert prev_avk == prep_avk
+        assert prev_avk != main_avk
+        assert prev_avk.fingerprint().len() == 64u64
+
+        let bad_avk: Result<AncillaryVerificationKey, MithrilError> = try {
+            Result.Ok(AncillaryVerificationKey.parse_hex("0120deadbeef")?)
+        } catch { err => Result.Err(err) }
+        assert bad_avk is .Err(.InvalidAncillaryVkey { .. })
+
+        let tip_hash = aorta_types.Hash32 { bytes: [0xabu8; 32] }
+        let pool_go = aorta_types.PoolId { hash: aorta_types.Hash28 { bytes: [0x12u8; 28] } }
+        let pool_go_vrf = aorta_types.VrfKeyHash { hash: aorta_types.Hash32 { bytes: [0x34u8; 32] } }
+        let pool_mark = aorta_types.PoolId { hash: aorta_types.Hash28 { bytes: [0x56u8; 28] } }
+        let pool_mark_vrf = aorta_types.VrfKeyHash { hash: aorta_types.Hash32 { bytes: [0x78u8; 32] } }
+
+        let state_v11 = test_build_synthetic_ext_ledger_state(
+            1520u64, 131_397_079u64, 4_987_892u64, tip_hash, 131_397_079u64, true,
+            pool_go, pool_go_vrf, pool_mark, pool_mark_vrf, 11u64, 0u64,
+        )
+        let state_v10 = test_build_synthetic_ext_ledger_state(
+            1520u64, 131_397_079u64, 4_987_892u64, tip_hash, 131_397_079u64, false,
+            pool_go, pool_go_vrf, pool_mark, pool_mark_vrf, 10u64, 0u64,
+        )
+        let state_bad_tip = test_build_synthetic_ext_ledger_state(
+            1520u64, 131_397_079u64, 4_987_892u64, tip_hash, 999_999u64, true,
+            pool_go, pool_go_vrf, pool_mark, pool_mark_vrf, 11u64, 0u64,
+        )
+
+        let snap11 = parse_cardano_ext_ledger_state(
+            state_v11.view_of(),
+            AncillarySnapshotMeta {
+                snapshot_hash: "snap-hash-11",
+                ancillary_vkey_fingerprint: "avk-fp",
+                state_file_path: "ledger/131397079/state",
+                state_file_sha256: "sha-11",
+            },
+        )?
+        assert snap11.epoch == 1520u64
+        assert snap11.tip_slot == 131_397_079u64
+        assert snap11.tip_block_no == 4_987_892u64
+        assert snap11.tip_hash == tip_hash
+        assert snap11.protocol_version == aorta_types.ProtocolVersion { major: 11u64, minor: 0u64 }
+        assert snap11.max_block_body_size == 90_112u64
+        assert snap11.current_go_total_stake == 5_000_000_000u64
+        assert snap11.next_set_total_stake == 9_000_000_000u64
+        assert snap11.ocert_counters.len() == 1u64
+        assert snap11.ocert_counters[0u64].1 == 12u64
+        assert snap11.epoch_nonce == .Hash(aorta_types.Hash32 { bytes: [0x33u8; 32] })
+        assert snap11.lab_nonce == .Hash(aorta_types.Hash32 { bytes: [0x44u8; 32] })
+        assert snap11.last_epoch_block_nonce == .Hash(aorta_types.Hash32 { bytes: [0x55u8; 32] })
+
+        let snap10 = parse_cardano_ext_ledger_state(
+            state_v10.view_of(),
+            AncillarySnapshotMeta {
+                snapshot_hash: "snap-hash-10",
+                ancillary_vkey_fingerprint: "avk-fp",
+                state_file_path: "ledger/131397079/state",
+                state_file_sha256: "sha-10",
+            },
+        )?
+        assert snap10.protocol_version == aorta_types.ProtocolVersion { major: 10u64, minor: 0u64 }
+        assert snap10.lab_nonce == .Hash(aorta_types.Hash32 { bytes: [0x44u8; 32] })
+        assert snap10.last_epoch_block_nonce == .Hash(aorta_types.Hash32 { bytes: [0x55u8; 32] })
+
+        let r_bad_tip: Result<ConsensusLedgerSnapshot, MithrilError> = try {
+            Result.Ok(parse_cardano_ext_ledger_state(
+                state_bad_tip.view_of(),
+                AncillarySnapshotMeta {
+                    snapshot_hash: "s",
+                    ancillary_vkey_fingerprint: "fp",
+                    state_file_path: "ledger/1/state",
+                    state_file_sha256: "sha",
+                },
+            )?)
+        } catch { err => Result.Err(err) }
+        assert r_bad_tip is .Err(.AncillaryLedgerStateError { .. })
+
+        let enc_snap = encode_consensus_snapshot_cbor(snap11)
+        let dec_snap = decode_consensus_snapshot_cbor(enc_snap.view_of())?
+        assert dec_snap == snap11
+
+        let tampered_snap = enc_snap.clone()
+        tampered_snap[10u64] = tampered_snap[10u64] ^ 0x01u8
+        let r_tamp: Result<ConsensusLedgerSnapshot, MithrilError> = try {
+            Result.Ok(decode_consensus_snapshot_cbor(tampered_snap.view_of())?)
+        } catch { err => Result.Err(err) }
+        assert r_tamp is .Err(.AncillaryLedgerStateError { .. })
+
+        let anc_seed_raw: [u8; 32] = [0x61u8; 32]
+        let anc_seed = aorta_crypto.SecretSeed.from_mut_bytes(mut anc_seed_raw)
+        defer anc_seed.wipe()
+        let anc_pk = aorta_crypto.ed25519_public_key(anc_seed)?
+        let anc_vk = AncillaryVerificationKey { ed25519: anc_pk }
+
+        let huge_tables: Vec<u8> = Vec.with_capacity(524_288u64)
+        let prng: u64 = 0x9e37_79b9_7f4a_7c15u64
+        for _ in 0u64..524_288u64 {
+            prng = prng ^ (prng << 13u64)
+            prng = prng ^ (prng >> 7u64)
+            prng = prng ^ (prng << 17u64)
+            huge_tables.push((prng & 0xffu64).to_u8())
+        }
+        let state_sha = aorta_crypto.sha256(state_v11.view_of()).hex()
+        let tables_sha = aorta_crypto.sha256(huge_tables.view_of()).hex()
+        let meta_bytes = std.bytes.of_str("{\"backend\":\"utxohd-mem\"}")
+        let meta_sha = aorta_crypto.sha256(meta_bytes.view_of()).hex()
+
+        let manifest_raw = test_sign_ancillary_manifest(
+            anc_seed,
+            [
+                ("ledger/131397079/meta", meta_sha),
+                ("ledger/131397079/state", state_sha.clone()),
+                ("ledger/131397079/tables", tables_sha),
+            ],
+        )?
+        let anc_tar_zst = test_pack_tar_zst([
+            ("ancillary_manifest.json", manifest_raw),
+            ("ledger/131397079/meta", meta_bytes),
+            ("ledger/131397079/state", state_v11.clone()),
+            ("ledger/131397079/tables", huge_tables),
+        ])?
+        assert anc_tar_zst.len() > 400_000u64
+
+        let stub_cfg = http.ClientStubConfig.empty()
+            .with_route(http.StubRoute.ok(
+                .Get,
+                .Url { url: "https://cdn.test/ancillary.tar.zst" },
+                200u16,
+                http.ClientHeaders.new(),
+                anc_tar_zst.clone(),
+            ))
+            .with_chunk_size(4_096u64)
+        provide { http.Client.Stub(move stub_cfg), MithrilHttpOverClient } {
+            let bundle = stream_ancillary_consensus(
+                "https://cdn.test/ancillary.tar.zst",
+                MAX_ANCILLARY_COMPRESSED_BYTES,
+            )?
+            assert bundle.stopped_before_tables
+            assert bundle.compressed_bytes_read < anc_tar_zst.len() / 4u64
+            let (_man, verified_sha) = verify_extracted_ancillary_bundle(bundle, anc_vk)?
+            assert verified_sha == state_sha
+
+            let wrong_res: Result<(AncillaryManifest, str), MithrilError> = try {
+                Result.Ok(verify_extracted_ancillary_bundle(bundle, main_avk)?)
+            } catch { err => Result.Err(err) }
+            assert wrong_res is .Err(.AncillarySignatureInvalid { .. })
+        }
+    }
+}
+
+test "Offline bootstrap with ancillary ledger snapshot auto-aligns chunk range backward, imports trailing ancillary chunk, and self-heals snapshot corruption" {
+    provide { std.sys.MemFs } {
+        let gen_raw: [u8; 32] = [0x71u8; 32]
+        let gen_seed = aorta_crypto.SecretSeed.from_mut_bytes(mut gen_raw)
+        defer gen_seed.wipe()
+        let gen_pk = aorta_crypto.ed25519_public_key(gen_seed)?
+        let gen_vk = GenesisVerificationKey { ed25519: gen_pk, schnorr_bytes: .None }
+
+        let anc_raw: [u8; 32] = [0x72u8; 32]
+        let anc_seed = aorta_crypto.SecretSeed.from_mut_bytes(mut anc_raw)
+        defer anc_seed.wipe()
+        let anc_pk = aorta_crypto.ed25519_public_key(anc_seed)?
+        let anc_vk = AncillaryVerificationKey { ed25519: anc_pk }
+
+        let anchor_hash = aorta_types.Hash32 { bytes: [0x0au8; 32] }
+        let (b0, ho0, hs0, hh0) = test_make_conway_block_envelope(100u64, 10_000u64, .Some(anchor_hash))?
+        let (b1, ho1, hs1, hh1) = test_make_conway_block_envelope(101u64, 22_000u64, .Some(hh0))?
+        let (b2, ho2, hs2, hh2) = test_make_conway_block_envelope(102u64, 34_000u64, .Some(hh1))?
+
+        let sec0 = test_build_secondary_entry(0u64, ho0, hs0, crc32_ieee(b0.view_of()), hh0, 10_000u64)
+        let sec1 = test_build_secondary_entry(0u64, ho1, hs1, crc32_ieee(b1.view_of()), hh1, 22_000u64)
+        let sec2 = test_build_secondary_entry(0u64, ho2, hs2, crc32_ieee(b2.view_of()), hh2, 34_000u64)
+        let pri0 = std.bytes.of_str("pri0")
+        let pri1 = std.bytes.of_str("pri1")
+        let pri2 = std.bytes.of_str("pri2")
+
+        let d_c0 = aorta_crypto.sha256(b0.view_of()).hex()
+        let d_p0 = aorta_crypto.sha256(pri0.view_of()).hex()
+        let d_s0 = aorta_crypto.sha256(sec0.view_of()).hex()
+        let d_c1 = aorta_crypto.sha256(b1.view_of()).hex()
+        let d_p1 = aorta_crypto.sha256(pri1.view_of()).hex()
+        let d_s1 = aorta_crypto.sha256(sec1.view_of()).hex()
+        let d_c2 = aorta_crypto.sha256(b2.view_of()).hex()
+        let d_p2 = aorta_crypto.sha256(pri2.view_of()).hex()
+        let d_s2 = aorta_crypto.sha256(sec2.view_of()).hex()
+
+        let digests_map: std.Map<str, str> = std.Map.new()
+        digests_map.insert("00000.chunk", d_c0.clone())
+        digests_map.insert("00000.primary", d_p0.clone())
+        digests_map.insert("00000.secondary", d_s0.clone())
+        digests_map.insert("00001.chunk", d_c1.clone())
+        digests_map.insert("00001.primary", d_p1.clone())
+        digests_map.insert("00001.secondary", d_s1.clone())
+        let (merkle_root, entry_cnt) = compute_cardano_db_merkle_root(digests_map, 1u64)?
+        assert entry_cnt == 6u64
+
+        let pool_go = aorta_types.PoolId { hash: aorta_types.Hash28 { bytes: [0x21u8; 28] } }
+        let pool_go_vrf = aorta_types.VrfKeyHash { hash: aorta_types.Hash32 { bytes: [0x22u8; 32] } }
+        let state_raw = test_build_synthetic_ext_ledger_state(
+            2u64, 9_999u64, 99u64, anchor_hash, 9_999u64, true,
+            pool_go, pool_go_vrf, pool_go, pool_go_vrf, 11u64, 0u64,
+        )
+        let state_sha = aorta_crypto.sha256(state_raw.view_of()).hex()
+        let tables_stub = std.bytes.of_str("dummy-tables-payload-skipped")
+        let tables_sha = aorta_crypto.sha256(tables_stub.view_of()).hex()
+        let manifest_raw = test_sign_ancillary_manifest(
+            anc_seed,
+            [
+                ("immutable/00002.chunk", d_c2),
+                ("immutable/00002.primary", d_p2),
+                ("immutable/00002.secondary", d_s2),
+                ("ledger/9999/state", state_sha),
+                ("ledger/9999/tables", tables_sha),
+            ],
+        )?
+        let anc_tar_zst = test_pack_tar_zst([
+            ("ancillary_manifest.json", manifest_raw),
+            ("immutable/00002.chunk", b2.clone()),
+            ("immutable/00002.primary", pri2),
+            ("immutable/00002.secondary", sec2),
+            ("ledger/9999/state", state_raw),
+            ("ledger/9999/tables", tables_stub),
+        ])?
+
+        let s0 = test_make_bls_signer(801u64, 600u64, "pool-a")
+        let s1 = test_make_bls_signer(802u64, 250u64, "pool-b")
+        let s2 = test_make_bls_signer(803u64, 150u64, "pool-c")
+        let tree = test_build_tree3(s0, s1, s2)
+        let params = test_params(3u64, 64u64, 1i64, 2i64)?
+        let avk_hex = test_avk_hex_json(tree.avk)
+        let params_hash = compute_protocol_parameters_hash(params)
+
+        let gen_cert = test_make_genesis_cert(1u64, params, tree.avk, gen_seed)?
+        let ep2_msd = test_make_standard_cert(
+            gen_cert.hash,
+            2u64,
+            .MithrilStakeDistribution { epoch: 2u64 },
+            params,
+            tree,
+            s0,
+            s1,
+            s2,
+            1u8,
+            [
+                ProtocolMessagePart { key: .NextAggregateVerificationKey, value: avk_hex.clone() },
+                ProtocolMessagePart { key: .NextProtocolParameters, value: params_hash.clone() },
+                ProtocolMessagePart { key: .CurrentEpoch, value: "2" },
+            ],
+        )?
+        let snap_cert = test_make_standard_cert(
+            ep2_msd.hash,
+            2u64,
+            .CardanoDatabase { beacon: CardanoDbBeacon { epoch: 2u64, immutable_file_number: 1u64 } },
+            params,
+            tree,
+            s0,
+            s1,
+            s2,
+            5u8,
+            [
+                ProtocolMessagePart { key: .CurrentEpoch, value: "2" },
+                ProtocolMessagePart { key: .CardanoDatabaseMerkleRoot, value: merkle_root.clone() },
+            ],
+        )?
+
+        let tar0 = test_pack_tar_zst([("00000.chunk", b0), ("00000.primary", pri0), ("00000.secondary", sec0)])?
+        let tar1 = test_pack_tar_zst([("00001.chunk", b1), ("00001.primary", pri1), ("00001.secondary", sec1)])?
+        let digests_json = "[{\"immutable_file_name\":\"00000.chunk\",\"digest\":\"${d_c0}\"},{\"immutable_file_name\":\"00000.primary\",\"digest\":\"${d_p0}\"},{\"immutable_file_name\":\"00000.secondary\",\"digest\":\"${d_s0}\"},{\"immutable_file_name\":\"00001.chunk\",\"digest\":\"${d_c1}\"},{\"immutable_file_name\":\"00001.primary\",\"digest\":\"${d_p1}\"},{\"immutable_file_name\":\"00001.secondary\",\"digest\":\"${d_s1}\"}]"
+        let digests_tar = test_pack_tar_zst([("digests.json", std.bytes.of_str(digests_json))])?
+
+        let snap_hash = "snap-ancillary-align-01"
+        let detail_json = "{\"hash\":\"${snap_hash}\",\"merkle_root\":\"${merkle_root}\",\"beacon\":{\"epoch\":2,\"immutable_file_number\":1},\"certificate_hash\":\"${snap_cert.hash}\",\"total_db_size_uncompressed\":4096,\"cardano_node_version\":\"11.2.4\",\"created_at\":\"2026-12-24T00:00:00Z\",\"digests\":{\"locations\":[{\"type\":\"cloud_storage\",\"uri\":\"https://cdn.test/digests.tar.zst\",\"compression_algorithm\":\"zstandard\"}]},\"immutables\":{\"locations\":[{\"type\":\"cloud_storage\",\"uri\":{\"Template\":\"https://cdn.test/{immutable_file_number}.tar.zst\"},\"compression_algorithm\":\"zstandard\"}]},\"ancillary\":{\"size_uncompressed\":4096,\"locations\":[{\"type\":\"cloud_storage\",\"uri\":\"https://cdn.test/ancillary.tar.zst\",\"compression_algorithm\":\"zstandard\"}]}}"
+
+        let base = "https://agg.test/aggregator"
+        let routes: std.Map<str, Vec<u8>> = std.Map.new()
+        routes.insert("${base}/artifact/cardano-database/${snap_hash}", std.bytes.of_str(detail_json))
+        routes.insert("${base}/certificate/${snap_cert.hash}", std.bytes.of_str(test_cert_to_json(snap_cert)))
+        routes.insert("${base}/certificate/${ep2_msd.hash}", std.bytes.of_str(test_cert_to_json(ep2_msd)))
+        routes.insert("${base}/certificate/${gen_cert.hash}", std.bytes.of_str(test_cert_to_json(gen_cert)))
+        routes.insert("https://cdn.test/digests.tar.zst", digests_tar)
+        routes.insert("https://cdn.test/00000.tar.zst", tar0)
+        routes.insert("https://cdn.test/00001.tar.zst", tar1)
+        routes.insert("https://cdn.test/ancillary.tar.zst", anc_tar_zst)
+
+        let cfg = MithrilClientConfig {
+            aggregator_url: base,
+            genesis_vkey: gen_vk,
+            snapshot_selector: snap_hash,
+            chunk_selection: .Recent { count: 1u64 },
+            import_chaindb: true,
+            slots_per_chunk: 21_600u64,
+            ancillary_vkey: .Some(anc_vk),
+        }
+        provide { http.Client.Stub(test_http_stub(routes)), MithrilHttpOverClient } {
+            let db_dir = "/mithril-anc-e2e"
+            let rep1 = bootstrap_cardano_db(db_dir, cfg)?
+            assert rep1.ancillary_verified
+            assert !rep1.ancillary_reused
+            assert rep1.range_start == 0u64
+            assert rep1.range_end == 1u64
+            assert rep1.chunks_downloaded == 2u64
+            assert rep1.conway_blocks_imported == 3u64
+            assert rep1.ancillary_ledger_slot == .Some(9_999u64)
+            assert rep1.ancillary_ledger_block_no == .Some(99u64)
+            assert rep1.ancillary_protocol_version == .Some("11.0")
+
+            let loaded_snap_opt = load_consensus_snapshot(db_dir)?
+            let .Some(loaded_snap) = loaded_snap_opt else { assert false; return }
+            assert loaded_snap.tip_hash == anchor_hash
+            assert loaded_snap.protocol_version == aorta_types.ProtocolVersion { major: 11u64, minor: 0u64 }
+
+            let rep2 = bootstrap_cardano_db(db_dir, cfg)?
+            assert rep2.ancillary_verified
+            assert rep2.ancillary_reused
+            assert rep2.ancillary_compressed_bytes_read == 0u64
+            assert rep2.chunks_downloaded == 0u64
+            assert rep2.chunks_reused == 2u64
+            assert rep2.conway_blocks_imported == 0u64
+
+            let snap_path = std.path.join(std.path.join(db_dir, "mithril"), CONSENSUS_SNAPSHOT_FILE_NAME)
+            std.sys.Fs.write(snap_path, [0x00u8, 0x01u8, 0x02u8])?
+            let rep3 = bootstrap_cardano_db(db_dir, cfg)?
+            assert rep3.ancillary_verified
+            assert !rep3.ancillary_reused
+            assert rep3.ancillary_compressed_bytes_read > 0u64
+            let healed_snap = load_consensus_snapshot(db_dir)?
+            assert healed_snap is .Some(_)
+        }
+    }
+}
+
+test "M8.2a Byron EBB secondary index EpochNo converts to SlotNo via slots_per_epoch" {
+    let ebb_hash = aorta_types.Hash32 { bytes: [0x21u8; 32] }
+    let prev_h = aorta_types.Hash32 { bytes: [0x10u8; 32] }
+    let ebb_blk = VerifiedChunkBlock {
+        entry: SecondaryIndexEntry {
+            block_offset: 0u64,
+            header_offset: 0u16,
+            header_size: 10u16,
+            crc32: 0u32,
+            header_hash: ebb_hash,
+            slot_or_ebb: 5u64,
+        },
+        era: .Byron,
+        is_ebb: true,
+        block_no: .Some(aorta_types.BlockNo { raw: 42u64 }),
+        prev_hash: .Some(prev_h),
+        body_size: 512u64,
+        raw_envelope: [0x01u8, 0x02u8],
+    }
+    let .Some(sb_default) = ebb_blk.to_stored_block() else { assert false; return }
+    assert sb_default.meta.point == aorta_types.Point.Block {
+        slot: aorta_types.SlotNo { raw: 108_000u64 },
+        hash: ebb_hash,
+    }
+    let .Some(sb_custom) = ebb_blk.to_stored_block_with_byron(1_000u64) else { assert false; return }
+    assert sb_custom.meta.point == aorta_types.Point.Block {
+        slot: aorta_types.SlotNo { raw: 5_000u64 },
+        hash: ebb_hash,
+    }
+    let main_blk = VerifiedChunkBlock {
+        entry: SecondaryIndexEntry {
+            block_offset: 0u64,
+            header_offset: 0u16,
+            header_size: 10u16,
+            crc32: 0u32,
+            header_hash: ebb_hash,
+            slot_or_ebb: 108_005u64,
+        },
+        era: .Byron,
+        is_ebb: false,
+        block_no: .Some(aorta_types.BlockNo { raw: 43u64 }),
+        prev_hash: .Some(ebb_hash),
+        body_size: 512u64,
+        raw_envelope: [0x01u8, 0x02u8],
+    }
+    let .Some(sb_main) = main_blk.to_stored_block() else { assert false; return }
+    assert sb_main.meta.point == aorta_types.Point.Block {
+        slot: aorta_types.SlotNo { raw: 108_005u64 },
+        hash: ebb_hash,
+    }
+}
+
+test "M8.2b Cached snapshot reuse fetches and imports missing trailing chunk N+1 up to ancillary tip" {
+    provide { std.sys.MemFs } {
+        let gen_raw: [u8; 32] = [0x95u8; 32]
+        let gen_seed = aorta_crypto.SecretSeed.from_mut_bytes(mut gen_raw)
+        defer gen_seed.wipe()
+        let gen_vk = GenesisVerificationKey { ed25519: aorta_crypto.ed25519_public_key(gen_seed)?, schnorr_bytes: .None }
+
+        let anc_raw: [u8; 32] = [0x96u8; 32]
+        let anc_seed = aorta_crypto.SecretSeed.from_mut_bytes(mut anc_raw)
+        defer anc_seed.wipe()
+        let anc_vk = AncillaryVerificationKey { ed25519: aorta_crypto.ed25519_public_key(anc_seed)? }
+
+        let anchor_hash = aorta_types.Hash32 { bytes: [0x0cu8; 32] }
+        let (b0, ho0, hs0, hh0) = test_make_conway_block_envelope(100u64, 10_000u64, .Some(anchor_hash))?
+        let (b1, ho1, hs1, hh1) = test_make_conway_block_envelope(101u64, 22_000u64, .Some(hh0))?
+        let (b2, ho2, hs2, hh2) = test_make_conway_block_envelope(102u64, 34_000u64, .Some(hh1))?
+
+        let sec0 = test_build_secondary_entry(0u64, ho0, hs0, crc32_ieee(b0.view_of()), hh0, 10_000u64)
+        let sec1 = test_build_secondary_entry(0u64, ho1, hs1, crc32_ieee(b1.view_of()), hh1, 22_000u64)
+        let sec2 = test_build_secondary_entry(0u64, ho2, hs2, crc32_ieee(b2.view_of()), hh2, 34_000u64)
+        let pri0 = std.bytes.of_str("pri0")
+        let pri1 = std.bytes.of_str("pri1")
+        let pri2 = std.bytes.of_str("pri2")
+
+        let d_c0 = sha256_hex(b0.view_of())
+        let d_p0 = sha256_hex(pri0.view_of())
+        let d_s0 = sha256_hex(sec0.view_of())
+        let d_c1 = sha256_hex(b1.view_of())
+        let d_p1 = sha256_hex(pri1.view_of())
+        let d_s1 = sha256_hex(sec1.view_of())
+        let d_c2 = sha256_hex(b2.view_of())
+        let d_p2 = sha256_hex(pri2.view_of())
+        let d_s2 = sha256_hex(sec2.view_of())
+
+        let digests_map: std.Map<str, str> = std.Map.new()
+        digests_map.insert("00000.chunk", d_c0.clone())
+        digests_map.insert("00000.primary", d_p0.clone())
+        digests_map.insert("00000.secondary", d_s0.clone())
+        digests_map.insert("00001.chunk", d_c1.clone())
+        digests_map.insert("00001.primary", d_p1.clone())
+        digests_map.insert("00001.secondary", d_s1.clone())
+        let (merkle_root, _entry_cnt) = compute_cardano_db_merkle_root(digests_map, 1u64)?
+
+        let pool_go = aorta_types.PoolId { hash: aorta_types.Hash28 { bytes: [0x21u8; 28] } }
+        let pool_go_vrf = aorta_types.VrfKeyHash { hash: aorta_types.Hash32 { bytes: [0x22u8; 32] } }
+        let state_raw = test_build_synthetic_ext_ledger_state(
+            2u64, 34_000u64, 102u64, hh2, 34_000u64, true,
+            pool_go, pool_go_vrf, pool_go, pool_go_vrf, 11u64, 0u64,
+        )
+        let state_sha = sha256_hex(state_raw.view_of())
+        let tables_stub = std.bytes.of_str("dummy-tables-payload-skipped")
+        let tables_sha = sha256_hex(tables_stub.view_of())
+        let manifest_raw = test_sign_ancillary_manifest(
+            anc_seed,
+            [
+                ("immutable/00002.chunk", d_c2),
+                ("immutable/00002.primary", d_p2),
+                ("immutable/00002.secondary", d_s2),
+                ("ledger/34000/state", state_sha),
+                ("ledger/34000/tables", tables_sha),
+            ],
+        )?
+        let anc_tar_zst = test_pack_tar_zst([
+            ("ancillary_manifest.json", manifest_raw),
+            ("immutable/00002.chunk", b2.clone()),
+            ("immutable/00002.primary", pri2),
+            ("immutable/00002.secondary", sec2),
+            ("ledger/34000/state", state_raw),
+            ("ledger/34000/tables", tables_stub),
+        ])?
+
+        let s0 = test_make_bls_signer(951u64, 600u64, "pool-a")
+        let s1 = test_make_bls_signer(952u64, 250u64, "pool-b")
+        let s2 = test_make_bls_signer(953u64, 150u64, "pool-c")
+        let tree = test_build_tree3(s0, s1, s2)
+        let params = test_params(3u64, 64u64, 1i64, 2i64)?
+        let avk_hex = test_avk_hex_json(tree.avk)
+        let params_hash = compute_protocol_parameters_hash(params)
+
+        let gen_cert = test_make_genesis_cert(1u64, params, tree.avk, gen_seed)?
+        let ep2_msd = test_make_standard_cert(
+            gen_cert.hash,
+            2u64,
+            .MithrilStakeDistribution { epoch: 2u64 },
+            params,
+            tree,
+            s0,
+            s1,
+            s2,
+            1u8,
+            [
+                ProtocolMessagePart { key: .NextAggregateVerificationKey, value: avk_hex.clone() },
+                ProtocolMessagePart { key: .NextProtocolParameters, value: params_hash.clone() },
+                ProtocolMessagePart { key: .CurrentEpoch, value: "2" },
+            ],
+        )?
+        let snap_cert = test_make_standard_cert(
+            ep2_msd.hash,
+            2u64,
+            .CardanoDatabase { beacon: CardanoDbBeacon { epoch: 2u64, immutable_file_number: 1u64 } },
+            params,
+            tree,
+            s0,
+            s1,
+            s2,
+            5u8,
+            [
+                ProtocolMessagePart { key: .CurrentEpoch, value: "2" },
+                ProtocolMessagePart { key: .CardanoDatabaseMerkleRoot, value: merkle_root.clone() },
+            ],
+        )?
+
+        let tar0 = test_pack_tar_zst([("00000.chunk", b0), ("00000.primary", pri0), ("00000.secondary", sec0)])?
+        let tar1 = test_pack_tar_zst([("00001.chunk", b1), ("00001.primary", pri1), ("00001.secondary", sec1)])?
+        let digests_json = "[{\"immutable_file_name\":\"00000.chunk\",\"digest\":\"${d_c0}\"},{\"immutable_file_name\":\"00000.primary\",\"digest\":\"${d_p0}\"},{\"immutable_file_name\":\"00000.secondary\",\"digest\":\"${d_s0}\"},{\"immutable_file_name\":\"00001.chunk\",\"digest\":\"${d_c1}\"},{\"immutable_file_name\":\"00001.primary\",\"digest\":\"${d_p1}\"},{\"immutable_file_name\":\"00001.secondary\",\"digest\":\"${d_s1}\"}]"
+        let digests_tar = test_pack_tar_zst([("digests.json", std.bytes.of_str(digests_json))])?
+
+        let snap_hash = "snap-m8-trailing-01"
+        let detail_json = "{\"hash\":\"${snap_hash}\",\"merkle_root\":\"${merkle_root}\",\"beacon\":{\"epoch\":2,\"immutable_file_number\":1},\"certificate_hash\":\"${snap_cert.hash}\",\"total_db_size_uncompressed\":4096,\"cardano_node_version\":\"11.2.4\",\"created_at\":\"2026-12-24T00:00:00Z\",\"digests\":{\"locations\":[{\"type\":\"cloud_storage\",\"uri\":\"https://cdn.test/digests.tar.zst\",\"compression_algorithm\":\"zstandard\"}]},\"immutables\":{\"locations\":[{\"type\":\"cloud_storage\",\"uri\":{\"Template\":\"https://cdn.test/{immutable_file_number}.tar.zst\"},\"compression_algorithm\":\"zstandard\"}]},\"ancillary\":{\"size_uncompressed\":4096,\"locations\":[{\"type\":\"cloud_storage\",\"uri\":\"https://cdn.test/ancillary.tar.zst\",\"compression_algorithm\":\"zstandard\"}]}}"
+
+        let base = "https://agg.test/aggregator"
+        let routes: std.Map<str, Vec<u8>> = std.Map.new()
+        routes.insert("${base}/artifact/cardano-database/${snap_hash}", std.bytes.of_str(detail_json))
+        routes.insert("${base}/certificate/${snap_cert.hash}", std.bytes.of_str(test_cert_to_json(snap_cert)))
+        routes.insert("${base}/certificate/${ep2_msd.hash}", std.bytes.of_str(test_cert_to_json(ep2_msd)))
+        routes.insert("${base}/certificate/${gen_cert.hash}", std.bytes.of_str(test_cert_to_json(gen_cert)))
+        routes.insert("https://cdn.test/digests.tar.zst", digests_tar)
+        routes.insert("https://cdn.test/00000.tar.zst", tar0)
+        routes.insert("https://cdn.test/00001.tar.zst", tar1)
+        routes.insert("https://cdn.test/ancillary.tar.zst", anc_tar_zst)
+
+        let cfg = MithrilClientConfig {
+            aggregator_url: base,
+            genesis_vkey: gen_vk,
+            snapshot_selector: snap_hash,
+            chunk_selection: .Full,
+            import_chaindb: true,
+            slots_per_chunk: 21_600u64,
+            ancillary_vkey: .Some(anc_vk),
+        }
+        provide { http.Client.Stub(test_http_stub(routes)), MithrilHttpOverClient } {
+            let db_dir = "/mithril-m8-trailing"
+            let rep1 = bootstrap_cardano_db(db_dir, cfg)?
+            assert rep1.ancillary_verified
+            assert !rep1.ancillary_reused
+            assert rep1.conway_blocks_imported == 3u64
+            assert rep1.last_verified_slot == .Some(34_000u64)
+
+            let imm_raw_dir = std.path.join(std.path.join(db_dir, "mithril"), "immutable")
+            std.sys.Fs.remove(std.path.join(imm_raw_dir, "00002.chunk"))?
+            std.sys.Fs.remove(std.path.join(imm_raw_dir, "00002.primary"))?
+            std.sys.Fs.remove(std.path.join(imm_raw_dir, "00002.secondary"))?
+
+            let chain_imm_dir = std.path.join(db_dir, "immutable")
+            let chain_chunks_dir = std.path.join(chain_imm_dir, "chunks")
+            for entry in std.sys.Fs.list(chain_chunks_dir)? {
+                let p = std.path.join(chain_chunks_dir, entry.name)
+                std.sys.Fs.remove(p)?
+            }
+
+            let rep2 = bootstrap_cardano_db(db_dir, cfg)?
+            assert rep2.ancillary_verified
+            assert rep2.ancillary_reused
+            assert rep2.ancillary_compressed_bytes_read > 0u64
+            assert rep2.conway_blocks_imported == 3u64
+            assert rep2.last_verified_slot == .Some(34_000u64)
+
+            let imm_db = aorta_storage.ImmutableDb.open(chain_imm_dir, 21_600u64)?
+            assert imm_db.has_hash(hh2)
+
+            let rep3 = bootstrap_cardano_db(db_dir, cfg)?
+            assert rep3.ancillary_reused
+            assert rep3.ancillary_compressed_bytes_read == 0u64
+            assert rep3.conway_blocks_imported == 0u64
+        }
+    }
+}
