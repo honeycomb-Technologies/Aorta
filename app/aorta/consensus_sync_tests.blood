@@ -1,0 +1,670 @@
+namespace aorta
+
+test "P3.4 NodeCore GenesisMode enforces LoE hold, rejects stalled dense short fork, switches to denser honest chain, and transitions to Praos" {
+    provide {
+        std.sys.Host,
+    } {
+        let td = std.r#test.TempDir.with_prefix("aorta_p34_genesis")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.join(td, "devnet")?
+
+        let manifest = run_devnet_init(DevnetInitArgs {
+            out_dir: root.clone(),
+            pools: 2u64,
+            magic: aorta_types.NetworkMagic { raw: 42u32 },
+            slot_length_ms: 100u64,
+            epoch_length: 120u64,
+            slots_per_kes_period: 120u64,
+            base_port: 39720u16,
+        })?
+        let p0 = manifest.pools[0]
+        let p1 = manifest.pools[1]
+
+        let sparse_blocks = forge_devnet_chain_from_origin(
+            p0.config_path,
+            p0.topology_path,
+            p0.db_path,
+            p0,
+            1u64,
+            6u64,
+            6u64,
+            80u64,
+        )?
+        assert sparse_blocks.len() == 6u64
+
+        let adv_db = std.r#test.TempDir.join(td, "adv-bp-db")?
+        let adv_blocks = forge_devnet_chain_from_origin(
+            p1.config_path,
+            p1.topology_path,
+            adv_db,
+            p1,
+            1u64,
+            1u64,
+            4u64,
+            20u64,
+        )?
+        assert adv_blocks.len() == 4u64
+
+        let dense_db = std.r#test.TempDir.join(td, "dense-bp-db")?
+        let dense_blocks = forge_devnet_chain_from_origin(
+            p1.config_path,
+            p1.topology_path,
+            dense_db,
+            p1,
+            adv_blocks[0].0 + 1u64,
+            1u64,
+            10u64,
+            80u64,
+        )?
+        assert dense_blocks.len() >= 8u64
+
+        let relay_cfg_raw = std.sys.Fs.read_text(manifest.relay_config_path)?
+        let genesis_cfg_raw = relay_cfg_raw.replace("PraosMode", "GenesisMode")
+        std.sys.write_text(manifest.relay_config_path, genesis_cfg_raw)?
+
+        let m_rel = std.sync.Shared.new_mutex(NodeMetrics.new(true))
+        defer std.sync.Shared.release_mutex(move m_rel)
+        let relay_args = RunArgs {
+            validate_db: true,
+            slot_length_ms: .Some(10u64),
+            system_start_now: true,
+            disable_peer_sync: false,
+            ..test_relay_run_args(
+                manifest.relay_config_path,
+                manifest.relay_topology_path,
+                manifest.relay_db_path,
+            )
+        }
+        let relay = NodeCore.open(relay_args, m_rel.share(), NodeLogger.new(.Error, .Json))?
+        defer relay.close()
+
+        assert relay.selector.is_syncing
+        assert m_rel.with_mutex(|mut m| m.syncing.load(.Relaxed)) == 1u64
+        let stab_w = relay.ledger.praos_params.stability_window()
+        assert stab_w == 12u64
+        assert sparse_blocks[sparse_blocks.len() - 1u64].0 > stab_w
+        assert adv_blocks[adv_blocks.len() - 1u64].0 < stab_w
+
+        for i in 0u64..sparse_blocks.len() {
+            let out = relay.on_inbound_block(sparse_blocks[i].1.clone())
+            assert out is .Adopted { rolled_back: 0u64, .. }
+        }
+        assert relay.chain_db.immutable.block_count() == 0u64
+        assert relay.selector.immutable_prefix_len() == 0u64
+
+        let sparse_tip_slot = sparse_blocks[sparse_blocks.len() - 1u64].0
+        for i in 0u64..adv_blocks.len() {
+            let adv_out = relay.on_inbound_block(adv_blocks[i].1.clone())
+            assert adv_out is .StoredFork { .. }
+        }
+        assert relay.ledger.tip.block_no.raw == 5u64
+        assert relay.ledger.tip.point is .Block { slot: ts, .. } && ts.raw == sparse_tip_slot
+
+        let switched_idx: Option<u64> = .None
+        for i in 0u64..dense_blocks.len() {
+            let d_slot = dense_blocks[i].0
+            let out = relay.on_inbound_block(dense_blocks[i].1.clone())
+            if d_slot < stab_w {
+                assert out is .StoredFork { .. }
+            }
+            if out is .Adopted { rolled_back, .. } {
+                assert rolled_back == 6u64
+                switched_idx = .Some(i)
+                break
+            }
+        }
+        let .Some(sw_i) = switched_idx else {
+            assert false
+            return
+        }
+        assert dense_blocks[sw_i].0 >= stab_w
+        assert relay.chain_db.immutable.block_count() == 0u64
+
+        for i in (sw_i + 1u64)..dense_blocks.len() {
+            let ext_out = relay.on_inbound_block(dense_blocks[i].1.clone())
+            assert ext_out is .Adopted { rolled_back: 0u64, .. }
+        }
+
+        let dense_tip_slot = dense_blocks[dense_blocks.len() - 1u64].0
+        relay.selector.set_loe_horizon(.Some(aorta_types.SlotNo { raw: dense_tip_slot + 10u64 }))
+        let (relay2, tick1) = relay.on_slot_tick(aorta_types.SlotNo { raw: dense_tip_slot + 1u64 })
+        relay = move relay2
+        assert tick1 is .RelayTick
+        assert relay.selector.is_syncing
+        assert relay.chain_db.immutable.block_count() == 0u64
+
+        relay.selector.set_loe_horizon(.Some(aorta_types.SlotNo { raw: dense_tip_slot }))
+        let (relay3, tick2) = relay.on_slot_tick(aorta_types.SlotNo { raw: dense_tip_slot + 1u64 })
+        relay = move relay3
+        assert tick2 is .RelayTick
+        assert !relay.selector.is_syncing
+        assert m_rel.with_mutex(|mut m| m.syncing.load(.Relaxed)) == 0u64
+        let k = relay.ledger.praos_params.security_param
+        assert relay.chain_db.immutable.block_count() == dense_blocks.len() - k
+        assert relay.selector.immutable_prefix_len() == dense_blocks.len() - k
+    }
+}
+
+test "P3.4 NodeCore GenesisMode rescues from stalled short fork arriving first and handles <= k Praos fork" {
+    provide {
+        std.sys.Host,
+    } {
+        let td = std.r#test.TempDir.with_prefix("aorta_p34_rescue")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.join(td, "devnet")?
+
+        let manifest = run_devnet_init(DevnetInitArgs {
+            out_dir: root,
+            pools: 2u64,
+            magic: aorta_types.NetworkMagic { raw: 43u32 },
+            slot_length_ms: 100u64,
+            epoch_length: 120u64,
+            slots_per_kes_period: 120u64,
+            base_port: 39740u16,
+        })?
+        let p0 = manifest.pools[0]
+        let p1 = manifest.pools[1]
+
+        let sparse_blocks = forge_devnet_chain_from_origin(
+            p0.config_path,
+            p0.topology_path,
+            p0.db_path,
+            p0,
+            1u64,
+            4u64,
+            6u64,
+            80u64,
+        )?
+        assert sparse_blocks.len() == 6u64
+
+        let short_db = std.r#test.TempDir.join(td, "short-bp-db")?
+        let short_blocks = forge_devnet_chain_from_origin(
+            p1.config_path,
+            p1.topology_path,
+            short_db,
+            p1,
+            1u64,
+            1u64,
+            4u64,
+            20u64,
+        )?
+        assert short_blocks.len() == 4u64
+
+        let fork_p1_db = std.r#test.TempDir.join(td, "p1-fork-db")?
+        let m_bp1 = std.sync.Shared.new_mutex(NodeMetrics.new(true))
+        defer std.sync.Shared.release_mutex(move m_bp1)
+        let bp1_args = RunArgs {
+            validate_db: false,
+            slot_length_ms: .Some(10u64),
+            system_start_now: true,
+            disable_peer_sync: true,
+            ..test_local_bp_run_args(p1, fork_p1_db)
+        }
+        let bp1 = NodeCore.open(bp1_args, m_bp1.share(), NodeLogger.new(.Error, .Json))?
+        for i in 0u64..4u64 {
+            assert bp1.on_inbound_block(sparse_blocks[i].1.clone()) is .Adopted { .. }
+        }
+        let tip4_slot = sparse_blocks[3].0
+        let shallow_fork: Vec<Vec<u8>> = Vec.new()
+        let scan_s = tip4_slot + 1u64
+        while scan_s < tip4_slot + 40u64 && shallow_fork.len() < 3u64 {
+            let (nbp, out) = bp1.on_slot_tick(aorta_types.SlotNo { raw: scan_s })
+            bp1 = move nbp
+            if out is .ForgedAndAdopted { envelope_wire, .. } {
+                shallow_fork.push(envelope_wire)
+            }
+            scan_s += 1u64
+        }
+        bp1.close()
+        assert shallow_fork.len() == 3u64
+
+        let relay_cfg_raw = std.sys.Fs.read_text(manifest.relay_config_path)?
+        std.sys.write_text(manifest.relay_config_path, relay_cfg_raw.replace("PraosMode", "GenesisMode"))?
+
+        let m_rel = std.sync.Shared.new_mutex(NodeMetrics.new(true))
+        defer std.sync.Shared.release_mutex(move m_rel)
+        let relay = NodeCore.open(RunArgs {
+            validate_db: true,
+            slot_length_ms: .Some(10u64),
+            system_start_now: true,
+            disable_peer_sync: false,
+            ..test_relay_run_args(
+                manifest.relay_config_path,
+                manifest.relay_topology_path,
+                manifest.relay_db_path,
+            )
+        }, m_rel.share(), NodeLogger.new(.Error, .Json))?
+        defer relay.close()
+
+        for i in 0u64..short_blocks.len() {
+            assert relay.on_inbound_block(short_blocks[i].1.clone()) is .Adopted { .. }
+        }
+        assert relay.chain_db.immutable.block_count() == 0u64
+
+        let rescued: bool = false
+        for i in 0u64..sparse_blocks.len() {
+            let out = relay.on_inbound_block(sparse_blocks[i].1.clone())
+            if out is .Adopted { rolled_back, .. } {
+                if rolled_back == 4u64 {
+                    rescued = true
+                }
+            }
+        }
+        assert rescued
+        assert relay.ledger.tip.block_no.raw == 5u64
+
+        let f0 = relay.on_inbound_block(shallow_fork[0].clone())
+        assert f0 is .StoredFork { .. }
+        let f1 = relay.on_inbound_block(shallow_fork[1].clone())
+        assert f1 is .StoredFork { .. }
+        let f2 = relay.on_inbound_block(shallow_fork[2].clone())
+        assert f2 is .Adopted { rolled_back: 2u64, .. }
+        assert relay.ledger.tip.block_no.raw == 6u64
+    }
+}
+
+test "M10 regression: Crit 4b and Crit 5b InFutureCheck rejects > 2s future slots and accepts <= 2s on both ChainSync RollForward and on_inbound_block" {
+    provide {
+        std.sys.Host,
+    } {
+        let td = std.r#test.TempDir.with_prefix("m10_infut_")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let manifest = run_devnet_init(DevnetInitArgs {
+            out_dir: td.path(),
+            pools: 1u64,
+            magic: aorta_types.NetworkMagic { raw: 42u32 },
+            slot_length_ms: 1_000u64,
+            epoch_length: 200u64,
+            slots_per_kes_period: 1_000u64,
+            base_port: 40070u16,
+        })?
+        let p0 = manifest.pools[0].clone()
+        let _ = patch_single_config_shelley_start(manifest.shelley_genesis_path, p0.config_path, 20_000_000_000i64)?
+
+        let metrics = std.sync.Shared.new_mutex(NodeMetrics.new(true))
+        defer std.sync.Shared.release_mutex(move metrics)
+        let core = NodeCore.open(RunArgs {
+            validate_db: true,
+            disable_peer_sync: true,
+            ..test_relay_run_args(p0.config_path, p0.topology_path, p0.db_path)
+        }, metrics.share(), NodeLogger.new(.Error, .Json))?
+        defer core.close()
+
+        assert is_header_slot_valid_now(core.slot_clock, aorta_types.SlotNo { raw: 21u64 }) == true
+        assert is_header_slot_valid_now(core.slot_clock, aorta_types.SlotNo { raw: 26u64 }) == false
+
+        let p0_paths = test_pool_key_paths(p0)
+        let creds = aorta_keys.PoolCredentials.load_from_files(p0_paths, aorta_types.KesPeriod { raw: 0u64 })?
+        defer creds.wipe()
+
+        let near_slot_opt: Option<aorta_types.SlotNo> = .None
+        for s in 1u64..22u64 {
+            let cs = aorta_types.SlotNo { raw: s }
+            if aorta_forger.check_pool_leadership_for_slot(core.ledger, creds, cs)? is .Some(_) {
+                near_slot_opt = .Some(cs)
+                break
+            }
+        }
+        let far_slot_opt: Option<aorta_types.SlotNo> = .None
+        for s in 30u64..100u64 {
+            let cs = aorta_types.SlotNo { raw: s }
+            if aorta_forger.check_pool_leadership_for_slot(core.ledger, creds, cs)? is .Some(_) {
+                far_slot_opt = .Some(cs)
+                break
+            }
+        }
+        let .Some(near_slot) = near_slot_opt else { assert false; return }
+        let .Some(far_slot) = far_slot_opt else { assert false; return }
+
+        let creds_f = aorta_keys.PoolCredentials.load_from_files(p0_paths, aorta_types.KesPeriod { raw: 0u64 })?
+        let pctx_far = aorta_forger.ParentContext {
+            active_tip: core.ledger.tip,
+            parent_ledger: core.ledger.clone(),
+            rival_at_same_slot: .None,
+        }
+        let (ca1, fr_far) = aorta_forger.forge_block_from_context_local(move creds_f, pctx_far, far_slot, [])?
+        let fb_far = match fr_far {
+            .Ok(b) => b,
+            .Err(le) => { ca1.wipe(); fail le },
+        }
+        assert core.on_inbound_block(fb_far.envelope_wire) == .Rejected { reason: "header-from-future" }
+
+        let pctx_near = aorta_forger.ParentContext {
+            active_tip: core.ledger.tip,
+            parent_ledger: core.ledger.clone(),
+            rival_at_same_slot: .None,
+        }
+        let (ca2, fr_near) = aorta_forger.forge_block_from_context_local(move ca1, pctx_near, near_slot, [])?
+        ca2.wipe()
+        let fb_near = fr_near?
+        assert core.on_inbound_block(fb_near.envelope_wire) is .Adopted { .. }
+    }
+}
+
+test "M10 regression: High 4b rejects invalid-signature fork block before entering selector.known_blocks or volatile_db" {
+    provide {
+        std.sys.Host,
+    } {
+        let td = std.r#test.TempDir.with_prefix("m10_high4b_")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let manifest = run_devnet_init(DevnetInitArgs {
+            out_dir: td.path(),
+            pools: 2u64,
+            magic: aorta_types.NetworkMagic { raw: 42u32 },
+            slot_length_ms: 1_000u64,
+            epoch_length: 200u64,
+            slots_per_kes_period: 1_000u64,
+            base_port: 40080u16,
+        })?
+        let _ = patch_devnet_shelley_start(manifest.shelley_genesis_path, manifest.pools, 600_000_000_000i64, .None)?
+        let p0 = manifest.pools[0].clone()
+        let p1 = manifest.pools[1].clone()
+        let metrics = std.sync.Shared.new_mutex(NodeMetrics.new(true))
+        defer std.sync.Shared.release_mutex(move metrics)
+        let core = NodeCore.open(RunArgs {
+            disable_peer_sync: true,
+            ..test_local_bp_run_args(p0, p0.db_path)
+        }, metrics.share(), NodeLogger.new(.Error, .Json))?
+        defer core.close()
+
+        let base_ledger = core.ledger.clone()
+        let s: u64 = 1u64
+        while s < 30u64 {
+            let (nc, out) = core.on_slot_tick(aorta_types.SlotNo { raw: s })
+            core = move nc
+            if out is .ForgedAndAdopted { .. } { break }
+            s += 1u64
+        }
+        let p1_paths = aorta_keys.KeyPaths {
+            vrf_skey_path: p1.vrf_skey_path.clone(),
+            kes_skey_path: p1.kes_skey_path.clone(),
+            opcert_path: p1.opcert_path.clone(),
+        }
+        let fork_blk = m10_forge_next_conway_block(mut base_ledger, p1_paths, 1u64, [])?
+        let env = aorta_codec.EraBlockEnvelope.decode(fork_blk.envelope_wire.view_of())?
+        let eblk = aorta_codec.EraBlock.decode_from_envelope(env)?
+        let .PostByron { era, block: blk } = move eblk else { assert false; return }
+        let bad_sig = blk.header.body_signature
+        bad_sig[0u64] = bad_sig[0u64] ^ 0xffu8
+        let hdr_enc = cbor.Encoder.new()
+        hdr_enc.array(2u64)
+        hdr_enc.raw(blk.header.raw_body.view_of())
+        hdr_enc.bytes(bad_sig)
+        let bad_raw_hdr = hdr_enc.finish()
+        let bad_hash = aorta_crypto.blake2b_256(bad_raw_hdr.view_of())
+        let bad_hdr = aorta_codec.Header {
+            body: blk.header.body,
+            body_signature: bad_sig,
+            raw_body: blk.header.raw_body,
+            raw_header: bad_raw_hdr,
+        }
+        let bad_blk = aorta_codec.ConwayBlock {
+            header: bad_hdr,
+            tx_bodies: blk.tx_bodies,
+            tx_witnesses: blk.tx_witnesses,
+            aux_data: blk.aux_data,
+            invalid_txs: blk.invalid_txs,
+            raw_tx_bodies: blk.raw_tx_bodies,
+            raw_tx_witnesses: blk.raw_tx_witnesses,
+            raw_aux_data: blk.raw_aux_data,
+            raw_invalid_txs: blk.raw_invalid_txs,
+        }
+        let bad_wire = aorta_codec.EraBlockEnvelope {
+            era,
+            is_ebb: false,
+            block_bytes: aorta_codec.ConwayBlock.encode_for_era(era, bad_blk),
+        }.encode()?
+
+        assert core.on_inbound_block(bad_wire) is .Rejected { .. }
+        assert !core.selector.knows_block(bad_hash)
+        assert core.chain_db.get_block(bad_hash)? is .None
+        assert !core.volatile_envelopes.contains(bad_hash)
+    }
+}
+
+test "M10 regression: High 1 ChainSync on_next_header_after returns common intersection RollBackward rather than Origin on fork switch" {
+    provide {
+        std.sys.Host,
+    } {
+        let td = std.r#test.TempDir.with_prefix("m10_high1_")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let manifest = run_devnet_init(DevnetInitArgs {
+            out_dir: td.path(),
+            pools: 2u64,
+            magic: aorta_types.NetworkMagic { raw: 42u32 },
+            slot_length_ms: 1_000u64,
+            epoch_length: 200u64,
+            slots_per_kes_period: 1_000u64,
+            base_port: 40090u16,
+        })?
+        let _ = patch_devnet_shelley_start(manifest.shelley_genesis_path, manifest.pools, 600_000_000_000i64, .None)?
+        let p0 = manifest.pools[0].clone()
+        let p1 = manifest.pools[1].clone()
+        let metrics = std.sync.Shared.new_mutex(NodeMetrics.new(true))
+        defer std.sync.Shared.release_mutex(move metrics)
+        let core = NodeCore.open(RunArgs {
+            disable_peer_sync: true,
+            ..test_local_bp_run_args(p0, p0.db_path)
+        }, metrics.share(), NodeLogger.new(.Error, .Json))?
+        defer core.close()
+
+        let s: u64 = 1u64
+        while s < 40u64 {
+            let (nc, out) = core.on_slot_tick(aorta_types.SlotNo { raw: s })
+            core = move nc
+            s += 1u64
+            if out is .ForgedAndAdopted { .. } { break }
+        }
+        let b1_point = core.ledger.tip.point
+        let b1_ledger = core.ledger.clone()
+
+        while s < 80u64 {
+            let (nc, out) = core.on_slot_tick(aorta_types.SlotNo { raw: s })
+            core = move nc
+            s += 1u64
+            if out is .ForgedAndAdopted { .. } { break }
+        }
+        let a2_point = core.ledger.tip.point
+        assert a2_point != b1_point
+
+        let p1_paths = aorta_keys.KeyPaths {
+            vrf_skey_path: p1.vrf_skey_path.clone(),
+            kes_skey_path: p1.kes_skey_path.clone(),
+            opcert_path: p1.opcert_path.clone(),
+        }
+        let f_ledger = b1_ledger
+        let b2 = m10_forge_next_conway_block(mut f_ledger, p1_paths, m10_point_slot(b1_point) + 1u64, [])?
+        let b3 = m10_forge_next_conway_block(mut f_ledger, p1_paths, b2.slot.raw + 1u64, [])?
+        let rb2: u64 = match core.on_inbound_block(b2.envelope_wire) {
+            .Adopted { rolled_back, .. } => rolled_back,
+            _ => { assert false; 0u64 },
+        }
+        let rb3: u64 = match core.on_inbound_block(b3.envelope_wire) {
+            .Adopted { rolled_back, .. } => rolled_back,
+            _ => { assert false; 0u64 },
+        }
+        assert rb2 + rb3 == 1u64
+
+        let step = core.on_next_header_after(a2_point)
+        assert step is .RollBackward { point: isect, .. } && isect == b1_point
+    }
+}
+
+test "Wave C2 CLI history_mode overrides config history_mode and multi-block switch_fork emits rollback tx_ids and per-block adopted events" {
+    provide {
+        std.sys.Host,
+    } {
+        let td = std.r#test.TempDir.with_prefix("c2_hm_fork_")?
+        defer std.r#test.TempDir.close_quiet(move td)
+
+        let dev = run_devnet_init(DevnetInitArgs {
+            out_dir: td.path(),
+            pools: 2u64,
+            magic: aorta_types.NetworkMagic { raw: 42u32 },
+            slot_length_ms: 1_000u64,
+            epoch_length: 100u64,
+            slots_per_kes_period: 10_000u64,
+            base_port: 40350u16,
+        })?
+        let p0 = dev.pools[0].clone()
+        let p1 = dev.pools[1].clone()
+        let base_cfg = std.sys.Fs.read_text(p0.config_path)?
+            .replace("../../genesis/", "${td.path()}/genesis/")
+        let cfg_none = base_cfg.replace("\"ConsensusMode\":\"PraosMode\"", "\"ConsensusMode\":\"PraosMode\",\"HistoryMode\":\"none\"")
+        let cfg_none_path = std.r#test.TempDir.join(td, "cfg-none.json")?
+        std.sys.write_text(cfg_none_path, cfg_none)?
+        let cfg_full = base_cfg.replace("\"ConsensusMode\":\"PraosMode\"", "\"ConsensusMode\":\"PraosMode\",\"HistoryMode\":\"full\"")
+        let cfg_full_path = std.r#test.TempDir.join(td, "cfg-full.json")?
+        std.sys.write_text(cfg_full_path, cfg_full)?
+
+        let m_cli_full = std.sync.Shared.new_mutex(NodeMetrics.new(true))
+        defer std.sync.Shared.release_mutex(move m_cli_full)
+        let bp_cli_full = NodeCore.open(RunArgs {
+            config_path: cfg_none_path.clone(),
+            validate_db: false,
+            disable_peer_sync: true,
+            history_mode: .Some(.Full),
+            ..test_local_bp_run_args(p0, std.r#test.TempDir.join(td, "db-cli-full")?)
+        }, m_cli_full.share(), NodeLogger.new(.Error, .Json))?
+        assert bp_cli_full.history_mode == .Full
+        assert bp_cli_full.chain_db.ledger.enable_live_tags() == false
+        bp_cli_full.close()
+
+        let m_cli_none = std.sync.Shared.new_mutex(NodeMetrics.new(false))
+        defer std.sync.Shared.release_mutex(move m_cli_none)
+        let rel_cli_none = NodeCore.open(RunArgs {
+            history_mode: .Some(.None),
+            ..test_relay_run_args(
+                cfg_full_path.clone(),
+                p0.topology_path.clone(),
+                std.r#test.TempDir.join(td, "db-cli-none")?,
+            )
+        }, m_cli_none.share(), NodeLogger.new(.Error, .Json))?
+        assert rel_cli_none.history_mode == .None
+        assert rel_cli_none.chain_db.ledger.enable_live_tags() == false
+        rel_cli_none.close()
+
+        let cold0_seed = aorta_keys.load_cold_skey_file(p0.cold_skey_path)?
+        defer cold0_seed.wipe()
+        let cold0_pk = aorta_crypto.ed25519_public_key(cold0_seed)?
+        let p0_kh = aorta_types.KeyHash { hash: aorta_crypto.blake2b_224(cold0_pk.bytes) }
+        let p0_addr = aorta_ledger.encode_enterprise_address(0u8, .Key(p0_kh))
+        let p1_kh = aorta_types.KeyHash { hash: parse_hash28_hex(p1.pool_id_hex, "pool1")? }
+        let p1_addr = aorta_ledger.encode_enterprise_address(0u8, .Key(p1_kh))
+
+        let tx_a = build_devnet_signed_tx(
+            aorta_types.TxId { hash: aorta_types.Hash32 { bytes: [0x11u8; 32] } },
+            0u64,
+            100_000_000_000u64,
+            2_000_000u64,
+            300_000u64,
+            p1_addr.view_of(),
+            p0_addr.view_of(),
+            1_000u64,
+            cold0_seed,
+            cold0_pk,
+        )?
+        let tx_a_id = aorta_ledger.compute_tx_id(tx_a.body)
+
+        let tx_b = build_devnet_signed_tx(
+            aorta_types.TxId { hash: aorta_types.Hash32 { bytes: [0x11u8; 32] } },
+            0u64,
+            100_000_000_000u64,
+            3_000_000u64,
+            300_000u64,
+            p1_addr.view_of(),
+            p0_addr.view_of(),
+            1_000u64,
+            cold0_seed,
+            cold0_pk,
+        )?
+        let tx_b_id = aorta_ledger.compute_tx_id(tx_b.body)
+
+        let m_a = std.sync.Shared.new_mutex(NodeMetrics.new(true))
+        defer std.sync.Shared.release_mutex(move m_a)
+        let p0_cfg_abs = std.r#test.TempDir.join(td, "p0-abs.json")?
+        std.sys.write_text(p0_cfg_abs, base_cfg)?
+        let core_a = NodeCore.open(RunArgs {
+            config_path: p0_cfg_abs.clone(),
+            validate_db: false,
+            slot_length_ms: .Some(10u64),
+            disable_peer_sync: true,
+            ..test_local_bp_run_args(p0, std.r#test.TempDir.join(td, "forge-a")?)
+        }, m_a.share(), NodeLogger.new(.Error, .Json))?
+        test_pause_ms(900u64)
+        assert core_a.on_submit_tx(6u16, tx_a.encode()) is .Ok(_)
+        let branch_a: Vec<Vec<u8>> = Vec.new()
+        let slot_cur: u64 = 1u64
+        while branch_a.len() < 2u64 && slot_cur < 40u64 {
+            let (nc, out) = core_a.on_slot_tick(aorta_types.SlotNo { raw: slot_cur })
+            core_a = move nc
+            match move out {
+                .ForgedAndAdopted { envelope_wire, .. } => branch_a.push(move envelope_wire),
+                _ => {},
+            }
+            slot_cur += 2u64
+        }
+        core_a.close()
+        assert branch_a.len() == 2u64
+
+        let m_b = std.sync.Shared.new_mutex(NodeMetrics.new(true))
+        defer std.sync.Shared.release_mutex(move m_b)
+        let core_b = NodeCore.open(RunArgs {
+            config_path: p0_cfg_abs.clone(),
+            validate_db: false,
+            slot_length_ms: .Some(10u64),
+            disable_peer_sync: true,
+            ..test_local_bp_run_args(p0, std.r#test.TempDir.join(td, "forge-b")?)
+        }, m_b.share(), NodeLogger.new(.Error, .Json))?
+        assert core_b.on_submit_tx(6u16, tx_b.encode()) is .Ok(_)
+        let branch_b: Vec<Vec<u8>> = Vec.new()
+        let slot_b: u64 = 2u64
+        while branch_b.len() < 3u64 && slot_b < 60u64 {
+            let (nc, out) = core_b.on_slot_tick(aorta_types.SlotNo { raw: slot_b })
+            core_b = move nc
+            match move out {
+                .ForgedAndAdopted { envelope_wire, .. } => branch_b.push(move envelope_wire),
+                _ => {},
+            }
+            slot_b += 2u64
+        }
+        core_b.close()
+        assert branch_b.len() == 3u64
+
+        let m_obs = std.sync.Shared.new_mutex(NodeMetrics.new(false))
+        defer std.sync.Shared.release_mutex(move m_obs)
+        let obs = NodeCore.open(RunArgs {
+            slot_length_ms: .Some(10u64),
+            ..test_relay_run_args(cfg_full_path, p0.topology_path.clone(), std.r#test.TempDir.join(td, "obs-fork")?)
+        }, m_obs.share(), NodeLogger.new(.Error, .Json))?
+        defer obs.close()
+
+        assert obs.on_inbound_block(branch_a[0u64].clone()) is .Adopted { .. }
+        assert obs.on_inbound_block(branch_a[1u64].clone()) is .Adopted { .. }
+        let seq_before_fork = obs.tip_broadcast_ring.with_mutex(|r| r.latest_seq())
+
+        assert obs.on_inbound_block(branch_b[0u64].clone()) is .StoredFork { .. }
+        assert obs.on_inbound_block(branch_b[1u64].clone()) is .StoredFork { .. }
+        let sw_out = obs.on_inbound_block(branch_b[2u64].clone())
+        assert sw_out is .Adopted { rolled_back: 2u64, .. }
+
+        let fork_evs = obs.tip_broadcast_ring.with_mutex(|r| r.events_since(seq_before_fork))
+        assert fork_evs.len() == 4u64
+        assert fork_evs[0u64].kind == .RolledBack
+        assert fork_evs[0u64].rolled_back_to == .Some(.Origin)
+        assert fork_evs[0u64].tx_ids.len() == 1u64
+        assert fork_evs[0u64].tx_ids[0u64] == tx_a_id
+        assert fork_evs[1u64].kind == .Adopted
+        assert fork_evs[2u64].kind == .Adopted
+        assert fork_evs[3u64].kind == .Adopted
+        let saw_tx_b: bool = false
+        for ev_i in 1u64..4u64 {
+            for tid in fork_evs[ev_i].tx_ids {
+                if tid == tx_b_id {
+                    saw_tx_b = true
+                }
+            }
+        }
+        assert saw_tx_b
+    }
+}

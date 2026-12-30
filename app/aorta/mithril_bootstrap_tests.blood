@@ -1,0 +1,1122 @@
+namespace aorta
+
+test "MithrilImmutableAnchor boots non-genesis slice, rejects tampered blocks, switches volatile forks, blocks forging, and recovers on restart" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("aorta_mithril_anchor")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.join(td, "devnet")?
+
+        let manifest = run_devnet_init(DevnetInitArgs {
+            out_dir: root.clone(),
+            pools: 2u64,
+            magic: aorta_types.NetworkMagic { raw: 42u32 },
+            slot_length_ms: 100u64,
+            epoch_length: 20u64,
+            slots_per_kes_period: 20u64,
+            base_port: 39600u16,
+        })?
+        let p0 = manifest.pools[0]
+        let p1 = manifest.pools[1]
+
+        let m0 = std.sync.Shared.new_mutex(NodeMetrics.new(true))
+        defer std.sync.Shared.release_mutex(move m0)
+        let bp0_args = RunArgs {
+            slot_length_ms: .Some(100u64),
+            system_start_now: true,
+            disable_peer_sync: true,
+            ..test_local_bp_run_args(p0, p0.db_path)
+        }
+        let bp0 = NodeCore.open(bp0_args, m0.share(), NodeLogger.new(.Error, .Json))?
+        let forged_chain: Vec<Vec<u8>> = Vec.new()
+        let last_slot: u64 = 0u64
+        for s in 1u64..80u64 {
+            let (next_bp0, out) = bp0.on_slot_tick(aorta_types.SlotNo { raw: s })
+            bp0 = move next_bp0
+            if out is .ForgedAndAdopted { envelope_wire, slot, .. } {
+                forged_chain.push(envelope_wire)
+                last_slot = slot.raw
+                if forged_chain.len() >= 4u64 {
+                    break
+                }
+            }
+        }
+        bp0.close()
+        assert forged_chain.len() == 4u64
+
+        let m1 = std.sync.Shared.new_mutex(NodeMetrics.new(true))
+        defer std.sync.Shared.release_mutex(move m1)
+        let bp1_args = RunArgs {
+            slot_length_ms: .Some(100u64),
+            system_start_now: true,
+            disable_peer_sync: true,
+            ..test_local_bp_run_args(p1, p1.db_path)
+        }
+        let bp1 = NodeCore.open(bp1_args, m1.share(), NodeLogger.new(.Error, .Json))?
+        assert bp1.on_inbound_block(forged_chain[0].clone()) is .Adopted { .. }
+        assert bp1.on_inbound_block(forged_chain[1].clone()) is .Adopted { .. }
+        assert bp1.on_inbound_block(forged_chain[2].clone()) is .Adopted { .. }
+        let fork_blocks: Vec<Vec<u8>> = Vec.new()
+        for s in (last_slot + 1u64)..(last_slot + 80u64) {
+            let (next_bp1, out) = bp1.on_slot_tick(aorta_types.SlotNo { raw: s })
+            bp1 = move next_bp1
+            if out is .ForgedAndAdopted { envelope_wire, .. } {
+                fork_blocks.push(envelope_wire)
+                if fork_blocks.len() >= 2u64 {
+                    break
+                }
+            }
+        }
+        bp1.close()
+        assert fork_blocks.len() == 2u64
+
+        let anchor_db = std.r#test.TempDir.join(td, "anchor-db")?
+        let imm_dir = std.path.join(anchor_db, "immutable")
+        let imm_db = aorta_storage.ImmutableDb.open(
+            imm_dir,
+            aorta_storage.ChainDbConfig.default_config().slots_per_chunk,
+        )?
+        let sb1 = stored_block_from_envelope(forged_chain[1].clone())?
+        let sb2 = stored_block_from_envelope(forged_chain[2].clone())?
+        let sb3 = stored_block_from_envelope(forged_chain[3].clone())?
+        let sb4_alt = stored_block_from_envelope(fork_blocks[1].clone())?
+        assert sb1.meta.prev_hash is .Some(_)
+        imm_db.append_block(sb1)?
+        imm_db.append_block(sb2)?
+
+        let anchor_args = RunArgs {
+            slot_length_ms: .Some(100u64),
+            system_start_now: true,
+            disable_peer_sync: true,
+            ..test_local_bp_run_args(p0, anchor_db)
+        }
+
+        let m_fail = std.sync.Shared.new_mutex(NodeMetrics.new(true))
+        defer std.sync.Shared.release_mutex(move m_fail)
+        let no_anchor_res: Result<NodeCore, NodeError> = try {
+            Result.Ok(NodeCore.open(anchor_args, m_fail.share(), NodeLogger.new(.Error, .Json))?)
+        } catch {
+            err => Result.Err(err),
+        }
+        let no_anchor_failed: bool = match move no_anchor_res {
+            .Err(.InvalidState { .. }) => true,
+            .Ok(c) => {
+                c.close()
+                false
+            }
+            .Err(_) => false,
+        }
+        assert no_anchor_failed
+
+        let mithril_dir = std.path.join(anchor_db, "mithril")
+        std.sys.Fs.make_dir_all(mithril_dir)?
+        let b2_slot_raw: u64 = match sb2.meta.point {
+            .Origin => 0u64,
+            .Block { slot, .. } => slot.raw,
+        }
+        let mstate = aorta_mithril.MithrilBootstrapState {
+            snapshot_hash: "snap_test_anchor_01",
+            epoch: 1520u64,
+            immutable_file_number: 30416u64,
+            merkle_root: "0000",
+            certificate_hash: "cert_tip",
+            genesis_certificate_hash: "cert_gen",
+            genesis_vkey_fingerprint: "fp_test",
+            chain_length: 2u64,
+            range_start: 30416u64,
+            range_end: 30416u64,
+            chunks_verified: 1u64,
+            blocks_verified: 2u64,
+            conway_blocks_imported: 2u64,
+            last_verified_slot: .Some(b2_slot_raw),
+            last_verified_hash_hex: .None,
+        }
+        let state_json = aorta_mithril.encode_bootstrap_state_json(mstate)
+        std.sys.Fs.write(std.path.join(mithril_dir, "state.json"), std.bytes.of_str(state_json))?
+
+        let env3 = aorta_codec.EraBlockEnvelope.decode(forged_chain[3].view_of())?
+        let bad_kes_blk = aorta_codec.ConwayBlock.decode(env3.block_bytes.view_of())?
+        bad_kes_blk.header.body_signature[0u64] = bad_kes_blk.header.body_signature[0u64] ^ 0xffu8
+        bad_kes_blk.header.raw_header = Vec.new()
+        let bad_kes_wire = aorta_codec.EraBlockEnvelope {
+            era: .Conway,
+            is_ebb: false,
+            block_bytes: bad_kes_blk.encode(),
+        }.encode()?
+
+        let bad_bh_blk = aorta_codec.ConwayBlock.decode(env3.block_bytes.view_of())?
+        bad_bh_blk.header.body.block_body_hash.bytes[0u64] =
+            bad_bh_blk.header.body.block_body_hash.bytes[0u64] ^ 0x55u8
+        bad_bh_blk.header.raw_header = Vec.new()
+        bad_bh_blk.header.raw_body = Vec.new()
+        let bad_bh_wire = aorta_codec.EraBlockEnvelope {
+            era: .Conway,
+            is_ebb: false,
+            block_bytes: bad_bh_blk.encode(),
+        }.encode()?
+
+        let m_anc = std.sync.Shared.new_mutex(NodeMetrics.new(true))
+        defer std.sync.Shared.release_mutex(move m_anc)
+        let anc = NodeCore.open(anchor_args, m_anc.share(), NodeLogger.new(.Error, .Json))?
+        assert anc.state_mode is .MithrilImmutableAnchor { .. }
+        assert anc.ledger.tip.point == sb2.meta.point
+        assert anc.canonical_chain.len() == 2u64
+        assert anc.chain_db.ledger.tip().point == sb2.meta.point
+
+        let (anc2, tick_out) = anc.on_slot_tick(aorta_types.SlotNo { raw: last_slot + 100u64 })
+        anc = move anc2
+        assert tick_out is .ForgeSkipped { reason: "mithril-anchor-no-ledger-snapshot", .. }
+        assert anc.on_submit_tx(6u16, Vec.new()) is .Err(_)
+
+        assert anc.on_inbound_block(bad_kes_wire) is .Rejected { reason: "kes-or-opcert-invalid" }
+        assert anc.on_inbound_block(bad_bh_wire) is .Rejected { reason: "body-hash-mismatch" }
+
+        let adopt_b3 = anc.on_inbound_block(forged_chain[3].clone())
+        assert adopt_b3 is .Adopted { rolled_back: 0u64, .. }
+        assert anc.ledger.tip.point == sb3.meta.point
+        assert anc.canonical_chain.len() == 3u64
+
+        let _s1 = anc.on_inbound_block(fork_blocks[0].clone())
+        let s2 = anc.on_inbound_block(fork_blocks[1].clone())
+        assert s2 is .Adopted { .. }
+        assert anc.ledger.tip.point == sb4_alt.meta.point
+        assert anc.canonical_chain.len() == 4u64
+        anc.close()
+
+        let m_rec = std.sync.Shared.new_mutex(NodeMetrics.new(true))
+        defer std.sync.Shared.release_mutex(move m_rec)
+        let rec = NodeCore.open(anchor_args, m_rec.share(), NodeLogger.new(.Error, .Json))?
+        assert rec.state_mode is .MithrilImmutableAnchor { .. }
+        assert rec.ledger.tip.point == sb4_alt.meta.point
+        assert rec.canonical_chain.len() == 4u64
+        rec.close()
+    }
+}
+
+test "Devnet bootstrap pools persist active stake and forge valid Conway blocks past epoch 3 (post-SNAP rollover)" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("aorta_post_ep3")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.join(td, "devnet")?
+
+        let manifest = run_devnet_init(DevnetInitArgs {
+            out_dir: root,
+            pools: 1u64,
+            magic: aorta_types.NetworkMagic { raw: 42u32 },
+            slot_length_ms: 100u64,
+            epoch_length: 10u64,
+            slots_per_kes_period: 20u64,
+            base_port: 39650u16,
+        })?
+        let p0 = manifest.pools[0]
+
+        let m = std.sync.Shared.new_mutex(NodeMetrics.new(true))
+        defer std.sync.Shared.release_mutex(move m)
+        let args = RunArgs {
+            slot_length_ms: .Some(100u64),
+            system_start_now: true,
+            disable_peer_sync: true,
+            ..test_local_bp_run_args(p0, p0.db_path)
+        }
+
+        let core = NodeCore.open(args, m.share(), NodeLogger.new(.Error, .Json))?
+        let max_supply: u64 = core.ledger.treasury.max_lovelace_supply
+        assert aorta_ledger.total_lovelace_in_ledger(core.ledger) == max_supply
+        assert core.ledger.utxos.len() == 2u64
+
+        let ep5 = aorta_forger.ledger_for_slot(core.ledger, aorta_types.SlotNo { raw: 50u64 })
+        assert ep5.current_epoch.raw == 5u64
+        assert ep5.snapshots.go.total_active_stake > 0u64
+        assert aorta_ledger.total_lovelace_in_ledger(ep5) == max_supply
+
+        let forged_count: u64 = 0u64
+        for s in 50u64..70u64 {
+            let (next_core, out) = core.on_slot_tick(aorta_types.SlotNo { raw: s })
+            core = move next_core
+            if out is .ForgedAndAdopted { .. } {
+                forged_count += 1u64
+            }
+        }
+        assert forged_count >= 2u64
+        assert core.ledger.current_epoch.raw >= 5u64
+        assert aorta_ledger.total_lovelace_in_ledger(core.ledger) == max_supply
+        core.close()
+    }
+}
+
+test "MithrilConsensusSnapshot hydrates from consensus_snapshot.cbor, enforces full 10-step Praos, forges PV-11 blocks across epoch rollover, builds exponential locators, and recovers on restart" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("aorta_mithril_cons_snap")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dev_root = std.r#test.TempDir.join(td, "devnet")?
+
+        let dev = run_devnet_init(DevnetInitArgs {
+            out_dir: dev_root,
+            pools: 2u64,
+            magic: aorta_types.DEVNET_MAGIC,
+            slot_length_ms: 100u64,
+            epoch_length: 20u64,
+            slots_per_kes_period: 10u64,
+            base_port: 39750u16,
+        })?
+        let p0 = dev.pools[0].clone()
+        let p1 = dev.pools[1].clone()
+
+        let m_gen = std.sync.Shared.new_mutex(NodeMetrics.new(true))
+        defer std.sync.Shared.release_mutex(move m_gen)
+        let gen_args = RunArgs {
+            slot_length_ms: .Some(100u64),
+            system_start_now: true,
+            disable_peer_sync: true,
+            ..test_local_bp_run_args(p0, p0.db_path)
+        }
+        let gen_core = NodeCore.open(gen_args, m_gen.share(), NodeLogger.new(.Error, .Json))?
+        gen_core.ledger.pparams.protocol_version = aorta_types.ProtocolVersion { major: 11u64, minor: 0u64 }
+        gen_core.ledger.pparams.max_block_body_size = 90_112u64
+        gen_core.ledger.praos_params.max_block_body_size = 90_112u64
+
+        let b0_wire: Option<Vec<u8>> = .None
+        let b1_wire: Option<Vec<u8>> = .None
+        let snap_ledger_opt: Option<aorta_ledger.LedgerState> = .None
+        for s in 1u64..18u64 {
+            let (next_core, out) = gen_core.on_slot_tick(aorta_types.SlotNo { raw: s })
+            gen_core = move next_core
+            if out is .ForgedAndAdopted { .. } {
+                let last_hash = gen_core.canonical_chain[gen_core.canonical_chain.len() - 1u64].hash
+                let wire = gen_core.volatile_envelopes.get_cloned(last_hash)
+                if b0_wire is .None {
+                    b0_wire = wire
+                    snap_ledger_opt = .Some(gen_core.ledger.clone())
+                } else if b1_wire is .None {
+                    b1_wire = wire
+                    break
+                }
+            }
+        }
+        let .Some(snap_ledger) = snap_ledger_opt else { assert false; gen_core.close(); return }
+        let .Some(b1_raw) = b1_wire else { assert false; gen_core.close(); return }
+        let .Block { slot: snap_slot, hash: snap_hash } = snap_ledger.tip.point else {
+            assert false
+            gen_core.close()
+            return
+        }
+        let snap_block_no = snap_ledger.tip.block_no.raw
+
+        let gen_locs = gen_core.chain_locator_points()
+        assert gen_locs.len() >= 2u64
+        assert gen_locs[gen_locs.len() - 1u64] == .Origin
+
+        let csnap = test_consensus_snapshot_from_ledger(
+            snap_ledger,
+            "snap-preview-pv11-test",
+            "avk-fp-test",
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            .None,
+            snap_block_no,
+            snap_hash,
+        )
+        gen_core.close()
+
+        let snap_db = std.r#test.TempDir.join(td, "snap-bp-db")?
+        std.sys.Fs.make_dir_all(snap_db)?
+        aorta_mithril.save_consensus_snapshot(snap_db, csnap)?
+        append_immutable_raw_blocks(snap_db, [b1_raw])?
+
+        let m_snap = std.sync.Shared.new_mutex(NodeMetrics.new(true))
+        defer std.sync.Shared.release_mutex(move m_snap)
+        let snap_args = RunArgs {
+            slot_length_ms: .Some(100u64),
+            system_start_now: true,
+            disable_peer_sync: true,
+            ..test_local_bp_run_args(p1, snap_db)
+        }
+        let core = NodeCore.open(snap_args, m_snap.share(), NodeLogger.new(.Error, .Json))?
+        assert core.state_mode is .MithrilConsensusSnapshot {
+            protocol_version: aorta_types.ProtocolVersion { major: 11u64, minor: 0u64 },
+            ..
+        }
+        assert core.ledger.mode == .ConsensusSnapshot
+        assert core.ledger.pparams.protocol_version == aorta_types.ProtocolVersion { major: 11u64, minor: 0u64 }
+        assert core.ledger.praos_params.max_block_body_size == 90_112u64
+        assert core.ledger.tip.block_no.raw == snap_block_no + 1u64
+
+        let snap_locs = core.chain_locator_points()
+        assert snap_locs.len() >= 2u64
+        assert snap_locs[snap_locs.len() - 1u64] == .Origin
+        for li in 0u64..(snap_locs.len() - 1u64) {
+            assert snap_locs[li] is .Block { .. }
+        }
+
+        assert core.on_submit_tx(6u16, [0x80u8]) is .Err(_)
+
+        let forged_ep0: u64 = 0u64
+        let forged_ep1: u64 = 0u64
+        let forged_wires: Vec<Vec<u8>> = Vec.new()
+        let start_slot: u64 = match core.ledger.tip.point {
+            .Block { slot, .. } => slot.raw + 1u64,
+            .Origin => 1u64,
+        }
+        for s in start_slot..40u64 {
+            let (next_core, out) = core.on_slot_tick(aorta_types.SlotNo { raw: s })
+            core = move next_core
+            if out is .ForgedAndAdopted { slot: fs, header_hash: fh, tx_count, .. } {
+                assert tx_count == 0u64
+                if core.volatile_envelopes.get_cloned(fh) is .Some(env_raw) {
+                    forged_wires.push(env_raw)
+                }
+                if fs.raw < 20u64 {
+                    forged_ep0 += 1u64
+                } else {
+                    forged_ep1 += 1u64
+                }
+            }
+        }
+        let tip_before_restart = core.ledger.tip
+        core.close()
+
+        assert forged_ep0 + forged_ep1 >= 2u64
+        assert forged_ep1 >= 1u64
+        assert forged_wires.len() == forged_ep0 + forged_ep1
+        for env_raw in forged_wires {
+            let dec_env = aorta_codec.EraBlockEnvelope.decode(env_raw.view_of())?
+            let dec_blk = aorta_codec.ConwayBlock.decode(dec_env.block_bytes.view_of())?
+            assert dec_blk.header.body.protocol_version == aorta_types.ProtocolVersion { major: 11u64, minor: aorta_forger.CIP_0203_AORTA_MINOR_VERSION }
+        }
+
+        let m_rec = std.sync.Shared.new_mutex(NodeMetrics.new(true))
+        defer std.sync.Shared.release_mutex(move m_rec)
+        let rec = NodeCore.open(snap_args, m_rec.share(), NodeLogger.new(.Error, .Json))?
+        assert rec.state_mode is .MithrilConsensusSnapshot { .. }
+        assert rec.ledger.tip == tip_before_restart
+        rec.close()
+    }
+}
+
+test "MithrilFullLedger hydrates disk-backed UTxO/account/DRep bases, admits & forges txs spending base and overlay UTxOs, and recovers tombstones on restart" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("aorta_mithril_full_ledger")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dev_root = std.r#test.TempDir.join(td, "devnet")?
+
+        let dev = run_devnet_init(DevnetInitArgs {
+            out_dir: dev_root,
+            pools: 2u64,
+            magic: aorta_types.DEVNET_MAGIC,
+            slot_length_ms: 100u64,
+            epoch_length: 20u64,
+            slots_per_kes_period: 10u64,
+            base_port: 39810u16,
+        })?
+        let p0 = dev.pools[0].clone()
+        let p1 = dev.pools[1].clone()
+
+        let cold0_seed = aorta_keys.load_cold_skey_file(p0.cold_skey_path)?
+        defer cold0_seed.wipe()
+        let cold0_pk = aorta_crypto.ed25519_public_key(cold0_seed)?
+        let p0_kh = aorta_types.KeyHash { hash: aorta_crypto.blake2b_224(cold0_pk.bytes) }
+        let p0_addr = aorta_ledger.encode_enterprise_address(0u8, .Key(p0_kh))
+        let p1_kh = aorta_types.KeyHash { hash: parse_hash28_hex(p1.pool_id_hex, "pool1")? }
+        let p1_addr = aorta_ledger.encode_enterprise_address(0u8, .Key(p1_kh))
+
+        let m_gen = std.sync.Shared.new_mutex(NodeMetrics.new(true))
+        defer std.sync.Shared.release_mutex(move m_gen)
+        let gen_args = RunArgs {
+            slot_length_ms: .Some(100u64),
+            system_start_now: true,
+            disable_peer_sync: true,
+            ..test_local_bp_run_args(p0, p0.db_path)
+        }
+        let gen_core = NodeCore.open(gen_args, m_gen.share(), NodeLogger.new(.Error, .Json))?
+        gen_core.ledger.pparams.protocol_version = aorta_types.ProtocolVersion { major: 11u64, minor: 0u64 }
+        gen_core.ledger.pparams.max_block_body_size = 90_112u64
+        gen_core.ledger.praos_params.max_block_body_size = 90_112u64
+
+        let b0_wire: Option<Vec<u8>> = .None
+        let b1_wire: Option<Vec<u8>> = .None
+        let snap_ledger_opt: Option<aorta_ledger.LedgerState> = .None
+        for s in 1u64..18u64 {
+            let (next_core, out) = gen_core.on_slot_tick(aorta_types.SlotNo { raw: s })
+            gen_core = move next_core
+            if out is .ForgedAndAdopted { .. } {
+                let last_hash = gen_core.canonical_chain[gen_core.canonical_chain.len() - 1u64].hash
+                let wire = gen_core.volatile_envelopes.get_cloned(last_hash)
+                if b0_wire is .None {
+                    b0_wire = wire
+                    snap_ledger_opt = .Some(gen_core.ledger.clone())
+                } else if b1_wire is .None {
+                    b1_wire = wire
+                    break
+                }
+            }
+        }
+        let .Some(snap_ledger) = snap_ledger_opt else { assert false; gen_core.close(); return }
+        let .Some(b1_raw) = b1_wire else { assert false; gen_core.close(); return }
+        let .Block { slot: snap_slot, hash: snap_hash } = snap_ledger.tip.point else {
+            assert false
+            gen_core.close()
+            return
+        }
+        let snap_block_no = snap_ledger.tip.block_no.raw
+        gen_core.close()
+
+        let snap_db = std.r#test.TempDir.join(td, "full-snap-bp-db")?
+        let ledger_dir = std.path.join(snap_db, "ledger")
+        std.sys.Fs.make_dir_all(ledger_dir)?
+
+        let utxo_sha = aorta_types.Hash32 { bytes: [0xbbu8; 32] }
+        let state_sha = aorta_types.Hash32 { bytes: [0xaau8; 32] }
+        let base_txid_1 = aorta_types.TxId { hash: aorta_types.Hash32 { bytes: [0x11u8; 32] } }
+        let base_txid_2 = aorta_types.TxId { hash: aorta_types.Hash32 { bytes: [0x22u8; 32] } }
+        let base_txid_3 = aorta_types.TxId { hash: aorta_types.Hash32 { bytes: [0x33u8; 32] } }
+
+        let k1 = aorta_codec.encode_mempack_txin(aorta_codec.TxInput { tx_id: base_txid_1, index: 0u64 })?
+        let k2 = aorta_codec.encode_mempack_txin(aorta_codec.TxInput { tx_id: base_txid_2, index: 0u64 })?
+        let k3 = aorta_codec.encode_mempack_txin(aorta_codec.TxInput { tx_id: base_txid_3, index: 0u64 })?
+        let v1 = test_encode_mempack_ada_txout(p0_addr.view_of(), 50_000_000_000u64)
+        let v2 = test_encode_mempack_ada_txout(p1_addr.view_of(), 25_000_000_000u64)
+        let v3 = test_encode_mempack_ada_txout(p0_addr.view_of(), 10_000_000_000u64)
+        let ub_meta = write_sorted_base(
+            ledger_dir,
+            "utxo_base",
+            snap_slot.raw,
+            34u32,
+            utxo_sha,
+            [
+                (p31_bytes_to_vec(k1), v1, 50_000_000_000u64),
+                (p31_bytes_to_vec(k2), v2, 25_000_000_000u64),
+                (p31_bytes_to_vec(k3), v3, 10_000_000_000u64),
+            ],
+        )?
+        assert ub_meta.entry_count == 3u64
+        assert ub_meta.total_lovelace == 85_000_000_000u64
+
+        let acct0_k = aorta_ledger.encode_credential_key29(.Key(p0_kh))
+        let acct0_v = aorta_ledger.encode_stake_account(aorta_ledger.StakeAccount {
+            registered: true,
+            deposit: aorta_types.Coin { lovelace: 2_000_000u64 },
+            reward_balance: aorta_types.Coin { lovelace: 0u64 },
+            delegated_pool: .None,
+            delegated_drep: .Some(.AlwaysAbstain),
+        })
+        let ab_meta = write_sorted_base_single(
+            ledger_dir,
+            "acct_base",
+            snap_slot.raw,
+            29u32,
+            state_sha,
+            acct0_k,
+            acct0_v.view_of(),
+            0u64,
+        )?
+        assert ab_meta.entry_count == 1u64
+
+        let empty_bases: Vec<(Vec<u8>, Vec<u8>, u64)> = Vec.new()
+        let db_meta = write_sorted_base(ledger_dir, "drep_base", snap_slot.raw, 29u32, state_sha, empty_bases.view_of())?
+        assert db_meta.entry_count == 0u64
+
+        let csnap = test_consensus_snapshot_from_ledger(
+            snap_ledger,
+            "snap-preview-full-utxo-test",
+            "avk-fp-full",
+            state_sha.hex(),
+            .None,
+            snap_block_no,
+            snap_hash,
+        )
+        let fsnap = test_full_snapshot_from_ledger(
+            snap_ledger,
+            move csnap,
+            utxo_sha.hex(),
+            ub_meta,
+            ab_meta,
+            db_meta,
+            0u64,
+            0u64,
+        )
+        aorta_mithril.save_full_snapshot(snap_db, fsnap)?
+        append_immutable_raw_blocks(snap_db, [b1_raw])?
+
+        let m_snap = std.sync.Shared.new_mutex(NodeMetrics.new(true))
+        defer std.sync.Shared.release_mutex(move m_snap)
+        let snap_args = RunArgs {
+            slot_length_ms: .Some(100u64),
+            system_start_now: true,
+            disable_peer_sync: true,
+            ..test_local_bp_run_args(p1, snap_db)
+        }
+        let tx1 = build_devnet_signed_tx(
+            base_txid_1,
+            0u64,
+            50_000_000_000u64,
+            10_000_000_000u64,
+            500_000u64,
+            p1_addr.view_of(),
+            p0_addr.view_of(),
+            10_000u64,
+            cold0_seed,
+            cold0_pk,
+        )?
+        let tx1_raw = tx1.encode()
+        let tx1_conflict = build_devnet_signed_tx(
+            base_txid_1,
+            0u64,
+            50_000_000_000u64,
+            5_000_000_000u64,
+            500_000u64,
+            p1_addr.view_of(),
+            p0_addr.view_of(),
+            10_000u64,
+            cold0_seed,
+            cold0_pk,
+        )?
+        let tx1_conflict_raw = tx1_conflict.encode()
+
+        let core = NodeCore.open(snap_args, m_snap.share(), NodeLogger.new(.Error, .Json))?
+        assert core.state_mode is .MithrilFullLedger { utxo_base_count: 3u64, .. }
+        assert core.ledger.mode == .DiskBackedFull
+        assert core.ledger.utxos.is_empty()
+        assert core.ledger.live_utxo_count() == 3u64
+        assert core.ledger.tip.block_no.raw == snap_block_no + 1u64
+
+        let q_enc = cbor.Encoder.new()
+        q_enc.text(LOCAL_QUERY_UTXO_COUNT)
+        let q_resp = core.on_local_query_for_version(q_enc.finish().view_of(), 2u8)
+        let q_cnt_res: Result<u64, cbor.Error> = try {
+            let q_dec = cbor.Decoder.new(q_resp.view_of(), cbor.Options.standard())?
+            Result.Ok(q_dec.u64(q_resp.view_of())?)
+        } catch {
+            e => Result.Err(e),
+        }
+        assert q_cnt_res == .Ok(3u64)
+
+        let sub1 = core.on_submit_tx(6u16, tx1_raw)
+        let .Ok(tx1_id) = sub1 else { assert false; core.close(); return }
+        assert core.mempool.len() == 1u64
+
+        assert core.on_submit_tx(6u16, tx1_conflict_raw) is .Err(_)
+
+        let cur_s: u64 = match core.ledger.tip.point {
+            .Block { slot, .. } => slot.raw + 1u64,
+            .Origin => 1u64,
+        }
+        let forged_tx1: bool = false
+        for s in cur_s..(cur_s + 25u64) {
+            let (next_core, out) = core.on_slot_tick(aorta_types.SlotNo { raw: s })
+            core = move next_core
+            if out is .ForgedAndAdopted { tx_count, .. } {
+                assert tx_count == 1u64
+                forged_tx1 = true
+                cur_s = s + 1u64
+                break
+            }
+        }
+        assert forged_tx1
+        assert core.mempool.is_empty()
+        assert core.ledger.utxos.is_empty()
+        assert core.ledger.live_utxo_count() == 4u64
+
+        let tx2_res: Result<aorta_codec.ConwayTx, aorta_crypto.CryptoError> = try {
+            Result.Ok(build_devnet_signed_tx(
+                tx1_id,
+                1u64,
+                39_999_500_000u64,
+                5_000_000_000u64,
+                500_000u64,
+                p1_addr.view_of(),
+                p0_addr.view_of(),
+                10_000u64,
+                cold0_seed,
+                cold0_pk,
+            )?)
+        } catch {
+            e => Result.Err(e),
+        }
+        let .Ok(tx2) = tx2_res else { assert false; core.close(); return }
+        let sub2 = core.on_submit_tx(6u16, tx2.encode())
+        let .Ok(tx2_id) = sub2 else { assert false; core.close(); return }
+
+        let forged_tx2: bool = false
+        for s in cur_s..(cur_s + 25u64) {
+            let (next_core, out) = core.on_slot_tick(aorta_types.SlotNo { raw: s })
+            core = move next_core
+            if out is .ForgedAndAdopted { tx_count, .. } {
+                assert tx_count == 1u64
+                forged_tx2 = true
+                break
+            }
+        }
+        assert forged_tx2
+        assert core.mempool.is_empty()
+        assert core.ledger.utxos.is_empty()
+        assert core.ledger.live_utxo_count() == 5u64
+        let tip_before_restart = core.ledger.tip
+        core.close()
+
+        let tx3 = build_devnet_signed_tx(
+            tx2_id,
+            1u64,
+            34_999_000_000u64,
+            4_000_000_000u64,
+            500_000u64,
+            p1_addr.view_of(),
+            p0_addr.view_of(),
+            10_000u64,
+            cold0_seed,
+            cold0_pk,
+        )?
+        let tx3_raw = tx3.encode()
+
+        let m_rec = std.sync.Shared.new_mutex(NodeMetrics.new(true))
+        defer std.sync.Shared.release_mutex(move m_rec)
+        let rec = NodeCore.open(snap_args, m_rec.share(), NodeLogger.new(.Error, .Json))?
+        assert rec.state_mode is .MithrilFullLedger { utxo_base_count: 3u64, .. }
+        assert rec.ledger.tip == tip_before_restart
+        assert rec.ledger.utxos.is_empty()
+        assert rec.ledger.live_utxo_count() == 5u64
+
+        assert rec.on_submit_tx(6u16, tx1_raw) is .Err(_)
+
+        assert rec.on_submit_tx(6u16, tx3_raw) is .Ok(_)
+        rec.close()
+    }
+}
+
+priv struct MockAggState {
+    pub epoch: u64,
+    pub epoch_settings_json: str,
+    pub proto_cfg_json: str,
+    pub reg_bodies: Vec<str>,
+    pub sig_bodies: Vec<str>,
+}
+
+priv fn mock_agg_extract_json_str(raw: str, key: str) -> Option<str> {
+    let doc = match (try std.json.Doc.parse_bytes(std.bytes.of_str(raw).view_of())) {
+        .Ok(d) => d,
+        .Err(_) => return .None,
+    }
+    let root = doc.root()
+    let .Some(node) = root.get(key) else { return .None }
+    node.as_str()
+}
+
+priv fn mock_agg_promote_registered(
+    st_d: std.sync.Shared<std.sync.Mutex<MockAggState>>,
+) {
+    let reg_body_opt: Option<str> = st_d.with_mutex(|st| {
+        if st.reg_bodies.is_empty() {
+            .None
+        } else {
+            .Some(st.reg_bodies[0].clone())
+        }
+    })
+    if reg_body_opt is .Some(rb) {
+        match (
+            mock_agg_extract_json_str(rb, "party_id"),
+            mock_agg_extract_json_str(rb, "verification_key"),
+        ) {
+            (.Some(pid_s), .Some(vk_s)) => {
+                st_d.with_mutex(|mut st| {
+                    st.epoch = 2u64
+                    st.epoch_settings_json = "{\"epoch\":2,\"current_signers\":[{\"party_id\":\"${pid_s}\",\"verification_key\":\"${vk_s}\"}],\"next_signers\":[{\"party_id\":\"${pid_s}\",\"verification_key\":\"${vk_s}\"}]}"
+                })
+            }
+            _ => {}
+        }
+    }
+}
+
+priv layer TestNodeSignerHttp(state: std.sync.Shared<std.sync.Mutex<MockAggState>>): aorta_mithril.MithrilHttp {
+    fn get(url: str, _max_bytes: u64) -> Vec<u8> fails { aorta_mithril.MithrilError } {
+        let body: str = state.with_mutex(|st| {
+            if url.ends_with("/epoch-settings") {
+                st.epoch_settings_json.clone()
+            } else if url.contains("/protocol-configuration/") {
+                st.proto_cfg_json.clone()
+            } else {
+                ""
+            }
+        })
+        if body.is_empty() {
+            fail aorta_mithril.MithrilError.HttpStatus { url: url.clone(), status: 404u16 }
+        }
+        std.bytes.of_str(body)
+    }
+
+    fn post_json(url: str, json_body: str, _max_bytes: u64) -> (u16, Vec<u8>) fails { aorta_mithril.MithrilError } {
+        state.with_mutex(|mut st| {
+            if url.ends_with("/register-signer") {
+                st.reg_bodies.push(json_body.clone())
+            } else if url.ends_with("/register-signatures") {
+                st.sig_bodies.push(json_body.clone())
+            }
+        })
+        (201u16, Vec.new())
+    }
+
+    fn open_stream(url: str, _max_bytes: u64, _total_ms: u64, _idle_ms: u64) -> aorta_mithril.MithrilBodyStream fails { aorta_mithril.MithrilError } {
+        fail aorta_mithril.MithrilError.Transport { url: url.clone(), message: "unused" }
+    }
+
+    fn read_stream(mut _stream: aorta_mithril.MithrilBodyStream, _max_chunk: u64) -> (Vec<u8>, bool) fails { aorta_mithril.MithrilError } {
+        fail aorta_mithril.MithrilError.Transport { url: "", message: "unused" }
+    }
+
+    fn close_stream(move stream: aorta_mithril.MithrilBodyStream) {
+        provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+            stream.close_quiet()
+        }
+    }
+}
+
+test "Live node background Mithril SPO signer registers via local keys and remote KES agent and updates metrics" {
+    let agg_url = "https://agg.local.test/aggregator"
+    let proto_cfg = "{\"protocol_parameters\":{\"k\":1,\"m\":10,\"phi_f\":1.0},\"available_signed_entity_types\":[\"MithrilStakeDistribution\",\"CardanoStakeDistribution\"]}"
+    let agg_state = std.sync.Shared.new_mutex(MockAggState {
+        epoch: 0u64,
+        epoch_settings_json: "{\"epoch\":0,\"current_signers\":[],\"next_signers\":[]}",
+        proto_cfg_json: proto_cfg,
+        reg_bodies: Vec.new(),
+        sig_bodies: Vec.new(),
+    })
+    defer std.sync.Shared.release_mutex(move agg_state)
+    let layer_st = agg_state.share()
+    defer std.sync.Shared.release_mutex(move layer_st)
+
+    provide {
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        TestNodeSignerHttp(layer_st),
+    } {
+        let td = std.r#test.TempDir.with_prefix("ms")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.join(td, "d")?
+        let kes_sock = std.r#test.TempDir.join(td, "k.s")?
+        let manifest = run_devnet_init(DevnetInitArgs {
+            out_dir: root,
+            pools: 1u64,
+            magic: aorta_types.NetworkMagic { raw: 42u32 },
+            slot_length_ms: 60u64,
+            epoch_length: 16u64,
+            slots_per_kes_period: 20u64,
+            base_port: 39810u16,
+        })?
+        let p0 = manifest.pools[0]
+
+        let metrics_port_out = std.sync.Atomic.new(0u64)
+        let node_stop = std.sync.Atomic.new(0u64)
+        let run_args = RunArgs {
+            metrics_addr: .Some("127.0.0.1:0"),
+            validate_db: false,
+            slot_length_ms: .Some(60u64),
+            system_start_now: true,
+            disable_peer_sync: true,
+            mithril_signer_aggregator_url: .Some(agg_url.clone()),
+            mithril_signer_interval_ms: 100u64,
+            ..test_local_bp_run_args(p0, p0.db_path)
+        }
+
+        let local_status_ok = std.sync.Atomic.new(0u64)
+        let res_local: Result<NodeRunSummary, NodeError> = scope {
+            let driver = fork {
+                let st_d = agg_state.share()
+                defer std.sync.Shared.release_mutex(move st_d)
+                let wait_port = 0u16
+                for _ in 0u64..1500u64 {
+                    let mp = metrics_port_out.load(.Acquire)
+                    if mp > 0u64 {
+                        wait_port = mp.to_u16()
+                        break
+                    }
+                    let _ = worker_sleep_ms(20i64)
+                }
+                let _en = wait_for_http_contains(wait_port, "/metrics", "aorta_mithril_signer_enabled 1", 30_000u64)
+                let _reg = wait_for_http_contains(wait_port, "/metrics", "aorta_mithril_signer_registrations_total 1", 30_000u64)
+                mock_agg_promote_registered(st_d)
+                let _sigs = wait_for_http_contains(wait_port, "/metrics", "aorta_mithril_signer_signatures_total 2", 30_000u64)
+                let status_res: Result<str, NodeError> = try {
+                    Result.Ok(http_get_once(wait_port, "/api/status")?)
+                } catch {
+                    err => Result.Err(err),
+                }
+                if status_res is .Ok(s) && s.contains("\"mithril_signer\":{\"enabled\":true") {
+                    local_status_ok.store(1u64, .Release)
+                }
+                node_stop.store(1u64, .Release)
+            }
+            let out: Result<NodeRunSummary, NodeError> = try {
+                Result.Ok(run_node_with_mithril_signer(run_args, node_stop, metrics_port_out)?)
+            } catch {
+                err => Result.Err(err),
+            }
+            std.tasks.Task.join_ok(move driver)
+            out
+        }
+        let .Ok(summary) = res_local else { assert false; return }
+        assert local_status_ok.load(.Acquire) == 1u64
+        let (reg_n, sig_n) = agg_state.with_mutex(|st| (st.reg_bodies.len(), st.sig_bodies.len()))
+        assert reg_n >= 1u64
+        assert sig_n == 2u64
+        assert summary.metrics.mithril_signer_registrations_total >= 1u64
+        assert summary.metrics.mithril_signer_signatures_total == 2u64
+        let state_path = std.path.join(std.path.join(p0.db_path, "mithril"), "signer_state.json")
+        assert std.sys.Fs.exists(state_path)?
+        let st_meta = std.sys.Fs.stat(state_path)?
+        assert (st_meta.mode & 63u16) == 0u16
+
+        let remote_db = std.r#test.TempDir.join(td, "remote-db")?
+        std.sys.Fs.make_dir_all(remote_db)?
+        agg_state.with_mutex(|mut st| {
+            st.epoch = 0u64
+            st.epoch_settings_json = "{\"epoch\":0,\"current_signers\":[],\"next_signers\":[]}"
+            st.reg_bodies = Vec.new()
+            st.sig_bodies = Vec.new()
+        })
+        let metrics_port_out2 = std.sync.Atomic.new(0u64)
+        let node_stop2 = std.sync.Atomic.new(0u64)
+        let remote_args = RunArgs {
+            metrics_addr: .Some("127.0.0.1:0"),
+            validate_db: false,
+            slot_length_ms: .Some(60u64),
+            system_start_now: true,
+            disable_peer_sync: true,
+            mithril_signer_aggregator_url: .Some(agg_url),
+            mithril_signer_interval_ms: 100u64,
+            ..test_bp_run_args(
+                p0.config_path,
+                p0.topology_path,
+                remote_db,
+                .RemoteKesAgent {
+                    agent_socket: kes_sock.clone(),
+                    vrf_skey_path: p0.vrf_skey_path.clone(),
+                    opcert_path: p0.opcert_path.clone(),
+                    cold_vkey_path: p0.cold_vkey_path.clone(),
+                },
+            )
+        }
+        let remote_summary = with_background_kes_agent<NodeRunSummary, NodeError>(
+            kes_sock,
+            p0.opcert_path,
+            p0.kes_skey_path,
+            |_ks| {
+                scope {
+                    let driver2 = fork {
+                        let wait_port = 0u16
+                        for _ in 0u64..1500u64 {
+                            let mp = metrics_port_out2.load(.Acquire)
+                            if mp > 0u64 {
+                                wait_port = mp.to_u16()
+                                break
+                            }
+                            let _ = worker_sleep_ms(20i64)
+                        }
+                        let _reg = wait_for_http_contains(wait_port, "/metrics", "aorta_mithril_signer_registrations_total 1", 30_000u64)
+                        node_stop2.store(1u64, .Release)
+                    }
+                    let out_res: Result<NodeRunSummary, NodeError> = try {
+                        Result.Ok(run_node_with_mithril_signer(remote_args, node_stop2, metrics_port_out2)?)
+                    } catch {
+                        err => Result.Err(err),
+                    }
+                    std.tasks.Task.join_ok(move driver2)
+                    out_res?
+                }
+            },
+        )?
+        let remote_reg_n = agg_state.with_mutex(|st| st.reg_bodies.len())
+        assert remote_reg_n >= 1u64
+        assert remote_summary.metrics.mithril_signer_registrations_total >= 1u64
+    }
+}
+
+test "Post-Byron Mithril SlotClock restores Shelley start offset and legacy Full DB stays in-memory" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("aorta_post_byron_clk")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.join(td, "devnet")?
+        let manifest = run_devnet_init(DevnetInitArgs {
+            out_dir: root,
+            pools: 1u64,
+            magic: aorta_types.NetworkMagic { raw: 764_824_073u32 },
+            slot_length_ms: 1_000u64,
+            epoch_length: 432_000u64,
+            slots_per_kes_period: 129_600u64,
+            base_port: 39_890u16,
+        })?
+        let p0 = manifest.pools[0]
+        let cfg = NodeConfig.load_file(p0.config_path)?
+        cfg.shelley_start_epoch = .None
+        let loaded = load_geneses(cfg)?
+        loaded.byron = .Some(aorta_codec.ByronGenesis {
+            max_tx_size: 65_536u64,
+            fee_summand_nano: 155_381_000_000_000u64,
+            fee_multiplier_nano: 43_946_000_000u64,
+            ..test_byron_genesis(764_824_073u64, 2_160u64, 1_506_203_091i64, false)
+        })
+        let base_clk = SlotClock.from_config_and_geneses_with_overrides(cfg, loaded, .None, .None)?
+        assert base_clk.shelley_start_slot == 0u64
+        let mn_clk = ensure_post_byron_slot_clock(base_clk, cfg, loaded, 206_827_562u64, 676u64)
+        assert mn_clk.shelley_start_slot == 4_492_800u64
+        assert mn_clk.shelley_start_epoch == 208u64
+        let mn_led = aorta_ledger.LedgerState.from_geneses(loaded.shelley, loaded.alonzo, loaded.conway)?
+        sync_ledger_slot_clock(mut mn_led, mn_clk)
+        let test_slot = aorta_types.SlotNo { raw: 206_827_562u64 }
+        let mn_ms = aorta_ledger.ledger_slot_to_posix_ms(mn_led, test_slot)
+        let base_ms = std.bigint.BigInt.from_i64(mn_led.system_start_ms)
+            .add(std.bigint.BigInt.from_u64(test_slot.raw).mul(std.bigint.BigInt.from_u64(mn_led.slot_length_ms)))
+        let expected_mn_delta = std.bigint.BigInt.from_u64(4_492_800u64)
+            .mul(std.bigint.BigInt.from_u64(19_000u64))
+        assert mn_ms == base_ms.add(expected_mn_delta)
+
+        let pp_loaded = load_geneses(cfg)?
+        pp_loaded.shelley.network_magic = aorta_types.NetworkMagic { raw: 1u32 }
+        pp_loaded.byron = .Some(aorta_codec.ByronGenesis {
+            max_tx_size: 65_536u64,
+            fee_summand_nano: 155_381_000_000_000u64,
+            fee_multiplier_nano: 43_946_000_000u64,
+            ..test_byron_genesis(1u64, 2_160u64, 1_654_041_600i64, true)
+        })
+        let pp_base_clk = SlotClock.from_config_and_geneses_with_overrides(cfg, pp_loaded, .None, .None)?
+        assert pp_base_clk.shelley_start_slot == 0u64
+        let pp_clk = ensure_post_byron_slot_clock(pp_base_clk, cfg, pp_loaded, 142_708_135u64, 334u64)
+        assert pp_clk.shelley_start_slot == 86_400u64
+        assert pp_clk.shelley_start_epoch == 4u64
+        let pp_led = aorta_ledger.LedgerState.from_geneses(pp_loaded.shelley, pp_loaded.alonzo, pp_loaded.conway)?
+        sync_ledger_slot_clock(mut pp_led, pp_clk)
+        let pp_slot = aorta_types.SlotNo { raw: 142_708_135u64 }
+        let pp_ms = aorta_ledger.ledger_slot_to_posix_ms(pp_led, pp_slot)
+        let pp_base_ms = std.bigint.BigInt.from_i64(pp_led.system_start_ms)
+            .add(std.bigint.BigInt.from_u64(pp_slot.raw).mul(std.bigint.BigInt.from_u64(pp_led.slot_length_ms)))
+        let expected_pp_delta = std.bigint.BigInt.from_u64(86_400u64)
+            .mul(std.bigint.BigInt.from_u64(19_000u64))
+        assert pp_ms == pp_base_ms.add(expected_pp_delta)
+
+        let legacy_db = std.r#test.TempDir.join(td, "legacy_full_db")?
+        {
+            let ldb = aorta_storage.ChainDb.open(legacy_db, aorta_storage.ChainDbConfig.default_config())?
+            defer ldb.close_quiet()
+            let dummy_pt = aorta_types.Point.Block {
+                slot: aorta_types.SlotNo { raw: 10u64 },
+                hash: aorta_types.Hash32 { bytes: [0x42u8; 32] },
+            }
+            ldb.apply_ledger_delta(aorta_storage.LedgerBlockDelta {
+                point: dummy_pt,
+                block_no: aorta_types.BlockNo { raw: 1u64 },
+                spent: Vec.new(),
+                created: Vec.new(),
+                pool_updates: Vec.new(),
+                new_epoch_state: .None,
+            })?
+            assert ldb.ledger.utxo_base_meta().is_none()
+            assert (aorta_storage.read_ledger_checkpoint(ldb.ledger.dir())?).is_none()
+        }
+
+        let m_leg = std.sync.Shared.new_mutex(NodeMetrics.new(false))
+        defer std.sync.Shared.release_mutex(move m_leg)
+        let reopened = NodeCore.open(
+            test_relay_run_args(p0.config_path, p0.topology_path, legacy_db),
+            m_leg.share(),
+            NodeLogger.new(.Error, .Json),
+        )?
+        defer reopened.close()
+        assert reopened.ledger.mode == .Full
+    }
+}
+
+test "hydrate_consensus_snapshot clears era_history so Mithril SlotClock stays intact and dashboard renders Byron 1.0" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("aorta_mithril_eh")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.join(td, "devnet")?
+        let manifest = run_devnet_init(DevnetInitArgs {
+            out_dir: root,
+            pools: 1u64,
+            magic: aorta_types.NetworkMagic { raw: 764_824_073u32 },
+            slot_length_ms: 1_000u64,
+            epoch_length: 432_000u64,
+            slots_per_kes_period: 129_600u64,
+            base_port: 39_910u16,
+        })?
+        let p0 = manifest.pools[0]
+        let cfg = NodeConfig.load_file(p0.config_path)?
+        cfg.shelley_start_epoch = .None
+        let loaded = load_geneses(cfg)?
+        loaded.byron = .Some(aorta_codec.ByronGenesis {
+            max_tx_size: 65_536u64,
+            fee_summand_nano: 155_381_000_000_000u64,
+            fee_multiplier_nano: 43_946_000_000u64,
+            ..test_byron_genesis(764_824_073u64, 2_160u64, 1_506_203_091i64, false)
+        })
+        let mn_led = aorta_ledger.LedgerState.from_geneses(loaded.shelley, loaded.alonzo, loaded.conway)?
+        assert !mn_led.era_history.is_empty()
+        let cseed = aorta_ledger.ConsensusSnapshotSeed {
+            tip: aorta_types.Tip {
+                point: aorta_types.Point.Block {
+                    slot: aorta_types.SlotNo { raw: 206_973_900u64 },
+                    hash: aorta_types.Hash32 { bytes: [0x12u8; 32] },
+                },
+                block_no: aorta_types.BlockNo { raw: 14_391_598u64 },
+            },
+            epoch: aorta_types.EpochNo { raw: 676u64 },
+            nonce_state: aorta_consensus.EpochNonceState.genesis(.Neutral),
+            protocol_version: aorta_types.ProtocolVersion { major: 11u64, minor: 0u64 },
+            ocert_counters: Vec.new(),
+            next_mark: aorta_ledger.StakeSnapshot.empty(),
+            next_set: aorta_ledger.StakeSnapshot.empty(),
+            current_go: aorta_ledger.StakeSnapshot.empty(),
+            max_block_body_size: 90_112u64,
+            max_tx_size: 16_384u64,
+            max_block_header_size: 1_100u64,
+            min_fee_a: aorta_types.Coin { lovelace: 44u64 },
+            min_fee_b: aorta_types.Coin { lovelace: 155_381u64 },
+            coins_per_utxo_byte: aorta_types.Coin { lovelace: 4_310u64 },
+            max_tx_ex_units: aorta_codec.ExUnits { mem: 14_000_000u64, steps: 10_000_000_000u64 },
+            max_block_ex_units: aorta_codec.ExUnits { mem: 62_000_000u64, steps: 20_000_000_000u64 },
+            max_value_size: 5_000u64,
+            collateral_percentage: 150u64,
+            max_collateral_inputs: 3u64,
+        }
+        mn_led.hydrate_consensus_snapshot(cseed)
+        assert mn_led.era_history.is_empty()
+
+        let base_clk = SlotClock.from_config_and_geneses_with_overrides(cfg, loaded, .None, .None)?
+        let mn_clk = ensure_post_byron_slot_clock(base_clk, cfg, loaded, 206_973_900u64, 676u64)
+        assert mn_clk.shelley_start_slot == 4_492_800u64
+
+        let m_mn = NodeMetrics.new(false)
+        m_mn.configure_from_slot_clock(mn_clk, 764_824_073u64)
+        m_mn.up.store(1u64, .Relaxed)
+        m_mn.syncing.store(0u64, .Relaxed)
+        m_mn.connected_peers.store(4u64, .Relaxed)
+        m_mn.protocol_major.store(11u64, .Relaxed)
+        m_mn.block_num.store(14_391_598u64, .Relaxed)
+        let now_ms: u64 = (std.sys.Clock.wall().ns / 1_000_000i64).to_u64()
+        let wall_mn = unix_ms_to_wall_slot(m_mn.snapshot(), now_ms)
+        m_mn.slot_num.store(wall_mn, .Relaxed)
+        let proc_now = ProcessTelemetry {
+            rss_bytes: 0u64,
+            shared_bytes: 0u64,
+            cpu_ticks: 0u64,
+            clk_tck: 100u64,
+            threads: 1u64,
+            server_unix_ms: now_ms,
+        }
+        let html_mn = render_dashboard_live(m_mn.snapshot(), proc_now, DashboardHistory.new())
+        assert html_mn.contains("Following tip")
+        assert !html_mn.contains("988d")
+
+        let m_by = NodeMetrics.new(false)
+        m_by.configure_from_slot_clock(
+            test_slot_clock(1_506_203_091_000_000_000i64, 21_600u64, 0u64, 0u64, 0i64),
+            764_824_073u64,
+        )
+        m_by.up.store(1u64, .Relaxed)
+        m_by.syncing.store(1u64, .Relaxed)
+        m_by.protocol_major.store(1u64, .Relaxed)
+        m_by.protocol_minor.store(0u64, .Relaxed)
+        m_by.slot_num.store(100u64, .Relaxed)
+        let snap_by = m_by.snapshot()
+        assert slot_to_unix_ms(snap_by, 100u64) == 1_506_203_091_000u64 + 2_000_000u64
+        let html_by = render_dashboard_live(snap_by, proc_now, DashboardHistory.new())
+        assert html_by.contains("Byron 1.0")
+        assert html_by.contains("100 / 21,600")
+    }
+}
