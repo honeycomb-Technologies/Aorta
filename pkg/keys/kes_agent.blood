@@ -20,13 +20,6 @@ pub fn PeerPolicy.uid_only(uid: u32) -> PeerPolicy {
     }
 }
 
-pub fn PeerPolicy.uid_and_gid(uid: u32, gid: u32) -> PeerPolicy {
-    PeerPolicy {
-        allowed_uid: .Some(uid),
-        allowed_gid: .Some(gid),
-    }
-}
-
 pub fn PeerPolicy.allow_any() -> PeerPolicy {
     PeerPolicy {
         allowed_uid: .None,
@@ -396,17 +389,34 @@ priv fn wait_agent_fd(
     }
 }
 
-priv fn write_agent_frame_timeout(
-    fd: std.os.Fd,
-    payload: [u8],
-    deadline_ns: Option<u64>,
-) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { KeyError } {
+priv fn encode_agent_frame(payload: [u8]) -> std.bytes.Bytes fails { KeyError } {
     if payload.is_empty() || payload.len() > MAX_AGENT_FRAME_BYTES {
         fail .AgentProtocolError
     }
     let frame = std.bytes.Bytes.with_capacity(4u64 + payload.len())
     frame.push_u32_be(payload.len().to_u32())
     frame.push_bytes(payload)
+    frame
+}
+
+priv fn parse_agent_frame_len(hdr: [u8]) -> u64 fails { KeyError } {
+    let r = std.bytes.Reader.new(hdr)
+    let .Some(len_u32) = r.u32_be() else {
+        fail .AgentProtocolError
+    }
+    let payload_len: u64 = len_u32.to_u64()
+    if payload_len == 0u64 || payload_len > MAX_AGENT_FRAME_BYTES {
+        fail .AgentProtocolError
+    }
+    payload_len
+}
+
+priv fn write_agent_frame_inner(
+    fd: std.os.Fd,
+    payload: [u8],
+    deadline_ns: Option<u64>,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { KeyError } {
+    let frame = encode_agent_frame(payload)?
     let total: u64 = frame.len()
     let offset: u64 = 0u64
     while offset < total {
@@ -437,16 +447,11 @@ priv fn write_agent_frame_timeout(
     }
 }
 
-priv fn write_agent_frame(
+priv fn write_agent_frame_blocking(
     fd: std.os.Fd,
     payload: [u8],
 ) needs { std.sys.Net } fails { KeyError } {
-    if payload.is_empty() || payload.len() > MAX_AGENT_FRAME_BYTES {
-        fail .AgentProtocolError
-    }
-    let frame = std.bytes.Bytes.with_capacity(4u64 + payload.len())
-    frame.push_u32_be(payload.len().to_u32())
-    frame.push_bytes(payload)
+    let frame = encode_agent_frame(payload)?
     try {
         std.sys.Net.send(fd, frame.view_of())?
     } catch {
@@ -454,7 +459,48 @@ priv fn write_agent_frame(
     }
 }
 
-priv fn read_exact_or_clean_eof_timeout(
+@derive(Copy)
+priv enum RecvStep {
+    NeedMore,
+    CleanEof,
+    WouldBlock,
+}
+
+priv fn recv_agent_step(
+    fd: std.os.Fd,
+    mut buf: std.bytes.Bytes,
+    rem: u64,
+    allow_initial_eof: bool,
+    start_len: u64,
+) -> RecvStep needs { std.sys.Net } fails { KeyError } {
+    let rr: Result<u64, std.sys.IoError> = try {
+        Result.Ok(std.sys.Net.recv_upto(fd, mut buf, rem)?)
+    } catch {
+        e => Result.Err(e),
+    }
+    match rr {
+        .Ok(n) => {
+            if n == 0u64 {
+                if allow_initial_eof && buf.len() == start_len {
+                    return .CleanEof
+                }
+                fail .AgentProtocolError
+            }
+            .NeedMore
+        },
+        .Err(err) => {
+            if err.is_interrupted() {
+                return .NeedMore
+            }
+            if err.kind is .WouldBlock {
+                return .WouldBlock
+            }
+            fail .IoError
+        },
+    }
+}
+
+priv fn read_exact_or_clean_eof_inner(
     fd: std.os.Fd,
     mut buf: std.bytes.Bytes,
     want: u64,
@@ -464,37 +510,19 @@ priv fn read_exact_or_clean_eof_timeout(
     let start_len = buf.len()
     while buf.len() - start_len < want {
         let rem = want - (buf.len() - start_len)
-        let rr: Result<u64, std.sys.IoError> = try {
-            Result.Ok(std.sys.Net.recv_upto(fd, mut buf, rem)?)
-        } catch {
-            e => Result.Err(e),
-        }
-        match rr {
-            .Ok(n) => {
-                if n == 0u64 {
-                    if allow_initial_eof && buf.len() == start_len {
-                        return false
-                    }
-                    fail .AgentProtocolError
-                }
-            },
-            .Err(err) => {
-                if err.is_interrupted() {
-                    continue
-                }
-                if err.kind is .WouldBlock {
-                    let .Some(dl) = deadline_ns else { continue }
-                    wait_agent_fd(fd, false, dl)?
-                } else {
-                    fail .IoError
-                }
+        match recv_agent_step(fd, mut buf, rem, allow_initial_eof, start_len)? {
+            .CleanEof => return false,
+            .NeedMore => {},
+            .WouldBlock => {
+                let .Some(dl) = deadline_ns else { continue }
+                wait_agent_fd(fd, false, dl)?
             },
         }
     }
     true
 }
 
-priv fn read_exact_or_clean_eof(
+priv fn read_exact_or_clean_eof_blocking(
     fd: std.os.Fd,
     mut buf: std.bytes.Bytes,
     want: u64,
@@ -503,16 +531,10 @@ priv fn read_exact_or_clean_eof(
     let start_len = buf.len()
     while buf.len() - start_len < want {
         let rem = want - (buf.len() - start_len)
-        let n = try {
-            std.sys.Net.recv_upto(fd, mut buf, rem)?
-        } catch {
-            _ => fail .IoError,
-        }
-        if n == 0u64 {
-            if allow_initial_eof && buf.len() == start_len {
-                return false
-            }
-            fail .AgentProtocolError
+        match recv_agent_step(fd, mut buf, rem, allow_initial_eof, start_len)? {
+            .CleanEof => return false,
+            .NeedMore => {},
+            .WouldBlock => fail .IoError,
         }
     }
     true
@@ -524,42 +546,26 @@ priv fn read_agent_frame_timeout(
     deadline_ns: Option<u64>,
 ) -> Option<Vec<u8>> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { KeyError } {
     let hdr = std.bytes.Bytes.with_capacity(4u64)
-    let got_hdr = read_exact_or_clean_eof_timeout(fd, mut hdr, 4u64, allow_clean_eof, deadline_ns)?
-    if !got_hdr {
+    if !read_exact_or_clean_eof_inner(fd, mut hdr, 4u64, allow_clean_eof, deadline_ns)? {
         return .None
     }
-    let r = std.bytes.Reader.new(hdr.view_of())
-    let .Some(len_u32) = r.u32_be() else {
-        fail .AgentProtocolError
-    }
-    let payload_len: u64 = len_u32.to_u64()
-    if payload_len == 0u64 || payload_len > MAX_AGENT_FRAME_BYTES {
-        fail .AgentProtocolError
-    }
+    let payload_len = parse_agent_frame_len(hdr.view_of())?
     let body = std.bytes.Bytes.with_capacity(payload_len)
-    let _ = read_exact_or_clean_eof_timeout(fd, mut body, payload_len, false, deadline_ns)?
+    let _ = read_exact_or_clean_eof_inner(fd, mut body, payload_len, false, deadline_ns)?
     .Some(std.bytes.Bytes.into_vec(move body))
 }
 
-priv fn read_agent_frame(
+priv fn read_agent_frame_blocking(
     fd: std.os.Fd,
     allow_clean_eof: bool,
 ) -> Option<Vec<u8>> needs { std.sys.Net } fails { KeyError } {
     let hdr = std.bytes.Bytes.with_capacity(4u64)
-    let got_hdr = read_exact_or_clean_eof(fd, mut hdr, 4u64, allow_clean_eof)?
-    if !got_hdr {
+    if !read_exact_or_clean_eof_blocking(fd, mut hdr, 4u64, allow_clean_eof)? {
         return .None
     }
-    let r = std.bytes.Reader.new(hdr.view_of())
-    let .Some(len_u32) = r.u32_be() else {
-        fail .AgentProtocolError
-    }
-    let payload_len: u64 = len_u32.to_u64()
-    if payload_len == 0u64 || payload_len > MAX_AGENT_FRAME_BYTES {
-        fail .AgentProtocolError
-    }
+    let payload_len = parse_agent_frame_len(hdr.view_of())?
     let body = std.bytes.Bytes.with_capacity(payload_len)
-    let _ = read_exact_or_clean_eof(fd, mut body, payload_len, false)?
+    let _ = read_exact_or_clean_eof_blocking(fd, mut body, payload_len, false)?
     .Some(std.bytes.Bytes.into_vec(move body))
 }
 
@@ -622,6 +628,70 @@ priv fn validate_opcert_update(
     oc
 }
 
+priv fn agent_error_response(
+    move srv: KesAgentServer,
+    err: KeyError,
+) -> (KesAgentServer, AgentResponse, bool) {
+    let (code, message) = key_error_to_wire_code(err)
+    (move srv, .Error { code, message }, false)
+}
+
+priv fn evolve_and_sign_agent(
+    move srv: KesAgentServer,
+    abs_kes_period: u64,
+    msg: [u8],
+) -> (KesAgentServer, AgentResponse, bool) needs { std.sys.Net } fails { KeyError } {
+    let target_rel = match (try kes_target_rel_period(
+        aorta_types.KesPeriod { raw: abs_kes_period },
+        srv.opcert.kes_period,
+        srv.kes_sk.period().raw,
+    )) {
+        .Ok(t) => t,
+        .Err(err) => return agent_error_response(move srv, err),
+    }
+
+    let KesAgentServer {
+        listener,
+        kes_sk,
+        kes_vkey,
+        opcert,
+        cold_vkey,
+        policy,
+    } = move srv
+
+    let evolved_res: Result<aorta_crypto.Sum6KesSecretKey, KeyError> = try {
+        .Ok(evolve_kes_key_to(move kes_sk, target_rel)?)
+    } catch {
+        e => .Err(e),
+    }
+    let cur_sk = match move evolved_res {
+        .Ok(sk) => move sk,
+        .Err(err) => {
+            std.sys.Net.close_quiet(move listener)
+            fail err
+        }
+    }
+
+    let sig_res: Result<aorta_crypto.Sum6KesSignature, KeyError> = try {
+        .Ok(cur_sk.sign(msg)?)
+    } catch {
+        _ => .Err(.CryptoFailure),
+    }
+
+    let next_srv = KesAgentServer {
+        listener,
+        kes_sk: cur_sk,
+        kes_vkey,
+        opcert,
+        cold_vkey,
+        policy,
+    }
+    match sig_res {
+        .Ok(sig) => (move next_srv, .Signature { sig_448: sig.bytes }, false),
+        .Err(err) => agent_error_response(move next_srv, err),
+    }
+}
+
 priv fn handle_agent_request(
     move srv: KesAgentServer,
     req: AgentRequest,
@@ -639,8 +709,7 @@ priv fn handle_agent_request(
         .UpdateOpCert { opcert_cbor, cold_vkey } => {
             let new_cold = aorta_crypto.Ed25519PublicKey { bytes: cold_vkey }
             if !std.crypto.ct_eq_fixed(srv.cold_vkey.bytes, new_cold.bytes) {
-                let (code, message) = key_error_to_wire_code(.InvalidOpCertSignature)
-                return (move srv, .Error { code, message }, false)
+                return agent_error_response(move srv, .InvalidOpCertSignature)
             }
             let parsed_res: Result<aorta_codec.OperationalCert, KeyError> = try {
                 let oc = validate_opcert_update(opcert_cbor.view_of(), new_cold, srv.kes_vkey)?
@@ -670,75 +739,14 @@ priv fn handle_agent_request(
                     }
                     (move next_srv, .Ok, false)
                 }
-                .Err(err) => {
-                    let (code, message) = key_error_to_wire_code(err)
-                    (move srv, .Error { code, message }, false)
-                }
+                .Err(err) => agent_error_response(move srv, err),
             }
         }
         .SignMithrilRegistration { abs_kes_period, vk_pop_192 } => {
             if !aorta_crypto.bls12_381_mithril_verify_vk_pop(vk_pop_192) {
-                let (code, message) = key_error_to_wire_code(.CryptoFailure)
-                return (move srv, .Error { code, message }, false)
+                return agent_error_response(move srv, .CryptoFailure)
             }
-            if abs_kes_period < srv.opcert.kes_period.raw {
-                let (code, message) = key_error_to_wire_code(.KesPeriodOutOfRange)
-                return (move srv, .Error { code, message }, false)
-            }
-            let target_rel: u64 = abs_kes_period - srv.opcert.kes_period.raw
-            let cur_rel: u64 = srv.kes_sk.period().raw
-            if target_rel < cur_rel {
-                let (code, message) = key_error_to_wire_code(.KesPeriodOutOfRange)
-                return (move srv, .Error { code, message }, false)
-            }
-            if target_rel >= aorta_crypto.SUM6_KES_TOTAL_PERIODS {
-                let (code, message) = key_error_to_wire_code(.KesExpired)
-                return (move srv, .Error { code, message }, false)
-            }
-
-            let KesAgentServer {
-                listener,
-                kes_sk,
-                kes_vkey,
-                opcert,
-                cold_vkey,
-                policy,
-            } = move srv
-
-            let evolved_res: Result<aorta_crypto.Sum6KesSecretKey, KeyError> = try {
-                .Ok(evolve_kes_key_to(move kes_sk, target_rel)?)
-            } catch {
-                e => .Err(e),
-            }
-            let cur_sk = match move evolved_res {
-                .Ok(sk) => move sk,
-                .Err(err) => {
-                    std.sys.Net.close_quiet(move listener)
-                    fail err
-                }
-            }
-
-            let sig_res: Result<aorta_crypto.Sum6KesSignature, KeyError> = try {
-                .Ok(cur_sk.sign(vk_pop_192)?)
-            } catch {
-                _ => .Err(.CryptoFailure),
-            }
-
-            let next_srv = KesAgentServer {
-                listener,
-                kes_sk: cur_sk,
-                kes_vkey,
-                opcert,
-                cold_vkey,
-                policy,
-            }
-            match sig_res {
-                .Ok(sig) => (move next_srv, .Signature { sig_448: sig.bytes }, false),
-                .Err(err) => {
-                    let (code, message) = key_error_to_wire_code(err)
-                    (move next_srv, .Error { code, message }, false)
-                }
-            }
+            evolve_and_sign_agent(move srv, abs_kes_period, vk_pop_192)?
         }
         .SignHeaderBody { abs_kes_period, raw_header_body } => {
             let hb_ok: bool = ((try {
@@ -749,67 +757,9 @@ priv fn handle_agent_request(
                 true
             }) is .Ok(true))
             if !hb_ok {
-                let (code, message) = key_error_to_wire_code(.MalformedCbor)
-                return (move srv, .Error { code, message }, false)
+                return agent_error_response(move srv, .MalformedCbor)
             }
-            if abs_kes_period < srv.opcert.kes_period.raw {
-                let (code, message) = key_error_to_wire_code(.KesPeriodOutOfRange)
-                return (move srv, .Error { code, message }, false)
-            }
-            let target_rel: u64 = abs_kes_period - srv.opcert.kes_period.raw
-            let cur_rel: u64 = srv.kes_sk.period().raw
-            if target_rel < cur_rel {
-                let (code, message) = key_error_to_wire_code(.KesPeriodOutOfRange)
-                return (move srv, .Error { code, message }, false)
-            }
-            if target_rel >= aorta_crypto.SUM6_KES_TOTAL_PERIODS {
-                let (code, message) = key_error_to_wire_code(.KesExpired)
-                return (move srv, .Error { code, message }, false)
-            }
-
-            let KesAgentServer {
-                listener,
-                kes_sk,
-                kes_vkey,
-                opcert,
-                cold_vkey,
-                policy,
-            } = move srv
-
-            let evolved_res: Result<aorta_crypto.Sum6KesSecretKey, KeyError> = try {
-                .Ok(evolve_kes_key_to(move kes_sk, target_rel)?)
-            } catch {
-                e => .Err(e),
-            }
-            let cur_sk = match move evolved_res {
-                .Ok(sk) => move sk,
-                .Err(err) => {
-                    std.sys.Net.close_quiet(move listener)
-                    fail err
-                }
-            }
-
-            let sig_res: Result<aorta_crypto.Sum6KesSignature, KeyError> = try {
-                .Ok(cur_sk.sign(raw_header_body.view_of())?)
-            } catch {
-                _ => .Err(.CryptoFailure),
-            }
-
-            let next_srv = KesAgentServer {
-                listener,
-                kes_sk: cur_sk,
-                kes_vkey,
-                opcert,
-                cold_vkey,
-                policy,
-            }
-            match sig_res {
-                .Ok(sig) => (move next_srv, .Signature { sig_448: sig.bytes }, false),
-                .Err(err) => {
-                    let (code, message) = key_error_to_wire_code(err)
-                    (move next_srv, .Error { code, message }, false)
-                }
-            }
+            evolve_and_sign_agent(move srv, abs_kes_period, raw_header_body.view_of())?
         }
     }
 }
@@ -887,7 +837,7 @@ pub fn KesAgentServer.serve_one(
                 let (code, message) = key_error_to_wire_code(err)
                 let err_wire = AgentResponse.Error { code, message }.encode()
                 let reply_res: Result<(), KeyError> = try {
-                    write_agent_frame_timeout(conn, err_wire.view_of(), deadline_opt)?
+                    write_agent_frame_inner(conn, err_wire.view_of(), deadline_opt)?
                     .Ok(())
                 } catch {
                     write_err => .Err(write_err),
@@ -908,7 +858,7 @@ pub fn KesAgentServer.serve_one(
 
         let resp_wire = resp.encode()
         let write_res: Result<(), KeyError> = try {
-            write_agent_frame_timeout(conn, resp_wire.view_of(), deadline_opt)?
+            write_agent_frame_inner(conn, resp_wire.view_of(), deadline_opt)?
             .Ok(())
         } catch {
             write_err => .Err(write_err),
@@ -966,12 +916,28 @@ priv fn kes_agent_rpc(
     let _peer = client.policy.verify_fd(fd)?
 
     let req_wire = req.encode()
-    write_agent_frame(fd, req_wire.view_of())?
+    write_agent_frame_blocking(fd, req_wire.view_of())?
 
-    let .Some(resp_wire) = read_agent_frame(fd, false)? else {
+    let .Some(resp_wire) = read_agent_frame_blocking(fd, false)? else {
         fail .AgentProtocolError
     }
     AgentResponse.decode(resp_wire.view_of())?
+}
+
+priv fn expect_agent_signature(resp: AgentResponse) -> aorta_crypto.Sum6KesSignature fails { KeyError } {
+    match resp {
+        .Signature { sig_448 } => aorta_crypto.Sum6KesSignature { bytes: sig_448 },
+        .Error { code, .. } => fail wire_code_to_key_error(code),
+        _ => fail .AgentProtocolError,
+    }
+}
+
+priv fn expect_agent_ok(resp: AgentResponse) fails { KeyError } {
+    match resp {
+        .Ok => {}
+        .Error { code, .. } => fail wire_code_to_key_error(code),
+        _ => fail .AgentProtocolError,
+    }
 }
 
 pub fn KesAgentClient.get_info(
@@ -1012,11 +978,7 @@ pub fn KesAgentClient.sign_header_body(
             raw_header_body: body_buf.into_vec(),
         },
     )?
-    match resp {
-        .Signature { sig_448 } => aorta_crypto.Sum6KesSignature { bytes: sig_448 },
-        .Error { code, .. } => fail wire_code_to_key_error(code),
-        _ => fail .AgentProtocolError,
-    }
+    expect_agent_signature(resp)?
 }
 
 pub fn KesAgentClient.sign_mithril_registration(
@@ -1031,11 +993,7 @@ pub fn KesAgentClient.sign_mithril_registration(
             vk_pop_192,
         },
     )?
-    match resp {
-        .Signature { sig_448 } => aorta_crypto.Sum6KesSignature { bytes: sig_448 },
-        .Error { code, .. } => fail wire_code_to_key_error(code),
-        _ => fail .AgentProtocolError,
-    }
+    expect_agent_signature(resp)?
 }
 
 pub fn kes_agent_sign_mithril_registration(
@@ -1059,20 +1017,12 @@ pub fn KesAgentClient.update_opcert(
             cold_vkey: cold_vkey.bytes,
         },
     )?
-    match resp {
-        .Ok => {}
-        .Error { code, .. } => fail wire_code_to_key_error(code),
-        _ => fail .AgentProtocolError,
-    }
+    expect_agent_ok(resp)?
 }
 
 pub fn KesAgentClient.shutdown(
     client: KesAgentClient,
 ) needs { std.sys.Unix, std.sys.Net } fails { KeyError } {
     let resp = kes_agent_rpc(client, .Shutdown)?
-    match resp {
-        .Ok => {}
-        .Error { code, .. } => fail wire_code_to_key_error(code),
-        _ => fail .AgentProtocolError,
-    }
+    expect_agent_ok(resp)?
 }
