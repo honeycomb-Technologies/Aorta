@@ -1,0 +1,857 @@
+namespace aorta
+
+priv const INBOUND_WORKER_COUNT: u64 = 12u64
+priv const INBOUND_ACCEPT_QUEUE_CAP: u64 = 64u64
+priv const INBOUND_MAX_PER_IP: u64 = 8u64
+priv const INBOUND_WARM_PRESSURE_THRESHOLD: u64 = 24u64
+priv const INBOUND_NON_PULLER_MAX_AGE_NS: u64 = 180_000_000_000u64
+priv const INBOUND_IDLE_NO_ACTIVITY_NS: u64 = 120_000_000_000u64
+priv const NTN_ACCEPT_TOKEN: std.sys.Token = std.sys.Token { raw: 101u64 }
+
+priv struct NtnResponderBundle {
+    pub ka_srv: aorta_net.KeepAliveServerSession,
+    pub ps_srv: aorta_net.PeerSharingServerSession,
+    pub cs_srv: aorta_net.ChainSyncServerSession,
+    pub bf_srv: aorta_net.BlockFetchServerSession,
+    pub tx_srv: aorta_net.TxSubmissionServerSession,
+    pub ln_srv: aorta_net.LeiosNotifyServerSession,
+    pub lf_srv: aorta_net.LeiosFetchServerSession,
+    pub tx_srv_ack: u16,
+    pub ln_awaiting: bool,
+    pub ln_feed_cursor: u64,
+    pub cs_cursor: aorta_types.Point,
+    pub cs_awaiting: bool,
+    pub is_block_puller: bool,
+    pub last_await_seq: u64,
+    pub last_await_check_ns: u64,
+    pub ps_negotiated: bool,
+    pub ps_active: bool,
+    pub leios_active: bool,
+    pub allow_loopback: bool,
+    pub rpc_timeout_ns: u64,
+    pub is_duplex: bool,
+}
+
+priv fn ntn_responder_new(
+    rpc_timeout_ns: u64,
+    ntn_version: u16,
+    ps_negotiated: bool,
+    leios_active: bool,
+    allow_loopback: bool,
+    is_duplex: bool,
+    leios_feed: std.sync.Shared<std.sync.Mutex<LeiosRelayFeed>>,
+) -> NtnResponderBundle {
+    let ln_feed_cursor: u64 = if leios_active {
+        leios_feed.with_mutex(|mut f| f.latest_seq())
+    } else {
+        0u64
+    }
+    NtnResponderBundle {
+        ka_srv: aorta_net.KeepAliveServerSession.new().with_timeout(.Some(rpc_timeout_ns)),
+        ps_srv: aorta_net.PeerSharingServerSession.new().with_timeout(.Some(rpc_timeout_ns)),
+        cs_srv: aorta_net.ChainSyncServerSession.new_ntn().with_timeout(.Some(rpc_timeout_ns)),
+        bf_srv: aorta_net.BlockFetchServerSession.new().with_timeout(.Some(rpc_timeout_ns)),
+        tx_srv: aorta_net.TxSubmissionServerSession.new()
+            .with_timeout(.Some(rpc_timeout_ns))
+            .with_logic_for_version(ntn_version),
+        ln_srv: aorta_net.LeiosNotifyServerSession.new().with_timeout(.Some(rpc_timeout_ns)),
+        lf_srv: aorta_net.LeiosFetchServerSession.new().with_timeout(.Some(rpc_timeout_ns)),
+        tx_srv_ack: 0u16,
+        ln_awaiting: false,
+        ln_feed_cursor,
+        cs_cursor: .Origin,
+        cs_awaiting: false,
+        is_block_puller: false,
+        last_await_seq: 0u64,
+        last_await_check_ns: 0u64,
+        ps_negotiated,
+        ps_active: ps_negotiated,
+        leios_active,
+        allow_loopback,
+        rpc_timeout_ns,
+        is_duplex,
+    }
+}
+
+priv fn ntn_responder_cleanup(
+    b: NtnResponderBundle,
+    metrics: std.sync.Shared<std.sync.Mutex<NodeMetrics>>,
+) {
+    if b.is_block_puller {
+        metrics.with_mutex(|mut m| { let _ = m.peer_pullers.fetch_sub(1u64, .Relaxed) })
+    }
+}
+
+priv fn step_tx_submission_server(
+    mut bearer: aorta_net.MuxBearer,
+    mut tx_srv: aorta_net.TxSubmissionServerSession,
+    mut tx_srv_ack: u16,
+    cmd_sink: std.sync.Sink<NodeCommand>,
+    metrics: std.sync.Shared<std.sync.Mutex<NodeMetrics>>,
+) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    match tx_srv.state {
+        .Idle { unacked } => {
+            let ack: u16 = if tx_srv_ack <= unacked { tx_srv_ack } else { unacked }
+            let remaining: u16 = unacked - ack
+            let blocking: bool = remaining == 0u16
+            let room: u16 = if tx_srv.max_window > remaining { tx_srv.max_window - remaining } else { 0u16 }
+            let cap: u16 = tx_srv.request_batch_cap()
+            let req: u16 = if room > cap { cap } else { room }
+            if blocking && req == 0u16 {
+                return true
+            }
+            if !blocking && ack == 0u16 && req == 0u16 {
+                return true
+            }
+            let s_res: Result<(), aorta_net.NetError> = try {
+                tx_srv.send_request_tx_ids(mut bearer, blocking, ack, req)?
+                Result.Ok(())
+            } catch {
+                err => Result.Err(err),
+            }
+            if s_res is .Ok(_) {
+                tx_srv_ack = 0u16
+                true
+            } else {
+                false
+            }
+        }
+        .TxIdsBlocking { .. } | .TxIdsNonBlocking { .. } => {
+            if bearer.buffered_len_mode(.TxSubmission, .Initiator) == 0u64 {
+                return true
+            }
+            let r_res: Result<aorta_net.TxIdsReply, aorta_net.NetError> = try {
+                Result.Ok(tx_srv.recv_reply_tx_ids(mut bearer)?)
+            } catch {
+                err => Result.Err(err),
+            }
+            let .Ok(ids_reply) = r_res else { return false }
+            let .TxIds { tx_ids } = move ids_reply else { return true }
+            if tx_ids.is_empty() {
+                return true
+            }
+            let want: Vec<aorta_ouroboros.EraTxId> = Vec.with_capacity(tx_ids.len())
+            for item in tx_ids {
+                want.push(item.era_tx_id)
+            }
+            let ack_cnt: u16 = want.len().to_u16()
+            let body_res: Result<Vec<aorta_ouroboros.EraTxBody>, aorta_net.NetError> = try {
+                Result.Ok(tx_srv.request_txs(mut bearer, move want)?)
+            } catch {
+                err => Result.Err(err),
+            }
+            let .Ok(bodies) = body_res else { return false }
+            let fetched_n: u64 = bodies.len()
+            tx_srv_ack = tx_srv_ack + ack_cnt
+            for b in bodies {
+                if rpc_submit_tx(cmd_sink, b.era_id, b.body.clone()) is .Some(.Ok(_)) {
+                    metrics.with_mutex(|mut m| { let _ = m.tx_gossip_received.fetch_add(1u64, .Relaxed) })
+                }
+            }
+            if tx_srv.should_pipeline_followup(fetched_n) {
+                if tx_srv.state is .Idle { unacked } {
+                    let ack: u16 = if tx_srv_ack <= unacked { tx_srv_ack } else { unacked }
+                    let remaining: u16 = unacked - ack
+                    let blocking: bool = remaining == 0u16
+                    let room: u16 = if tx_srv.max_window > remaining { tx_srv.max_window - remaining } else { 0u16 }
+                    let cap: u16 = tx_srv.request_batch_cap()
+                    let req: u16 = if room > cap { cap } else { room }
+                    if (blocking && req > 0u16) || (!blocking && (ack > 0u16 || req > 0u16)) {
+                        let pipe_res: Result<(), aorta_net.NetError> = try {
+                            tx_srv.send_request_tx_ids(mut bearer, blocking, ack, req)?
+                            Result.Ok(())
+                        } catch {
+                            err => Result.Err(err),
+                        }
+                        if pipe_res is .Ok(_) {
+                            tx_srv_ack = 0u16
+                            true
+                        } else {
+                            false
+                        }
+                    } else {
+                        true
+                    }
+                } else {
+                    true
+                }
+            } else {
+                true
+            }
+        }
+        _ => true,
+    }
+}
+
+priv fn ntn_responder_poll_chainsync_await(
+    mut b: NtnResponderBundle,
+    mut bearer: aorta_net.MuxBearer,
+    cmd_sink: std.sync.Sink<NodeCommand>,
+    metrics: std.sync.Shared<std.sync.Mutex<NodeMetrics>>,
+) -> Option<bool> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if !b.cs_awaiting {
+        return .None
+    }
+    let cur_seq: u64 = metrics.with_mutex(|mut m| m.recent_seq_num() + m.rollbacks_total.load(.Acquire))
+    let now_ns: u64 = std.sys.Clock.now()
+    if cur_seq == b.last_await_seq && !(now_ns >= b.last_await_check_ns && (now_ns - b.last_await_check_ns) >= 500_000_000u64) {
+        return .None
+    }
+    b.last_await_check_ns = now_ns
+    let .Some(reply) = rpc_next_header(cmd_sink, b.cs_cursor) else {
+        return .None
+    }
+    if b.is_duplex {
+        bearer.set_responder_modes()
+    }
+    let out: Option<bool> = match move reply.step {
+        .RollForward { hfc_header_cbor, next_point, tip } => {
+            let sr: Result<(), aorta_net.NetError> = try {
+                b.cs_srv.send_roll_forward(mut bearer, move hfc_header_cbor, tip)?
+                Result.Ok(())
+            } catch {
+                err => Result.Err(err),
+            }
+            if sr is .Ok(_) {
+                b.cs_cursor = next_point
+                b.cs_awaiting = false
+                .Some(true)
+            } else {
+                .Some(false)
+            }
+        }
+        .RollBackward { point, tip } => {
+            let sr: Result<(), aorta_net.NetError> = try {
+                b.cs_srv.send_roll_backward(mut bearer, point, tip)?
+                Result.Ok(())
+            } catch {
+                err => Result.Err(err),
+            }
+            if sr is .Ok(_) {
+                b.cs_cursor = point
+                b.cs_awaiting = false
+                .Some(true)
+            } else {
+                .Some(false)
+            }
+        }
+        .AtTip { .. } => {
+            b.last_await_seq = cur_seq
+            .None
+        }
+    }
+    if b.is_duplex {
+        bearer.set_initiator_modes()
+    }
+    out
+}
+
+priv fn ntn_responder_poll_leios_await(
+    mut b: NtnResponderBundle,
+    mut bearer: aorta_net.MuxBearer,
+    leios_feed: std.sync.Shared<std.sync.Mutex<LeiosRelayFeed>>,
+) -> Option<bool> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if !b.leios_active || !b.ln_awaiting {
+        return .None
+    }
+    let .Some((next_seq, item)) = leios_feed.with_mutex(|mut f| f.next_after(b.ln_feed_cursor)) else {
+        return .None
+    }
+    if b.is_duplex {
+        bearer.set_responder_modes()
+    }
+    let ok = send_leios_notify_relay_item(mut b.ln_srv, mut bearer, item)
+    if b.is_duplex {
+        bearer.set_initiator_modes()
+    }
+    if !ok {
+        return .Some(false)
+    }
+    b.ln_feed_cursor = next_seq
+    b.ln_awaiting = false
+    .Some(true)
+}
+
+priv fn ntn_responder_serve_turn(
+    mut b: NtnResponderBundle,
+    mut bearer: aorta_net.MuxBearer,
+    proto: aorta_ouroboros.MiniProtocolId,
+    shared_peers: std.sync.Shared<std.sync.Mutex<Vec<aorta_ouroboros.PeerAddress>>>,
+    leios_feed: std.sync.Shared<std.sync.Mutex<LeiosRelayFeed>>,
+    cmd_sink: std.sync.Sink<NodeCommand>,
+    metrics: std.sync.Shared<std.sync.Mutex<NodeMetrics>>,
+    mut last_tx_pull_ns: u64,
+) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if b.is_duplex {
+        bearer.set_responder_modes()
+    }
+    defer {
+        if b.is_duplex {
+            bearer.set_initiator_modes()
+        }
+    }
+    match proto {
+        .KeepAlive => {
+            let r: Result<aorta_net.KeepAliveServed, aorta_net.NetError> = try {
+                Result.Ok(b.ka_srv.serve_next(mut bearer)?)
+            } catch {
+                err => Result.Err(err),
+            }
+            match r {
+                .Ok(.Done) => {
+                    b.ka_srv = aorta_net.KeepAliveServerSession.new().with_timeout(.Some(b.rpc_timeout_ns))
+                    false
+                }
+                .Ok(_) => true,
+                .Err(_) => false,
+            }
+        }
+        .PeerSharing => {
+            if !b.ps_negotiated {
+                return false
+            }
+            let avail: Vec<aorta_ouroboros.PeerAddress> = shared_peers.with_mutex(|mut p| p.clone())
+            let r: Result<aorta_net.PeerSharingServed, aorta_net.NetError> = try {
+                Result.Ok(b.ps_srv.serve_next_filtered(mut bearer, avail.view_of(), b.allow_loopback)?)
+            } catch {
+                err => Result.Err(err),
+            }
+            match r {
+                .Ok(.Done) => {
+                    if b.is_duplex {
+                        b.ps_srv = aorta_net.PeerSharingServerSession.new().with_timeout(.Some(b.rpc_timeout_ns))
+                    } else {
+                        b.ps_active = false
+                    }
+                    true
+                }
+                .Ok(_) => true,
+                .Err(_) => false,
+            }
+        }
+        .ChainSync => {
+            let req_res: Result<aorta_net.ChainSyncRequest, aorta_net.NetError> = try {
+                Result.Ok(b.cs_srv.recv_request(mut bearer)?)
+            } catch {
+                err => Result.Err(err),
+            }
+            let .Ok(req) = req_res else { return false }
+            match move req {
+                .FindIntersect { points } => {
+                    if !b.is_block_puller {
+                        b.is_block_puller = true
+                        metrics.with_mutex(|mut m| { let _ = m.peer_pullers.fetch_add(1u64, .Relaxed) })
+                    }
+                    let .Some(reply) = rpc_find_intersect(cmd_sink, move points) else { return false }
+                    let s_res: Result<(), aorta_net.NetError> = try {
+                        match reply.found {
+                            .Some(pt) => {
+                                b.cs_cursor = pt
+                                b.cs_srv.send_intersect_found(mut bearer, pt, reply.tip)?
+                            }
+                            .None => {
+                                b.cs_srv.send_intersect_not_found(mut bearer, reply.tip)?
+                            }
+                        }
+                        Result.Ok(())
+                    } catch {
+                        err => Result.Err(err),
+                    }
+                    s_res is .Ok(_)
+                }
+                .RequestNext => {
+                    if !b.is_block_puller {
+                        b.is_block_puller = true
+                        metrics.with_mutex(|mut m| { let _ = m.peer_pullers.fetch_add(1u64, .Relaxed) })
+                    }
+                    let .Some(reply) = rpc_next_header(cmd_sink, b.cs_cursor) else { return false }
+                    let s_res: Result<(), aorta_net.NetError> = try {
+                        match move reply.step {
+                            .RollForward { hfc_header_cbor, next_point, tip } => {
+                                b.cs_cursor = next_point
+                                b.cs_awaiting = false
+                                b.cs_srv.send_roll_forward(mut bearer, move hfc_header_cbor, tip)?
+                            }
+                            .RollBackward { point, tip } => {
+                                b.cs_cursor = point
+                                b.cs_awaiting = false
+                                b.cs_srv.send_roll_backward(mut bearer, point, tip)?
+                            }
+                            .AtTip { .. } => {
+                                b.cs_awaiting = true
+                                b.last_await_seq = metrics.with_mutex(|mut m| m.recent_seq_num() + m.rollbacks_total.load(.Acquire))
+                                b.last_await_check_ns = std.sys.Clock.now()
+                                b.cs_srv.send_await_reply(mut bearer)?
+                            }
+                        }
+                        Result.Ok(())
+                    } catch {
+                        err => Result.Err(err),
+                    }
+                    s_res is .Ok(_)
+                }
+                .Done => {
+                    if b.is_block_puller {
+                        b.is_block_puller = false
+                        metrics.with_mutex(|mut m| { let _ = m.peer_pullers.fetch_sub(1u64, .Relaxed) })
+                    }
+                    b.cs_srv = aorta_net.ChainSyncServerSession.new_ntn().with_timeout(.Some(b.rpc_timeout_ns))
+                    b.cs_cursor = .Origin
+                    b.cs_awaiting = false
+                    true
+                }
+            }
+        }
+        .BlockFetch => {
+            let req_res: Result<aorta_net.BlockFetchRequest, aorta_net.NetError> = try {
+                Result.Ok(b.bf_srv.recv_request(mut bearer)?)
+            } catch {
+                err => Result.Err(err),
+            }
+            let .Ok(req) = req_res else { return false }
+            match req {
+                .RequestRange { lower, upper } => {
+                    let .Some(blocks) = rpc_block_range(cmd_sink, lower, upper) else { return false }
+                    let served_n: u64 = blocks.len()
+                    let s_res: Result<(), aorta_net.NetError> = try {
+                        if blocks.is_empty() {
+                            b.bf_srv.send_no_blocks(mut bearer)?
+                        } else {
+                            b.bf_srv.send_batch(mut bearer, move blocks)?
+                        }
+                        Result.Ok(())
+                    } catch {
+                        err => Result.Err(err),
+                    }
+                    if s_res is .Ok(_) && served_n > 0u64 {
+                        metrics.with_mutex(|mut m| { let _ = m.blocks_served_total.fetch_add(served_n, .Relaxed) })
+                    }
+                    s_res is .Ok(_)
+                }
+                .ClientDone => {
+                    b.bf_srv = aorta_net.BlockFetchServerSession.new().with_timeout(.Some(b.rpc_timeout_ns))
+                    true
+                }
+            }
+        }
+        .TxSubmission => {
+            if b.tx_srv.state == .Done {
+                b.tx_srv = aorta_net.TxSubmissionServerSession {
+                    state: .Init,
+                    max_window: b.tx_srv.max_window,
+                    timeout_ns: b.tx_srv.timeout_ns,
+                    logic_version: b.tx_srv.logic_version,
+                }
+                if !b.is_duplex {
+                    b.tx_srv_ack = 0u16
+                }
+            }
+            if b.tx_srv.state == .Init {
+                let init_res: Result<(), aorta_net.NetError> = try {
+                    b.tx_srv.recv_init(mut bearer)?
+                    Result.Ok(())
+                } catch {
+                    err => Result.Err(err),
+                }
+                if init_res is .Err(_) {
+                    return false
+                }
+                if b.is_duplex {
+                    return true
+                }
+                if !step_tx_submission_server(mut bearer, mut b.tx_srv, mut b.tx_srv_ack, cmd_sink, metrics) {
+                    return false
+                }
+                last_tx_pull_ns = std.sys.Clock.now()
+                true
+            } else {
+                if !step_tx_submission_server(mut bearer, mut b.tx_srv, mut b.tx_srv_ack, cmd_sink, metrics) {
+                    return false
+                }
+                if !b.is_duplex && (b.tx_srv.state is .Idle { .. }) && b.tx_srv_ack > 0u16 {
+                    if !step_tx_submission_server(mut bearer, mut b.tx_srv, mut b.tx_srv_ack, cmd_sink, metrics) {
+                        return false
+                    }
+                    last_tx_pull_ns = std.sys.Clock.now()
+                }
+                true
+            }
+        }
+        .LeiosNotify => {
+            if !b.leios_active {
+                return false
+            }
+            let req_res: Result<aorta_net.LeiosNotifyRequest, aorta_net.NetError> = try {
+                Result.Ok(b.ln_srv.recv_request(mut bearer)?)
+            } catch {
+                err => Result.Err(err),
+            }
+            let .Ok(req) = req_res else { return false }
+            match req {
+                .RequestNext => {
+                    match leios_feed.with_mutex(|mut f| f.next_after(b.ln_feed_cursor)) {
+                        .Some((next_seq, item)) => {
+                            if !send_leios_notify_relay_item(mut b.ln_srv, mut bearer, item) {
+                                return false
+                            }
+                            b.ln_feed_cursor = next_seq
+                            b.ln_awaiting = false
+                            true
+                        }
+                        .None => {
+                            b.ln_awaiting = true
+                            true
+                        }
+                    }
+                }
+                .Quit => {
+                    let d_res: Result<(), aorta_net.NetError> = try {
+                        b.ln_srv.send_done(mut bearer)?
+                        Result.Ok(())
+                    } catch {
+                        err => Result.Err(err),
+                    }
+                    if d_res is .Err(_) {
+                        return false
+                    }
+                    b.ln_srv = aorta_net.LeiosNotifyServerSession.new().with_timeout(.Some(b.rpc_timeout_ns))
+                    b.ln_awaiting = false
+                    true
+                }
+            }
+        }
+        .LeiosFetch => {
+            if !b.leios_active {
+                return false
+            }
+            let req_res: Result<aorta_net.LeiosFetchRequest, aorta_net.NetError> = try {
+                Result.Ok(b.lf_srv.recv_request(mut bearer)?)
+            } catch {
+                err => Result.Err(err),
+            }
+            let .Ok(req) = move req_res else { return false }
+            match move req {
+                .BlockRequest { point } => {
+                    let .Some(raw_refs) = rpc_get_leios_eb_refs(cmd_sink, point.hash) else { return false }
+                    let s_res: Result<(), aorta_net.NetError> = try {
+                        b.lf_srv.send_block(mut bearer, move raw_refs)?
+                        Result.Ok(())
+                    } catch {
+                        err => Result.Err(err),
+                    }
+                    s_res is .Ok(_)
+                }
+                .BlockTxsRequest { point, bitmap } => {
+                    let indices = bitmap.to_indices()
+                    let .Some(txs) = rpc_get_leios_tx_wires(cmd_sink, point.hash, move indices) else { return false }
+                    if txs.is_empty() {
+                        return false
+                    }
+                    let s_res: Result<(), aorta_net.NetError> = try {
+                        b.lf_srv.send_block_txs(mut bearer, move txs)?
+                        Result.Ok(())
+                    } catch {
+                        err => Result.Err(err),
+                    }
+                    s_res is .Ok(_)
+                }
+                .Done => {
+                    b.lf_srv = aorta_net.LeiosFetchServerSession.new().with_timeout(.Some(b.rpc_timeout_ns))
+                    true
+                }
+            }
+        }
+        _ => b.is_duplex,
+    }
+}
+
+priv fn build_ntn_server_protos(ps_active: bool, leios_active: bool) -> Vec<aorta_ouroboros.MiniProtocolId> {
+    let protos: Vec<aorta_ouroboros.MiniProtocolId> = Vec.with_capacity(7u64)
+    protos.push(.KeepAlive)
+    protos.push(.ChainSync)
+    protos.push(.BlockFetch)
+    protos.push(.TxSubmission)
+    if ps_active {
+        protos.push(.PeerSharing)
+    }
+    if leios_active {
+        protos.push(.LeiosNotify)
+        protos.push(.LeiosFetch)
+    }
+    protos
+}
+
+priv linear struct AcceptedInboundConn {
+    fd: std.os.Fd,
+    peer: aorta_net.PeerEndpoint,
+}
+
+priv fn inbound_peer_endpoint_for_seq(seq: u64) -> (aorta_net.PeerEndpoint, bool) {
+    let tag_port: u16 = ((seq % 65_535u64) + 1u64).to_u16()
+    (aorta_net.PeerEndpoint.new("127.0.0.1", tag_port), true)
+}
+
+pub fn try_admit_inbound_peer(
+    cm_shared: std.sync.Shared<std.sync.Mutex<aorta_net.ConnManager>>,
+    peer: aorta_net.PeerEndpoint,
+    is_loopback: bool,
+    max_per_ip: u64,
+) -> bool {
+    cm_shared.with_mutex(|mut cm| {
+        let cap: u64 = if is_loopback {
+            if cm.max_inbound_conns > 0u64 { cm.max_inbound_conns } else { 1u64 }
+        } else {
+            max_per_ip
+        }
+        if !cm.can_accept_inbound(peer.clone(), cap) {
+            return false
+        }
+        let acc_res: Result<(), aorta_net.NetError> = try {
+            cm.accept_inbound_with_ip_cap(peer, cap)?
+            Result.Ok(())
+        } catch {
+            err => Result.Err(err),
+        }
+        acc_res is .Ok(())
+    })
+}
+
+pub fn release_inbound_peer(
+    cm_shared: std.sync.Shared<std.sync.Mutex<aorta_net.ConnManager>>,
+    peer: aorta_net.PeerEndpoint,
+) {
+    cm_shared.with_mutex(|mut cm| {
+        let rel_res: Result<(), aorta_net.NetError> = try {
+            cm.release_inbound(peer)?
+            Result.Ok(())
+        } catch {
+            err => Result.Err(err),
+        }
+        let _ = rel_res is .Ok(())
+    })
+}
+
+@derive(Copy)
+priv struct InboundNtnConfig {
+    magic: aorta_types.NetworkMagic,
+    local_ps_mode: aorta_ouroboros.PeerSharingMode,
+    peras_enabled: bool,
+    experimental_protocols_enabled: bool,
+    allow_loopback: bool,
+}
+
+priv struct NtnPoolCtx {
+    inbound_cm: std.sync.Shared<std.sync.Mutex<aorta_net.ConnManager>>,
+    cfg: InboundNtnConfig,
+    shared_peers: std.sync.Shared<std.sync.Mutex<Vec<aorta_ouroboros.PeerAddress>>>,
+    leios_feed: std.sync.Shared<std.sync.Mutex<LeiosRelayFeed>>,
+    cmd_sink: std.sync.Sink<NodeCommand>,
+    metrics: std.sync.Shared<std.sync.Mutex<NodeMetrics>>,
+}
+
+priv fn ntn_pool_ctx_share(ctx: NtnPoolCtx) -> NtnPoolCtx {
+    NtnPoolCtx {
+        inbound_cm: ctx.inbound_cm.share(),
+        cfg: ctx.cfg,
+        shared_peers: ctx.shared_peers.share(),
+        leios_feed: ctx.leios_feed.share(),
+        cmd_sink: std.sync.Sink.share(ctx.cmd_sink),
+        metrics: ctx.metrics.share(),
+    }
+}
+
+priv fn ntn_pool_ctx_release(move ctx: NtnPoolCtx) {
+    let NtnPoolCtx {
+        inbound_cm,
+        shared_peers,
+        leios_feed,
+        cmd_sink,
+        metrics,
+        ..
+    } = move ctx
+    std.sync.Shared.release_mutex(move inbound_cm)
+    std.sync.Shared.release_mutex(move shared_peers)
+    std.sync.Shared.release_mutex(move leios_feed)
+    std.sync.Sink.release(move cmd_sink)
+    std.sync.Shared.release_mutex(move metrics)
+}
+
+priv fn handle_ntn_connection(
+    move conn: AcceptedInboundConn,
+    ctx: NtnPoolCtx,
+    shutdown_flag: std.sync.Atomic<u64>,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let AcceptedInboundConn { fd, peer: peer_ep } = move conn
+    defer release_inbound_peer(ctx.inbound_cm, peer_ep)
+    let bearer_res: Result<aorta_net.MuxBearer, aorta_net.NetError> = try {
+        Result.Ok(aorta_net.MuxBearer.from_tcp_accepted(move fd)?)
+    } catch {
+        err => Result.Err(err),
+    }
+    let .Ok(bearer) = move bearer_res else { return () }
+    defer aorta_net.MuxBearer.close_quiet(move bearer)
+
+    let ntn_data = aorta_ouroboros.NtnVersionData {
+        network_magic: ctx.cfg.magic,
+        initiator_only_diffusion_mode: false,
+        peer_sharing: ctx.cfg.local_ps_mode,
+        query: false,
+    }
+    let offers = aorta_ouroboros.default_ntn_offers_with_experimental(
+        ntn_data,
+        ctx.cfg.peras_enabled,
+        ctx.cfg.experimental_protocols_enabled,
+    )
+    let hs_res: Result<aorta_net.NegotiatedNtn, aorta_net.NetError> = try {
+        Result.Ok(aorta_net.ntn_handshake_server(mut bearer, offers.view_of(), .Some(RUNTIME_HANDSHAKE_TIMEOUT_NS))?)
+    } catch {
+        err => Result.Err(err),
+    }
+    let .Ok(negotiated) = hs_res else { return () }
+    let is_duplex: bool = !negotiated.data.initiator_only_diffusion_mode
+    if is_duplex {
+        bearer.enable_duplex()
+    }
+    let ps_negotiated: bool = negotiated.data.peer_sharing == .Enabled
+
+    ctx.metrics.with_mutex(|mut m| {
+        let _ = m.connected_peers.fetch_add(1u64, .Relaxed)
+        let _ = m.peer_inbound.fetch_add(1u64, .Relaxed)
+        if is_duplex {
+            let _ = m.peer_duplex.fetch_add(1u64, .Relaxed)
+            if ps_negotiated {
+                let _ = m.peer_ps_duplex.fetch_add(1u64, .Relaxed)
+            }
+        }
+    })
+    defer ctx.metrics.with_mutex(|mut m| {
+        let _ = m.connected_peers.fetch_sub(1u64, .Relaxed)
+        let _ = m.peer_inbound.fetch_sub(1u64, .Relaxed)
+        if is_duplex {
+            let _ = m.peer_duplex.fetch_sub(1u64, .Relaxed)
+            if ps_negotiated {
+                let _ = m.peer_ps_duplex.fetch_sub(1u64, .Relaxed)
+            }
+        }
+    })
+
+    let leios_active: bool = ctx.cfg.experimental_protocols_enabled && negotiated.version >= aorta_ouroboros.NTN_V16
+    let resp = ntn_responder_new(
+        RUNTIME_RPC_TIMEOUT_NS,
+        negotiated.version,
+        ps_negotiated,
+        leios_active,
+        ctx.cfg.allow_loopback,
+        false,
+        ctx.leios_feed,
+    )
+    defer ntn_responder_cleanup(resp, ctx.metrics)
+
+    let connected_at_ns: u64 = std.sys.Clock.now()
+    let last_activity_ns: u64 = connected_at_ns
+    let last_tx_pull_ns: u64 = connected_at_ns
+
+    while shutdown_flag.load(.Relaxed) == 0u64 {
+        let loop_now_ns: u64 = std.sys.Clock.now()
+        if !resp.cs_awaiting && !(resp.leios_active && resp.ln_awaiting)
+            && loop_now_ns >= last_activity_ns
+            && (loop_now_ns - last_activity_ns) >= INBOUND_IDLE_NO_ACTIVITY_NS
+        {
+            break
+        }
+        if !resp.is_block_puller
+            && loop_now_ns >= connected_at_ns
+            && (loop_now_ns - connected_at_ns) >= INBOUND_NON_PULLER_MAX_AGE_NS
+            && ctx.metrics.with_mutex(|mut m| m.peer_inbound.load(.Relaxed)) >= INBOUND_WARM_PRESSURE_THRESHOLD
+        {
+            break
+        }
+        match ntn_responder_poll_chainsync_await(mut resp, mut bearer, ctx.cmd_sink, ctx.metrics) {
+            .Some(true) => continue,
+            .Some(false) => break,
+            .None => {},
+        }
+        match ntn_responder_poll_leios_await(mut resp, mut bearer, ctx.leios_feed) {
+            .Some(true) => continue,
+            .Some(false) => break,
+            .None => {},
+        }
+        if (resp.tx_srv.state is .Idle { .. })
+            && (resp.tx_srv_ack > 0u16
+                || (loop_now_ns >= last_tx_pull_ns && (loop_now_ns - last_tx_pull_ns) >= OUTBOUND_TX_PULL_INTERVAL_NS))
+        {
+            if !step_tx_submission_server(mut bearer, mut resp.tx_srv, mut resp.tx_srv_ack, ctx.cmd_sink, ctx.metrics) {
+                break
+            }
+            last_tx_pull_ns = loop_now_ns
+        }
+
+        let protos = build_ntn_server_protos(resp.ps_active, resp.leios_active)
+        let wait_ns: u64 = if resp.cs_awaiting || (resp.leios_active && resp.ln_awaiting) { 20_000_000u64 } else { RUNTIME_NET_STEP_NS }
+        let ready_res: Result<aorta_ouroboros.MiniProtocolId, aorta_net.NetError> = try {
+            Result.Ok(bearer.wait_ready_proto(protos.view_of(), .Some(wait_ns))?)
+        } catch {
+            err => Result.Err(err),
+        }
+        let ready: aorta_ouroboros.MiniProtocolId = match ready_res {
+            .Ok(p) => p,
+            .Err(.Timeout) => continue,
+            .Err(_) => break,
+        }
+        last_activity_ns = std.sys.Clock.now()
+
+        if !ntn_responder_serve_turn(
+            mut resp,
+            mut bearer,
+            ready,
+            ctx.shared_peers,
+            ctx.leios_feed,
+            ctx.cmd_sink,
+            ctx.metrics,
+            mut last_tx_pull_ns,
+        ) {
+            break
+        }
+    }
+}
+
+priv fn run_ntn_tcp_server(
+    move listener: std.os.Fd,
+    magic: aorta_types.NetworkMagic,
+    local_ps_mode: aorta_ouroboros.PeerSharingMode,
+    peras_enabled: bool,
+    experimental_protocols_enabled: bool,
+    allow_loopback: bool,
+    shared_peers: std.sync.Shared<std.sync.Mutex<Vec<aorta_ouroboros.PeerAddress>>>,
+    leios_feed: std.sync.Shared<std.sync.Mutex<LeiosRelayFeed>>,
+    cmd_sink: std.sync.Sink<NodeCommand>,
+    metrics: std.sync.Shared<std.sync.Mutex<NodeMetrics>>,
+    tuning: RuntimePowerTuning,
+    shutdown_flag: std.sync.Atomic<u64>,
+) needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+    let inbound_cm = std.sync.Shared.new_mutex(aorta_net.ConnManager.new(tuning.inbound_workers, tuning.outbound_workers))
+    defer std.sync.Shared.release_mutex(move inbound_cm)
+    let ctx = NtnPoolCtx {
+        inbound_cm: inbound_cm.share(),
+        cfg: InboundNtnConfig {
+            magic,
+            local_ps_mode,
+            peras_enabled,
+            experimental_protocols_enabled,
+            allow_loopback,
+        },
+        shared_peers: shared_peers.share(),
+        leios_feed: leios_feed.share(),
+        cmd_sink: std.sync.Sink.share(cmd_sink),
+        metrics: metrics.share(),
+    }
+    run_fd_worker_pool(
+        move listener,
+        NTN_ACCEPT_TOKEN,
+        tuning.inbound_workers,
+        INBOUND_ACCEPT_QUEUE_CAP,
+        tuning.listener_poll_ns,
+        shutdown_flag,
+        .Ntn(move ctx),
+    )
+}
