@@ -260,24 +260,20 @@ priv fn backfill_init_origin_ledger(
     (move ledger, slot_clock)
 }
 
-priv fn backfill_flush_batch(
+priv fn backfill_flush_batch_in_tx(
     stmts: SqliteBackfillStmts,
     mut batch: SqliteReplayBatch,
-    force_chunked_accounts: bool,
 ) needs { sql.Db } fails { sql.Error } {
     if batch.is_empty() {
         return ()
     }
-    if force_chunked_accounts || batch.account_epoch_logs.len() >= 50_000u64 {
+    if !batch.account_epoch_logs.is_empty() {
         let acct_logs = std.mem.take(mut batch.account_epoch_logs)
-        sqlite_index_commit_account_epoch_logs_chunked_prepared(stmts.account_epoch_log_upsert, acct_logs.view_of(), 50_000u64)?
-        if !batch.is_empty() {
-            let _ = sqlite_index_commit_backfill_batch(stmts, batch)?
-        }
-        batch.clear()
-        return ()
+        sqlite_index_write_account_epoch_logs_in_active_tx(stmts.account_epoch_log_upsert, acct_logs.view_of())?
     }
-    let _ = sqlite_index_commit_backfill_batch(stmts, batch)?
+    if !batch.is_empty() {
+        let _ = sqlite_index_write_backfill_batch_in_active_tx(stmts, batch)?
+    }
     batch.clear()
 }
 
@@ -448,6 +444,16 @@ pub fn run_index_backfill(args: IndexArgs) -> str needs { std.sys.Fs, std.sys.Cl
     backfill_remove_if_exists("${stage_path}-shm")
     backfill_remove_if_exists("${stage_path}-journal")
 
+    let preinit_res: Result<(), sql.Error> = try {
+        aorta_query.preinit_sqlite_page_size(stage_path, args.database_path, 65536u64)?
+        Result.Ok(())
+    } catch {
+        err => Result.Err(err),
+    }
+    if preinit_res is .Err(err) {
+        fail .InvalidState { message: "staging sqlite page_size init failed: ${err}" }
+    }
+
     let start_ns = std.perf.now_ns()
     let total_blocks: u64 = 0u64
     let verified_cp: bool = false
@@ -463,20 +469,23 @@ pub fn run_index_backfill(args: IndexArgs) -> str needs { std.sys.Fs, std.sys.Cl
         let inner_node_err: Option<NodeError> = .None
         let open_res: Result<(), sql.Error> = try {
             provide {
-                sql.sqlite.Open(stage_path, .{ readers: 0u64, busy_ms: 30_000u64, trusted: true })
+                sql.sqlite.Open(stage_path, .{
+                    readers: 0u64,
+                    busy_ms: 30_000u64,
+                    trusted: true,
+                    scratch: .Some(args.database_path.clone()),
+                })
             } {
                 let body_res: Result<(), NodeError> = try {
             let init_sql_res: Result<SqliteBackfillStmts, sql.Error> = try {
+                let actual_ps = sql.scalar<i64>("PRAGMA page_size", [])?
+                std.sys.Stdio.eprintln("backfill staging page_size=${actual_ps} cache_frames=32768")
                 let _ = sql.exec("PRAGMA journal_mode=DELETE", [])?
                 let _ = sql.exec("PRAGMA locking_mode=EXCLUSIVE", [])?
                 let _ = sql.exec("PRAGMA synchronous=OFF", [])?
-                let _ = sql.exec("PRAGMA cache_size=-262144", [])?
+                let _ = sql.exec("PRAGMA cache_size=32768", [])?
                 sqlite_index_init_tables_only()?
-                let prepared = SqliteBackfillStmts.prepare()?
-                let b0 = SqliteReplayBatch.new()
-                push_initial_epoch0_to_batch(mut b0, ledger)
-                let _ = sqlite_index_commit_backfill_batch(prepared, b0)?
-                Result.Ok(prepared)
+                Result.Ok(SqliteBackfillStmts.prepare()?)
             } catch {
                 err => Result.Err(err),
             }
@@ -487,157 +496,204 @@ pub fn run_index_backfill(args: IndexArgs) -> str needs { std.sys.Fs, std.sys.Cl
 
             let batch = SqliteReplayBatch.new()
             let batch_limit = if args.batch_blocks == 0u64 { 16_384u64 } else { args.batch_blocks }
-            let imm_idx: u64 = 0u64
             let imm_total = imm_db.block_count()
-            while imm_idx < imm_total {
-                let (next_idx, chunk_blocks) = try {
-                    imm_db.read_next_chunk_blocks(imm_idx)?
-                } catch {
-                    err => fail .InvalidState { message: "ImmutableDb read failed at idx=${imm_idx}: ${err}" },
-                }
-                imm_idx = next_idx
-                for cb in chunk_blocks {
-                    let cseq = cb.index + 1u64
-                    let (bno, sl) = backfill_apply_one_block(
-                        mut ledger,
-                        mut batch,
-                        cb.block,
-                        cseq,
-                        cb.chunk_id.to_i64(),
-                        cb.offset.to_i64(),
-                        cb.len.to_i64(),
-                        mut cur_epoch_output,
-                        mut cur_epoch_byron_fees,
-                        mut last_logged_epoch,
-                        start_ns,
-                        mut total_blocks,
-                    )?
-                    final_bno = bno
-                    final_slot = sl
-                    final_cseq = cseq
-                    if cp_expected_opt is .Some((cp_seq, cp_utxo_cnt, cp_led)) && cseq == cp_seq {
-                        let diffs = backfill_compare_ledger_checkpoint(
-                            "ledger_checkpoint",
-                            ledger,
-                            cp_led,
-                            cp_seq,
-                            cseq,
-                            cp_utxo_cnt,
-                        )
-                        if !diffs.is_empty() {
-                            for d in diffs {
-                                std.sys.Stdio.eprintln("PARITY_DIFF: ${d}")
+            let tx_node_err: Option<NodeError> = .None
+            let bulk_res: Result<(), sql.Error> = try {
+                sql.tx_write(|tx| {
+                    provide { sql.InTx(tx.id()) } {
+                        let b0 = SqliteReplayBatch.new()
+                        push_initial_epoch0_to_batch(mut b0, ledger)
+                        let _ = sqlite_index_write_backfill_batch_in_active_tx(stmts, b0)?
+
+                        let imm_idx: u64 = 0u64
+                        while imm_idx < imm_total {
+                            let chunk_res: Result<(u64, Vec<aorta_storage.ImmutableChunkBlock>), NodeError> = try {
+                                let (ni, cbs) = try {
+                                    imm_db.read_next_chunk_blocks(imm_idx)?
+                                } catch {
+                                    err => fail .InvalidState { message: "ImmutableDb read failed at idx=${imm_idx}: ${err}" },
+                                }
+                                Result.Ok((ni, move cbs))
+                            } catch {
+                                nerr => Result.Err(nerr),
                             }
-                            fail .InvalidState { message: "backfill parity verification failed (${diffs.len()} diffs)" }
+                            let (next_idx, chunk_blocks) = match chunk_res {
+                                .Ok(pair) => pair,
+                                .Err(nerr) => {
+                                    tx_node_err = .Some(nerr)
+                                    fail sql.Error.Usage
+                                },
+                            }
+                            imm_idx = next_idx
+                            for cb in chunk_blocks {
+                                let cseq = cb.index + 1u64
+                                let apply_res: Result<(u64, u64), NodeError> = try {
+                                    Result.Ok(backfill_apply_one_block(
+                                        mut ledger,
+                                        mut batch,
+                                        cb.block,
+                                        cseq,
+                                        cb.chunk_id.to_i64(),
+                                        cb.offset.to_i64(),
+                                        cb.len.to_i64(),
+                                        mut cur_epoch_output,
+                                        mut cur_epoch_byron_fees,
+                                        mut last_logged_epoch,
+                                        start_ns,
+                                        mut total_blocks,
+                                    )?)
+                                } catch {
+                                    nerr => Result.Err(nerr),
+                                }
+                                let (bno, sl) = match apply_res {
+                                    .Ok(pair) => pair,
+                                    .Err(nerr) => {
+                                        tx_node_err = .Some(nerr)
+                                        fail sql.Error.Usage
+                                    },
+                                }
+                                final_bno = bno
+                                final_slot = sl
+                                final_cseq = cseq
+                                if cp_expected_opt is .Some((cp_seq, cp_utxo_cnt, cp_led)) && cseq == cp_seq {
+                                    let diffs = backfill_compare_ledger_checkpoint(
+                                        "ledger_checkpoint",
+                                        ledger,
+                                        cp_led,
+                                        cp_seq,
+                                        cseq,
+                                        cp_utxo_cnt,
+                                    )
+                                    if !diffs.is_empty() {
+                                        for d in diffs {
+                                            std.sys.Stdio.eprintln("PARITY_DIFF: ${d}")
+                                        }
+                                        tx_node_err = .Some(.InvalidState { message: "backfill parity verification failed (${diffs.len()} diffs)" })
+                                        fail sql.Error.Usage
+                                    }
+                                    verified_cp = true
+                                    std.sys.Stdio.eprintln("backfill verified ledger_checkpoint.cbor at chain_seq=${cseq} with 0 diffs")
+                                }
+                                if batch.blocks.len() >= batch_limit || batch.account_epoch_logs.len() >= 50_000u64 {
+                                    backfill_flush_batch_in_tx(stmts, mut batch)?
+                                }
+                            }
                         }
-                        verified_cp = true
-                        std.sys.Stdio.eprintln("backfill verified ledger_checkpoint.cbor at chain_seq=${cseq} with 0 diffs")
+
+                        let vol_suffix = backfill_collect_volatile_suffix(vol_db, imm_db.tip().point, target_vol_tip)
+                        for vsb in vol_suffix {
+                            let cseq = final_cseq + 1u64
+                            let apply_res: Result<(u64, u64), NodeError> = try {
+                                Result.Ok(backfill_apply_one_block(
+                                    mut ledger,
+                                    mut batch,
+                                    vsb,
+                                    cseq,
+                                    -1i64,
+                                    0i64,
+                                    0i64,
+                                    mut cur_epoch_output,
+                                    mut cur_epoch_byron_fees,
+                                    mut last_logged_epoch,
+                                    start_ns,
+                                    mut total_blocks,
+                                )?)
+                            } catch {
+                                nerr => Result.Err(nerr),
+                            }
+                            let (bno, sl) = match apply_res {
+                                .Ok(pair) => pair,
+                                .Err(nerr) => {
+                                    tx_node_err = .Some(nerr)
+                                    fail sql.Error.Usage
+                                },
+                            }
+                            final_bno = bno
+                            final_slot = sl
+                            final_cseq = cseq
+                            if cp_expected_opt is .Some((cp_seq, cp_utxo_cnt, cp_led)) && cseq == cp_seq {
+                                let diffs = backfill_compare_ledger_checkpoint(
+                                    "ledger_checkpoint",
+                                    ledger,
+                                    cp_led,
+                                    cp_seq,
+                                    cseq,
+                                    cp_utxo_cnt,
+                                )
+                                if !diffs.is_empty() {
+                                    for d in diffs {
+                                        std.sys.Stdio.eprintln("PARITY_DIFF: ${d}")
+                                    }
+                                    tx_node_err = .Some(.InvalidState { message: "backfill parity verification failed (${diffs.len()} diffs)" })
+                                    fail sql.Error.Usage
+                                }
+                                verified_cp = true
+                                std.sys.Stdio.eprintln("backfill verified ledger_checkpoint.cbor at chain_seq=${cseq} with 0 diffs")
+                            }
+                            if batch.blocks.len() >= batch_limit || batch.account_epoch_logs.len() >= 50_000u64 {
+                                backfill_flush_batch_in_tx(stmts, mut batch)?
+                            }
+                        }
+
+                        if args.verify_tip {
+                            if cp_expected_opt is .Some((cp_seq, _, _)) && !verified_cp {
+                                tx_node_err = .Some(.InvalidState { message: "backfill never reached ledger_checkpoint chain_seq=${cp_seq} (final=${final_cseq})" })
+                                fail sql.Error.Usage
+                            }
+                            if shutdown_expected_opt is .Some((sd_seq, sd_utxo_cnt, sd_led)) {
+                                let diffs = backfill_compare_ledger_checkpoint(
+                                    "shutdown_tip_checkpoint",
+                                    ledger,
+                                    sd_led,
+                                    sd_seq,
+                                    imm_total,
+                                    sd_utxo_cnt,
+                                )
+                                if !diffs.is_empty() {
+                                    for d in diffs {
+                                        std.sys.Stdio.eprintln("PARITY_DIFF: ${d}")
+                                    }
+                                    tx_node_err = .Some(.InvalidState { message: "backfill shutdown checkpoint parity failed (${diffs.len()} diffs)" })
+                                    fail sql.Error.Usage
+                                }
+                                verified_shutdown = true
+                                std.sys.Stdio.eprintln("backfill verified shutdown_tip_checkpoint.cbor at chain_seq=${final_cseq} with 0 diffs")
+                            }
+                        }
+
+                        backfill_flush_batch_in_tx(stmts, mut batch)?
+                        let live_fees = if ledger.current_era == .Byron {
+                            cur_epoch_byron_fees
+                        } else {
+                            ledger.treasury.fee_pot.lovelace
+                        }
+                        let _ = stmts.epoch_params_set_output.exec([
+                            sql.int(cur_epoch_output.to_i64()),
+                            sql.int(ledger.current_epoch.raw.to_i64()),
+                        ])?
+                        let _ = stmts.epoch_pot_set_fees.exec([
+                            sql.int(live_fees.to_i64()),
+                            sql.int(ledger.current_epoch.raw.to_i64()),
+                        ])?
+                        let _ = stmts.meta_upsert.exec([sql.text("expanded_from_height"), sql.text("0")])?
+                        let _ = stmts.meta_upsert.exec([sql.text("tip_height"), sql.text("${final_bno}")])?
+                        let _ = stmts.meta_upsert.exec([sql.text("tip_slot"), sql.text("${final_slot}")])?
+                        let _ = stmts.meta_upsert.exec([sql.text("tip_chain_seq"), sql.text("${final_cseq}")])?
                     }
-                    if batch.blocks.len() >= batch_limit || batch.account_epoch_logs.len() >= 50_000u64 {
-                        let fl_res: Result<(), sql.Error> = try {
-                            backfill_flush_batch(stmts, mut batch, false)?
-                            Result.Ok(())
-                        } catch {
-                            err => Result.Err(err),
-                        }
-                        if fl_res is .Err(err) {
-                            fail .InvalidState { message: "staging sqlite commit failed: ${err}" }
-                        }
-                    }
-                }
+                })?
+                Result.Ok(())
+            } catch {
+                err => Result.Err(err),
+            }
+            if tx_node_err is .Some(nerr) {
+                fail nerr
+            }
+            if bulk_res is .Err(err) {
+                fail .InvalidState { message: "staging sqlite bulk commit failed: ${err}" }
             }
 
-            let vol_suffix = backfill_collect_volatile_suffix(vol_db, imm_db.tip().point, target_vol_tip)
-            for vsb in vol_suffix {
-                let cseq = final_cseq + 1u64
-                let (bno, sl) = backfill_apply_one_block(
-                    mut ledger,
-                    mut batch,
-                    vsb,
-                    cseq,
-                    -1i64,
-                    0i64,
-                    0i64,
-                    mut cur_epoch_output,
-                    mut cur_epoch_byron_fees,
-                    mut last_logged_epoch,
-                    start_ns,
-                    mut total_blocks,
-                )?
-                final_bno = bno
-                final_slot = sl
-                final_cseq = cseq
-                if cp_expected_opt is .Some((cp_seq, cp_utxo_cnt, cp_led)) && cseq == cp_seq {
-                    let diffs = backfill_compare_ledger_checkpoint(
-                        "ledger_checkpoint",
-                        ledger,
-                        cp_led,
-                        cp_seq,
-                        cseq,
-                        cp_utxo_cnt,
-                    )
-                    if !diffs.is_empty() {
-                        for d in diffs {
-                            std.sys.Stdio.eprintln("PARITY_DIFF: ${d}")
-                        }
-                        fail .InvalidState { message: "backfill parity verification failed (${diffs.len()} diffs)" }
-                    }
-                    verified_cp = true
-                    std.sys.Stdio.eprintln("backfill verified ledger_checkpoint.cbor at chain_seq=${cseq} with 0 diffs")
-                }
-                if batch.blocks.len() >= batch_limit || batch.account_epoch_logs.len() >= 50_000u64 {
-                    let fl_res: Result<(), sql.Error> = try {
-                        backfill_flush_batch(stmts, mut batch, false)?
-                        Result.Ok(())
-                    } catch {
-                        err => Result.Err(err),
-                    }
-                    if fl_res is .Err(err) {
-                        fail .InvalidState { message: "staging sqlite commit failed: ${err}" }
-                    }
-                }
-            }
-
-            if args.verify_tip {
-                if cp_expected_opt is .Some((cp_seq, _, _)) && !verified_cp {
-                    fail .InvalidState { message: "backfill never reached ledger_checkpoint chain_seq=${cp_seq} (final=${final_cseq})" }
-                }
-                if shutdown_expected_opt is .Some((sd_seq, sd_utxo_cnt, sd_led)) {
-                    let diffs = backfill_compare_ledger_checkpoint(
-                        "shutdown_tip_checkpoint",
-                        ledger,
-                        sd_led,
-                        sd_seq,
-                        imm_total,
-                        sd_utxo_cnt,
-                    )
-                    if !diffs.is_empty() {
-                        for d in diffs {
-                            std.sys.Stdio.eprintln("PARITY_DIFF: ${d}")
-                        }
-                        fail .InvalidState { message: "backfill shutdown checkpoint parity failed (${diffs.len()} diffs)" }
-                    }
-                    verified_shutdown = true
-                    std.sys.Stdio.eprintln("backfill verified shutdown_tip_checkpoint.cbor at chain_seq=${final_cseq} with 0 diffs")
-                }
-            }
-
+            std.sys.Stdio.eprintln("backfill bulk commit complete, building secondary indexes...")
             let fin_res: Result<(), sql.Error> = try {
-                backfill_flush_batch(stmts, mut batch, true)?
-                let live_fees = if ledger.current_era == .Byron {
-                    cur_epoch_byron_fees
-                } else {
-                    ledger.treasury.fee_pot.lovelace
-                }
-                sqlite_index_update_live_epoch_output_fees(
-                    ledger.current_epoch.raw,
-                    cur_epoch_output,
-                    live_fees,
-                )?
-                meta_set_str("expanded_from_height", "0")?
-                meta_set_str("tip_height", "${final_bno}")?
-                meta_set_str("tip_slot", "${final_slot}")?
-                meta_set_str("tip_chain_seq", "${final_cseq}")?
                 sqlite_index_create_secondary_indexes()?
                 let _ = (try { sqlite_index_post_epoch_analyze()? }).ok()
                 let _ = sql.exec("PRAGMA locking_mode=NORMAL", [])?
