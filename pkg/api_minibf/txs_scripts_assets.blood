@@ -1,0 +1,1222 @@
+namespace aorta_api_minibf
+
+priv struct ResolvedTxContext {
+    pub tx_hash: str,
+    pub block_row: aorta_query.SqlBlockRow,
+    pub tx_index: u64,
+    pub raw_cbor: Vec<u8>,
+    pub kind: aorta_query.DecodedBlockTxKind,
+}
+
+priv fn resolve_tx_context(
+    facade: aorta_query.QueryFacade,
+    tx_hash_hex: str,
+) -> Option<ResolvedTxContext> needs { std.sys.Fs, std.sys.Clock } fails { aorta_query.QueryError, MiniBfApiError } {
+    let .Some(tx_h) = aorta_codec.parse_hash32_hex(tx_hash_hex) else {
+        fail .BadRequest { message: "invalid transaction hash" }
+    }
+    if !aorta_query.fs_exists_quiet(facade.config().sqlite_path) {
+        return .None
+    }
+    let norm_hex = tx_h.hex()
+    let .Some(tx_row) = facade.sql_find_tx(norm_hex)? else { return .None }
+    let slot_u64 = if tx_row.slot >= 0i64 { tx_row.slot.to_u64() } else { 0u64 }
+    let blk_opt = facade.sql_query_block_by_slot(slot_u64)?
+    let .Some(blk_row) = blk_opt else { return .None }
+    let .Some(blk_hash) = aorta_codec.parse_hash32_hex(blk_row.hash) else { return .None }
+    let .Some(sb) = facade.read_block_stored(blk_hash)? else { return .None }
+    let txs = aorta_query.decode_stored_block_txs(sb)?
+    for item in move txs {
+        if item.tx_id == tx_h {
+            return .Some(ResolvedTxContext {
+                tx_hash: norm_hex,
+                block_row: blk_row,
+                tx_index: item.tx_index,
+                raw_cbor: move item.raw_cbor,
+                kind: move item.kind,
+            })
+        }
+    }
+    .None
+}
+
+priv fn handle_txs(
+    facade: aorta_query.QueryFacade,
+    route: MiniBfRoute,
+    body: [u8],
+    headers_map: std.SecureMap<str, str>,
+) -> MiniBfResponse needs { std.sys.Fs, std.sys.Clock } fails { aorta_query.QueryError, MiniBfApiError } {
+    let is_main = is_mainnet_magic(facade.config().magic)
+    let tv = facade.tip()
+    match route {
+        .TxSubmit => {
+            let ct_raw = headers_map.get_cloned_str("content-type") ?? ""
+            let ct = aorta_query.ascii_lowercase(ct_raw)
+            if !ct.starts_with("application/cbor") {
+                fail .UnsupportedMediaType { message: "Content-Type must be application/cbor" }
+            }
+            if body.is_empty() {
+                fail .BadRequest { message: "empty transaction CBOR body" }
+            }
+            if tv.current_era == .Byron {
+                if (try aorta_codec.ByronTxAux.decode(body)).is_err() {
+                    fail .BadRequest { message: "invalid Byron transaction CBOR" }
+                }
+            } else {
+                if (try aorta_codec.ConwayTx.decode_mempool_for_era(tv.current_era, body)).is_err() {
+                    fail .BadRequest { message: "invalid transaction CBOR" }
+                }
+            }
+            let era_id: u16 = tv.current_era.hfc_index().to_u16()
+            let vec_body: Vec<u8> = Vec.with_capacity(body.len())
+            vec_body.push_bytes(body)
+            match facade.submit_tx(era_id, vec_body) {
+                .Ok(tx_id) => bf_json_str(200u16, "\"${tx_id.hash.hex()}\""),
+                .Err(msg) => {
+                    if msg.contains("unavailable") || msg.contains("closed") {
+                        fail .ServiceUnavailable { message: msg }
+                    } else {
+                        fail .BadRequest { message: msg }
+                    }
+                }
+            }
+        }
+        .TxByHash { hash } => {
+            let .Some(ctx) = resolve_tx_context(facade, hash)? else {
+                fail MiniBfApiError.NotFound { message: "transaction not found" }
+            }
+            let slot_u64 = if ctx.block_row.slot >= 0i64 { ctx.block_row.slot.to_u64() } else { 0u64 }
+            let blk_time = if ctx.block_row.adopted_unix_ms > 0i64 {
+                (ctx.block_row.adopted_unix_ms / 1000i64).to_u64()
+            } else {
+                slot_to_unix_sec(tv.era_history.view_of(), slot_u64, tv)
+            }
+            let w = std.json.Writer.new()
+            w.begin_object()
+            w.field_str("hash", ctx.tx_hash)
+            w.field_str("block", ctx.block_row.hash)
+            match ctx.block_row.block_no {
+                .Some(bn) => w.field_i64("block_height", bn),
+                .None => w.field_i64("block_height", ctx.block_row.height),
+            }
+            w.field_u64("block_time", blk_time)
+            w.field_u64("slot", slot_u64)
+            w.field_u64("index", ctx.tx_index)
+            match ctx.kind {
+                .Byron(tx_aux) => {
+                    let lovelace: u64 = 0u64
+                    for o in tx_aux.tx.outputs {
+                        lovelace += o.coin.lovelace
+                    }
+                    w.key("output_amount")
+                    w.begin_array()
+                    w.begin_object()
+                    w.field_str("unit", "lovelace")
+                    w.field_str("quantity", "${lovelace}")
+                    w.end_object()
+                    w.end_array()
+                    w.field_str("fees", "0")
+                    w.field_str("deposit", "0")
+                    w.field_u64("size", ctx.raw_cbor.len())
+                    w.field_null("invalid_before")
+                    w.field_null("invalid_hereafter")
+                    w.field_u64("utxo_count", tx_aux.tx.inputs.len() + tx_aux.tx.outputs.len())
+                    w.field_u64("withdrawal_count", 0u64)
+                    w.field_u64("mir_cert_count", 0u64)
+                    w.field_u64("delegation_count", 0u64)
+                    w.field_u64("stake_cert_count", 0u64)
+                    w.field_u64("pool_update_count", 0u64)
+                    w.field_u64("pool_retire_count", 0u64)
+                    w.field_u64("asset_mint_or_burn_count", 0u64)
+                    w.field_u64("redeemer_count", 0u64)
+                    w.field_bool("valid_contract", true)
+                }
+                .ShelleyPlus { tx, .. } => {
+                    let lovelace: u64 = 0u64
+                    let asset_totals = std.SecureMap.with_key<str, u64>(facade.sip_key())
+                    for o in tx.body.outputs {
+                        collect_txout_assets_into(o, mut lovelace, mut asset_totals)
+                    }
+                    w.key("output_amount")
+                    write_aggregated_amounts(mut w, lovelace, asset_totals)
+                    w.field_str("fees", "${tx.body.fee.lovelace}")
+                    w.field_str("deposit", "0")
+                    w.field_u64("size", ctx.raw_cbor.len())
+                    match tx.body.validity_interval_start {
+                        .Some(s) => w.field_str("invalid_before", "${s.raw}"),
+                        .None => w.field_null("invalid_before"),
+                    }
+                    match tx.body.ttl {
+                        .Some(s) => w.field_str("invalid_hereafter", "${s.raw}"),
+                        .None => w.field_null("invalid_hereafter"),
+                    }
+                    w.field_u64("utxo_count", tx.body.inputs.len() + tx.body.outputs.len())
+                    w.field_u64("withdrawal_count", tx.body.withdrawals.len())
+                    let mir_c: u64 = 0u64
+                    let del_c: u64 = 0u64
+                    let stk_c: u64 = 0u64
+                    let pup_c: u64 = 0u64
+                    let pret_c: u64 = 0u64
+                    for cert in tx.body.certs {
+                        match cert {
+                            .MoveInstantaneousRewards { .. } => mir_c += 1u64,
+                            .StakeDelegation { .. } => del_c += 1u64,
+                            .AccountRegistration { .. }
+                            | .AccountUnregistration { .. }
+                            | .AccountRegistrationDeposit { .. }
+                            | .AccountUnregistrationDeposit { .. } => stk_c += 1u64,
+                            .AccountRegStakeDelegation { .. }
+                            | .AccountRegStakeVoteDelegation { .. } => {
+                                stk_c += 1u64
+                                del_c += 1u64
+                            }
+                            .PoolRegistration { .. } => pup_c += 1u64,
+                            .PoolRetirement { .. } => pret_c += 1u64,
+                            _ => {}
+                        }
+                    }
+                    w.field_u64("mir_cert_count", mir_c)
+                    w.field_u64("delegation_count", del_c)
+                    w.field_u64("stake_cert_count", stk_c)
+                    w.field_u64("pool_update_count", pup_c)
+                    w.field_u64("pool_retire_count", pret_c)
+                    let mint_c: u64 = 0u64
+                    for mp in tx.body.mint {
+                        mint_c += mp.assets.len()
+                    }
+                    w.field_u64("asset_mint_or_burn_count", mint_c)
+                    w.field_u64("redeemer_count", tx.witness_set.redeemers.len())
+                    w.field_bool("valid_contract", tx.is_valid)
+                }
+            }
+            w.end_object()
+            bf_json_response(200u16, std.bytes.Bytes.into_vec(w.finish_bytes()))
+        }
+        .TxUtxos { hash } => {
+            let .Some(ctx) = resolve_tx_context(facade, hash)? else {
+                fail MiniBfApiError.NotFound { message: "transaction not found" }
+            }
+            let w = std.json.Writer.new()
+            w.begin_object()
+            w.field_str("hash", ctx.tx_hash)
+            match ctx.kind {
+                .Byron(tx_aux) => {
+                    w.key("inputs")
+                    w.begin_array()
+                    for inp in tx_aux.tx.inputs {
+                        w.begin_object()
+                        w.field_str("address", "")
+                        w.key("amount")
+                        w.begin_array()
+                        w.end_array()
+                        w.field_str("tx_hash", inp.tx_id.hash.hex())
+                        w.field_u64("output_index", inp.index)
+                        w.field_null("data_hash")
+                        w.field_null("inline_datum")
+                        w.field_null("reference_script_hash")
+                        w.field_bool("collateral", false)
+                        w.field_bool("reference", false)
+                        w.end_object()
+                    }
+                    w.end_array()
+                    w.key("outputs")
+                    w.begin_array()
+                    for i in 0u64..tx_aux.tx.outputs.len() {
+                        let o = tx_aux.tx.outputs[i]
+                        w.begin_object()
+                        w.field_str("address", aorta_codec.encode_cardano_address(o.address.view_of()))
+                        w.key("amount")
+                        w.begin_array()
+                        w.begin_object()
+                        w.field_str("unit", "lovelace")
+                        w.field_str("quantity", "${o.coin.lovelace}")
+                        w.end_object()
+                        w.end_array()
+                        w.field_u64("output_index", i)
+                        w.field_null("data_hash")
+                        w.field_null("inline_datum")
+                        w.field_null("reference_script_hash")
+                        w.field_bool("collateral", false)
+                        w.end_object()
+                    }
+                    w.end_array()
+                }
+                .ShelleyPlus { tx, .. } => {
+                    w.key("inputs")
+                    w.begin_array()
+                    for inp in tx.body.inputs {
+                        w.begin_object()
+                        w.field_str("address", "")
+                        w.key("amount")
+                        w.begin_array()
+                        w.end_array()
+                        w.field_str("tx_hash", inp.tx_id.hash.hex())
+                        w.field_u64("output_index", inp.index)
+                        w.field_null("data_hash")
+                        w.field_null("inline_datum")
+                        w.field_null("reference_script_hash")
+                        w.field_bool("collateral", false)
+                        w.field_bool("reference", false)
+                        w.end_object()
+                    }
+                    for inp in tx.body.collateral_inputs {
+                        w.begin_object()
+                        w.field_str("address", "")
+                        w.key("amount")
+                        w.begin_array()
+                        w.end_array()
+                        w.field_str("tx_hash", inp.tx_id.hash.hex())
+                        w.field_u64("output_index", inp.index)
+                        w.field_null("data_hash")
+                        w.field_null("inline_datum")
+                        w.field_null("reference_script_hash")
+                        w.field_bool("collateral", true)
+                        w.field_bool("reference", false)
+                        w.end_object()
+                    }
+                    for inp in tx.body.reference_inputs {
+                        w.begin_object()
+                        w.field_str("address", "")
+                        w.key("amount")
+                        w.begin_array()
+                        w.end_array()
+                        w.field_str("tx_hash", inp.tx_id.hash.hex())
+                        w.field_u64("output_index", inp.index)
+                        w.field_null("data_hash")
+                        w.field_null("inline_datum")
+                        w.field_null("reference_script_hash")
+                        w.field_bool("collateral", false)
+                        w.field_bool("reference", true)
+                        w.end_object()
+                    }
+                    w.end_array()
+                    w.key("outputs")
+                    w.begin_array()
+                    for i in 0u64..tx.body.outputs.len() {
+                        let o = tx.body.outputs[i]
+                        w.begin_object()
+                        w.field_str("address", aorta_codec.encode_cardano_address(o.address.view_of()))
+                        w.key("amount")
+                        write_amount_array(mut w, o.value)
+                        w.field_u64("output_index", i)
+                        match o.datum {
+                            .None => {
+                                w.field_null("data_hash")
+                                w.field_null("inline_datum")
+                            }
+                            .Some(.Hash(dh)) => {
+                                w.field_str("data_hash", dh.hex())
+                                w.field_null("inline_datum")
+                            }
+                            .Some(.Inline(raw)) => {
+                                w.field_str("data_hash", aorta_crypto.blake2b_256(raw.view_of()).hex())
+                                w.field_str("inline_datum", std.enc.hex_str(raw.view_of()))
+                            }
+                        }
+                        match o.script_ref {
+                            .None => w.field_null("reference_script_hash"),
+                            .Some(sr) => match aorta_query.DecodedRefScript.decode(sr.view_of()) {
+                                .Some(dec) => w.field_str("reference_script_hash", dec.script_hash.hash.hex()),
+                                .None => w.field_null("reference_script_hash"),
+                            },
+                        }
+                        w.field_bool("collateral", false)
+                        w.end_object()
+                    }
+                    w.end_array()
+                }
+            }
+            w.end_object()
+            bf_json_response(200u16, std.bytes.Bytes.into_vec(w.finish_bytes()))
+        }
+        .TxStakes { hash } => {
+            let .Some(ctx) = resolve_tx_context(facade, hash)? else {
+                fail MiniBfApiError.NotFound { message: "transaction not found" }
+            }
+            let w = std.json.Writer.new()
+            w.begin_array()
+            if ctx.kind is .ShelleyPlus { tx, .. } {
+                for ci in 0u64..tx.body.certs.len() {
+                    match tx.body.certs[ci] {
+                        .AccountRegistration { credential } | .AccountRegistrationDeposit { credential, .. } => {
+                            w.begin_object()
+                            w.field_u64("cert_index", ci)
+                            w.field_str("address", aorta_codec.encode_stake_address(credential, is_main))
+                            w.field_bool("registration", true)
+                            w.end_object()
+                        }
+                        .AccountUnregistration { credential } | .AccountUnregistrationDeposit { credential, .. } => {
+                            w.begin_object()
+                            w.field_u64("cert_index", ci)
+                            w.field_str("address", aorta_codec.encode_stake_address(credential, is_main))
+                            w.field_bool("registration", false)
+                            w.end_object()
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            w.end_array()
+            bf_json_response(200u16, std.bytes.Bytes.into_vec(w.finish_bytes()))
+        }
+        .TxDelegations { hash } => {
+            let .Some(ctx) = resolve_tx_context(facade, hash)? else {
+                fail MiniBfApiError.NotFound { message: "transaction not found" }
+            }
+            let ep = if ctx.block_row.epoch >= 0i64 { ctx.block_row.epoch.to_u64() } else { 0u64 }
+            let w = std.json.Writer.new()
+            w.begin_array()
+            if ctx.kind is .ShelleyPlus { tx, .. } {
+                for ci in 0u64..tx.body.certs.len() {
+                    match tx.body.certs[ci] {
+                        .StakeDelegation { credential, pool_id }
+                        | .AccountRegStakeDelegation { credential, pool_id, .. }
+                        | .StakeVoteDelegation { credential, pool_id, .. }
+                        | .AccountRegStakeVoteDelegation { credential, pool_id, .. } => {
+                            w.begin_object()
+                            w.field_u64("index", ci)
+                            w.field_u64("cert_index", ci)
+                            w.field_str("address", aorta_codec.encode_stake_address(credential, is_main))
+                            w.field_str("pool_id", aorta_codec.encode_pool_id(pool_id))
+                            w.field_u64("active_epoch", ep + 2u64)
+                            w.end_object()
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            w.end_array()
+            bf_json_response(200u16, std.bytes.Bytes.into_vec(w.finish_bytes()))
+        }
+        .TxWithdrawals { hash } => {
+            let .Some(ctx) = resolve_tx_context(facade, hash)? else {
+                fail MiniBfApiError.NotFound { message: "transaction not found" }
+            }
+            let w = std.json.Writer.new()
+            w.begin_array()
+            if ctx.kind is .ShelleyPlus { tx, .. } {
+                for wd in tx.body.withdrawals {
+                    w.begin_object()
+                    w.field_str("address", aorta_codec.encode_cardano_address(wd.reward_account.view_of()))
+                    w.field_str("amount", "${wd.coin.lovelace}")
+                    w.end_object()
+                }
+            }
+            w.end_array()
+            bf_json_response(200u16, std.bytes.Bytes.into_vec(w.finish_bytes()))
+        }
+        .TxMirs { hash } => {
+            let .Some(ctx) = resolve_tx_context(facade, hash)? else {
+                fail MiniBfApiError.NotFound { message: "transaction not found" }
+            }
+            let w = std.json.Writer.new()
+            w.begin_array()
+            if ctx.kind is .ShelleyPlus { tx, .. } {
+                for ci in 0u64..tx.body.certs.len() {
+                    if tx.body.certs[ci] is .MoveInstantaneousRewards { mir } {
+                        let pot_str = match mir.pot {
+                            .Reserves => "reserve",
+                            .Treasury => "treasury",
+                        }
+                        if mir.target is .ToStakeCredentials { entries } {
+                            for e in entries {
+                                w.begin_object()
+                                w.field_str("pot", pot_str)
+                                w.field_u64("cert_index", ci)
+                                w.field_str("address", aorta_codec.encode_stake_address(e.credential, is_main))
+                                w.field_str("amount", "${e.delta}")
+                                w.end_object()
+                            }
+                        }
+                    }
+                }
+            }
+            w.end_array()
+            bf_json_response(200u16, std.bytes.Bytes.into_vec(w.finish_bytes()))
+        }
+        .TxPoolUpdates { hash } => {
+            let .Some(ctx) = resolve_tx_context(facade, hash)? else {
+                fail MiniBfApiError.NotFound { message: "transaction not found" }
+            }
+            let ep = if ctx.block_row.epoch >= 0i64 { ctx.block_row.epoch.to_u64() } else { 0u64 }
+            let w = std.json.Writer.new()
+            w.begin_array()
+            if ctx.kind is .ShelleyPlus { tx, .. } {
+                for ci in 0u64..tx.body.certs.len() {
+                    if tx.body.certs[ci] is .PoolRegistration { params } {
+                        let margin_f: f64 = if params.margin.denominator > 0u64 {
+                            params.margin.numerator.to_f64() / params.margin.denominator.to_f64()
+                        } else {
+                            0.0
+                        }
+                        w.begin_object()
+                        w.field_u64("cert_index", ci)
+                        w.field_str("pool_id", aorta_codec.encode_pool_id(params.operator))
+                        w.field_str("vrf_key", params.vrf_keyhash.hash.hex())
+                        w.field_str("pledge", "${params.pledge.lovelace}")
+                        w.field_f64("margin_cost", margin_f)
+                        w.field_str("fixed_cost", "${params.cost.lovelace}")
+                        w.field_str("reward_account", aorta_codec.encode_cardano_address(params.reward_account.view_of()))
+                        w.key("owners")
+                        w.begin_array()
+                        for ow in params.pool_owners {
+                            w.str(aorta_codec.encode_stake_address(.Key(ow), is_main))
+                        }
+                        w.end_array()
+                        match params.pool_metadata {
+                            .None => w.field_null("metadata"),
+                            .Some(pm) => {
+                                w.key("metadata")
+                                w.begin_object()
+                                w.field_str("url", pm.url)
+                                w.field_str("hash", std.enc.hex_str(pm.hash.view_of()))
+                                w.field_null("ticker")
+                                w.field_null("name")
+                                w.field_null("description")
+                                w.field_null("homepage")
+                                w.end_object()
+                            }
+                        }
+                        w.field_u64("active_epoch", ep + 2u64)
+                        w.end_object()
+                    }
+                }
+            }
+            w.end_array()
+            bf_json_response(200u16, std.bytes.Bytes.into_vec(w.finish_bytes()))
+        }
+        .TxPoolRetires { hash } => {
+            let .Some(ctx) = resolve_tx_context(facade, hash)? else {
+                fail MiniBfApiError.NotFound { message: "transaction not found" }
+            }
+            let w = std.json.Writer.new()
+            w.begin_array()
+            if ctx.kind is .ShelleyPlus { tx, .. } {
+                for ci in 0u64..tx.body.certs.len() {
+                    if tx.body.certs[ci] is .PoolRetirement { pool_id, epoch } {
+                        w.begin_object()
+                        w.field_u64("cert_index", ci)
+                        w.field_str("pool_id", aorta_codec.encode_pool_id(pool_id))
+                        w.field_u64("retiring_epoch", epoch.raw)
+                        w.end_object()
+                    }
+                }
+            }
+            w.end_array()
+            bf_json_response(200u16, std.bytes.Bytes.into_vec(w.finish_bytes()))
+        }
+        .TxMetadata { hash } => {
+            let .Some(tx_h) = aorta_codec.parse_hash32_hex(hash) else {
+                fail .BadRequest { message: "invalid transaction hash" }
+            }
+            let norm_hex = tx_h.hex()
+            if aorta_query.fs_exists_quiet(facade.config().sqlite_path) {
+                let rows = facade.sql_find_tx_metadata(norm_hex)?
+                if !rows.is_empty() {
+                    let w = std.json.Writer.new()
+                    w.begin_array()
+                    for r in rows {
+                        w.begin_object()
+                        w.field_str("label", "${r.label}")
+                        let json_str = if !r.metadata_json.is_empty() {
+                            r.metadata_json.clone()
+                        } else {
+                            cbor_to_json_raw_str(r.metadata_cbor.view_of())
+                        }
+                        let _ = try w.field_raw("json_metadata", json_str)
+                        w.end_object()
+                    }
+                    w.end_array()
+                    return bf_json_response(200u16, std.bytes.Bytes.into_vec(w.finish_bytes()))
+                }
+            }
+            let .Some(_) = resolve_tx_context(facade, norm_hex)? else {
+                fail MiniBfApiError.NotFound { message: "transaction not found" }
+            }
+            bf_json_str(200u16, "[]")
+        }
+        .TxMetadataCbor { hash } => {
+            let .Some(tx_h) = aorta_codec.parse_hash32_hex(hash) else {
+                fail .BadRequest { message: "invalid transaction hash" }
+            }
+            let norm_hex = tx_h.hex()
+            if aorta_query.fs_exists_quiet(facade.config().sqlite_path) {
+                let rows = facade.sql_find_tx_metadata(norm_hex)?
+                if !rows.is_empty() {
+                    let w = std.json.Writer.new()
+                    w.begin_array()
+                    for r in rows {
+                        let cbor_hex = std.enc.hex_str(r.metadata_cbor.view_of())
+                        w.begin_object()
+                        w.field_str("label", "${r.label}")
+                        w.field_str("cbor_metadata", "\\x${cbor_hex}")
+                        w.field_str("metadata", cbor_hex)
+                        w.end_object()
+                    }
+                    w.end_array()
+                    return bf_json_response(200u16, std.bytes.Bytes.into_vec(w.finish_bytes()))
+                }
+            }
+            let .Some(_) = resolve_tx_context(facade, norm_hex)? else {
+                fail MiniBfApiError.NotFound { message: "transaction not found" }
+            }
+            bf_json_str(200u16, "[]")
+        }
+        .TxRedeemers { hash } => {
+            let .Some(ctx) = resolve_tx_context(facade, hash)? else {
+                fail MiniBfApiError.NotFound { message: "transaction not found" }
+            }
+            let w = std.json.Writer.new()
+            w.begin_array()
+            if ctx.kind is .ShelleyPlus { tx, .. } {
+                for r in tx.witness_set.redeemers {
+                    let sh_hex = aorta_crypto.blake2b_256(r.data.view_of()).hex()
+                    w.begin_object()
+                    w.field_u64("tx_index", r.index)
+                    w.field_str("purpose", redeemer_purpose_name(r.tag))
+                    w.field_str("script_hash", sh_hex)
+                    w.field_str("datum_hash", sh_hex)
+                    w.field_str("unit_mem", "${r.ex_units.mem}")
+                    w.field_str("unit_steps", "${r.ex_units.steps}")
+                    w.field_str("fee", "0")
+                    w.end_object()
+                }
+            }
+            w.end_array()
+            bf_json_response(200u16, std.bytes.Bytes.into_vec(w.finish_bytes()))
+        }
+        .TxRequiredSigners { hash } => {
+            let .Some(ctx) = resolve_tx_context(facade, hash)? else {
+                fail MiniBfApiError.NotFound { message: "transaction not found" }
+            }
+            let w = std.json.Writer.new()
+            w.begin_array()
+            if ctx.kind is .ShelleyPlus { tx, .. } {
+                for kh in tx.body.required_signers {
+                    w.begin_object()
+                    w.field_str("witness_hash", kh.hash.hex())
+                    w.end_object()
+                }
+            }
+            w.end_array()
+            bf_json_response(200u16, std.bytes.Bytes.into_vec(w.finish_bytes()))
+        }
+        .TxCbor { hash } => {
+            let .Some(ctx) = resolve_tx_context(facade, hash)? else {
+                fail MiniBfApiError.NotFound { message: "transaction not found" }
+            }
+            let w = std.json.Writer.new()
+            w.begin_object()
+            w.field_str("cbor", std.enc.hex_str(ctx.raw_cbor.view_of()))
+            w.end_object()
+            bf_json_response(200u16, std.bytes.Bytes.into_vec(w.finish_bytes()))
+        }
+        _ => bf_error_response(500u16, "unreachable tx route"),
+    }
+}
+
+priv fn handle_assets(
+    facade: aorta_query.QueryFacade,
+    route: MiniBfRoute,
+    pag: PaginationParams,
+) -> MiniBfResponse needs { std.sys.Fs, std.sys.Clock } fails { aorta_query.QueryError, MiniBfApiError } {
+    let tv = facade.tip()
+    match route {
+        .AssetsList => {
+            let permit = acquire_scan_permit(facade)?
+            defer permit.release()
+            let offset = (pag.page - 1u64) * pag.count
+            let sql_rows = facade.sql_query_list_assets(pag.order_desc, pag.count, offset)?
+            if !sql_rows.is_empty() {
+                let w = std.json.Writer.new()
+                w.begin_array()
+                for r in sql_rows {
+                    w.begin_object()
+                    w.field_str("asset", "${r.policy_id}${r.asset_name}")
+                    w.field_str("quantity", "${r.total_qty}")
+                    w.end_object()
+                }
+                w.end_array()
+                return bf_json_response(200u16, std.bytes.Bytes.into_vec(w.finish_bytes()))
+            }
+            let ov = facade.read_overlay()
+            let asset_totals = std.SecureMap.with_key<str, u64>(facade.sip_key())
+            let dummy: u64 = 0u64
+            ov.utxos.for_each(|_, tx_out: aorta_codec.TxOut| {
+                collect_txout_assets_into(tx_out, mut dummy, mut asset_totals)
+            })
+            let keys = paginate_slice(asset_totals.keys().view_of(), pag)
+            let w = std.json.Writer.new()
+            w.begin_array()
+            for unit in keys {
+                let qty = asset_totals.get_cloned_str(unit) ?? 0u64
+                w.begin_object()
+                w.field_str("asset", unit)
+                w.field_str("quantity", "${qty}")
+                w.end_object()
+            }
+            w.end_array()
+            bf_json_response(200u16, std.bytes.Bytes.into_vec(w.finish_bytes()))
+        }
+        .AssetInfo { asset } => {
+            let .Some((pol, aname)) = aorta_codec.parse_asset_id(asset) else {
+                fail .BadRequest { message: "invalid asset identifier" }
+            }
+            let pol_hex = pol.hash.hex()
+            let aname_hex = std.enc.hex_str(aname.view_of())
+            let tag_key: Vec<u8> = Vec.with_capacity(28u64 + aname.len())
+            tag_key.push_bytes(pol.hash.bytes)
+            tag_key.push_bytes(aname.view_of())
+            let utxos = facade.search_utxos_by_state_tag(aorta_storage.STATE_TAG_ASSET, tag_key.view_of(), 0u64)?
+            let total_qty: u64 = 0u64
+            for pair in utxos {
+                for pa in pair.1.value.multi_asset {
+                    if pa.policy_id == pol {
+                        for a in pa.assets {
+                            if a.name == aname {
+                                total_qty += a.quantity
+                            }
+                        }
+                    }
+                }
+            }
+            let mint_tx: str = ""
+            let mint_cnt: u64 = 0u64
+            if aorta_query.fs_exists_quiet(facade.config().sqlite_path) {
+                let txs = facade.sql_find_asset_txs(pol_hex, .Some(aname_hex.clone()), 100u64, 0u64)?
+                mint_cnt = txs.len()
+                if !txs.is_empty() {
+                    mint_tx = txs[0u64].tx_hash.clone()
+                }
+            }
+            if total_qty == 0u64 && mint_cnt == 0u64 {
+                fail MiniBfApiError.NotFound { message: "asset not found" }
+            }
+            let w = std.json.Writer.new()
+            w.begin_object()
+            w.field_str("asset", "${pol_hex}${aname_hex}")
+            w.field_str("policy_id", pol_hex)
+            w.field_str("asset_name", aname_hex)
+            w.field_str("fingerprint", aorta_codec.encode_asset_fingerprint(pol.hash.bytes, aname.view_of()))
+            w.field_str("quantity", "${total_qty}")
+            w.field_str("initial_mint_tx_hash", mint_tx)
+            w.field_u64("mint_or_burn_count", if mint_cnt == 0u64 { 1u64 } else { mint_cnt })
+            w.field_null("onchain_metadata")
+            w.field_null("onchain_metadata_standard")
+            w.field_null("onchain_metadata_extra")
+            w.field_null("metadata")
+            w.end_object()
+            bf_json_response(200u16, std.bytes.Bytes.into_vec(w.finish_bytes()))
+        }
+        .AssetHistory { asset } => {
+            let .Some((pol, aname)) = aorta_codec.parse_asset_id(asset) else {
+                fail .BadRequest { message: "invalid asset identifier" }
+            }
+            let permit = acquire_scan_permit(facade)?
+            defer permit.release()
+            let pol_hex = pol.hash.hex()
+            let aname_hex = std.enc.hex_str(aname.view_of())
+            let (q_limit, q_off) = sql_fetch_limit(facade, pag)
+            let rows = if aorta_query.fs_exists_quiet(facade.config().sqlite_path) {
+                facade.sql_find_assets_by_policy(pol_hex, .Some(aname_hex), q_limit, q_off)?
+            } else {
+                Vec.new()
+            }
+            let w = std.json.Writer.new()
+            w.begin_array()
+            for idx in order_page_indices(rows.len(), pag) {
+                let r = rows[idx]
+                w.begin_object()
+                w.field_str("tx_hash", r.tx_id)
+                w.field_str("amount", "${r.quantity}")
+                w.field_str("action", "minted")
+                w.end_object()
+            }
+            w.end_array()
+            bf_json_response(200u16, std.bytes.Bytes.into_vec(w.finish_bytes()))
+        }
+        .AssetTransactions { asset } | .AssetTxs { asset } => {
+            let is_txs_only = route is .AssetTxs { .. }
+            let .Some((pol, aname)) = aorta_codec.parse_asset_id(asset) else {
+                fail .BadRequest { message: "invalid asset identifier" }
+            }
+            let permit = acquire_scan_permit(facade)?
+            defer permit.release()
+            let pol_hex = pol.hash.hex()
+            let aname_hex = std.enc.hex_str(aname.view_of())
+            let (q_limit, q_off) = sql_fetch_limit(facade, pag)
+            let rows = if aorta_query.fs_exists_quiet(facade.config().sqlite_path) {
+                facade.sql_find_asset_txs(pol_hex, .Some(aname_hex), q_limit, q_off)?
+            } else {
+                Vec.new()
+            }
+            let w = std.json.Writer.new()
+            w.begin_array()
+            for idx in order_page_indices(rows.len(), pag) {
+                let r = rows[idx]
+                if is_txs_only {
+                    w.str(r.tx_hash)
+                } else {
+                    let sl_u64 = if r.slot >= 0i64 { r.slot.to_u64() } else { 0u64 }
+                    w.begin_object()
+                    w.field_str("tx_hash", r.tx_hash)
+                    w.field_i64("tx_index", r.tx_index)
+                    w.field_i64("block_height", r.chain_seq)
+                    w.field_u64("block_time", slot_to_unix_sec(tv.era_history.view_of(), sl_u64, tv))
+                    w.end_object()
+                }
+            }
+            w.end_array()
+            bf_json_response(200u16, std.bytes.Bytes.into_vec(w.finish_bytes()))
+        }
+        .AssetAddresses { asset } => {
+            let .Some((pol, aname)) = aorta_codec.parse_asset_id(asset) else {
+                fail .BadRequest { message: "invalid asset identifier" }
+            }
+            let tag_key: Vec<u8> = Vec.with_capacity(28u64 + aname.len())
+            tag_key.push_bytes(pol.hash.bytes)
+            tag_key.push_bytes(aname.view_of())
+            let utxos = facade.search_utxos_by_state_tag(aorta_storage.STATE_TAG_ASSET, tag_key.view_of(), 0u64)?
+            let totals = std.SecureMap.with_key<str, u64>(facade.sip_key())
+            for pair in utxos {
+                let addr_str = aorta_codec.encode_cardano_address(pair.1.address.view_of())
+                for pa in pair.1.value.multi_asset {
+                    if pa.policy_id == pol {
+                        for a in pa.assets {
+                            if a.name == aname {
+                                let prev = totals.get_cloned_str(addr_str) ?? 0u64
+                                totals.insert(addr_str.clone(), prev + a.quantity)
+                            }
+                        }
+                    }
+                }
+            }
+            let paged = paginate_slice(totals.keys().view_of(), pag)
+            let w = std.json.Writer.new()
+            w.begin_array()
+            for a in paged {
+                let q = totals.get_cloned_str(a) ?? 0u64
+                w.begin_object()
+                w.field_str("address", a)
+                w.field_str("quantity", "${q}")
+                w.end_object()
+            }
+            w.end_array()
+            bf_json_response(200u16, std.bytes.Bytes.into_vec(w.finish_bytes()))
+        }
+        .AssetsByPolicy { policy_id } => {
+            let .Some(pol_h) = aorta_codec.parse_hash28_hex(policy_id) else {
+                fail .BadRequest { message: "invalid policy_id" }
+            }
+            let pol = aorta_types.ScriptHash { hash: pol_h }
+            let utxos = facade.search_utxos_by_state_tag(aorta_storage.STATE_TAG_POLICY, pol_h.bytes, 0u64)?
+            let totals = std.SecureMap.with_key<str, u64>(facade.sip_key())
+            for pair in utxos {
+                for pa in pair.1.value.multi_asset {
+                    if pa.policy_id == pol {
+                        for a in pa.assets {
+                            let unit = "${pol_h.hex()}${std.enc.hex_str(a.name.view_of())}"
+                            let prev = totals.get_cloned_str(unit) ?? 0u64
+                            totals.insert(unit, prev + a.quantity)
+                        }
+                    }
+                }
+            }
+            let paged = paginate_slice(totals.keys().view_of(), pag)
+            let w = std.json.Writer.new()
+            w.begin_array()
+            for unit in paged {
+                let q = totals.get_cloned_str(unit) ?? 0u64
+                w.begin_object()
+                w.field_str("asset", unit)
+                w.field_str("quantity", "${q}")
+                w.end_object()
+            }
+            w.end_array()
+            bf_json_response(200u16, std.bytes.Bytes.into_vec(w.finish_bytes()))
+        }
+        _ => bf_error_response(500u16, "unreachable asset route"),
+    }
+}
+
+priv fn handle_scripts_meta_mempool(
+    facade: aorta_query.QueryFacade,
+    route: MiniBfRoute,
+    pag: PaginationParams,
+) -> MiniBfResponse needs { std.sys.Fs, std.sys.Clock } fails { aorta_query.QueryError, MiniBfApiError } {
+    match route {
+        .ScriptsList => {
+            let permit = acquire_scan_permit(facade)?
+            defer permit.release()
+            let offset = (pag.page - 1u64) * pag.count
+            let hashes = facade.sql_query_list_scripts(pag.order_desc, pag.count, offset)?
+            if hashes.is_empty() {
+                let ov = facade.read_overlay()
+                let seen = std.SecureMap.with_key<str, bool>(facade.sip_key())
+                ov.utxos.for_each(|_, tx_out: aorta_codec.TxOut| {
+                    if tx_out.script_ref is .Some(sr) {
+                        if aorta_query.DecodedRefScript.decode(sr.view_of()) is .Some(dec) {
+                            let hx = dec.script_hash.hash.hex()
+                            if seen.index_of_str_opt(hx[..]).is_none() {
+                                seen.insert(hx.clone(), true)
+                                hashes.push(hx)
+                            }
+                        }
+                    }
+                })
+                hashes = paginate_slice(hashes.view_of(), pag)
+            }
+            let w = std.json.Writer.new()
+            w.begin_array()
+            for sh in hashes {
+                w.begin_object()
+                w.field_str("script_hash", sh)
+                w.end_object()
+            }
+            w.end_array()
+            bf_json_response(200u16, std.bytes.Bytes.into_vec(w.finish_bytes()))
+        }
+        .ScriptInfo { script_hash } => {
+            let .Some(sh28) = aorta_codec.parse_hash28_hex(script_hash) else {
+                fail .BadRequest { message: "invalid script_hash" }
+            }
+            let norm = sh28.hex()
+            let .Some(info) = facade.find_script_info(aorta_types.ScriptHash { hash: sh28 })? else {
+                fail MiniBfApiError.NotFound { message: "script not found" }
+            }
+            let stype = info.lang.blockfrost_name()
+            let w = std.json.Writer.new()
+            w.begin_object()
+            w.field_str("script_hash", norm)
+            w.field_str("type", stype)
+            if stype == "timelock" {
+                w.field_null("serialised_size")
+            } else {
+                w.field_u64("serialised_size", info.bytes.len())
+            }
+            w.end_object()
+            bf_json_response(200u16, std.bytes.Bytes.into_vec(w.finish_bytes()))
+        }
+        .ScriptJson { script_hash } => {
+            let .Some(sh28) = aorta_codec.parse_hash28_hex(script_hash) else {
+                fail .BadRequest { message: "invalid script_hash" }
+            }
+            let .Some(info) = facade.find_script_info(aorta_types.ScriptHash { hash: sh28 })? else {
+                fail MiniBfApiError.NotFound { message: "script not found" }
+            }
+            let w = std.json.Writer.new()
+            w.begin_object()
+            if info.lang.blockfrost_name() == "timelock" {
+                let _ = try w.field_raw("json", cbor_to_json_raw_str(info.bytes.view_of()))
+            } else {
+                w.field_null("json")
+            }
+            w.end_object()
+            bf_json_response(200u16, std.bytes.Bytes.into_vec(w.finish_bytes()))
+        }
+        .ScriptCbor { script_hash } => {
+            let .Some(sh28) = aorta_codec.parse_hash28_hex(script_hash) else {
+                fail .BadRequest { message: "invalid script_hash" }
+            }
+            let .Some(info) = facade.find_script_info(aorta_types.ScriptHash { hash: sh28 })? else {
+                fail MiniBfApiError.NotFound { message: "script not found" }
+            }
+            let w = std.json.Writer.new()
+            w.begin_object()
+            if info.lang.blockfrost_name() == "timelock" {
+                w.field_null("cbor")
+            } else {
+                w.field_str("cbor", std.enc.hex_str(info.bytes.view_of()))
+            }
+            w.end_object()
+            bf_json_response(200u16, std.bytes.Bytes.into_vec(w.finish_bytes()))
+        }
+        .ScriptRedeemers { script_hash } => {
+            let .Some(_) = aorta_codec.parse_hash28_hex(script_hash) else {
+                fail .BadRequest { message: "invalid script_hash" }
+            }
+            bf_json_str(200u16, "[]")
+        }
+        .ScriptDatum { datum_hash } => {
+            let .Some(dh32) = aorta_codec.parse_hash32_hex(datum_hash) else {
+                fail .BadRequest { message: "invalid datum_hash" }
+            }
+            let .Some(raw) = facade.find_datum_cbor(dh32)? else {
+                fail MiniBfApiError.NotFound { message: "datum not found" }
+            }
+            let w = std.json.Writer.new()
+            w.begin_object()
+            let _ = try w.field_raw("json_value", datum_cbor_to_json_str(raw.view_of()))
+            w.end_object()
+            bf_json_response(200u16, std.bytes.Bytes.into_vec(w.finish_bytes()))
+        }
+        .ScriptDatumCbor { datum_hash } => {
+            let .Some(dh32) = aorta_codec.parse_hash32_hex(datum_hash) else {
+                fail .BadRequest { message: "invalid datum_hash" }
+            }
+            let .Some(raw) = facade.find_datum_cbor(dh32)? else {
+                fail MiniBfApiError.NotFound { message: "datum not found" }
+            }
+            let w = std.json.Writer.new()
+            w.begin_object()
+            w.field_str("cbor", std.enc.hex_str(raw.view_of()))
+            w.end_object()
+            bf_json_response(200u16, std.bytes.Bytes.into_vec(w.finish_bytes()))
+        }
+        .MetadataLabels => {
+            let permit = acquire_scan_permit(facade)?
+            defer permit.release()
+            let offset = (pag.page - 1u64) * pag.count
+            let rows = facade.sql_query_metadata_labels(pag.order_desc, pag.count, offset)?
+            let w = std.json.Writer.new()
+            w.begin_array()
+            for r in rows {
+                w.begin_object()
+                w.field_str("label", "${r.label}")
+                w.field_null("cip10")
+                w.field_str("count", "${r.cnt}")
+                w.end_object()
+            }
+            w.end_array()
+            bf_json_response(200u16, std.bytes.Bytes.into_vec(w.finish_bytes()))
+        }
+        .MetadataLabelJson { label } => {
+            let lbl = try {
+                std.text.parse_i64(label)?
+            } catch {
+                _ => fail .BadRequest { message: "invalid metadata label" },
+            }
+            let permit = acquire_scan_permit(facade)?
+            defer permit.release()
+            let (q_limit, q_off) = sql_fetch_limit(facade, pag)
+            let rows = if aorta_query.fs_exists_quiet(facade.config().sqlite_path) {
+                facade.sql_find_metadata_by_label(lbl, q_limit, q_off)?
+            } else {
+                Vec.new()
+            }
+            let w = std.json.Writer.new()
+            w.begin_array()
+            for idx in order_page_indices(rows.len(), pag) {
+                let r = rows[idx]
+                w.begin_object()
+                w.field_str("tx_hash", r.tx_hash)
+                let js = if !r.metadata_json.is_empty() {
+                    r.metadata_json.clone()
+                } else {
+                    cbor_to_json_raw_str(r.metadata_cbor.view_of())
+                }
+                let _ = try w.field_raw("json_metadata", js)
+                w.end_object()
+            }
+            w.end_array()
+            bf_json_response(200u16, std.bytes.Bytes.into_vec(w.finish_bytes()))
+        }
+        .MetadataLabelCbor { label } => {
+            let lbl = try {
+                std.text.parse_i64(label)?
+            } catch {
+                _ => fail .BadRequest { message: "invalid metadata label" },
+            }
+            let permit = acquire_scan_permit(facade)?
+            defer permit.release()
+            let (q_limit, q_off) = sql_fetch_limit(facade, pag)
+            let rows = if aorta_query.fs_exists_quiet(facade.config().sqlite_path) {
+                facade.sql_find_metadata_by_label(lbl, q_limit, q_off)?
+            } else {
+                Vec.new()
+            }
+            let w = std.json.Writer.new()
+            w.begin_array()
+            for idx in order_page_indices(rows.len(), pag) {
+                let r = rows[idx]
+                let cbor_hex = std.enc.hex_str(r.metadata_cbor.view_of())
+                w.begin_object()
+                w.field_str("tx_hash", r.tx_hash)
+                w.field_str("cbor_metadata", "\\x${cbor_hex}")
+                w.field_str("metadata", cbor_hex)
+                w.end_object()
+            }
+            w.end_array()
+            bf_json_response(200u16, std.bytes.Bytes.into_vec(w.finish_bytes()))
+        }
+        .MempoolList => {
+            let mp = facade.read_mempool()
+            let paged = paginate_slice(mp.txs.view_of(), pag)
+            let w = std.json.Writer.new()
+            w.begin_array()
+            for mtx in paged {
+                w.begin_object()
+                w.field_str("tx_hash", mtx.tx_id.hash.hex())
+                w.end_object()
+            }
+            w.end_array()
+            bf_json_response(200u16, std.bytes.Bytes.into_vec(w.finish_bytes()))
+        }
+        .MempoolTx { hash } => {
+            let .Some(th) = aorta_codec.parse_hash32_hex(hash) else {
+                fail .BadRequest { message: "invalid transaction hash" }
+            }
+            let mp = facade.read_mempool()
+            let found: Option<aorta_query.MempoolTxView> = .None
+            for mtx in mp.txs {
+                if mtx.tx_id.hash == th {
+                    found = .Some(mtx.clone())
+                    break
+                }
+            }
+            let .Some(mtx) = found else {
+                fail MiniBfApiError.NotFound { message: "mempool transaction not found" }
+            }
+            let ov = facade.read_overlay()
+            let decoded_opt = (try aorta_codec.ConwayTx.decode_mempool_for_era(ov.current_era, mtx.raw_cbor.view_of())).ok()
+            let w = std.json.Writer.new()
+            w.begin_object()
+            w.key("tx")
+            w.begin_object()
+            w.field_str("hash", mtx.tx_id.hash.hex())
+            w.field_str("fees", "${mtx.fee.lovelace}")
+            w.field_str("deposit", "0")
+            w.field_u64("size", mtx.size_bytes)
+            w.field_bool("valid_contract", true)
+            w.end_object()
+            w.key("inputs")
+            w.begin_array()
+            if decoded_opt is .Some(dtx) {
+                for inp in dtx.body.inputs {
+                    w.begin_object()
+                    w.field_str("tx_hash", inp.tx_id.hash.hex())
+                    w.field_u64("output_index", inp.index)
+                    w.end_object()
+                }
+            }
+            w.end_array()
+            w.key("outputs")
+            w.begin_array()
+            if decoded_opt is .Some(dtx) {
+                for i in 0u64..dtx.body.outputs.len() {
+                    let o = dtx.body.outputs[i]
+                    w.begin_object()
+                    w.field_str("address", aorta_codec.encode_cardano_address(o.address.view_of()))
+                    w.key("amount")
+                    write_amount_array(mut w, o.value)
+                    w.field_u64("output_index", i)
+                    w.end_object()
+                }
+            }
+            w.end_array()
+            w.field_null("redeemers")
+            w.end_object()
+            bf_json_response(200u16, std.bytes.Bytes.into_vec(w.finish_bytes()))
+        }
+        .MempoolAddresses { address } => {
+            let .Some(addr_bytes) = aorta_codec.parse_cardano_address(address) else {
+                fail .BadRequest { message: "invalid address" }
+            }
+            let mp = facade.read_mempool()
+            let ov = facade.read_overlay()
+            let matches: Vec<str> = Vec.new()
+            for mtx in mp.txs {
+                if (try aorta_codec.ConwayTx.decode_mempool_for_era(ov.current_era, mtx.raw_cbor.view_of())) is .Ok(dtx) {
+                    let hit: bool = false
+                    for o in dtx.body.outputs {
+                        if o.address == addr_bytes {
+                            hit = true
+                            break
+                        }
+                    }
+                    if hit {
+                        matches.push(mtx.tx_id.hash.hex())
+                    }
+                }
+            }
+            let paged = paginate_slice(matches.view_of(), pag)
+            let w = std.json.Writer.new()
+            w.begin_array()
+            for th in paged {
+                w.begin_object()
+                w.field_str("tx_hash", th)
+                w.end_object()
+            }
+            w.end_array()
+            bf_json_response(200u16, std.bytes.Bytes.into_vec(w.finish_bytes()))
+        }
+        _ => bf_error_response(500u16, "unreachable scripts/metadata/mempool route"),
+    }
+}
+
+priv fn extract_tx_cbor_for_eval(
+    body: [u8],
+    headers_map: std.SecureMap<str, str>,
+    is_utxos_variant: bool,
+) -> Vec<u8> fails { MiniBfApiError } {
+    if body.is_empty() {
+        fail .BadRequest { message: "empty request body" }
+    }
+    let ct = aorta_query.ascii_lowercase(headers_map.get_cloned_str("content-type") ?? "application/cbor")
+    if !is_utxos_variant && ct.starts_with("application/cbor") {
+        let out: Vec<u8> = Vec.with_capacity(body.len())
+        out.push_bytes(body)
+        return out
+    }
+    if ct.starts_with("text/plain") {
+        let txt = try {
+            std.text.from_utf8_slice(body)?
+        } catch {
+            _ => fail .BadRequest { message: "invalid UTF-8 hex body" },
+        }
+        let .Some(bs) = aorta_codec.parse_hex_bytes(txt.trim()) else {
+            fail .BadRequest { message: "invalid hex transaction CBOR" }
+        }
+        return bs
+    }
+    if ct.starts_with("application/json") {
+        let cur = std.json.Cursor.new(body)
+        let cbor_hex_res: Result<str, std.json.Bad> = try {
+            Result.Ok(cur.field("cbor")?.as_str()?)
+        } catch {
+            err => Result.Err(err),
+        }
+        if cbor_hex_res is .Ok(cbor_hex) {
+            let .Some(bs) = aorta_codec.parse_hex_bytes(cbor_hex.trim()) else {
+                fail .BadRequest { message: "invalid hex in cbor field" }
+            }
+            return bs
+        }
+        fail .BadRequest { message: "JSON body must contain cbor hex field" }
+    }
+    fail .UnsupportedMediaType { message: "unsupported Content-Type for tx evaluation" }
+}
+
+priv fn handle_utils(
+    facade: aorta_query.QueryFacade,
+    route: MiniBfRoute,
+    body: [u8],
+    headers_map: std.SecureMap<str, str>,
+) -> MiniBfResponse needs { std.sys.Fs, std.sys.Clock } fails { aorta_query.QueryError, MiniBfApiError } {
+    let permit = acquire_scan_permit(facade)?
+    defer permit.release()
+    let is_utxos = route is .UtilsTxEvaluateUtxos
+    let tx_cbor = extract_tx_cbor_for_eval(body, headers_map, is_utxos)?
+    let report = facade.eval_tx(tx_cbor.view_of(), .None)?
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("type", "jsonwsp/response")
+    w.field_str("version", "1.0")
+    w.field_str("servicename", "ogmios")
+    w.field_str("methodname", "EvaluateTx")
+    w.key("result")
+    w.begin_object()
+    w.key("EvaluationResult")
+    w.begin_object()
+    for rb in report.redeemers {
+        w.key("${redeemer_purpose_name(rb.tag)}:${rb.index}")
+        w.begin_object()
+        w.field_u64("memory", rb.ex_units.mem)
+        w.field_u64("steps", rb.ex_units.steps)
+        w.end_object()
+    }
+    w.end_object()
+    w.end_object()
+    w.end_object()
+    bf_json_response(200u16, std.bytes.Bytes.into_vec(w.finish_bytes()))
+}
