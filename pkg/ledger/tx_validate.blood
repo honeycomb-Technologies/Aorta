@@ -209,6 +209,46 @@ priv fn raw_body_field_wire_len(body_raw: [u8], target_key: u64) -> Option<u64> 
     found
 }
 
+priv fn byron_attr_entry_size(mut dec: cbor.Decoder, wire: [u8]) -> u64 fails { LedgerError } {
+    let k = try { dec.u64(wire)? } catch { _ => fail .CodecFailure }
+    if k == 1u64 {
+        let bs = try { dec.bytes(wire)? } catch { _ => fail .CodecFailure }
+        bs.len()
+    } else if k == 2u64 {
+        try { dec.skip(wire)? } catch { _ => fail .CodecFailure }
+        0u64
+    } else {
+        let val_start = dec.at()
+        try { dec.skip(wire)? } catch { _ => fail .CodecFailure }
+        dec.at() - val_start
+    }
+}
+
+priv fn byron_bootstrap_attrs_size(raw_attrs: [u8]) -> u64 fails { LedgerError } {
+    let dec = try { cbor.Decoder.new(raw_attrs, cbor.Options.standard())? } catch { _ => fail .CodecFailure }
+    let total: u64 = 0u64
+    let map_n_opt = try { dec.map(raw_attrs)? } catch { _ => fail .CodecFailure }
+    match map_n_opt {
+        .Some(n) => {
+            for _ in 0u64..n {
+                total = total + byron_attr_entry_size(mut dec, raw_attrs)?
+            }
+        },
+        .None => {
+            loop {
+                let kind = try { dec.peek_kind(raw_attrs)? } catch { _ => fail .CodecFailure }
+                if kind is .Break {
+                    try { dec.break_code(raw_attrs)? } catch { _ => fail .CodecFailure }
+                    break
+                }
+                total = total + byron_attr_entry_size(mut dec, raw_attrs)?
+            }
+        },
+    }
+    try { dec.expect_end()? } catch { _ => fail .CodecFailure }
+    total
+}
+
 priv fn mary_value_size_words(val: aorta_codec.Value) -> u64 {
     if val.multi_asset.is_empty() {
         return 2u64
@@ -263,7 +303,21 @@ priv fn validate_output_for_era(
     if info.is_reward {
         fail .BadNetworkId
     }
-    if !info.is_byron && info.network_id != expected_net {
+    if info.is_byron {
+        let .Some(binfo) = aorta_codec.decode_byron_address_info(tx_out.address.view_of()) else {
+            fail .CodecFailure
+        }
+        let byron_net: u8 = match binfo.protocol_magic {
+            .None => 1u8,
+            .Some(_) => 0u8,
+        }
+        if byron_net != expected_net {
+            fail .BadNetworkId
+        }
+        if byron_bootstrap_attrs_size(binfo.raw_attributes.view_of())? > 64u64 {
+            fail .CodecFailure
+        }
+    } else if info.network_id != expected_net {
         fail .BadNetworkId
     }
     match era {
@@ -830,36 +884,62 @@ priv fn verify_tx_vkey_witnesses(
     verified_vkeys
 }
 
+priv fn verify_bootstrap_witness_root(
+    bw: aorta_codec.BootstrapWitness,
+    tx_id_bytes: [u8; 32],
+) -> Option<aorta_types.Hash28> {
+    if !bw.chain_code.is_empty() && bw.chain_code.len() != 32u64 {
+        return .None
+    }
+    let pk = aorta_crypto.Ed25519PublicKey { bytes: bw.public_key }
+    let sig = aorta_crypto.Ed25519Signature { bytes: bw.signature }
+    if !(aorta_crypto.ed25519_verify(pk, tx_id_bytes, sig) is .Valid) {
+        return .None
+    }
+    let sp = cbor.Encoder.new()
+    if bw.chain_code.is_empty() {
+        sp.array(2u64)
+        sp.u64(2u64)
+        sp.bytes(bw.public_key)
+        .Some(aorta_codec.compute_byron_address_root(2u64, sp.finish().view_of(), bw.attributes.view_of()))
+    } else {
+        let xpub = Vec.with_capacity(32u64 + bw.chain_code.len())
+        for b in bw.public_key { xpub.push(b) }
+        for b in bw.chain_code { xpub.push(b) }
+        sp.array(2u64)
+        sp.u64(0u64)
+        sp.bytes(xpub.view_of())
+        .Some(aorta_codec.compute_byron_address_root(0u64, sp.finish().view_of(), bw.attributes.view_of()))
+    }
+}
+
 priv fn verify_tx_bootstrap_witnesses(
     wits: aorta_codec.TxWitnessSet,
     tx_id: aorta_types.TxId,
 ) -> Vec<aorta_types.Hash28> fails { LedgerError } {
     let broots: Vec<aorta_types.Hash28> = Vec.with_capacity(wits.bootstrap_witnesses.len())
     for bw in wits.bootstrap_witnesses {
-        let pk = aorta_crypto.Ed25519PublicKey { bytes: bw.public_key }
-        let sig = aorta_crypto.Ed25519Signature { bytes: bw.signature }
-        if !(aorta_crypto.ed25519_verify(pk, tx_id.hash.bytes, sig) is .Valid) {
+        let .Some(root) = verify_bootstrap_witness_root(bw, tx_id.hash.bytes) else {
             fail .InvalidVKeyWitness
         }
-        let sp = cbor.Encoder.new()
-        if bw.chain_code.is_empty() {
-            sp.array(2u64)
-            sp.u64(2u64)
-            sp.bytes(bw.public_key)
-            let root = aorta_codec.compute_byron_address_root(2u64, sp.finish().view_of(), bw.attributes.view_of())
-            broots.push(root)
-        } else {
-            let xpub = Vec.with_capacity(32u64 + bw.chain_code.len())
-            for b in bw.public_key { xpub.push(b) }
-            for b in bw.chain_code { xpub.push(b) }
-            sp.array(2u64)
-            sp.u64(0u64)
-            sp.bytes(xpub.view_of())
-            let root = aorta_codec.compute_byron_address_root(0u64, sp.finish().view_of(), bw.attributes.view_of())
-            broots.push(root)
-        }
+        broots.push(root)
     }
     broots
+}
+
+priv fn has_verified_bootstrap_root(
+    addr_bytes: [u8],
+    verified_bootstrap_roots: [aorta_types.Hash28],
+) -> Option<bool> {
+    let .Some(binfo) = aorta_codec.decode_byron_address_info(addr_bytes) else {
+        return .None
+    }
+    for br in verified_bootstrap_roots {
+        if br == binfo.root {
+            return .Some(true)
+        }
+    }
+    .Some(false)
 }
 
 priv fn verify_aux_data_hash(
@@ -1509,16 +1589,10 @@ priv fn validate_body_phase1(
         let tx_out = spent_pairs[i].1.clone()
         let info = parse_address(tx_out.address.view_of())?
         if !is_sub && verify_vkeys && info.is_byron {
-            let .Some(binfo) = aorta_codec.decode_byron_address_info(tx_out.address.view_of()) else {
-                fail .InvalidVKeyWitness
-            }
-            let matched_boot: bool = for br in verified_bootstrap_roots {
-                if br == binfo.root { break true }
-            } else {
-                false
-            }
-            if !matched_boot {
-                fail .MissingVKeyWitness
+            match has_verified_bootstrap_root(tx_out.address.view_of(), verified_bootstrap_roots.view_of()) {
+                .None => fail .InvalidVKeyWitness,
+                .Some(false) => fail .MissingVKeyWitness,
+                .Some(true) => {},
             }
         }
         if info.payment is .Some(pay_cred) {
@@ -1757,9 +1831,20 @@ priv fn validate_body_phase1(
                     fail .CollateralInputNotFound
                 }
                 let info = parse_address(tx_out.address.view_of())?
-                match info.payment {
-                    .Some(.Key(kh)) => push_unique_key_hash(mut req_vkeys, kh),
-                    _ => fail .CollateralNotKeyLocked,
+                if info.is_byron {
+                    match has_verified_bootstrap_root(tx_out.address.view_of(), verified_bootstrap_roots.view_of()) {
+                        .None => fail .CollateralNotKeyLocked,
+                        .Some(matched_boot) => {
+                            if verify_vkeys && !matched_boot {
+                                fail .CollateralNotKeyLocked
+                            }
+                        },
+                    }
+                } else {
+                    match info.payment {
+                        .Some(.Key(kh)) => push_unique_key_hash(mut req_vkeys, kh),
+                        _ => fail .CollateralNotKeyLocked,
+                    }
                 }
                 let .Some(next_ada) = checked_add_u64(col_ada, tx_out.value.coin.lovelace) else {
                     fail .InsufficientCollateral
