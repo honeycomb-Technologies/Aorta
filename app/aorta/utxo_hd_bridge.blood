@@ -329,13 +329,100 @@ priv fn snap_accumulate_drep_delegation(
     }
 }
 
+priv struct EpochCrossingDRepScan {
+    pub prefill_rows: Vec<(aorta_codec.Credential, aorta_ledger.DRepRecord)>,
+    pub disk_dreps: std.Map<aorta_codec.Credential, aorta_ledger.DRepRecord>,
+    pub live_drep_creds: std.Set<aorta_codec.Credential>,
+}
+
+priv fn drep_to_cred_opt(dr: aorta_codec.DRep) -> Option<aorta_codec.Credential> {
+    match dr {
+        .KeyHash(kh) => .Some(.Key(kh)),
+        .ScriptHash(sh) => .Some(.Script(sh)),
+        .AlwaysNoConfidence | .AlwaysAbstain => .None,
+    }
+}
+
+priv fn proposals_have_min_pv_hard_fork(
+    props: [aorta_ledger.GovActionState],
+    min_major: u64,
+) -> bool {
+    for gas in props {
+        if gas.proposal.gov_action is .HardForkInitiation { protocol_version, .. } {
+            if protocol_version.major >= min_major {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn will_be_conway_or_dijkstra_at_epoch(
+    ledger: aorta_ledger.LedgerState,
+    target_epoch: aorta_types.EpochNo,
+) -> bool {
+    if ledger.current_era == .Conway
+        || ledger.current_era == .Dijkstra
+        || ledger.pparams.protocol_version.major >= 9u64
+    {
+        return true
+    }
+    if proposals_have_min_pv_hard_fork(ledger.proposals.view_of(), 9u64)
+        || proposals_have_min_pv_hard_fork(ledger.pulser_proposals.view_of(), 9u64)
+    {
+        return true
+    }
+    if target_epoch.raw <= ledger.current_epoch.raw {
+        return false
+    }
+    if ledger.test_dijkstra_hard_fork_at_epoch is .Some(hf_ep) && target_epoch.raw >= hf_ep {
+        return true
+    }
+    let sim_ppup = ledger.ppup_state.clone()
+    let sim_pp = ledger.pparams.clone()
+    let ep = ledger.current_epoch.raw + 1u64
+    while ep <= target_epoch.raw {
+        if sim_ppup.enact_and_rotate(ledger.update_quorum, sim_pp) is .Some(won_ppu) {
+            sim_pp.apply_update(won_ppu)
+            if won_ppu.protocol_version is .Some(pv) && pv.major >= 9u64 {
+                return true
+            }
+        }
+        for item in ledger.pending_pp_updates {
+            if item.0.raw <= ep {
+                sim_pp.apply_update(item.1.update)
+                if item.1.update.protocol_version is .Some(pv) && pv.major >= 9u64 {
+                    return true
+                }
+            }
+        }
+        ep = ep + 1u64
+    }
+    false
+}
+
+priv fn has_pending_pv10_hard_fork(ledger: aorta_ledger.LedgerState) -> bool {
+    if ledger.pparams.protocol_version.major != 9u64 {
+        return false
+    }
+    proposals_have_min_pv_hard_fork(ledger.proposals.view_of(), 10u64)
+        || proposals_have_min_pv_hard_fork(ledger.pulser_proposals.view_of(), 10u64)
+}
+
 priv fn collect_epoch_crossing_dreps(
+    ledger: aorta_ledger.LedgerState,
     chain_db: aorta_storage.ChainDb,
     target_epoch: aorta_types.EpochNo,
     need_all_dreps: bool,
+    collect_disk_map: bool,
     base_only: bool,
-) -> Vec<(aorta_codec.Credential, aorta_ledger.DRepRecord)> needs { std.sys.Fs } {
-    let loaded: Vec<(aorta_codec.Credential, aorta_ledger.DRepRecord)> = Vec.new()
+) -> EpochCrossingDRepScan needs { std.sys.Fs } {
+    let prefill_rows: Vec<(aorta_codec.Credential, aorta_ledger.DRepRecord)> = Vec.new()
+    let disk_dreps: std.Map<aorta_codec.Credential, aorta_ledger.DRepRecord> = std.Map.new()
+    let live_drep_creds: std.Set<aorta_codec.Credential> = std.Set.new()
+    ledger.dreps.for_each(|c: aorta_codec.Credential, _r: aorta_ledger.DRepRecord| {
+        let _ = live_drep_creds.insert(c)
+    })
     let _ = (try {
         chain_db.ledger.scan_live_dreps_each(base_only, |k: [u8], v: [u8]| {
             let c_res: Result<aorta_codec.Credential, aorta_ledger.LedgerError> = try {
@@ -350,14 +437,166 @@ priv fn collect_epoch_crossing_dreps(
                     err => Result.Err(err),
                 }
                 if d_res is .Ok(rec) {
-                    if need_all_dreps || target_epoch.raw > rec.expiry_epoch.raw {
-                        loaded.push((cred, rec))
+                    if !ledger.dreps.contains(cred) && !ledger.disk_deleted_dreps.contains(cred) {
+                        let _ = live_drep_creds.insert(cred)
+                        if collect_disk_map {
+                            disk_dreps.insert(cred, rec.clone())
+                        }
+                        if need_all_dreps || target_epoch.raw > rec.expiry_epoch.raw {
+                            prefill_rows.push((cred, rec))
+                        }
                     }
                 }
             }
         })?
     }).ok()
-    loaded
+    EpochCrossingDRepScan { prefill_rows, disk_dreps, live_drep_creds }
+}
+
+priv fn prefill_unreg_drep_accounts_from_db(
+    mut ledger: aorta_ledger.LedgerState,
+    chain_db: aorta_storage.ChainDb,
+    tx_bodies: [aorta_codec.TxBody],
+    base_only: bool,
+) needs { std.sys.Fs } {
+    if ledger.mode != .DiskBackedFull {
+        return ()
+    }
+    let unreg_dreps: std.Set<aorta_codec.Credential> = std.Set.new()
+    for body in tx_bodies {
+        for cert in body.certs {
+            if cert is .DRepUnregistration { credential, .. } {
+                let _ = unreg_dreps.insert(credential)
+            }
+        }
+    }
+    if unreg_dreps.is_empty() {
+        return ()
+    }
+    let matched: Vec<(aorta_codec.Credential, aorta_ledger.StakeAccount)> = Vec.new()
+    let apply_base_rew: bool = ledger.base_rewards_applied
+    let _ = (try {
+        chain_db.ledger.scan_live_accounts_and_rewards_each(
+            aorta_storage.AccountScanOptions { base_only, include_rewards: apply_base_rew },
+            |k29: [u8], acct_raw_opt: Option<[u8]>, from_overlay: bool, rew: u64| {
+                let c_res: Result<aorta_codec.Credential, aorta_ledger.LedgerError> = try {
+                    Result.Ok(aorta_ledger.decode_credential_key29(k29)?)
+                } catch {
+                    err => Result.Err(err),
+                }
+                if c_res is .Ok(cred) && ledger.needs_disk_account(cred) {
+                    if acct_raw_opt is .Some(raw) {
+                        let a_res: Result<aorta_ledger.StakeAccount, aorta_ledger.LedgerError> = try {
+                            Result.Ok(aorta_ledger.decode_stake_account(raw)?)
+                        } catch {
+                            err => Result.Err(err),
+                        }
+                        if a_res is .Ok(acct) {
+                            if acct.delegated_drep is .Some(dr) {
+                                if drep_to_cred_opt(dr) is .Some(dc) && unreg_dreps.contains(dc) {
+                                    let eff_acct = if !from_overlay && apply_base_rew && acct.registered && rew > 0u64 {
+                                        aorta_ledger.StakeAccount {
+                                            registered: acct.registered,
+                                            deposit: acct.deposit,
+                                            reward_balance: aorta_types.Coin {
+                                                lovelace: acct.reward_balance.lovelace + rew,
+                                            },
+                                            delegated_pool: acct.delegated_pool,
+                                            delegated_drep: acct.delegated_drep,
+                                        }
+                                    } else {
+                                        acct
+                                    }
+                                    matched.push((cred, eff_acct))
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+        )?
+    }).ok()
+    for pair in matched {
+        ledger.prefill_disk_account(pair.0, pair.1)
+    }
+}
+
+priv fn tx_body_has_proposals(body: aorta_codec.TxBody) -> bool {
+    if !body.proposal_procedures.is_empty() {
+        return true
+    }
+    for sub in body.sub_transactions {
+        if tx_body_has_proposals(sub.body) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn prefill_dormant_proposal_dreps_from_db(
+    mut ledger: aorta_ledger.LedgerState,
+    chain_db: aorta_storage.ChainDb,
+    tx_bodies: [aorta_codec.TxBody],
+    slot: aorta_types.SlotNo,
+    base_only: bool,
+) needs { std.sys.Fs } {
+    if ledger.mode != .DiskBackedFull
+        || (ledger.current_era != .Conway && ledger.current_era != .Dijkstra)
+    {
+        return ()
+    }
+    let has_proposals: bool = for body in tx_bodies {
+        if tx_body_has_proposals(body) {
+            break true
+        }
+    } else {
+        false
+    }
+    if !has_proposals {
+        return ()
+    }
+    let target_epoch = ledger.slot_to_epoch(slot)
+    if ledger.num_dormant_epochs == 0u64 && target_epoch.raw <= ledger.current_epoch.raw {
+        return ()
+    }
+    let drep_scan = collect_epoch_crossing_dreps(
+        ledger,
+        chain_db,
+        target_epoch,
+        true,
+        false,
+        base_only,
+    )
+    for pair in drep_scan.prefill_rows {
+        ledger.prefill_disk_drep(pair.0, pair.1)
+    }
+}
+
+priv fn process_mem_acct_for_epoch_rollover(
+    ledger: aorta_ledger.LedgerState,
+    mk29: [u8; 29],
+    mc: aorta_codec.Credential,
+    macc: aorta_ledger.StakeAccount,
+    need_rupd_pass: bool,
+    crossing_base_rew: bool,
+    leader_reward_by_cred: std.Map<aorta_codec.Credential, u64>,
+    overlay_utxo_stakes: std.Map<aorta_codec.Credential, u64>,
+    mir_credit_by_cred: std.Map<aorta_codec.Credential, u64>,
+    mut disk_pool_stakes: std.Map<aorta_types.PoolId, u64>,
+    mut snap_writer: Option<aorta_storage.SortedBaseWriter>,
+) needs { std.sys.Fs } {
+    if !macc.registered {
+        return ()
+    }
+    let leader_rew: u64 = if need_rupd_pass { leader_reward_by_cred.get_cloned(mc) ?? 0u64 } else { 0u64 }
+    let pending_base: u64 = if crossing_base_rew { ledger.pending_base_rewards.get_cloned(mc) ?? 0u64 } else { 0u64 }
+    let uc: u64 = overlay_utxo_stakes.get_cloned(mc) ?? 0u64
+    let mir_pay: u64 = mir_credit_by_cred.get_cloned(mc) ?? 0u64
+    let st: u64 = uc + macc.reward_balance.lovelace + pending_base + leader_rew + mir_pay
+    if macc.delegated_pool is .Some(pid) && ledger.pools.contains(pid) && st > 0u64 {
+        disk_pool_stakes.insert(pid, (disk_pool_stakes.get_cloned(pid) ?? 0u64) + st)
+        let _ = (try push_opt_snap_writer(mut snap_writer, mk29, pid.hash, st)).ok()
+    }
 }
 
 @derive(Copy, Eq)
@@ -1214,16 +1453,16 @@ pub fn prefill_epoch_crossing_from_db(
     let disk_rupd_base_reward_sum: u64 = 0u64
     let unreg_rew_sum: u64 = 0u64
     let collect_dreps: bool = !ledger.proposals.is_empty() || !ledger.dreps.is_empty() || ledger.pulser_initialized
-    let proposal_deposits_by_cred: std.Map<aorta_codec.Credential, u64> = std.Map.new()
-    for gas in ledger.proposals {
-        let dep = gas.proposal.deposit.lovelace
-        if dep > 0u64 {
-            if aorta_ledger.extract_reward_account_cred(gas.proposal.reward_account.view_of()) is .Some(pcred) {
-                let cur_dep = proposal_deposits_by_cred.get_cloned(pcred) ?? 0u64
-                proposal_deposits_by_cred.insert(pcred, cur_dep + dep)
-            }
-        }
-    }
+    let in_or_crossing_conway: bool = will_be_conway_or_dijkstra_at_epoch(ledger, target_epoch)
+    let check_dangling_drep: bool = has_pending_pv10_hard_fork(ledger)
+    let drep_scan = collect_epoch_crossing_dreps(
+        ledger,
+        chain_db,
+        target_epoch,
+        collect_dreps,
+        in_or_crossing_conway,
+        base_only,
+    )
 
     let mem_accts_sorted: Vec<([u8; 29], aorta_codec.Credential, aorta_ledger.StakeAccount)> = Vec.with_capacity(ledger.accounts.len())
     ledger.accounts.for_each(|c: aorta_codec.Credential, acc: aorta_ledger.StakeAccount| {
@@ -1321,28 +1560,19 @@ pub fn prefill_epoch_crossing_from_db(
                     let mc = mem_accts_sorted[mem_idx].1
                     let macc = mem_accts_sorted[mem_idx].2
                     mem_idx = mem_idx + 1u64
-                    if macc.registered {
-                        let leader_rew: u64 = if need_rupd_pass { leader_reward_by_cred.get_cloned(mc) ?? 0u64 } else { 0u64 }
-                        let pending_base: u64 = if crossing_base_rew { ledger.pending_base_rewards.get_cloned(mc) ?? 0u64 } else { 0u64 }
-                        let uc: u64 = overlay_utxo_stakes.get_cloned(mc) ?? 0u64
-                        let prop_dep: u64 = proposal_deposits_by_cred.get_cloned(mc) ?? 0u64
-                        let mir_pay: u64 = mir_credit_by_cred.get_cloned(mc) ?? 0u64
-                        let st: u64 = uc + macc.reward_balance.lovelace + pending_base + leader_rew + prop_dep + mir_pay
-                        if macc.delegated_pool is .Some(pid) && ledger.pools.contains(pid) && st > 0u64 {
-                            disk_pool_stakes.insert(pid, (disk_pool_stakes.get_cloned(pid) ?? 0u64) + st)
-                            let _ = (try push_opt_snap_writer(mut snap_writer, mk29, pid.hash, st)).ok()
-                        }
-                        if collect_dreps && prop_dep > 0u64 {
-                            if macc.delegated_drep is .Some(dr) {
-                                snap_accumulate_drep_delegation(
-                                    dr,
-                                    prop_dep,
-                                    mut disk_drep_stakes,
-                                    mut disk_always_no_conf_stake,
-                                )
-                            }
-                        }
-                    }
+                    process_mem_acct_for_epoch_rollover(
+                        ledger,
+                        mk29,
+                        mc,
+                        macc,
+                        need_rupd_pass,
+                        crossing_base_rew,
+                        leader_reward_by_cred,
+                        overlay_utxo_stakes,
+                        mir_credit_by_cred,
+                        mut disk_pool_stakes,
+                        mut snap_writer,
+                    )
                 }
 
                 let b: u64 = cred_snap_bucket(k29)
@@ -1423,6 +1653,20 @@ pub fn prefill_epoch_crossing_from_db(
                         .Some(ea) => ea.delegated_pool is .Some(dpid) && ret_pool_set.contains(dpid),
                         .None => false,
                     }
+                let is_drep_cleanup_acct: bool = (!ledger.disk_deleted_dreps.is_empty() || check_dangling_drep)
+                    && match eff_acct_opt {
+                        .Some(ea) => match ea.delegated_drep {
+                            .Some(dr) => match drep_to_cred_opt(dr) {
+                                .Some(dc) => {
+                                    ledger.disk_deleted_dreps.contains(dc)
+                                        || (check_dangling_drep && !drep_scan.live_drep_creds.contains(dc))
+                                },
+                                .None => false,
+                            },
+                            .None => false,
+                        },
+                        .None => false,
+                    }
 
                 let (rupd_member_pay, unreg_tr): (u64, u64) = if use_disk_snapshot_plan && need_rupd_pass {
                     compute_disk_rupd_member_pay(
@@ -1447,7 +1691,7 @@ pub fn prefill_epoch_crossing_from_db(
 
                 if is_live_reg {
                     if eff_acct_opt is .Some(eff_acct) {
-                        let is_targeted_acct = targeted_creds.contains(cred) || is_retiring_del
+                        let is_targeted_acct = targeted_creds.contains(cred) || is_retiring_del || is_drep_cleanup_acct
                         if use_disk_snapshot_plan && !crossing_base_rew {
                             if is_base_only_acct && !is_targeted_acct && !reward_acct_set.contains(cred) {
                                 disk_rupd_base_reward_sum = disk_rupd_base_reward_sum + rupd_member_pay
@@ -1479,7 +1723,7 @@ pub fn prefill_epoch_crossing_from_db(
                         if is_targeted_acct && in_mem_acct_opt.is_none() && !deferred_overlay_rew {
                             targeted_accounts.insert(cred, eff_acct.clone())
                         }
-                        if is_retiring_del && !overlay_utxo_creds.contains(cred) {
+                        if (is_retiring_del || is_drep_cleanup_acct) && !overlay_utxo_creds.contains(cred) && !deferred_overlay_rew {
                             let uc: u64 = bucket_utxo_stake.get_cloned(cred) ?? 0u64
                             if uc > 0u64 {
                                 overlay_utxo_stakes.insert(cred, uc)
@@ -1497,14 +1741,12 @@ pub fn prefill_epoch_crossing_from_db(
                         } else {
                             bucket_utxo_stake.get_cloned(cred) ?? 0u64
                         }
-                        let prop_dep: u64 = proposal_deposits_by_cred.get_cloned(cred) ?? 0u64
                         let mir_pay: u64 = mir_credit_by_cred.get_cloned(cred) ?? 0u64
                         let post_rupd_stake: u64 = utxo_coin
                             + eff_acct.reward_balance.lovelace
                             + pending_base
                             + rupd_member_pay
                             + leader_rew
-                            + prop_dep
                             + mir_pay
                         if eff_acct.delegated_pool is .Some(pid) && ledger.pools.contains(pid) {
                             if post_rupd_stake > 0u64 {
@@ -1518,13 +1760,6 @@ pub fn prefill_epoch_crossing_from_db(
                                     snap_accumulate_drep_delegation(
                                         dr,
                                         post_rupd_stake,
-                                        mut disk_drep_stakes,
-                                        mut disk_always_no_conf_stake,
-                                    )
-                                } else if prop_dep > 0u64 {
-                                    snap_accumulate_drep_delegation(
-                                        dr,
-                                        prop_dep,
                                         mut disk_drep_stakes,
                                         mut disk_always_no_conf_stake,
                                     )
@@ -1545,28 +1780,19 @@ pub fn prefill_epoch_crossing_from_db(
             let mc = mem_accts_sorted[mem_idx].1
             let macc = mem_accts_sorted[mem_idx].2
             mem_idx = mem_idx + 1u64
-            if macc.registered {
-                let leader_rew: u64 = if need_rupd_pass { leader_reward_by_cred.get_cloned(mc) ?? 0u64 } else { 0u64 }
-                let pending_base: u64 = if crossing_base_rew { ledger.pending_base_rewards.get_cloned(mc) ?? 0u64 } else { 0u64 }
-                let uc: u64 = overlay_utxo_stakes.get_cloned(mc) ?? 0u64
-                let prop_dep: u64 = proposal_deposits_by_cred.get_cloned(mc) ?? 0u64
-                let mir_pay: u64 = mir_credit_by_cred.get_cloned(mc) ?? 0u64
-                let st: u64 = uc + macc.reward_balance.lovelace + pending_base + leader_rew + prop_dep + mir_pay
-                if macc.delegated_pool is .Some(pid) && ledger.pools.contains(pid) && st > 0u64 {
-                    disk_pool_stakes.insert(pid, (disk_pool_stakes.get_cloned(pid) ?? 0u64) + st)
-                    let _ = (try push_opt_snap_writer(mut snap_writer, mk29, pid.hash, st)).ok()
-                }
-                if collect_dreps && prop_dep > 0u64 {
-                    if macc.delegated_drep is .Some(dr) {
-                        snap_accumulate_drep_delegation(
-                            dr,
-                            prop_dep,
-                            mut disk_drep_stakes,
-                            mut disk_always_no_conf_stake,
-                        )
-                    }
-                }
-            }
+            process_mem_acct_for_epoch_rollover(
+                ledger,
+                mk29,
+                mc,
+                macc,
+                need_rupd_pass,
+                crossing_base_rew,
+                leader_reward_by_cred,
+                overlay_utxo_stakes,
+                mir_credit_by_cred,
+                mut disk_pool_stakes,
+                mut snap_writer,
+            )
         }
     }
 
@@ -1607,13 +1833,7 @@ pub fn prefill_epoch_crossing_from_db(
 
     snap_cleanup_tmp_dir(tmp_dir, bucket_spilled)
 
-    let drep_rows = collect_epoch_crossing_dreps(
-        chain_db,
-        target_epoch,
-        collect_dreps,
-        base_only,
-    )
-    for pair in drep_rows {
+    for pair in drep_scan.prefill_rows {
         ledger.prefill_disk_drep(pair.0, pair.1)
     }
 
@@ -1632,7 +1852,8 @@ pub fn prefill_epoch_crossing_from_db(
         disk_rupd_pool_payouts,
         disk_rupd_used_snapshot_plan: use_disk_snapshot_plan,
         disk_pool_stakes_includes_all_accounts: true,
-        disk_stakes_include_proposal_deposits: true,
+        disk_stakes_include_proposal_deposits: false,
+        disk_dreps: drep_scan.disk_dreps,
     })
 }
 
@@ -1650,26 +1871,8 @@ priv fn prefill_tx_bodies_for_apply(
         aorta_ledger.collect_tx_bodies_disk_keys(tx_bodies),
         base_only,
     )
-    if ledger.mode == .DiskBackedFull && ledger.num_dormant_epochs > 0u64 {
-        let has_proposals: bool = for body in tx_bodies {
-            if !body.proposal_procedures.is_empty() {
-                break true
-            }
-        } else {
-            false
-        }
-        if has_proposals {
-            let drep_rows = collect_epoch_crossing_dreps(
-                chain_db,
-                ledger.current_epoch,
-                true,
-                base_only,
-            )
-            for pair in drep_rows {
-                ledger.prefill_disk_drep(pair.0, pair.1)
-            }
-        }
-    }
+    prefill_unreg_drep_accounts_from_db(mut ledger, chain_db, tx_bodies, base_only)
+    prefill_dormant_proposal_dreps_from_db(mut ledger, chain_db, tx_bodies, slot, base_only)
     prefill_epoch_crossing_from_db(
         mut ledger,
         mut chain_db,
@@ -1839,6 +2042,8 @@ priv fn prefill_era_block_committed_replay(
                 },
                 true,
             )
+            prefill_unreg_drep_accounts_from_db(mut ledger, chain_db, block.tx_bodies.view_of(), true)
+            prefill_dormant_proposal_dreps_from_db(mut ledger, chain_db, block.tx_bodies.view_of(), block.header.body.slot, true)
             prefill_epoch_crossing_from_db(mut ledger, mut chain_db, block.header.body.slot, true, .Speculative)
         },
         .PqDijkstra(pq) => {
@@ -1855,6 +2060,8 @@ priv fn prefill_era_block_committed_replay(
                 },
                 true,
             )
+            prefill_unreg_drep_accounts_from_db(mut ledger, chain_db, pq.tx_bodies.view_of(), true)
+            prefill_dormant_proposal_dreps_from_db(mut ledger, chain_db, pq.tx_bodies.view_of(), pq.header.body.slot, true)
             prefill_epoch_crossing_from_db(mut ledger, mut chain_db, pq.header.body.slot, true, .Speculative)
         },
     }
