@@ -489,13 +489,246 @@ priv fn is_cred_registered_for_mir(
     false
 }
 
+priv fn compute_disk_rupd_member_pay(
+    ledger: aorta_ledger.LedgerState,
+    summary: aorta_ledger.ConwayDiskRewardSummary,
+    plan_idx_by_pool: std.Map<aorta_types.PoolId, u64>,
+    pool_owner_creds: std.Set<(aorta_types.PoolId, aorta_codec.Credential)>,
+    leader_reward_by_cred: std.Map<aorta_codec.Credential, u64>,
+    aggregate_rewards: bool,
+    prefilter_unreg_to_reserves: bool,
+    cred: aorta_codec.Credential,
+    is_live_reg: bool,
+    go_opt: Option<([u8], u64)>,
+    mut pool_member_paid: Vec<u64>,
+    global_member_avail: u64,
+    mut global_member_paid: u64,
+) -> (u64, u64) {
+    let member_pay: u64 = 0u64
+    let unreg_treasury: u64 = 0u64
+    if go_opt is .Some((go_pid_sl, go_coin)) && go_coin > 0u64 {
+        let go_pid_bytes: [u8; 28] = [0u8; 28]
+        for i in 0u64..28u64 {
+            go_pid_bytes[i] = go_pid_sl[i]
+        }
+        let go_pid = aorta_types.PoolId { hash: aorta_types.Hash28 { bytes: go_pid_bytes } }
+        let was_reg_at_4kf: bool = ledger.was_registered_at_rupd_start(cred, is_live_reg)
+        let passes_rupd_prefilter: bool = !prefilter_unreg_to_reserves || was_reg_at_4kf
+        let leader_shadows_member: bool = !aggregate_rewards
+            && was_reg_at_4kf
+            && leader_reward_by_cred.contains(cred)
+        if !leader_shadows_member && passes_rupd_prefilter {
+            if plan_idx_by_pool.get_cloned(go_pid) is .Some(pidx) {
+                let pl = summary.plans[pidx]
+                if !pl.excess_rat.is_zero() && pl.denom_stake > 0u64 && !pool_owner_creds.contains((go_pid, cred)) {
+                    let ratio_rat = try {
+                        rational.Rational.from_signed_u64(false, go_coin, pl.denom_stake)?
+                    } catch {
+                        std.DivByZero => rational.Rational.zero(),
+                    }
+                    let m_rat = pl.excess_rat.mul(ratio_rat)
+                    let m_raw: u64 = if !m_rat.is_pos() {
+                        0u64
+                    } else {
+                        try {
+                            m_rat.floor_bigint().to_u64_checked()?
+                        } catch {
+                            std.Overflow => 18_446_744_073_709_551_615u64,
+                        }
+                    }
+                    let paid_pool = pool_member_paid[pidx]
+                    let pool_max = if pl.pool_r > pl.leader_reward { pl.pool_r - pl.leader_reward } else { 0u64 }
+                    let pool_avail = if pool_max > paid_pool { pool_max - paid_pool } else { 0u64 }
+                    let glob_avail = if global_member_avail > global_member_paid { global_member_avail - global_member_paid } else { 0u64 }
+                    let cap1 = if m_raw > pool_avail { pool_avail } else { m_raw }
+                    let pay = if cap1 > glob_avail { glob_avail } else { cap1 }
+                    if pay > 0u64 {
+                        pool_member_paid[pidx] = paid_pool + pay
+                        global_member_paid = global_member_paid + pay
+                        if !is_live_reg {
+                            unreg_treasury = pay
+                        } else {
+                            member_pay = pay
+                        }
+                    }
+                }
+            }
+        }
+    }
+    (member_pay, unreg_treasury)
+}
+
+priv fn preview_disk_rupd_payout_totals(
+    ledger: aorta_ledger.LedgerState,
+    mut chain_db: aorta_storage.ChainDb,
+    base_only: bool,
+    prev_go_gen: u64,
+    summary: aorta_ledger.ConwayDiskRewardSummary,
+    plan_idx_by_pool: std.Map<aorta_types.PoolId, u64>,
+    pool_owner_creds: std.Set<(aorta_types.PoolId, aorta_codec.Credential)>,
+    reward_acct_set: std.Set<aorta_codec.Credential>,
+    targeted_creds: std.Set<aorta_codec.Credential>,
+    ret_pool_set: std.Set<aorta_types.PoolId>,
+    leader_reward_by_cred: std.Map<aorta_codec.Credential, u64>,
+    disk_rupd_pool_payouts: [(aorta_types.PoolId, aorta_codec.Credential, u64)],
+    init_unreg_to_treasury: u64,
+    global_member_avail: u64,
+    aggregate_rewards: bool,
+    prefilter_unreg_to_reserves: bool,
+) -> (u64, u64) needs { std.sys.Fs } {
+    if summary.reward_pot == 0u64 || summary.plans.is_empty() {
+        return (0u64, 0u64)
+    }
+    let target_payouts: std.Map<aorta_codec.Credential, u64> = std.Map.new()
+    let best_non_agg: std.Map<aorta_codec.Credential, (bool, aorta_types.PoolId)> = std.Map.new()
+    for pair in disk_rupd_pool_payouts {
+        let op_reg_end = is_cred_registered_for_mir(ledger, mut chain_db, base_only, pair.1)
+        let op_reg_4kf = ledger.was_registered_at_rupd_start(pair.1, op_reg_end)
+        if !prefilter_unreg_to_reserves || op_reg_4kf {
+            let payout_mode: aorta_ledger.RewardPayoutMode = if aggregate_rewards { .Aggregate } else { .DeleteFindMin }
+            aorta_ledger.record_disk_reward_candidate(
+                mut target_payouts,
+                mut best_non_agg,
+                pair.1,
+                .Leader,
+                pair.0,
+                pair.2,
+                payout_mode,
+            )
+        }
+    }
+    let pre_pool_member_paid: Vec<u64> = Vec.with_capacity(summary.plans.len())
+    for _ in 0u64..summary.plans.len() {
+        pre_pool_member_paid.push(0u64)
+    }
+    let pre_global_member_paid: u64 = 0u64
+    let pre_base_reward_sum: u64 = 0u64
+    let pre_unreg_to_treasury: u64 = init_unreg_to_treasury
+
+    let _ = (try {
+        chain_db.ledger.scan_live_accounts_and_go_snap_each(
+            aorta_storage.AccountGoScanOptions { base_only, go_snap_gen: prev_go_gen, include_rewards: false },
+            |k29: [u8], acct_raw_opt: Option<[u8]>, from_overlay: bool, _rew_amt: u64, go_opt: Option<([u8], u64)>| {
+                let c_res: Result<aorta_codec.Credential, aorta_ledger.LedgerError> = try {
+                    Result.Ok(aorta_ledger.decode_credential_key29(k29)?)
+                } catch {
+                    err => Result.Err(err),
+                }
+                let .Ok(cred) = c_res else { return () }
+
+                let in_mem_deleted = ledger.disk_deleted_accounts.contains(cred)
+                let in_mem_acct_opt = ledger.accounts.get_cloned(cred)
+                let is_live_reg: bool = false
+                let is_base_only_acct: bool = false
+                let is_retiring_del: bool = false
+
+                if !in_mem_deleted {
+                    if in_mem_acct_opt is .Some(mem_acc) {
+                        is_live_reg = mem_acc.registered
+                        is_retiring_del = !ret_pool_set.is_empty()
+                            && mem_acc.delegated_pool is .Some(dpid)
+                            && ret_pool_set.contains(dpid)
+                    } else if acct_raw_opt is .Some(acct_raw) {
+                        let a_res: Result<aorta_ledger.StakeAccount, aorta_ledger.LedgerError> = try {
+                            Result.Ok(aorta_ledger.decode_stake_account(acct_raw)?)
+                        } catch {
+                            err => Result.Err(err),
+                        }
+                        if a_res is .Ok(acct) && acct.registered {
+                            is_live_reg = true
+                            is_base_only_acct = !from_overlay
+                            is_retiring_del = !ret_pool_set.is_empty()
+                                && acct.delegated_pool is .Some(dpid)
+                                && ret_pool_set.contains(dpid)
+                        }
+                    }
+                }
+
+                let (rupd_member_pay, unreg_tr) = compute_disk_rupd_member_pay(
+                    ledger,
+                    summary,
+                    plan_idx_by_pool,
+                    pool_owner_creds,
+                    leader_reward_by_cred,
+                    aggregate_rewards,
+                    prefilter_unreg_to_reserves,
+                    cred,
+                    is_live_reg,
+                    go_opt,
+                    mut pre_pool_member_paid,
+                    global_member_avail,
+                    mut pre_global_member_paid,
+                )
+                pre_unreg_to_treasury = pre_unreg_to_treasury + unreg_tr
+
+                if is_live_reg {
+                    let is_targeted_acct = targeted_creds.contains(cred) || is_retiring_del
+                    if is_base_only_acct && !is_targeted_acct && !reward_acct_set.contains(cred) {
+                        pre_base_reward_sum = pre_base_reward_sum + rupd_member_pay
+                    } else if rupd_member_pay > 0u64 {
+                        let del_pid: aorta_types.PoolId = match go_opt {
+                            .Some((go_pid_sl, _)) => {
+                                let pb: [u8; 28] = [0u8; 28]
+                                for i in 0u64..28u64 {
+                                    pb[i] = go_pid_sl[i]
+                                }
+                                aorta_types.PoolId { hash: aorta_types.Hash28 { bytes: pb } }
+                            },
+                            .None => aorta_types.PoolId { hash: aorta_types.Hash28 { bytes: [0u8; 28] } },
+                        }
+                        let payout_mode: aorta_ledger.RewardPayoutMode = if aggregate_rewards { .Aggregate } else { .DeleteFindMin }
+                        aorta_ledger.record_disk_reward_candidate(
+                            mut target_payouts,
+                            mut best_non_agg,
+                            cred,
+                            .Member,
+                            del_pid,
+                            rupd_member_pay,
+                            payout_mode,
+                        )
+                    }
+                }
+            },
+        )?
+    }).ok()
+
+    let paid_to_accounts: u64 = pre_base_reward_sum
+    let payouts_list: Vec<(aorta_codec.Credential, u64)> = Vec.with_capacity(target_payouts.len())
+    target_payouts.for_each(|c: aorta_codec.Credential, amt: u64| {
+        payouts_list.push((c, amt))
+    })
+    for (cred, amt) in payouts_list {
+        if amt > 0u64 {
+            if is_cred_registered_for_mir(ledger, mut chain_db, base_only, cred) {
+                paid_to_accounts = paid_to_accounts + amt
+            } else {
+                pre_unreg_to_treasury = pre_unreg_to_treasury + amt
+            }
+        }
+    }
+    (paid_to_accounts, pre_unreg_to_treasury)
+}
+
 priv fn compute_pre_conway_mir_credits(
     ledger: aorta_ledger.LedgerState,
     mut chain_db: aorta_storage.ChainDb,
     base_only: bool,
     need_rupd_pass: bool,
     crossing_base_rew: bool,
+    use_disk_snapshot_plan: bool,
+    prev_go_gen: u64,
     summary: aorta_ledger.ConwayDiskRewardSummary,
+    plan_idx_by_pool: std.Map<aorta_types.PoolId, u64>,
+    pool_owner_creds: std.Set<(aorta_types.PoolId, aorta_codec.Credential)>,
+    reward_acct_set: std.Set<aorta_codec.Credential>,
+    targeted_creds: std.Set<aorta_codec.Credential>,
+    ret_pool_set: std.Set<aorta_types.PoolId>,
+    leader_reward_by_cred: std.Map<aorta_codec.Credential, u64>,
+    disk_rupd_pool_payouts: [(aorta_types.PoolId, aorta_codec.Credential, u64)],
+    init_unreg_to_treasury: u64,
+    global_member_avail: u64,
+    aggregate_rewards: bool,
+    prefilter_unreg_to_reserves: bool,
 ) -> std.Map<aorta_codec.Credential, u64> needs { std.sys.Fs } {
     let credits: std.Map<aorta_codec.Credential, u64> = std.Map.new()
     if ledger.staged_mir.is_empty() {
@@ -523,21 +756,86 @@ priv fn compute_pre_conway_mir_credits(
             cand.insert(cred, (cand.get_cloned(cred) ?? 0u64) + amt)
         }
     })
-    let eff_res: u64 = if crossing_base_rew && ledger.has_base_rew_deltas {
+    let (eff_res, eff_tre): (u64, u64) = if crossing_base_rew && ledger.has_base_rew_deltas {
         let r_next = ledger.treasury.reserves.lovelace.to_i64() + ledger.base_rew_delta_r
-        if r_next > 0i64 { r_next.to_u64() } else { 0u64 }
-    } else if need_rupd_pass {
-        if summary.reserves > summary.delta_r1 { summary.reserves - summary.delta_r1 } else { 0u64 }
-    } else {
-        ledger.treasury.reserves.lovelace
-    }
-    let eff_tre: u64 = if crossing_base_rew && ledger.has_base_rew_deltas {
         let t_next = ledger.treasury.treasury.lovelace.to_i64() + ledger.base_rew_delta_t
-        if t_next > 0i64 { t_next.to_u64() } else { 0u64 }
-    } else if need_rupd_pass {
-        ledger.treasury.treasury.lovelace + summary.delta_t1
+        (
+            if r_next > 0i64 { r_next.to_u64() } else { 0u64 },
+            if t_next > 0i64 { t_next.to_u64() } else { 0u64 },
+        )
     } else {
-        ledger.treasury.treasury.lovelace
+        let empty_ro = aorta_ledger.DiskEpochRolloverInput {
+            disk_pool_stakes: std.Map.new(),
+            disk_drep_stakes: std.Map.new(),
+            disk_always_no_conf_stake: 0u64,
+            disk_owners_stake_by_pool: std.Map.new(),
+            targeted_accounts: std.Map.new(),
+            overlay_utxo_stakes: std.Map.new(),
+        }
+        let eff_summary = if need_rupd_pass {
+            summary.clone()
+        } else {
+            aorta_ledger.plan_conway_disk_epoch_rewards_full(ledger, empty_ro)
+        }
+        let (paid_to_accounts, unreg_to_treasury): (u64, u64) = if !need_rupd_pass
+            || eff_summary.reward_pot == 0u64
+            || eff_summary.plans.is_empty()
+        {
+            (0u64, 0u64)
+        } else if use_disk_snapshot_plan {
+            preview_disk_rupd_payout_totals(
+                ledger,
+                mut chain_db,
+                base_only,
+                prev_go_gen,
+                eff_summary,
+                plan_idx_by_pool,
+                pool_owner_creds,
+                reward_acct_set,
+                targeted_creds,
+                ret_pool_set,
+                leader_reward_by_cred,
+                disk_rupd_pool_payouts,
+                init_unreg_to_treasury,
+                global_member_avail,
+                aggregate_rewards,
+                prefilter_unreg_to_reserves,
+            )
+        } else {
+            let pre_targeted: std.Map<aorta_codec.Credential, aorta_ledger.StakeAccount> = std.Map.new()
+            for m in ledger.prev_go_snapshot.members {
+                if !ledger.accounts.contains(m.cred) && !ledger.disk_deleted_accounts.contains(m.cred) {
+                    let k29 = aorta_ledger.encode_credential_key29(m.cred)
+                    if read_effective_disk_account(mut chain_db, k29, base_only, ledger.base_rewards_applied) is .Some(acct) {
+                        pre_targeted.insert(m.cred, acct)
+                    }
+                }
+            }
+            for pair in disk_rupd_pool_payouts {
+                if !ledger.accounts.contains(pair.1) && !ledger.disk_deleted_accounts.contains(pair.1) && !pre_targeted.contains(pair.1) {
+                    let k29 = aorta_ledger.encode_credential_key29(pair.1)
+                    if read_effective_disk_account(mut chain_db, k29, base_only, ledger.base_rewards_applied) is .Some(acct) {
+                        pre_targeted.insert(pair.1, acct)
+                    }
+                }
+            }
+            aorta_ledger.preview_non_snapshot_rupd_totals(ledger, eff_summary, move pre_targeted)
+        }
+        let accounted = paid_to_accounts + unreg_to_treasury
+        let unspent = if eff_summary.reward_pot > accounted {
+            eff_summary.reward_pot - accounted
+        } else {
+            0u64
+        }
+        let r_base = if eff_summary.reserves > eff_summary.delta_r1 {
+            eff_summary.reserves - eff_summary.delta_r1
+        } else {
+            0u64
+        }
+        (
+            r_base + unspent,
+            ledger.treasury.treasury.lovelace + eff_summary.delta_t1 + unreg_to_treasury,
+        )
     }
     let res_avail = std.bigint.BigInt.from_u64(eff_res)
         .add(std.bigint.BigInt.from_i64(ledger.staged_mir.delta_reserves))
@@ -573,11 +871,52 @@ pub fn prefill_epoch_crossing_from_db(
     base_only: bool,
     mode: EpochPrefillMode = .Persist,
 ) needs { std.sys.Fs } {
-    if ledger.mode != .DiskBackedFull || ledger.current_era == .Byron {
+    if ledger.mode != .DiskBackedFull {
         return ()
     }
     let target_epoch = ledger.slot_to_epoch(target_slot)
     if target_epoch.raw <= ledger.current_epoch.raw {
+        return ()
+    }
+    if ledger.current_era == .Byron {
+        let will_cross_shelley: bool = match ledger.byron_params.shelley_start_epoch {
+            .Some(se) => target_epoch.raw >= se,
+            .None => false,
+        } || match ledger.byron_params.pending_hf_major {
+            .Some(maj) => maj >= 2u64,
+            .None => false,
+        } || !ledger.byron_gov.registered_proposals.is_empty()
+        if will_cross_shelley {
+            let zero_keys: Vec<aorta_ledger.LedgerUtxoKey> = Vec.new()
+            let _ = (try {
+                chain_db.ledger.scan_live_utxos_stake_and_coin_with_options(
+                    aorta_storage.UtxoStakeScanOptions { base_only, resolve_pointers: false },
+                    |sk: aorta_storage.UtxoKey, _cred: Option<aorta_codec.Credential>, coin: u64| {
+                        if coin == 0u64 {
+                            let lk = aorta_ledger.LedgerUtxoKey {
+                                tx_id: sk.tx_id,
+                                output_index: sk.output_index,
+                            }
+                            if ledger.needs_disk_utxo(lk) {
+                                zero_keys.push(lk)
+                            }
+                        }
+                    },
+                )?
+            }).ok()
+            if !zero_keys.is_empty() {
+                prefill_ledger_keys_from_db(
+                    mut ledger,
+                    mut chain_db,
+                    aorta_ledger.ReferencedDiskKeys {
+                        utxos: zero_keys,
+                        accounts: Vec.new(),
+                        dreps: Vec.new(),
+                    },
+                    base_only,
+                )
+            }
+        }
         return ()
     }
     if ledger.current_era == .Shelley
@@ -626,8 +965,17 @@ pub fn prefill_epoch_crossing_from_db(
     }
 
     let targeted_creds: std.Set<aorta_codec.Credential> = std.Set.new()
-    ledger.pools.for_each(|_pid: aorta_types.PoolId, rec: aorta_ledger.PoolRecord| {
+    let ret_pool_set: std.Set<aorta_types.PoolId> = std.Set.new()
+    ledger.pools.for_each(|pid: aorta_types.PoolId, rec: aorta_ledger.PoolRecord| {
+        if rec.retiring_epoch is .Some(re) && re.raw <= target_epoch.raw {
+            let _ = ret_pool_set.insert(pid)
+        }
         if aorta_ledger.extract_reward_account_cred(rec.params.reward_account.view_of()) is .Some(cred) {
+            let _ = targeted_creds.insert(cred)
+        }
+    })
+    ledger.future_pool_params.for_each(|_pid: aorta_types.PoolId, fp: aorta_codec.PoolParams| {
+        if aorta_ledger.extract_reward_account_cred(fp.reward_account.view_of()) is .Some(cred) {
             let _ = targeted_creds.insert(cred)
         }
     })
@@ -944,7 +1292,20 @@ pub fn prefill_epoch_crossing_from_db(
         base_only,
         need_rupd_pass,
         crossing_base_rew,
+        use_disk_snapshot_plan,
+        prev_go_gen,
         summary,
+        plan_idx_by_pool,
+        pool_owner_creds,
+        reward_acct_set,
+        targeted_creds,
+        ret_pool_set,
+        leader_reward_by_cred,
+        disk_rupd_pool_payouts.view_of(),
+        disk_rupd_unreg_to_treasury,
+        global_member_avail,
+        aggregate_rewards,
+        prefilter_unreg_to_reserves,
     )
 
     let stream_res: Result<u64, aorta_storage.StorageError> = try {
@@ -1057,63 +1418,38 @@ pub fn prefill_epoch_crossing_from_db(
                     unreg_rew_sum = unreg_rew_sum.saturating_add(rew_amt)
                 }
 
-                let rupd_member_pay: u64 = 0u64
-                if use_disk_snapshot_plan && need_rupd_pass {
-                    if go_opt is .Some((go_pid_sl, go_coin)) && go_coin > 0u64 {
-                        let go_pid_bytes: [u8; 28] = [0u8; 28]
-                        for i in 0u64..28u64 {
-                            go_pid_bytes[i] = go_pid_sl[i]
-                        }
-                        let go_pid = aorta_types.PoolId { hash: aorta_types.Hash28 { bytes: go_pid_bytes } }
-                        let was_reg_at_4kf: bool = ledger.was_registered_at_rupd_start(cred, is_live_reg)
-                        let passes_rupd_prefilter: bool = !prefilter_unreg_to_reserves || was_reg_at_4kf
-                        let leader_shadows_member: bool = !aggregate_rewards
-                            && was_reg_at_4kf
-                            && leader_reward_by_cred.contains(cred)
-                        if !leader_shadows_member && passes_rupd_prefilter {
-                            if plan_idx_by_pool.get_cloned(go_pid) is .Some(pidx) {
-                                let pl = summary.plans[pidx]
-                                if !pl.excess_rat.is_zero() && pl.denom_stake > 0u64 && !pool_owner_creds.contains((go_pid, cred)) {
-                                    let ratio_rat = try {
-                                        rational.Rational.from_signed_u64(false, go_coin, pl.denom_stake)?
-                                    } catch {
-                                        std.DivByZero => rational.Rational.zero(),
-                                    }
-                                    let m_rat = pl.excess_rat.mul(ratio_rat)
-                                    let m_raw: u64 = if !m_rat.is_pos() {
-                                        0u64
-                                    } else {
-                                        try {
-                                            m_rat.floor_bigint().to_u64_checked()?
-                                        } catch {
-                                            std.Overflow => 18_446_744_073_709_551_615u64,
-                                        }
-                                    }
-                                    let paid_pool = pool_member_paid[pidx]
-                                    let pool_max = if pl.pool_r > pl.leader_reward { pl.pool_r - pl.leader_reward } else { 0u64 }
-                                    let pool_avail = if pool_max > paid_pool { pool_max - paid_pool } else { 0u64 }
-                                    let glob_avail = if global_member_avail > global_member_paid { global_member_avail - global_member_paid } else { 0u64 }
-                                    let cap1 = if m_raw > pool_avail { pool_avail } else { m_raw }
-                                    let pay = if cap1 > glob_avail { glob_avail } else { cap1 }
-                                    if pay > 0u64 {
-                                        pool_member_paid[pidx] = paid_pool + pay
-                                        global_member_paid = global_member_paid + pay
-                                        if !is_live_reg {
-                                            disk_rupd_unreg_to_treasury = disk_rupd_unreg_to_treasury + pay
-                                        } else {
-                                            rupd_member_pay = pay
-                                        }
-                                    }
-                                }
-                            }
-                        }
+                let is_retiring_del: bool = !ret_pool_set.is_empty()
+                    && match eff_acct_opt {
+                        .Some(ea) => ea.delegated_pool is .Some(dpid) && ret_pool_set.contains(dpid),
+                        .None => false,
                     }
+
+                let (rupd_member_pay, unreg_tr): (u64, u64) = if use_disk_snapshot_plan && need_rupd_pass {
+                    compute_disk_rupd_member_pay(
+                        ledger,
+                        summary,
+                        plan_idx_by_pool,
+                        pool_owner_creds,
+                        leader_reward_by_cred,
+                        aggregate_rewards,
+                        prefilter_unreg_to_reserves,
+                        cred,
+                        is_live_reg,
+                        go_opt,
+                        mut pool_member_paid,
+                        global_member_avail,
+                        mut global_member_paid,
+                    )
+                } else {
+                    (0u64, 0u64)
                 }
+                disk_rupd_unreg_to_treasury = disk_rupd_unreg_to_treasury + unreg_tr
 
                 if is_live_reg {
                     if eff_acct_opt is .Some(eff_acct) {
+                        let is_targeted_acct = targeted_creds.contains(cred) || is_retiring_del
                         if use_disk_snapshot_plan && !crossing_base_rew {
-                            if is_base_only_acct && !targeted_creds.contains(cred) && !reward_acct_set.contains(cred) {
+                            if is_base_only_acct && !is_targeted_acct && !reward_acct_set.contains(cred) {
                                 disk_rupd_base_reward_sum = disk_rupd_base_reward_sum + rupd_member_pay
                                 let prev_base_rew: u64 = if include_rewards { rew_amt } else { 0u64 }
                                 let next_rew_tot: u64 = prev_base_rew + rupd_member_pay
@@ -1140,8 +1476,14 @@ pub fn prefill_epoch_crossing_from_db(
                             }
                         }
 
-                        if targeted_creds.contains(cred) && in_mem_acct_opt.is_none() && !deferred_overlay_rew {
+                        if is_targeted_acct && in_mem_acct_opt.is_none() && !deferred_overlay_rew {
                             targeted_accounts.insert(cred, eff_acct.clone())
+                        }
+                        if is_retiring_del && !overlay_utxo_creds.contains(cred) {
+                            let uc: u64 = bucket_utxo_stake.get_cloned(cred) ?? 0u64
+                            if uc > 0u64 {
+                                overlay_utxo_stakes.insert(cred, uc)
+                            }
                         }
 
                         let pending_base: u64 = if crossing_base_rew && (in_mem_acct_opt.is_some() || deferred_overlay_rew) {
@@ -1172,7 +1514,7 @@ pub fn prefill_epoch_crossing_from_db(
                         }
                         if collect_dreps {
                             if eff_acct.delegated_drep is .Some(dr) {
-                                if in_mem_acct_opt.is_none() && !targeted_creds.contains(cred) {
+                                if in_mem_acct_opt.is_none() && !is_targeted_acct {
                                     snap_accumulate_drep_delegation(
                                         dr,
                                         post_rupd_stake,
@@ -1572,24 +1914,10 @@ priv fn persist_era_transition_disk_cleanups(
     mut ledger: aorta_ledger.LedgerState,
     mut chain_db: aorta_storage.ChainDb,
     prev_era: aorta_types.Era,
-    deleted_utxos: [aorta_ledger.LedgerUtxoKey],
+    _deleted_utxos: [aorta_ledger.LedgerUtxoKey],
 ) needs { std.sys.Fs } {
     if ledger.mode != .DiskBackedFull {
         return ()
-    }
-    if !deleted_utxos.is_empty() {
-        let sks: Vec<aorta_storage.UtxoKey> = Vec.with_capacity(deleted_utxos.len())
-        for lk in deleted_utxos {
-            sks.push(aorta_storage.UtxoKey { tx_id: lk.tx_id, output_index: lk.output_index })
-        }
-        if prev_era == .Shelley && ledger.current_era != .Shelley {
-            let _ = (try chain_db.ledger.reclaim_avvm_base_utxos(sks.view_of())).ok()
-        } else {
-            let _ = (try chain_db.ledger.tombstone_utxos_batch(sks.view_of())).ok()
-        }
-    }
-    if prev_era == .Byron && ledger.current_era != .Byron {
-        let _ = (try chain_db.ledger.drop_zero_coin_base_utxos()).ok()
     }
     if prev_era != .Conway && prev_era != .Dijkstra
         && (ledger.current_era == .Conway || ledger.current_era == .Dijkstra)
@@ -2006,8 +2334,11 @@ priv fn committed_utxo_count_or(
 }
 
 pub fn bridge_ledger_storage_delta(d: aorta_ledger.BlockStorageDelta) -> aorta_storage.LedgerBlockDelta {
-    let spent: Vec<aorta_storage.UtxoKey> = Vec.with_capacity(d.spent.len())
+    let spent: Vec<aorta_storage.UtxoKey> = Vec.with_capacity(d.spent.len() + d.deleted_utxos.len())
     for k in d.spent {
+        spent.push(aorta_storage.UtxoKey { tx_id: k.tx_id, output_index: k.output_index })
+    }
+    for k in d.deleted_utxos {
         spent.push(aorta_storage.UtxoKey { tx_id: k.tx_id, output_index: k.output_index })
     }
     let created: Vec<(aorta_storage.UtxoKey, Vec<u8>)> = Vec.with_capacity(d.created.len())
