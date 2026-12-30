@@ -2856,3 +2856,109 @@ test "migrate_kv_v3_to_v4_if_needed upgrades v3 xxh64 and blake3 SSTs and rebuil
         }
     }
 }
+
+test "ChainDb.rollback_ledger_to_checkpoint rewinds behind immutable tip when undo exists" {
+    provide { std.sys.MemFs } {
+        let root: str = "/cp_rollback_behind_imm"
+        let u1: UtxoKey = test_utxo(1u8, 0u64)
+        let u2: UtxoKey = test_utxo(2u8, 0u64)
+        let u3: UtxoKey = test_utxo(3u8, 0u64)
+        let b1: StoredBlock = make_test_block(10u64, 1u64, 1u8, .None)?
+        let b2: StoredBlock = make_test_block(20u64, 2u64, 2u8, .Some(1u8))?
+        let b3: StoredBlock = make_test_block(30u64, 3u64, 3u8, .Some(2u8))?
+
+        let cdb: ChainDb = ChainDb.open(root, ChainDbConfig.default_config())?
+        defer ChainDb.close_quiet(move cdb)
+
+        cdb.add_and_apply_block(b1.clone_block(), make_delta(b1.clone_block(), [], [(u1, bytes_vec(b"v1"))], [], .None))?
+        cdb.add_and_apply_block(b2.clone_block(), make_delta(b2.clone_block(), [u1], [(u2, bytes_vec(b"v2"))], [], .None))?
+        cdb.add_and_apply_block(b3.clone_block(), make_delta(b3.clone_block(), [u2], [(u3, bytes_vec(b"v3"))], [], .None))?
+
+        cdb.immutable.append_block(b1.clone_block())?
+        cdb.immutable.append_block(b2.clone_block())?
+
+        let blocked: bool = match (try cdb.rollback_to(b1.meta.point)) {
+            .Err(StorageError.RollbackPastImmutable) => true,
+            _ => false,
+        }
+        assert blocked
+
+        let undone: u64 = cdb.rollback_ledger_to_checkpoint(b1.meta.point)?
+        assert undone == 2u64
+        assert cdb.ledger.tip() == aorta_types.Tip { point: b1.meta.point, block_no: b1.meta.block_no }
+        assert cdb.ledger.get_utxo(u1)? == .Some(bytes_vec(b"v1"))
+        assert cdb.ledger.get_utxo(u2)? == .None
+        assert cdb.ledger.get_utxo(u3)? == .None
+    }
+}
+
+test "W1-23 regression: post-compaction rollback and re-spend tombstones base-folded UTxO" {
+    provide { std.sys.MemFs } {
+        let root: str = "/w1_23_tombstone_respend"
+        let addr = make_shelley_ptr_addr(0x23u8)
+        let uk_seed: UtxoKey = test_utxo(0x01u8, 0u64)
+        let out_seed = aorta_codec.TxOut {
+            address: addr.clone(),
+            value: aorta_codec.Value.lovelace(2_000_000u64),
+        }
+        let uk_mid: UtxoKey = test_utxo(0x23u8, 0u64)
+        let out_mid = aorta_codec.TxOut {
+            address: addr.clone(),
+            value: aorta_codec.Value.lovelace(5_000_000u64),
+        }
+        let uk_out: UtxoKey = test_utxo(0x24u8, 0u64)
+        let out_out = aorta_codec.TxOut {
+            address: addr.clone(),
+            value: aorta_codec.Value.lovelace(4_800_000u64),
+        }
+        let initial_bounds: Vec<aorta_types.EraBound> = [
+            aorta_types.EraBound {
+                era: .Shelley,
+                start_slot: aorta_types.SlotNo { raw: 0u64 },
+                start_epoch: aorta_types.EpochNo { raw: 0u64 },
+                start_time_ps: aorta_types.U128.zero(),
+                slot_length_ms: 1_000u64,
+                epoch_length: 432_000u64,
+                safe_zone: 129_600u64,
+                genesis_window: 129_600u64,
+            },
+        ]
+
+        let db: ChainDb = ChainDb.open(root, ChainDbConfig.default_config())?
+        defer ChainDb.close_quiet(move db)
+        db.ledger.seed_existing_origin([(uk_seed, out_seed.encode(), 2_000_000u64)], initial_bounds.view_of(), false)?
+
+        let b1: StoredBlock = make_test_block(10u64, 1u64, 0x31u8, .None)?
+        let b2: StoredBlock = make_test_block(20u64, 2u64, 0x32u8, .Some(0x31u8))?
+        let b3: StoredBlock = make_test_block(30u64, 3u64, 0x33u8, .Some(0x32u8))?
+
+        db.add_and_apply_block(b1.clone_block(), make_delta(b1.clone_block(), [], [(uk_mid, out_mid.encode())], [], .None))?
+        let _ = db.promote_immutable([test_hash32(0x31u8)])?
+        let _ = db.ledger.prune_undo_older_than(aorta_types.SlotNo { raw: 11u64 })?
+        db.add_and_apply_block(b2.clone_block(), make_delta(b2.clone_block(), [uk_mid], [(uk_out, out_out.encode())], [], .None))?
+        let _ = db.ledger.compact_overlay(false)?
+        assert db.ledger.get_utxo(uk_mid)?.is_none()
+
+        let rolled: u64 = db.rollback_to(b1.meta.point)?
+        assert rolled == 1u64
+        assert db.ledger.get_utxo(uk_mid)? == .Some(out_mid.encode())
+
+        db.apply_ledger_delta(make_delta(b2.clone_block(), [uk_mid], [(uk_out, out_out.encode())], [], .None))?
+        assert db.ledger.get_utxo(uk_mid)?.is_none()
+
+        let saw_mid: bool = false
+        let _ = db.ledger.scan_live_utxos_stake_and_coin_with_options(
+            UtxoStakeScanOptions { base_only: false, resolve_pointers: false },
+            |k: UtxoKey, _cred: Option<aorta_codec.Credential>, _coin: u64| {
+                if k == uk_mid {
+                    saw_mid = true
+                }
+            },
+        )?
+        assert !saw_mid
+
+        db.add_and_apply_block(b3.clone_block(), make_delta(b3.clone_block(), [uk_out], [], [], .None))?
+        assert db.ledger.get_utxo(uk_mid)?.is_none()
+        assert db.ledger.get_utxo(uk_out)?.is_none()
+    }
+}
