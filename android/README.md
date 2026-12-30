@@ -2,6 +2,8 @@
 
 This folder packages the Aorta Cardano node as an ARM64 Android APK (`org.aorta.node`) supporting `Preview`, `Preprod`, and `Mainnet` alongside a `Maintenance` tab for database checks, storage stats, inbound P2P controls, power profiles (`5G Burst`, `Eco`, `Balanced`, `Performance`), unmetered Wi-Fi gating, low-battery auto-stop, and ChainDB resets.
 
+Aorta compiles with pre-alpha Blood (`v0.0.26`) and unaudited pure-Blood cryptography. Do not rely on the Android app to secure high-value Mainnet funds. The Android app connects only to standard `Preview`, `Preprod`, and `Mainnet` networks and does not run experimental `QuantumDingo` devnet consensus schemes.
+
 ## Power profiles
 
 `5G Burst` is the default mobile profile. It wakes on app open or every 30 minutes via Android `JobScheduler`, catches up to the verified tip using `Eco` peer limits (or runs an atomic Mithril 2-chunk fast-forward when the database lags past 14 days on Preview, 10 days on Preprod, or 5 days on Mainnet), writes an offline static dashboard snapshot, closes all TCP sockets, and exits `libaorta.so` cleanly so zero sockets or timers keep the 5G radio awake between bursts.
