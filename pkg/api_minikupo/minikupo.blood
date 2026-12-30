@@ -657,30 +657,50 @@ pub fn handle_minikupo_request(
     }
 }
 
+priv fn dispatch_minikupo_http_outcome(
+    facade: aorta_query.QueryFacade,
+    cfg: MiniKupoConfig,
+    mut req: http.Request,
+) -> http.Outcome needs { std.sys.Fs, std.sys.Clock } {
+    let method = http.method_name(req.method())
+    let path = match (try std.text.from_utf8_slice(req.path())) {
+        .Ok(s) => s,
+        .Err(_) => return .Reply(http.Response.bytes(400u16, std.bytes.of_str("{\"hint\":\"invalid UTF-8 path\"}")).with_content_type("application/json")),
+    }
+    let query = match (try std.text.from_utf8_slice(req.query())) {
+        .Ok(s) => s,
+        .Err(_) => "",
+    }
+    let resp = handle_minikupo_request(facade, cfg, method, path, query, req.body_bytes())
+    let http_resp = http.Response.bytes(resp.status, move resp.body).with_content_type(resp.content_type)
+    .Reply(move http_resp)
+}
+
 priv layer MiniKupoExchange(
     facade: aorta_query.QueryFacade,
     cfg: MiniKupoConfig,
 ): http.Exchange needs { std.sys.Fs, std.sys.Clock } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
-        b.add(.Get, "/", 1u32)?
-        b.add(.Get, "/*rest", 2u32)?
+        b.add_with_plan(.Get, "/health", 5u32, .Discard)?
+        b.add_with_plan(.Get, "/", 1u32, .Worker { max_bytes: .Some(cfg.max_body_bytes) })?
+        b.add_with_plan(.Get, "/*rest", 2u32, .Worker { max_bytes: .Some(cfg.max_body_bytes) })?
         b.add(.Options, "/", 3u32)?
         b.add(.Options, "/*rest", 4u32)?
     }
 
     fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
-        let method = http.method_name(req.method())
-        let path = match (try std.text.from_utf8_slice(req.path())) {
-            .Ok(s) => s,
-            .Err(_) => return .Reply(http.Response.bytes(400u16, std.bytes.of_str("{\"hint\":\"invalid UTF-8 path\"}")).with_content_type("application/json")),
-        }
-        let query = match (try std.text.from_utf8_slice(req.query())) {
-            .Ok(s) => s,
-            .Err(_) => "",
-        }
-        let resp = handle_minikupo_request(facade, cfg, method, path, query, req.body_bytes())
-        let http_resp = http.Response.bytes(resp.status, move resp.body).with_content_type(resp.content_type)
-        .Reply(move http_resp)
+        dispatch_minikupo_http_outcome(facade, cfg, mut req)
+    }
+}
+
+priv layer MiniKupoWorkerHandler(
+    fac_box: std.sync.Shared<std.sync.Mutex<aorta_query.QueryFacade>>,
+    cfg: MiniKupoConfig,
+): http.WorkerHandler needs { std.sys.Fs, std.sys.Clock } {
+    fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        let facade = fac_box.with_mutex(|mut f| f.share())
+        defer facade.release()
+        dispatch_minikupo_http_outcome(facade, cfg, mut req)
     }
 }
 
@@ -698,7 +718,7 @@ pub fn run_minikupo_server(
     cfg: MiniKupoConfig,
     shutdown: std.sync.Shared<std.sync.Atomic<u64>>,
     bound_port_out: Option<std.sync.Shared<std.sync.Atomic<u64>>>,
-) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
     let (ip_u32, port_u16) = parse_bind_addr(cfg.bind_addr)?
     let srv_cfg = http.ServerConfig {
         addr: ip_u32,
@@ -713,27 +733,56 @@ pub fn run_minikupo_server(
         let bound_p = srv.port().to_u64()
         out_atomic.with(|a| a.store(bound_p, .Release))
     }
+    let wpool_res = try http.WorkerPool.new(http.WorkerConfig {
+        offload: http.OffloadOptions { max_in_flight: 64u64, retry_after_secs: .Some(1u64) },
+        workers: 4u64,
+        max_response_bytes: 0u64,
+    })
+    let .Ok(wpool) = move wpool_res else {
+        srv.close()
+        fail std.sys.io(std.sys.IoKind.Invalid, "minikupo worker pool limit exceeded")
+    }
+    defer wpool.release()
+    let fac_box = std.sync.Shared.new_mutex(facade.share())
+    defer std.sync.Shared.release_mutex_with(move fac_box, |move f| f.release())
     let route_conflict: bool = false
-    try {
-        provide {
-            MiniKupoExchange(facade, cfg),
-            MiniKupoShutdownTicker(shutdown),
-            http.SseHub.None,
-            http.WorkerLane.None,
-            http.PipeLane.None,
-        } {
-            srv.run()?
+    let srv_io_err: Option<std.sys.IoError> = .None
+    scope {
+        let wtask = fork {
+            let wp_run = wpool.share()
+            defer wp_run.release()
+            provide { http.SseHub.None, MiniKupoWorkerHandler(fac_box, cfg) } {
+                wp_run.run()
+            }
         }
-    } catch {
-        http.RouteConflict.Duplicate { .. }
-        | http.RouteConflict.AmbiguousParam { .. }
-        | http.RouteConflict.AmbiguousAffix { .. }
-        | http.RouteConflict.DuplicateRouteId { .. }
-        | http.RouteConflict.InvalidPattern { .. }
-        | http.RouteConflict.BacktrackLimitExceeded { .. } => {
-            route_conflict = true
+        try {
+            provide {
+                MiniKupoExchange(facade, cfg),
+                MiniKupoShutdownTicker(shutdown),
+                http.SseHub.None,
+                http.WorkerLane.FromPool(wpool),
+                http.PipeLane.None,
+            } {
+                srv.run()?
+            }
+        } catch {
+            http.RouteConflict.Duplicate { .. }
+            | http.RouteConflict.AmbiguousParam { .. }
+            | http.RouteConflict.AmbiguousAffix { .. }
+            | http.RouteConflict.DuplicateRouteId { .. }
+            | http.RouteConflict.InvalidPattern { .. }
+            | http.RouteConflict.BacktrackLimitExceeded { .. } => {
+                route_conflict = true
+            }
+            std.sys.IoError { kind, path } => {
+                srv_io_err = .Some(std.sys.IoError { kind, path })
+            }
         }
-        _ => ?
+        wpool.close()
+        std.tasks.Task.join_ok(move wtask)
+    }
+    if srv_io_err is .Some(io_err) {
+        fail io_err
     }
     if route_conflict {
         fail std.sys.io(std.sys.IoKind.Invalid, "minikupo route compilation conflict")
