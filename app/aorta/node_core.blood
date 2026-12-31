@@ -956,38 +956,71 @@ priv fn apply_era_block_with_recovery_log(
     }
 }
 
-priv fn replay_announced_eb_if_any(
+priv fn era_block_has_leios_cert(eblk: aorta_codec.EraBlock) -> bool {
+    match eblk {
+        .PostByron { block, .. } => block.leios_certificate.is_some(),
+        .PqDijkstra(pq) => pq.leios_certificate.is_some(),
+        .ByronEbb(_) | .ByronMain(_) => false,
+    }
+}
+
+priv fn bridge_certified_eb_storage_delta(
+    d: aorta_ledger.BlockStorageDelta,
+    cert_point: aorta_types.Point,
+    cert_block_no: aorta_types.BlockNo,
+) -> aorta_storage.LedgerBlockDelta {
+    let delta = bridge_ledger_storage_delta(d)
+    aorta_storage.LedgerBlockDelta {
+        point: cert_point,
+        block_no: cert_block_no,
+        spent: delta.spent,
+        created: delta.created,
+        pool_updates: delta.pool_updates,
+        new_epoch_state: delta.new_epoch_state,
+        account_updates: delta.account_updates,
+        drep_updates: delta.drep_updates,
+        is_ebb: true,
+        next_rew_gen: delta.next_rew_gen,
+        committed_snap_gen: delta.committed_snap_gen,
+        ptr_updates: delta.ptr_updates,
+        retire_ptrs: delta.retire_ptrs,
+        era_history_cbor: delta.era_history_cbor,
+        chain_seq: delta.chain_seq,
+        wal_seq: delta.wal_seq,
+    }
+}
+
+priv fn replay_certified_eb_before_block(
     mut ledger: aorta_ledger.LedgerState,
     mut chain_db: aorta_storage.ChainDb,
     leios_db: aorta_storage.LeiosDb,
-    experimental_protocols_enabled: bool,
+    leios_enabled: bool,
+    eblk: aorta_codec.EraBlock,
     base_only: bool,
-    apply_delta_to_db: bool,
-) needs { std.sys.Fs } fails { NodeError } {
-    if !experimental_protocols_enabled || ledger.current_era != .Dijkstra {
-        return ()
+) -> Option<(aorta_ledger.AppliedBlock, aorta_ledger.EbUndo)> needs { std.sys.Fs } {
+    if !leios_enabled || ledger.current_era != .Dijkstra || !era_block_has_leios_cert(eblk) {
+        return .None
     }
     let .Some(eb_ann) = ledger.last_eb_announcement else {
-        return ()
+        return .None
     }
     if eb_ann.is_applied {
-        return ()
+        return .None
     }
     let .Some(eb) = try_reconstruct_eb_from_leios_db(leios_db, eb_ann.eb_hash) else {
-        return ()
+        return .None
     }
     if ledger.mode == .DiskBackedFull {
         prefill_eb_for_apply(mut ledger, mut chain_db, eb, base_only)
     }
-    let eb_res = try aorta_ledger.apply_endorser_block(mut ledger, eb, eb_ann.slot)
-    if apply_delta_to_db {
-        if eb_res is .Ok(eb_app) {
-            try {
-                chain_db.apply_ledger_delta(bridge_eb_storage_delta(eb_app.storage_delta))?
-            } catch {
-                err => fail NodeError.Storage { err },
-            }
-        }
+    let eb_res: Result<(aorta_ledger.AppliedBlock, aorta_ledger.EbUndo), aorta_ledger.LedgerError> = try {
+        Result.Ok(aorta_ledger.apply_endorser_block_returning_undo(mut ledger, eb, eb_ann.slot)?)
+    } catch {
+        err => Result.Err(err),
+    }
+    match move eb_res {
+        .Ok(pair) => .Some(move pair),
+        .Err(_) => .None,
     }
 }
 
@@ -1589,6 +1622,14 @@ pub fn NodeCore.open_with_config(
                                 true,
                                 .Speculative,
                             )
+                            let _rep_eb = replay_certified_eb_before_block(
+                                mut ledger,
+                                mut chain_db,
+                                leios_db,
+                                config.leios_enabled(),
+                                eblk,
+                                true,
+                            )
                             let _applied = apply_era_block_with_recovery_log(
                                 mut ledger,
                                 eblk,
@@ -1597,14 +1638,9 @@ pub fn NodeCore.open_with_config(
                                 "Mithril full-snapshot committed block replay failed",
                                 1u8,
                             )?
-                            replay_announced_eb_if_any(
-                                mut ledger,
-                                mut chain_db,
-                                leios_db,
-                                config.experimental_protocols_enabled,
-                                true,
-                                false,
-                            )?
+                            if move _rep_eb is .Some((_, eb_u)) {
+                                aorta_ledger.attach_certified_eb_undo_to_tip(mut ledger, move eb_u)
+                            }
                             if summary.slot.raw == db_tip_slot {
                                 let cnt = committed_utxo_count_or(chain_db, ledger.disk_utxo_count)
                                 ledger.evict_disk_cache(cnt)
@@ -1619,6 +1655,14 @@ pub fn NodeCore.open_with_config(
                                 false,
                                 .Persist,
                             )
+                            let rep_eb = replay_certified_eb_before_block(
+                                mut ledger,
+                                mut chain_db,
+                                leios_db,
+                                config.leios_enabled(),
+                                eblk,
+                                false,
+                            )
                             let applied = apply_era_block_with_recovery_log(
                                 mut ledger,
                                 eblk,
@@ -1627,19 +1671,20 @@ pub fn NodeCore.open_with_config(
                                 "Mithril full-snapshot post-snapshot block validation failed",
                                 1u8,
                             )?
+                            if move rep_eb is .Some((eb_app, eb_u)) {
+                                aorta_ledger.attach_certified_eb_undo_to_tip(mut ledger, move eb_u)
+                                let cert_pt = aorta_types.Point.Block { slot: summary.slot, hash: summary.hash }
+                                try {
+                                    chain_db.apply_ledger_delta(bridge_certified_eb_storage_delta(eb_app.storage_delta, cert_pt, summary.block_no))?
+                                } catch {
+                                    err => fail NodeError.Storage { err },
+                                }
+                            }
                             try {
                                 chain_db.apply_ledger_delta(bridge_ledger_storage_delta(applied.storage_delta))?
                             } catch {
                                 err => fail NodeError.Storage { err },
                             }
-                            replay_announced_eb_if_any(
-                                mut ledger,
-                                mut chain_db,
-                                leios_db,
-                                config.experimental_protocols_enabled,
-                                false,
-                                true,
-                            )?
                             let cnt = committed_utxo_count_or(chain_db, ledger.disk_utxo_count)
                             ledger.evict_disk_cache(cnt)
                             ledger.prune_undo_to(0u64)
@@ -2107,6 +2152,14 @@ pub fn NodeCore.open_with_config(
                                     gap_spent,
                                 )
                             }
+                            let rep_eb = replay_certified_eb_before_block(
+                                mut ledger,
+                                mut chain_db,
+                                leios_db,
+                                config.leios_enabled(),
+                                eblk,
+                                true,
+                            )
                             let _applied = apply_era_block_with_recovery_log(
                                 mut ledger,
                                 eblk,
@@ -2115,14 +2168,9 @@ pub fn NodeCore.open_with_config(
                                 "immutable replay block failed",
                                 2u8,
                             )?
-                            replay_announced_eb_if_any(
-                                mut ledger,
-                                mut chain_db,
-                                leios_db,
-                                config.experimental_protocols_enabled,
-                                true,
-                                false,
-                            )?
+                            if move rep_eb is .Some((_, eb_u)) {
+                                aorta_ledger.attach_certified_eb_undo_to_tip(mut ledger, move eb_u)
+                            }
                             ledger.prune_undo_to(0u64)
                             if cur_pt == db_tip.point {
                                 replaying_committed = false
@@ -2142,6 +2190,14 @@ pub fn NodeCore.open_with_config(
                                     .Persist,
                                 )
                             }
+                            let rep_eb = replay_certified_eb_before_block(
+                                mut ledger,
+                                mut chain_db,
+                                leios_db,
+                                config.leios_enabled(),
+                                eblk,
+                                false,
+                            )
                             let applied = apply_era_block_with_recovery_log(
                                 mut ledger,
                                 eblk,
@@ -2150,6 +2206,17 @@ pub fn NodeCore.open_with_config(
                                 "immutable tail replay block failed",
                                 0u8,
                             )?
+                            if move rep_eb is .Some((eb_app, eb_u)) {
+                                aorta_ledger.attach_certified_eb_undo_to_tip(mut ledger, move eb_u)
+                                if ledger.mode == .DiskBackedFull || ledger.mode == .Full {
+                                    let cert_pt = aorta_types.Point.Block { slot: summary.slot, hash: summary.hash }
+                                    try {
+                                        chain_db.apply_ledger_delta(bridge_certified_eb_storage_delta(eb_app.storage_delta, cert_pt, summary.block_no))?
+                                    } catch {
+                                        err => fail NodeError.Storage { err },
+                                    }
+                                }
+                            }
                             if ledger.mode == .DiskBackedFull || ledger.mode == .Full {
                                 try {
                                     chain_db.apply_ledger_delta(bridge_ledger_storage_delta(applied.storage_delta))?
@@ -2173,14 +2240,6 @@ pub fn NodeCore.open_with_config(
                                 slot_clock = slot_clock.with_era_bounds(ledger.era_history.view_of())
                                 sync_ledger_slot_clock(mut ledger, slot_clock)
                             }
-                            replay_announced_eb_if_any(
-                                mut ledger,
-                                mut chain_db,
-                                leios_db,
-                                config.experimental_protocols_enabled,
-                                false,
-                                ledger.mode == .DiskBackedFull,
-                            )?
                             if ledger.mode == .DiskBackedFull {
                                 let cnt = committed_utxo_count_or(chain_db, ledger.disk_utxo_count)
                                 ledger.evict_disk_cache(cnt)
@@ -2378,6 +2437,14 @@ pub fn NodeCore.open_with_config(
                                         if vol_reapplying_to_db { .Persist } else { .Speculative },
                                     )
                                 }
+                                let rep_eb = replay_certified_eb_before_block(
+                                    mut ledger,
+                                    mut chain_db,
+                                    leios_db,
+                                    config.leios_enabled(),
+                                    eblk,
+                                    !vol_reapplying_to_db,
+                                )
                                 let applied = apply_era_block_with_recovery_log(
                                     mut ledger,
                                     eblk,
@@ -2386,6 +2453,17 @@ pub fn NodeCore.open_with_config(
                                     "volatile replay block failed",
                                     2u8,
                                 )?
+                                if move rep_eb is .Some((eb_app, eb_u)) {
+                                    aorta_ledger.attach_certified_eb_undo_to_tip(mut ledger, move eb_u)
+                                    if vol_reapplying_to_db {
+                                        let cert_pt = aorta_types.Point.Block { slot: summary.slot, hash: summary.hash }
+                                        try {
+                                            chain_db.apply_ledger_delta(bridge_certified_eb_storage_delta(eb_app.storage_delta, cert_pt, summary.block_no))?
+                                        } catch {
+                                            err => fail NodeError.Storage { err },
+                                        }
+                                    }
+                                }
                                 if vol_reapplying_to_db {
                                     try {
                                         chain_db.apply_ledger_delta(bridge_ledger_storage_delta(applied.storage_delta))?
@@ -2461,14 +2539,6 @@ pub fn NodeCore.open_with_config(
                             }
                         }
                         if !fast_tip_cp {
-                            replay_announced_eb_if_any(
-                                mut ledger,
-                                mut chain_db,
-                                leios_db,
-                                config.experimental_protocols_enabled,
-                                true,
-                                false,
-                            )?
                             if ledger.mode == .DiskBackedFull {
                                 ledger.compact_disk_undo_tail(DISK_FULL_UNDO_TAIL)
                             }
@@ -2765,10 +2835,10 @@ pub fn NodeCore.open_with_config(
             "experimental devnet pqCrypto active: pre-standard FN-DSA-512 (draft FIPS 206) and unstandardized LaV-128-FS VRF (no published security proof) are unaudited research primitives, not production post-quantum security",
             [kv_u64("network_magic", loaded.shelley.network_magic.raw.to_u64())],
         )
-    } else if config.experimental_protocols_enabled {
+    } else if config.leios_enabled() {
         logger.warn(
             "node",
-            "experimental protocols enabled in node config; unaudited pre-activation protocol rules are active",
+            "Dijkstra Leios protocol handling active",
             [kv_u64("network_magic", loaded.shelley.network_magic.raw.to_u64())],
         )
     }
@@ -3091,7 +3161,7 @@ priv fn promote_finalized_prefix(mut core: NodeCore) needs { std.sys.Fs } {
         let finalized_crossed_epoch: bool = match core.chain_db.immutable.tip().point {
             .Origin => false,
             .Block { slot: imm_slot, .. } => {
-                if core.config.experimental_protocols_enabled && core.ledger.mode == .DiskBackedFull {
+                if core.config.leios_enabled() && core.ledger.mode == .DiskBackedFull {
                     let _ = (try core.leios_db.prune_older_than(imm_slot.raw)).ok()
                 }
                 let imm_ep = epoch_no_for_slot(core.slot_clock, imm_slot).raw
@@ -3806,6 +3876,64 @@ priv fn on_inbound_block_inner(
                     } else {
                         Vec.new()
                     }
+                let cert_eb_app_opt: Option<aorta_ledger.AppliedBlock> = .None
+                let cert_eb_undo_opt: Option<aorta_ledger.EbUndo> = .None
+                if core.config.leios_enabled()
+                    && core.ledger.current_era == .Dijkstra
+                    && era_block_has_leios_cert(eblk)
+                {
+                    if core.ledger.last_eb_announcement is .Some(eb_ann) && !eb_ann.is_applied {
+                        let .Some(cert_eb) = try_reconstruct_eb_from_leios_db(core.leios_db, eb_ann.eb_hash) else {
+                            if move saved_disk_ledger is .Some(prev_disk) {
+                                core.ledger = move prev_disk
+                            }
+                            core.logger.warn(
+                                "chain",
+                                "cert-bearing block waiting for Leios EB",
+                                [
+                                    kv_u64("slot", summary.slot.raw),
+                                    kv_u64("block_no", summary.block_no.raw),
+                                    kv_str("eb_hash", eb_ann.eb_hash.hex()),
+                                    kv_u64("ann_slot", eb_ann.slot.raw),
+                                ],
+                            )
+                            return .Rejected { reason: "leios-eb-not-fetched" }
+                        }
+                        if is_disk_full {
+                            prefill_eb_for_apply(mut core.ledger, mut core.chain_db, cert_eb, false)
+                        }
+                        let eb_res: Result<(aorta_ledger.AppliedBlock, aorta_ledger.EbUndo), aorta_ledger.LedgerError> = try {
+                            Result.Ok(aorta_ledger.apply_endorser_block_returning_undo(mut core.ledger, cert_eb, eb_ann.slot)?)
+                        } catch {
+                            err => Result.Err(err),
+                        }
+                        match move eb_res {
+                            .Ok((eb_app, eb_u)) => {
+                                cert_eb_app_opt = .Some(move eb_app)
+                                cert_eb_undo_opt = .Some(move eb_u)
+                            }
+                            .Err(eb_err) => {
+                                if move saved_disk_ledger is .Some(prev_disk) {
+                                    core.ledger = move prev_disk
+                                } else if is_disk_full {
+                                    core.ledger.disk_utxo_count = prev_disk_utxos
+                                    core.ledger.evict_disk_cache(prev_disk_utxos)
+                                }
+                                core.logger.warn(
+                                    "chain",
+                                    "rejected cert-bearing block: Leios EB apply failed",
+                                    [
+                                        kv_u64("slot", summary.slot.raw),
+                                        kv_u64("block_no", summary.block_no.raw),
+                                        kv_str("eb_hash", eb_ann.eb_hash.hex()),
+                                        kv_str("error", "${eb_err}"),
+                                    ],
+                                )
+                                return .Rejected { reason: "leios-eb-apply-failed" }
+                            }
+                        }
+                    }
+                }
                 let app_res: Result<aorta_ledger.AppliedBlock, aorta_ledger.LedgerError> = try {
                     Result.Ok(aorta_ledger.apply_era_block_with_preverified(mut core.ledger, eblk.clone(), true, preverified_opt.clone())?)
                 } catch {
@@ -3850,7 +3978,7 @@ priv fn on_inbound_block_inner(
                                         .Err(ce) => "hdr_err=${ce}",
                                     }
                                 }
-                                "era=${diag_led.current_era} blk_era=${b_era} hdr_pv=${hdr_pv} st_pv=${st_pv} stake=${active_stake} pool=${issuer_pid.hash.hex()} has_pool=${has_pool} ${hv_diag}"
+                                "era=${diag_led.current_era} blk_era=${b_era} hdr_pv=${hdr_pv} st_pv=${st_pv} stake=${active_stake} pool=${issuer_pid.hash.hex()} has_pool=${has_pool} has_leios_cert=${pblk.leios_certificate.is_some()} ann=${core.ledger.last_eb_announcement.is_some()} ${hv_diag}"
                             } else if eblk is .PqDijkstra(pq) {
                                 let diag_led = clone_ledger_without_undo(mut core.ledger)
                                 let diag_target_ep = diag_led.slot_to_epoch(pq.header.body.slot)
@@ -4049,9 +4177,15 @@ priv fn on_inbound_block_inner(
                             ""
                         }
                         if move saved_disk_ledger is .Some(prev_disk) {
+                            let _ = move cert_eb_undo_opt
                             core.ledger = move prev_disk
-                        } else if core.ledger.mode == .DiskBackedFull {
-                            core.ledger.evict_disk_cache(prev_disk_utxos)
+                        } else {
+                            if move cert_eb_undo_opt is .Some(eb_u) {
+                                aorta_ledger.restore_eb_undo_into_state(mut core.ledger, move eb_u)
+                            }
+                            if core.ledger.mode == .DiskBackedFull {
+                                core.ledger.evict_disk_cache(prev_disk_utxos)
+                            }
                         }
                         core.logger.warn(
                             "chain",
@@ -4065,6 +4199,9 @@ priv fn on_inbound_block_inner(
                         )
                         return .Rejected { reason: "ledger-apply-failed" }
                     }
+                }
+                if move cert_eb_undo_opt is .Some(eb_u) {
+                    aorta_ledger.attach_certified_eb_undo_to_tip(mut core.ledger, move eb_u)
                 }
                 let fast_tip_sel: bool = core.selector.can_extend_valid_tip(summary)
                 let staged_sel_opt: Option<aorta_consensus.ChainSelector> = if fast_tip_sel {
@@ -4116,6 +4253,14 @@ priv fn on_inbound_block_inner(
                         .None => .None,
                     }
                     if move persist_base_opt is .Some(persist_ledger) {
+                        let p_eb_rep = replay_certified_eb_before_block(
+                            mut persist_ledger,
+                            mut core.chain_db,
+                            core.leios_db,
+                            core.config.leios_enabled(),
+                            eblk,
+                            false,
+                        )
                         prefill_era_block_for_apply(
                             mut persist_ledger,
                             mut core.chain_db,
@@ -4134,19 +4279,47 @@ priv fn on_inbound_block_inner(
                             }
                             return .Rejected { reason: "ledger-apply-failed" }
                         }
+                        if move p_eb_rep is .Some((p_eb_app, p_eb_u)) {
+                            aorta_ledger.attach_certified_eb_undo_to_tip(mut persist_ledger, move p_eb_u)
+                            cert_eb_app_opt = .Some(move p_eb_app)
+                        }
                         core.ledger = move persist_ledger
                         applied = p_app
                     }
                 }
+                let cert_pt = aorta_types.Point.Block { slot: summary.slot, hash: summary.hash }
+                let cert_eb_delta_opt: Option<aorta_storage.LedgerBlockDelta> = match move cert_eb_app_opt {
+                    .Some(eb_app) => .Some(bridge_certified_eb_storage_delta(eb_app.storage_delta, cert_pt, summary.block_no)),
+                    .None => .None,
+                }
                 let storage_delta = bridge_ledger_storage_delta(applied.storage_delta)
                 let op_cnt = delta_overlay_op_count(storage_delta)
+                let eb_op_cnt = match cert_eb_delta_opt {
+                    .Some(ebd) => delta_overlay_op_count(ebd),
+                    .None => 0u64,
+                }
                 let delta_res: Result<(), aorta_storage.StorageError> = try {
+                    if cert_eb_delta_opt is .Some(ebd) {
+                        core.chain_db.apply_ledger_delta(ebd)?
+                    }
                     core.chain_db.apply_ledger_delta(storage_delta)?
                     Result.Ok(())
                 } catch {
                     err => Result.Err(err),
                 }
-                if delta_res is .Err(_) {
+                if delta_res is .Err(db_err) {
+                    if cert_eb_delta_opt.is_some() {
+                        let _ = (try core.chain_db.rollback_to(prev_tip_point)).ok()
+                    }
+                    core.logger.warn(
+                        "chain",
+                        "ledger db apply failed",
+                        [
+                            kv_u64("slot", summary.slot.raw),
+                            kv_u64("block_no", summary.block_no.raw),
+                            kv_str("error", "${db_err}"),
+                        ],
+                    )
                     if move saved_disk_ledger is .Some(prev_disk) {
                         core.ledger = move prev_disk
                     } else {
@@ -4154,12 +4327,17 @@ priv fn on_inbound_block_inner(
                     }
                     return .Rejected { reason: "ledger-db-apply-failed" }
                 }
+                if cert_eb_delta_opt.is_some() {
+                    core.metrics.with_mutex(|mut m| {
+                        let _ = m.leios_ebs_applied_total.fetch_add(1u64, .Relaxed)
+                    })
+                }
                 if fast_tip_sel {
                     let _ = (try core.selector.try_extend_tip(summary)).ok()
                 } else if move staged_sel_opt is .Some(staged_sel) {
                     core.selector = move staged_sel
                 }
-                core.overlay_deltas_since_compact = core.overlay_deltas_since_compact + op_cnt
+                core.overlay_deltas_since_compact = core.overlay_deltas_since_compact + eb_op_cnt + op_cnt
                 if core.selector.is_syncing {
                     core.blocks_since_durable_sync += 1u64
                     if core.blocks_since_durable_sync >= 2_000u64 || core.ledger.current_epoch.raw != prev_epoch_raw {
@@ -4208,6 +4386,15 @@ priv fn on_inbound_block_inner(
                     sync_ledger_slot_clock(mut core.ledger, core.slot_clock)
                 }
                 let has_gov_change: bool = era_block_has_gov_or_pparam_change(eblk)
+                if cert_eb_delta_opt is .Some(ebd) {
+                    apply_delta_to_live_overlay_mirror(
+                        core.live_overlay_mirror,
+                        core.ledger,
+                        ebd,
+                        core.chain_db.ledger.enable_live_tags(),
+                        true,
+                    )
+                }
                 apply_delta_to_live_overlay_mirror(
                     core.live_overlay_mirror,
                     core.ledger,
@@ -4227,9 +4414,6 @@ priv fn on_inbound_block_inner(
                         summary: summary.clone(),
                     },
                 )
-                if core.config.experimental_protocols_enabled {
-                    cast_vote_out = try_apply_announced_eb_from_leios_db(mut core)
-                }
                 if core.state_mode is .FullLedger || core.state_mode is .MithrilFullLedger { .. } {
                     let next_eval_slot = aorta_types.SlotNo { raw: summary.slot.raw + 1u64 }
                     sync_mempool_with_disk(mut core, next_eval_slot)
@@ -4401,6 +4585,33 @@ priv fn on_inbound_block_inner(
                     .Preview,
                 )
             }
+            let f_eb_pair_opt: Option<(aorta_ledger.AppliedBlock, aorta_ledger.EbUndo, aorta_ledger.EbAnnouncement)> =
+                if core.config.leios_enabled()
+                    && stage_ledger.current_era == .Dijkstra
+                    && era_block_has_leios_cert(f_eblk)
+                {
+                    if stage_ledger.last_eb_announcement is .Some(f_ann) && !f_ann.is_applied {
+                        let .Some(f_eb) = try_reconstruct_eb_from_leios_db(core.leios_db, f_ann.eb_hash) else {
+                            return .Rejected { reason: "leios-eb-not-fetched" }
+                        }
+                        if stage_ledger.mode == .DiskBackedFull {
+                            prefill_eb_for_apply(mut stage_ledger, mut core.chain_db, f_eb, false)
+                        }
+                        let eb_app_res: Result<(aorta_ledger.AppliedBlock, aorta_ledger.EbUndo), aorta_ledger.LedgerError> = try {
+                            Result.Ok(aorta_ledger.apply_endorser_block_returning_undo(mut stage_ledger, f_eb, f_ann.slot)?)
+                        } catch {
+                            err => Result.Err(err),
+                        }
+                        let .Ok((eb_app, eb_u)) = move eb_app_res else {
+                            return .Rejected { reason: "leios-eb-apply-failed" }
+                        }
+                        .Some((move eb_app, move eb_u, f_ann))
+                    } else {
+                        .None
+                    }
+                } else {
+                    .None
+                }
             let f_app_res: Result<aorta_ledger.AppliedBlock, aorta_ledger.LedgerError> = try {
                 Result.Ok(aorta_ledger.apply_era_block(mut stage_ledger, f_eblk, true)?)
             } catch {
@@ -4409,26 +4620,14 @@ priv fn on_inbound_block_inner(
             let .Ok(f_app) = f_app_res else {
                 return .Rejected { reason: "invalid-fork-block" }
             }
+            if move f_eb_pair_opt is .Some((eb_app, eb_u, f_ann)) {
+                aorta_ledger.attach_certified_eb_undo_to_tip(mut stage_ledger, move eb_u)
+                let f_cert_pt = aorta_types.Point.Block { slot: f_sum.slot, hash: f_sum.hash }
+                staged_deltas.push(bridge_certified_eb_storage_delta(eb_app.storage_delta, f_cert_pt, f_sum.block_no))
+                fork_applied_eb_ann = .Some(f_ann)
+            }
             staged_block_cleanups.push((prev_f_era, f_app.storage_delta.deleted_utxos.clone()))
             staged_deltas.push(bridge_ledger_storage_delta(f_app.storage_delta))
-            if core.config.experimental_protocols_enabled && stage_ledger.current_era == .Dijkstra {
-                if stage_ledger.last_eb_announcement is .Some(f_ann) && !f_ann.is_applied {
-                    if try_reconstruct_eb_from_leios_db(core.leios_db, f_ann.eb_hash) is .Some(f_eb) {
-                        if stage_ledger.mode == .DiskBackedFull {
-                            prefill_eb_for_apply(mut stage_ledger, mut core.chain_db, f_eb, false)
-                        }
-                        let eb_app_res: Result<aorta_ledger.AppliedBlock, aorta_ledger.LedgerError> = try {
-                            Result.Ok(aorta_ledger.apply_endorser_block(mut stage_ledger, f_eb, f_ann.slot)?)
-                        } catch {
-                            err => Result.Err(err),
-                        }
-                        if eb_app_res is .Ok(eb_app) {
-                            staged_deltas.push(bridge_eb_storage_delta(eb_app.storage_delta))
-                            fork_applied_eb_ann = .Some(f_ann)
-                        }
-                    }
-                }
-            }
         }
         staged_fork_blocks.push(f_eblk)
         staged_records.push(CanonicalBlockRecord {
@@ -4499,6 +4698,33 @@ priv fn on_inbound_block_inner(
                     .Persist,
                 )
             }
+            let p_eb_pair_opt: Option<(aorta_ledger.AppliedBlock, aorta_ledger.EbUndo, aorta_ledger.EbAnnouncement)> =
+                if core.config.leios_enabled()
+                    && persist_stage.current_era == .Dijkstra
+                    && era_block_has_leios_cert(p_eblk)
+                {
+                    if persist_stage.last_eb_announcement is .Some(f_ann) && !f_ann.is_applied {
+                        let .Some(f_eb) = try_reconstruct_eb_from_leios_db(core.leios_db, f_ann.eb_hash) else {
+                            return .Rejected { reason: "chaindb-fork-apply-failed" }
+                        }
+                        if persist_stage.mode == .DiskBackedFull {
+                            prefill_eb_for_apply(mut persist_stage, mut core.chain_db, f_eb, false)
+                        }
+                        let eb_app_res: Result<(aorta_ledger.AppliedBlock, aorta_ledger.EbUndo), aorta_ledger.LedgerError> = try {
+                            Result.Ok(aorta_ledger.apply_endorser_block_returning_undo(mut persist_stage, f_eb, f_ann.slot)?)
+                        } catch {
+                            err => Result.Err(err),
+                        }
+                        let .Ok((eb_app, eb_u)) = move eb_app_res else {
+                            return .Rejected { reason: "chaindb-fork-apply-failed" }
+                        }
+                        .Some((move eb_app, move eb_u, f_ann))
+                    } else {
+                        .None
+                    }
+                } else {
+                    .None
+                }
             let p_app_res: Result<aorta_ledger.AppliedBlock, aorta_ledger.LedgerError> = try {
                 Result.Ok(aorta_ledger.apply_era_block(mut persist_stage, p_eblk, true)?)
             } catch {
@@ -4506,6 +4732,25 @@ priv fn on_inbound_block_inner(
             }
             let .Ok(p_app) = p_app_res else {
                 return .Rejected { reason: "chaindb-fork-apply-failed" }
+            }
+            if move p_eb_pair_opt is .Some((eb_app, eb_u, f_ann)) {
+                aorta_ledger.attach_certified_eb_undo_to_tip(mut persist_stage, move eb_u)
+                let p_cert_pt = staged_records[j].point
+                let p_cert_bno = staged_records[j].block_no
+                let eb_d = bridge_certified_eb_storage_delta(eb_app.storage_delta, p_cert_pt, p_cert_bno)
+                let eb_op_cnt = delta_overlay_op_count(eb_d)
+                let eb_res: Result<(), aorta_storage.StorageError> = try {
+                    core.chain_db.apply_ledger_delta(eb_d)?
+                    Result.Ok(())
+                } catch {
+                    err => Result.Err(err),
+                }
+                if eb_res is .Err(_) {
+                    return .Rejected { reason: "chaindb-fork-apply-failed" }
+                }
+                core.overlay_deltas_since_compact = core.overlay_deltas_since_compact + eb_op_cnt
+                persist_deltas.push(eb_d)
+                persist_eb_ann = .Some(f_ann)
             }
             let p_delta = bridge_ledger_storage_delta(p_app.storage_delta)
             let p_op_cnt = delta_overlay_op_count(p_delta)
@@ -4528,30 +4773,6 @@ priv fn on_inbound_block_inner(
             }
             core.overlay_deltas_since_compact = core.overlay_deltas_since_compact + p_op_cnt
             persist_deltas.push(p_delta)
-            if core.config.experimental_protocols_enabled && persist_stage.current_era == .Dijkstra {
-                if persist_stage.last_eb_announcement is .Some(f_ann) && !f_ann.is_applied {
-                    if try_reconstruct_eb_from_leios_db(core.leios_db, f_ann.eb_hash) is .Some(f_eb) {
-                        if persist_stage.mode == .DiskBackedFull {
-                            prefill_eb_for_apply(mut persist_stage, mut core.chain_db, f_eb, false)
-                        }
-                        if (try aorta_ledger.apply_endorser_block(mut persist_stage, f_eb, f_ann.slot)) is .Ok(eb_app) {
-                            let eb_d = bridge_eb_storage_delta(eb_app.storage_delta)
-                            let eb_op_cnt = delta_overlay_op_count(eb_d)
-                            let eb_res: Result<(), aorta_storage.StorageError> = try {
-                                core.chain_db.apply_ledger_delta(eb_d)?
-                                Result.Ok(())
-                            } catch {
-                                err => Result.Err(err),
-                            }
-                            if eb_res is .Err(_) {
-                                return .Rejected { reason: "chaindb-fork-apply-failed" }
-                            }
-                            core.overlay_deltas_since_compact = core.overlay_deltas_since_compact + eb_op_cnt
-                            persist_eb_ann = .Some(f_ann)
-                        }
-                    }
-                }
-            }
         }
         stage_ledger = move persist_stage
         pre_tip_ledger = move persist_pre_tip
