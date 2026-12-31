@@ -243,6 +243,37 @@ priv fn ensure_cbor_wrapped_plutus(script_bytes: [u8]) -> Vec<u8> {
     enc.finish()
 }
 
+pub const PLUTUS_PARALLEL_WORKERS: u64 = 4u64
+pub const PLUTUS_PARALLEL_MIN_CPU_STEPS: u64 = 50_000_000u64
+
+pub struct PreparedPlutusEval {
+    pub tx_index: u64,
+    pub inv_index: u64,
+    pub wrapped_script: Vec<u8>,
+    pub args: Vec<aorta_plutus.PlutusData>,
+    pub version: aorta_plutus.PlutusVersion,
+    pub cost_model: aorta_plutus.CostModel,
+    pub budget: aorta_plutus.ExBudget,
+}
+
+@derive(Copy, Eq)
+pub struct CompletedPlutusEval {
+    pub tx_index: u64,
+    pub inv_index: u64,
+    pub passed: bool,
+    pub mem_used: u64,
+    pub cpu_used: u64,
+}
+
+@derive(Copy, Eq)
+pub struct TxPhase2Prep {
+    pub tx_index: u64,
+    pub has_any_inv: bool,
+    pub job_start: u64,
+    pub job_count: u64,
+    pub prep_err: Option<LedgerError>,
+}
+
 priv struct EvaluatedInvocation {
     pub outcome: aorta_plutus.EvalOutcome,
     pub passed: bool,
@@ -252,7 +283,7 @@ priv struct EvaluatedInvocation {
     pub budget: aorta_plutus.ExBudget,
 }
 
-priv fn eval_single_plutus_invocation(
+priv fn prepare_single_plutus_invocation(
     state: LedgerState,
     eff_tx: aorta_codec.ConwayTx,
     eff_p1: Phase1Outcome,
@@ -260,7 +291,9 @@ priv fn eval_single_plutus_invocation(
     red: aorta_codec.Redeemer,
     sub_tx_index: Option<u64>,
     require_spend_datum: bool,
-) -> EvaluatedInvocation fails { LedgerError } {
+    tx_index: u64,
+    inv_index: u64,
+) -> PreparedPlutusEval fails { LedgerError } {
     if !has_cost_model_for_version(state.pparams, inv.version) {
         fail .PlutusFailure
     }
@@ -340,27 +373,321 @@ priv fn eval_single_plutus_invocation(
             args.push(pd_constr(0u64, [move tx_info, move purpose]))
         },
     }
-    let outcome = aorta_plutus.evaluate_script_cbor(
-        wrapped_script.view_of(),
-        args.view_of(),
-        inv.version,
-        cost_model,
+    PreparedPlutusEval {
+        tx_index,
+        inv_index,
+        wrapped_script: move wrapped_script,
+        args: move args,
+        version: inv.version,
+        cost_model: move cost_model,
         budget,
+    }
+}
+
+priv fn eval_prepared_outcome(prep: PreparedPlutusEval) -> (aorta_plutus.EvalOutcome, bool) {
+    let outcome = aorta_plutus.evaluate_script_cbor(
+        prep.wrapped_script.view_of(),
+        prep.args.view_of(),
+        prep.version,
+        prep.cost_model,
+        prep.budget,
     )
-    let passed: bool = match inv.version {
+    let passed: bool = match prep.version {
         .V3 | .V4 => match outcome.result {
             .Ok { value } => value,
             .Err { .. } => false,
         },
         _ => outcome.result.is_ok(),
     }
+    (move outcome, passed)
+}
+
+priv fn eval_prepared_to_completed(prep: PreparedPlutusEval) -> CompletedPlutusEval {
+    let (outcome, passed) = eval_prepared_outcome(prep)
+    let c_mem = if outcome.consumed.mem > 0i64 { outcome.consumed.mem.to_u64() } else { 0u64 }
+    let c_cpu = if outcome.consumed.cpu > 0i64 { outcome.consumed.cpu.to_u64() } else { 0u64 }
+    CompletedPlutusEval {
+        tx_index: prep.tx_index,
+        inv_index: prep.inv_index,
+        passed,
+        mem_used: c_mem,
+        cpu_used: c_cpu,
+    }
+}
+
+priv fn eval_single_plutus_invocation(
+    state: LedgerState,
+    eff_tx: aorta_codec.ConwayTx,
+    eff_p1: Phase1Outcome,
+    inv: PlutusInvocation,
+    red: aorta_codec.Redeemer,
+    sub_tx_index: Option<u64>,
+    require_spend_datum: bool,
+) -> EvaluatedInvocation fails { LedgerError } {
+    let prep = prepare_single_plutus_invocation(
+        state,
+        eff_tx,
+        eff_p1,
+        inv,
+        red,
+        sub_tx_index,
+        require_spend_datum,
+        0u64,
+        0u64,
+    )?
+    let (outcome, passed) = eval_prepared_outcome(prep)
     EvaluatedInvocation {
         outcome: move outcome,
         passed,
-        wrapped_script: move wrapped_script,
-        args: move args,
-        cost_model: move cost_model,
-        budget,
+        wrapped_script: move prep.wrapped_script,
+        args: move prep.args,
+        cost_model: move prep.cost_model,
+        budget: prep.budget,
+    }
+}
+
+priv fn prepare_invocations_slice(
+    state: LedgerState,
+    eff_tx: aorta_codec.ConwayTx,
+    eff_p1: Phase1Outcome,
+    invocations: [PlutusInvocation],
+    sub_tx_index: Option<u64>,
+    tx_index: u64,
+    mut inv_index: u64,
+    mut jobs: Vec<PreparedPlutusEval>,
+) -> Option<LedgerError> {
+    for inv in invocations {
+        let .Some(red) = find_redeemer(eff_tx.witness_set.redeemers.view_of(), inv.tag, inv.index) else {
+            return .Some(.MissingRedeemer)
+        }
+        if red.ex_units.mem > I64_MAX_U64 || red.ex_units.steps > I64_MAX_U64 {
+            return .Some(.ExUnitsExceeded)
+        }
+        let prep_res: Result<PreparedPlutusEval, LedgerError> = try {
+            .Ok(prepare_single_plutus_invocation(
+                state,
+                eff_tx,
+                eff_p1,
+                inv,
+                red,
+                sub_tx_index,
+                true,
+                tx_index,
+                inv_index,
+            )?)
+        } catch {
+            e => .Err(e),
+        }
+        match move prep_res {
+            .Ok(prep) => {
+                jobs.push(move prep)
+                inv_index += 1u64
+            },
+            .Err(err) => return .Some(err),
+        }
+    }
+    .None
+}
+
+pub fn prepare_tx_phase2_invocations(
+    state: LedgerState,
+    tx: aorta_codec.ConwayTx,
+    phase1: Phase1Outcome,
+    tx_index: u64,
+    mut jobs: Vec<PreparedPlutusEval>,
+) -> TxPhase2Prep {
+    let job_start = jobs.len()
+    let has_any_inv: bool = !phase1.plutus_invocations.is_empty()
+    if !has_any_inv {
+        for sub in phase1.sub_outcomes {
+            if !sub.plutus_invocations.is_empty() {
+                has_any_inv = true
+                break
+            }
+        }
+    }
+    if !has_any_inv {
+        return TxPhase2Prep {
+            tx_index,
+            has_any_inv: false,
+            job_start,
+            job_count: 0u64,
+            prep_err: .None,
+        }
+    }
+
+    let inv_index: u64 = 0u64
+    let top_err = prepare_invocations_slice(
+        state,
+        tx,
+        phase1,
+        phase1.plutus_invocations.view_of(),
+        .None,
+        tx_index,
+        mut inv_index,
+        mut jobs,
+    )
+    if top_err is .Some(err) {
+        return TxPhase2Prep {
+            tx_index,
+            has_any_inv: true,
+            job_start,
+            job_count: jobs.len() - job_start,
+            prep_err: .Some(err),
+        }
+    }
+
+    for si in 0u64..phase1.sub_outcomes.len() {
+        let sub = phase1.sub_outcomes[si]
+        if !sub.plutus_invocations.is_empty() {
+            let eff_p1 = Phase1Outcome {
+                tx_id: sub.tx_id,
+                sorted_inputs: sub.sorted_inputs.clone(),
+                sorted_ref_inputs: sub.sorted_ref_inputs.clone(),
+                collateral_spent: Vec.new(),
+                net_collateral: aorta_types.Coin { lovelace: 0u64 },
+                plutus_invocations: sub.plutus_invocations.clone(),
+                cert_gov: sub.cert_gov,
+            }
+            let sub_err = prepare_invocations_slice(
+                state,
+                sub.tx,
+                eff_p1,
+                sub.plutus_invocations.view_of(),
+                .Some(si),
+                tx_index,
+                mut inv_index,
+                mut jobs,
+            )
+            if sub_err is .Some(err) {
+                return TxPhase2Prep {
+                    tx_index,
+                    has_any_inv: true,
+                    job_start,
+                    job_count: jobs.len() - job_start,
+                    prep_err: .Some(err),
+                }
+            }
+        }
+    }
+
+    TxPhase2Prep {
+        tx_index,
+        has_any_inv: true,
+        job_start,
+        job_count: jobs.len() - job_start,
+        prep_err: .None,
+    }
+}
+
+pub fn eval_prepared_plutus_parallel(
+    jobs: Vec<PreparedPlutusEval>,
+    workers: u64 = PLUTUS_PARALLEL_WORKERS,
+) -> (Vec<CompletedPlutusEval>, u64, u64) needs { std.tasks.Tasks, std.sys.Clock } {
+    if jobs.is_empty() {
+        return (Vec.new(), 0u64, 0u64)
+    }
+    let t0 = std.sys.Clock.now()
+    let total_cpu: u64 = 0u64
+    for job in jobs {
+        if job.budget.cpu > 0i64 {
+            total_cpu = checked_add_u64(total_cpu, job.budget.cpu.to_u64()) ?? U64_MAX
+        }
+    }
+    if jobs.len() <= 1u64 || workers <= 1u64 || total_cpu < PLUTUS_PARALLEL_MIN_CPU_STEPS {
+        let out: Vec<CompletedPlutusEval> = Vec.with_capacity(jobs.len())
+        for job in jobs {
+            out.push(eval_prepared_to_completed(job))
+        }
+        let dt = std.sys.Clock.now() - t0
+        return (move out, dt, dt)
+    }
+
+    let eff_workers: u64 = if workers == 0u64 { PLUTUS_PARALLEL_WORKERS } else { workers }
+    if jobs.len() < eff_workers {
+        eff_workers = jobs.len()
+    }
+    let job_count = jobs.len()
+    let jobs_view = jobs.view_of()
+    let eval_pairs = std.tasks.for_n_bounded(
+        job_count,
+        eff_workers,
+        |idx: u64| -> (CompletedPlutusEval, u64) {
+            let wt0 = std.sys.Clock.now()
+            let done = eval_prepared_to_completed(jobs_view[idx])
+            let wdt = std.sys.Clock.now() - wt0
+            (done, wdt)
+        },
+    )
+    let results: Vec<CompletedPlutusEval> = Vec.with_capacity(job_count)
+    let worker_cpu_ns: u64 = 0u64
+    for pair in eval_pairs {
+        results.push(pair.0)
+        worker_cpu_ns += pair.1
+    }
+    let wall_ns = std.sys.Clock.now() - t0
+    (move results, wall_ns, worker_cpu_ns)
+}
+
+pub fn fold_tx_phase2_outcome(
+    state: LedgerState,
+    tx: aorta_codec.ConwayTx,
+    prep: TxPhase2Prep,
+    results: [CompletedPlutusEval],
+) -> Phase2Outcome fails { LedgerError } {
+    if !prep.has_any_inv {
+        if !tx.is_valid {
+            fail .InvalidIsValidFlag
+        }
+        return Phase2Outcome {
+            consumed_ex_units: aorta_codec.ExUnits { mem: 0u64, steps: 0u64 },
+            is_collateral_only: false,
+        }
+    }
+
+    let total_mem: u64 = 0u64
+    let total_steps: u64 = 0u64
+    let any_failed: bool = false
+
+    for k in 0u64..prep.job_count {
+        let res = results[prep.job_start + k]
+        if res.tx_index != prep.tx_index || res.inv_index != k {
+            fail .PlutusFailure
+        }
+        let .Some(nm) = checked_add_u64(total_mem, res.mem_used) else { fail .ExUnitsExceeded }
+        let .Some(ns) = checked_add_u64(total_steps, res.cpu_used) else { fail .ExUnitsExceeded }
+        total_mem = nm
+        total_steps = ns
+        if !res.passed {
+            any_failed = true
+        }
+    }
+
+    if prep.prep_err is .Some(err) {
+        fail err
+    }
+
+    if total_mem > state.pparams.max_tx_ex_units.mem || total_steps > state.pparams.max_tx_ex_units.steps {
+        fail .ExUnitsExceeded
+    }
+
+    if any_failed {
+        if tx.is_valid {
+            fail .Phase2ScriptFailed
+        }
+        return Phase2Outcome {
+            consumed_ex_units: aorta_codec.ExUnits { mem: total_mem, steps: total_steps },
+            is_collateral_only: true,
+        }
+    }
+
+    if !tx.is_valid {
+        fail .InvalidIsValidFlag
+    }
+
+    Phase2Outcome {
+        consumed_ex_units: aorta_codec.ExUnits { mem: total_mem, steps: total_steps },
+        is_collateral_only: false,
     }
 }
 

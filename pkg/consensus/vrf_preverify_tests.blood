@@ -1,0 +1,1141 @@
+namespace aorta_consensus
+
+priv fn vp_test_rat(num: i64, den: i64) -> rational.Rational {
+    rational.Rational.from_ratio(num, den) ?? rational.Rational.zero()
+}
+
+priv fn vp_test_params() -> PraosParams {
+    PraosParams {
+        security_param: 432u64,
+        active_slots_coeff: vp_test_rat(1, 20),
+        epoch_length: 86_400u64,
+        slots_per_kes_period: 129_600u64,
+        max_kes_evolutions: 62u64,
+        max_header_size: 1_500u64,
+        max_block_body_size: 65_536u64,
+    }
+}
+
+priv fn vp_forge_header_for_era(
+    era: aorta_types.Era,
+    cold_seed: aorta_crypto.SecretSeed,
+    vrf_pk: aorta_crypto.VrfPublicKey,
+    kes_sk: aorta_crypto.Sum6KesSecretKey,
+    vrf_result: aorta_codec.VrfCert,
+    leader_vrf: Option<aorta_codec.VrfCert>,
+    nonce_vrf: Option<aorta_codec.VrfCert>,
+    block_no: u64,
+    slot: u64,
+    prev_hash: Option<aorta_types.Hash32>,
+    ocert_seq: u64,
+) -> aorta_codec.Header fails { aorta_crypto.CryptoError } {
+    let cold_pk = aorta_crypto.ed25519_public_key(cold_seed)?
+    let hot_vk = kes_sk.public_key()
+    let ocert_msg = encode_ocert_signable(hot_vk.bytes, ocert_seq, aorta_types.KesPeriod { raw: 0u64 })
+    let cold_sig = aorta_crypto.ed25519_sign(cold_seed, ocert_msg)?
+    let ocert = aorta_codec.OperationalCert {
+        hot_vkey: hot_vk.bytes,
+        sequence_number: ocert_seq,
+        kes_period: aorta_types.KesPeriod { raw: 0u64 },
+        cold_signature: cold_sig.bytes,
+    }
+    let hb = aorta_codec.HeaderBody {
+        block_number: aorta_types.BlockNo { raw: block_no },
+        slot: aorta_types.SlotNo { raw: slot },
+        prev_hash,
+        issuer_vkey: cold_pk.bytes,
+        vrf_vkey: vrf_pk.bytes,
+        vrf_result: vrf_result.clone(),
+        leader_vrf: leader_vrf.clone(),
+        nonce_vrf: nonce_vrf.clone(),
+        block_body_size: 128u64,
+        block_body_hash: aorta_types.Hash32 { bytes: [0x77u8; 32] },
+        operational_cert: ocert,
+        protocol_version: aorta_types.ProtocolVersion { major: 10u64, minor: 0u64 },
+    }
+    let body_cbor = hb.encode_for_era(era)
+    let kes_sig = kes_sk.sign(body_cbor.view_of())?
+    aorta_codec.Header.from_signed_for_era(era, move hb, kes_sig.bytes)
+}
+
+priv fn vp_find_winning_praos_slot(
+    vrf_sk: aorta_crypto.VrfSecretKey,
+    epoch_nonce: Nonce,
+    stake: u64,
+    total_stake: u64,
+    params: PraosParams,
+    start_slot: u64,
+) -> (u64, aorta_codec.VrfCert) fails { ConsensusError } {
+    for s in start_slot..(start_slot + 1000u64) {
+        let outcome = check_slot_leadership(
+            aorta_types.SlotNo { raw: s },
+            epoch_nonce,
+            vrf_sk,
+            stake,
+            total_stake,
+            params.active_slots_coeff,
+        )?
+        if outcome is .Leader { vrf_cert, .. } {
+            return (s, vrf_cert)
+        }
+    }
+    fail .NotSlotLeader
+}
+
+priv fn vp_find_winning_tpraos_slot(
+    vrf_sk: aorta_crypto.VrfSecretKey,
+    epoch_nonce: Nonce,
+    stake: u64,
+    total_stake: u64,
+    params: PraosParams,
+    start_slot: u64,
+) -> (u64, aorta_codec.VrfCert, aorta_codec.VrfCert) fails { ConsensusError, aorta_crypto.CryptoError } {
+    for s in start_slot..(start_slot + 1000u64) {
+        let l_seed = mk_tpraos_seed(aorta_types.SlotNo { raw: s }, epoch_nonce, 1u64)
+        let l_proof = aorta_crypto.vrf03_prove(vrf_sk, l_seed.bytes)?
+        let .Some(l_out) = aorta_crypto.vrf03_proof_to_hash(l_proof) else {
+            fail .CryptoFailure
+        }
+        if check_leader_value_64(l_out.bytes, stake, total_stake, params.active_slots_coeff) {
+            let n_seed = mk_tpraos_seed(aorta_types.SlotNo { raw: s }, epoch_nonce, 0u64)
+            let n_proof = aorta_crypto.vrf03_prove(vrf_sk, n_seed.bytes)?
+            let .Some(n_out) = aorta_crypto.vrf03_proof_to_hash(n_proof) else {
+                fail .CryptoFailure
+            }
+            return (
+                s,
+                aorta_codec.VrfCert { output: l_out.bytes, proof: l_proof.bytes },
+                aorta_codec.VrfCert { output: n_out.bytes, proof: n_proof.bytes },
+            )
+        }
+    }
+    fail .NotSlotLeader
+}
+
+priv fn vp_make_snapshot(
+    epoch: u64,
+    era: aorta_types.Era,
+    params: PraosParams,
+    epoch_nonce: Nonce,
+    total_active_stake: u64,
+    pool_id: aorta_types.PoolId,
+    vrf_kh: aorta_types.VrfKeyHash,
+    stake: u64,
+    decentralisation: rational.Rational,
+    epoch_first_slot: u64,
+    gen_delegs: Vec<(aorta_types.Hash28, aorta_types.Hash28, aorta_types.VrfKeyHash)>,
+) -> EpochVrfSnapshot {
+    let pools: std.Map<aorta_types.PoolId, (aorta_types.VrfKeyHash, u64)> = std.Map.new()
+    pools.insert(pool_id, (vrf_kh, stake))
+    EpochVrfSnapshot {
+        epoch: aorta_types.EpochNo { raw: epoch },
+        era,
+        praos_params: params.clone(),
+        epoch_nonce,
+        total_active_stake,
+        pools: move pools,
+        decentralisation: decentralisation.clone(),
+        epoch_first_slot: aorta_types.SlotNo { raw: epoch_first_slot },
+        gen_delegs: gen_delegs.clone(),
+    }
+}
+
+test "M4-3a: Praos preverify match, mutable last_ocert_counter acceptance, and core ocert check" {
+    let cold_raw: [u8; 32] = [0x11u8; 32]
+    let cold_seed = aorta_crypto.SecretSeed.from_mut_bytes(mut cold_raw)
+    defer cold_seed.wipe()
+    let cold_pk = aorta_crypto.ed25519_public_key(cold_seed)?
+    let pool_id = aorta_crypto.pool_id_from_vkey(cold_pk)
+
+    let vrf_raw: [u8; 32] = [0x22u8; 32]
+    let vrf_seed = aorta_crypto.SecretSeed.from_mut_bytes(mut vrf_raw)
+    let (vrf_pk, vrf_sk) = aorta_crypto.vrf_keypair_from_seed(move vrf_seed)?
+    defer vrf_sk.wipe()
+    let vrf_kh = aorta_crypto.vrf_key_hash(vrf_pk)
+
+    let kes_raw: [u8; 32] = [0x33u8; 32]
+    let kes_seed = aorta_crypto.SecretSeed.from_mut_bytes(mut kes_raw)
+    let kes_sk = aorta_crypto.Sum6KesSecretKey.from_seed(move kes_seed)?
+    defer kes_sk.wipe()
+
+    let params = vp_test_params()
+    let epoch_nonce = Nonce.Hash(aorta_types.Hash32 { bytes: [0x44u8; 32] })
+    let stake: u64 = 1_000_000u64
+    let (win_slot, vrf_cert) = vp_find_winning_praos_slot(vrf_sk, epoch_nonce, stake, stake, params, 1u64)?
+    let hdr = vp_forge_header_for_era(
+        .Conway,
+        cold_seed,
+        vrf_pk,
+        kes_sk,
+        vrf_cert,
+        .None,
+        .None,
+        0u64,
+        win_slot,
+        .None,
+        5u64,
+    )?
+
+    let snap = vp_make_snapshot(
+        0u64,
+        .Conway,
+        params,
+        epoch_nonce,
+        stake,
+        pool_id,
+        vrf_kh,
+        stake,
+        rational.Rational.zero(),
+        0u64,
+        Vec.new(),
+    )
+    let .Some(pv) = preverify_header_vrf_against_snapshot(.Conway, hdr, snap) else {
+        assert false
+        return
+    }
+    assert pv.result is .Ok(_)
+
+    let ctx_seq4 = HeaderValidationContext {
+        params: params.clone(),
+        epoch_nonce,
+        total_active_stake: stake,
+        parent_tip: aorta_types.Tip { point: .Origin, block_no: aorta_types.BlockNo { raw: 0u64 } },
+        pool_info: .Some(PoolConsensusInfo {
+            pool_id,
+            vrf_key_hash: vrf_kh,
+            stake,
+            last_ocert_counter: .Some(4u64),
+        }),
+    }
+    let val_std = validate_header_for_era(.Conway, hdr, ctx_seq4)?
+    let val_pv = validate_header_for_era_with_preverified(
+        .Conway,
+        hdr,
+        ctx_seq4,
+        aorta_types.EpochNo { raw: 0u64 },
+        .Some(pv.clone()),
+    )?
+    assert val_pv == val_std
+
+    let poisoned_pv = PreverifiedHeaderVrf {
+        result: .Err(.InvalidVrfProof),
+        ..pv.clone()
+    }
+    let poisoned_res: Result<ValidatedHeader, ConsensusError> = try {
+        .Ok(validate_header_for_era_with_preverified(
+            .Conway,
+            hdr,
+            ctx_seq4,
+            aorta_types.EpochNo { raw: 0u64 },
+            .Some(poisoned_pv),
+        )?)
+    } catch {
+        err => .Err(err),
+    }
+    assert poisoned_res is .Err(.InvalidVrfProof)
+
+    let ctx_over_inc = HeaderValidationContext {
+        params: params.clone(),
+        epoch_nonce,
+        total_active_stake: stake,
+        parent_tip: aorta_types.Tip { point: .Origin, block_no: aorta_types.BlockNo { raw: 0u64 } },
+        pool_info: .Some(PoolConsensusInfo {
+            pool_id,
+            vrf_key_hash: vrf_kh,
+            stake,
+            last_ocert_counter: .Some(2u64),
+        }),
+    }
+    let over_res: Result<ValidatedHeader, ConsensusError> = try {
+        .Ok(validate_header_for_era_with_preverified(
+            .Conway,
+            hdr,
+            ctx_over_inc,
+            aorta_types.EpochNo { raw: 0u64 },
+            .Some(pv.clone()),
+        )?)
+    } catch {
+        err => .Err(err),
+    }
+    assert over_res is .Err(.OpCertCounterOverIncremented)
+
+    let ctx_too_small = HeaderValidationContext {
+        params: params.clone(),
+        epoch_nonce,
+        total_active_stake: stake,
+        parent_tip: aorta_types.Tip { point: .Origin, block_no: aorta_types.BlockNo { raw: 0u64 } },
+        pool_info: .Some(PoolConsensusInfo {
+            pool_id,
+            vrf_key_hash: vrf_kh,
+            stake,
+            last_ocert_counter: .Some(6u64),
+        }),
+    }
+    let small_res: Result<ValidatedHeader, ConsensusError> = try {
+        .Ok(validate_header_for_era_with_preverified(
+            .Conway,
+            hdr,
+            ctx_too_small,
+            aorta_types.EpochNo { raw: 0u64 },
+            .Some(pv),
+        )?)
+    } catch {
+        err => .Err(err),
+    }
+    assert small_res is .Err(.OpCertCounterTooSmall)
+}
+
+test "M4-3a: Stale nonce, stake, epoch, era, or missing pool cleanly falls back to core verification" {
+    let cold_raw: [u8; 32] = [0x15u8; 32]
+    let cold_seed = aorta_crypto.SecretSeed.from_mut_bytes(mut cold_raw)
+    defer cold_seed.wipe()
+    let cold_pk = aorta_crypto.ed25519_public_key(cold_seed)?
+    let pool_id = aorta_crypto.pool_id_from_vkey(cold_pk)
+
+    let vrf_raw: [u8; 32] = [0x25u8; 32]
+    let vrf_seed = aorta_crypto.SecretSeed.from_mut_bytes(mut vrf_raw)
+    let (vrf_pk, vrf_sk) = aorta_crypto.vrf_keypair_from_seed(move vrf_seed)?
+    defer vrf_sk.wipe()
+    let vrf_kh = aorta_crypto.vrf_key_hash(vrf_pk)
+
+    let kes_raw: [u8; 32] = [0x35u8; 32]
+    let kes_seed = aorta_crypto.SecretSeed.from_mut_bytes(mut kes_raw)
+    let kes_sk = aorta_crypto.Sum6KesSecretKey.from_seed(move kes_seed)?
+    defer kes_sk.wipe()
+
+    let params = vp_test_params()
+    let true_nonce = Nonce.Hash(aorta_types.Hash32 { bytes: [0x61u8; 32] })
+    let stale_nonce = Nonce.Hash(aorta_types.Hash32 { bytes: [0x62u8; 32] })
+    let stake: u64 = 2_000_000u64
+    let (win_slot, vrf_cert) = vp_find_winning_praos_slot(vrf_sk, true_nonce, stake, stake, params, 1u64)?
+    let hdr = vp_forge_header_for_era(
+        .Babbage,
+        cold_seed,
+        vrf_pk,
+        kes_sk,
+        vrf_cert,
+        .None,
+        .None,
+        0u64,
+        win_slot,
+        .None,
+        0u64,
+    )?
+
+    let stale_snap = vp_make_snapshot(
+        0u64,
+        .Babbage,
+        params,
+        stale_nonce,
+        stake,
+        pool_id,
+        vrf_kh,
+        stake,
+        rational.Rational.zero(),
+        0u64,
+        Vec.new(),
+    )
+    let .Some(stale_pv) = preverify_header_vrf_against_snapshot(.Babbage, hdr, stale_snap) else {
+        assert false
+        return
+    }
+    assert stale_pv.result is .Err(_)
+
+    let true_ctx = HeaderValidationContext {
+        params: params.clone(),
+        epoch_nonce: true_nonce,
+        total_active_stake: stake,
+        parent_tip: aorta_types.Tip { point: .Origin, block_no: aorta_types.BlockNo { raw: 0u64 } },
+        pool_info: .Some(PoolConsensusInfo {
+            pool_id,
+            vrf_key_hash: vrf_kh,
+            stake,
+            last_ocert_counter: .None,
+        }),
+    }
+    let val_std = validate_header_for_era(.Babbage, hdr, true_ctx)?
+    let val_fb_nonce = validate_header_for_era_with_preverified(
+        .Babbage,
+        hdr,
+        true_ctx,
+        aorta_types.EpochNo { raw: 0u64 },
+        .Some(stale_pv.clone()),
+    )?
+    assert val_fb_nonce == val_std
+
+    let bad_stake_pv = PreverifiedHeaderVrf {
+        epoch_nonce: true_nonce,
+        stake: stake + 1u64,
+        result: .Err(.NotSlotLeader),
+        ..stale_pv.clone()
+    }
+    let val_fb_stake = validate_header_for_era_with_preverified(
+        .Babbage,
+        hdr,
+        true_ctx,
+        aorta_types.EpochNo { raw: 0u64 },
+        .Some(bad_stake_pv),
+    )?
+    assert val_fb_stake == val_std
+
+    let bad_epoch_pv = PreverifiedHeaderVrf {
+        epoch_nonce: true_nonce,
+        epoch: aorta_types.EpochNo { raw: 99u64 },
+        result: .Err(.InvalidVrfProof),
+        ..stale_pv.clone()
+    }
+    let val_fb_ep = validate_header_for_era_with_preverified(
+        .Babbage,
+        hdr,
+        true_ctx,
+        aorta_types.EpochNo { raw: 0u64 },
+        .Some(bad_epoch_pv),
+    )?
+    assert val_fb_ep == val_std
+
+    let other_pool = aorta_types.PoolId { hash: aorta_types.Hash28 { bytes: [0x99u8; 28] } }
+    let missing_pool_snap = vp_make_snapshot(
+        0u64,
+        .Babbage,
+        params,
+        true_nonce,
+        stake,
+        other_pool,
+        vrf_kh,
+        stake,
+        rational.Rational.zero(),
+        0u64,
+        Vec.new(),
+    )
+    assert preverify_header_vrf_against_snapshot(.Babbage, hdr, missing_pool_snap) is .None
+
+    let wrong_ep_snap = vp_make_snapshot(
+        1u64,
+        .Babbage,
+        params,
+        true_nonce,
+        stake,
+        pool_id,
+        vrf_kh,
+        stake,
+        rational.Rational.zero(),
+        86_400u64,
+        Vec.new(),
+    )
+    assert preverify_header_vrf_against_snapshot(.Babbage, hdr, wrong_ep_snap) is .None
+
+    let wrong_era_snap = vp_make_snapshot(
+        0u64,
+        .Conway,
+        params,
+        true_nonce,
+        stake,
+        pool_id,
+        vrf_kh,
+        stake,
+        rational.Rational.zero(),
+        0u64,
+        Vec.new(),
+    )
+    assert preverify_header_vrf_against_snapshot(.Babbage, hdr, wrong_era_snap) is .None
+}
+
+test "M4-3a: TPraos preverify match and d > 0 overlay fallback" {
+    let cold_raw: [u8; 32] = [0x19u8; 32]
+    let cold_seed = aorta_crypto.SecretSeed.from_mut_bytes(mut cold_raw)
+    defer cold_seed.wipe()
+    let cold_pk = aorta_crypto.ed25519_public_key(cold_seed)?
+    let pool_id = aorta_crypto.pool_id_from_vkey(cold_pk)
+
+    let vrf_raw: [u8; 32] = [0x29u8; 32]
+    let vrf_seed = aorta_crypto.SecretSeed.from_mut_bytes(mut vrf_raw)
+    let (vrf_pk, vrf_sk) = aorta_crypto.vrf_keypair_from_seed(move vrf_seed)?
+    defer vrf_sk.wipe()
+    let vrf_kh = aorta_crypto.vrf_key_hash(vrf_pk)
+
+    let kes_raw: [u8; 32] = [0x39u8; 32]
+    let kes_seed = aorta_crypto.SecretSeed.from_mut_bytes(mut kes_raw)
+    let kes_sk = aorta_crypto.Sum6KesSecretKey.from_seed(move kes_seed)?
+    defer kes_sk.wipe()
+
+    let params = vp_test_params()
+    let epoch_nonce = Nonce.Hash(aorta_types.Hash32 { bytes: [0x55u8; 32] })
+    let stake: u64 = 1_000_000u64
+    let (win_slot, l_cert, n_cert) = vp_find_winning_tpraos_slot(vrf_sk, epoch_nonce, stake, stake, params, 1u64)?
+    let hdr = vp_forge_header_for_era(
+        .Alonzo,
+        cold_seed,
+        vrf_pk,
+        kes_sk,
+        l_cert.clone(),
+        .Some(l_cert),
+        .Some(n_cert),
+        0u64,
+        win_slot,
+        .None,
+        3u64,
+    )?
+
+    let snap = vp_make_snapshot(
+        0u64,
+        .Alonzo,
+        params,
+        epoch_nonce,
+        stake,
+        pool_id,
+        vrf_kh,
+        stake,
+        rational.Rational.zero(),
+        0u64,
+        Vec.new(),
+    )
+    let .Some(pv_tp) = preverify_header_vrf_against_snapshot(.Alonzo, hdr, snap) else {
+        assert false
+        return
+    }
+    assert pv_tp.result is .Ok(_)
+
+    let ctx_tp = HeaderValidationContext {
+        params: params.clone(),
+        epoch_nonce,
+        total_active_stake: stake,
+        parent_tip: aorta_types.Tip { point: .Origin, block_no: aorta_types.BlockNo { raw: 0u64 } },
+        pool_info: .Some(PoolConsensusInfo {
+            pool_id,
+            vrf_key_hash: vrf_kh,
+            stake,
+            last_ocert_counter: .Some(1u64),
+        }),
+    }
+    let val_std = validate_header_for_era(.Alonzo, hdr, ctx_tp)?
+    let val_pv = validate_header_for_era_with_preverified(
+        .Alonzo,
+        hdr,
+        ctx_tp,
+        aorta_types.EpochNo { raw: 0u64 },
+        .Some(pv_tp.clone()),
+    )?
+    assert val_pv == val_std
+
+    let d_half = vp_test_rat(1, 2)
+    let ov_slot: u64 = 0u64
+    let non_ov_slot: u64 = 0u64
+    for s in 1u64..100u64 {
+        let sn = aorta_types.SlotNo { raw: s }
+        if is_overlay_slot(aorta_types.SlotNo { raw: 0u64 }, sn, d_half) {
+            if ov_slot == 0u64 {
+                ov_slot = s
+            }
+        } else if non_ov_slot == 0u64 {
+            non_ov_slot = s
+        }
+    }
+    assert ov_slot > 0u64 && non_ov_slot > 0u64
+
+    let gen_k = aorta_types.Hash28 { bytes: [0xabu8; 28] }
+    let gds: Vec<(aorta_types.Hash28, aorta_types.Hash28, aorta_types.VrfKeyHash)> = [
+        (gen_k, pool_id.hash, vrf_kh),
+    ]
+    let ov_snap = vp_make_snapshot(
+        0u64,
+        .Shelley,
+        params,
+        epoch_nonce,
+        stake,
+        pool_id,
+        vrf_kh,
+        stake,
+        d_half,
+        0u64,
+        gds,
+    )
+    let ov_l_seed = mk_tpraos_seed(aorta_types.SlotNo { raw: ov_slot }, epoch_nonce, 1u64)
+    let ov_l_proof = aorta_crypto.vrf03_prove(vrf_sk, ov_l_seed.bytes)?
+    let .Some(ov_l_out) = aorta_crypto.vrf03_proof_to_hash(ov_l_proof) else {
+        assert false
+        return
+    }
+    let ov_n_seed = mk_tpraos_seed(aorta_types.SlotNo { raw: ov_slot }, epoch_nonce, 0u64)
+    let ov_n_proof = aorta_crypto.vrf03_prove(vrf_sk, ov_n_seed.bytes)?
+    let .Some(ov_n_out) = aorta_crypto.vrf03_proof_to_hash(ov_n_proof) else {
+        assert false
+        return
+    }
+    let ov_hdr = vp_forge_header_for_era(
+        .Shelley,
+        cold_seed,
+        vrf_pk,
+        kes_sk,
+        aorta_codec.VrfCert { output: ov_l_out.bytes, proof: ov_l_proof.bytes },
+        .Some(aorta_codec.VrfCert { output: ov_l_out.bytes, proof: ov_l_proof.bytes }),
+        .Some(aorta_codec.VrfCert { output: ov_n_out.bytes, proof: ov_n_proof.bytes }),
+        0u64,
+        ov_slot,
+        .None,
+        0u64,
+    )?
+    assert preverify_header_vrf_against_snapshot(.Shelley, ov_hdr, ov_snap) is .None
+
+    let ov_ctx = HeaderValidationContext {
+        params,
+        epoch_nonce,
+        total_active_stake: stake,
+        parent_tip: aorta_types.Tip { point: .Origin, block_no: aorta_types.BlockNo { raw: 0u64 } },
+        pool_info: .Some(PoolConsensusInfo {
+            pool_id,
+            vrf_key_hash: vrf_kh,
+            stake,
+            last_ocert_counter: .None,
+        }),
+        decentralisation: d_half,
+        epoch_first_slot: aorta_types.SlotNo { raw: 0u64 },
+        gen_delegs: gds,
+    }
+    let ov_res: Result<ValidatedHeader, ConsensusError> = try {
+        .Ok(validate_header_for_era_with_preverified(
+            .Shelley,
+            ov_hdr,
+            ov_ctx,
+            aorta_types.EpochNo { raw: 0u64 },
+            .Some(pv_tp),
+        )?)
+    } catch {
+        err => .Err(err),
+    }
+    let ov_std_res: Result<ValidatedHeader, ConsensusError> = try {
+        .Ok(validate_header_for_era(.Shelley, ov_hdr, ov_ctx)?)
+    } catch {
+        err => .Err(err),
+    }
+    assert ov_res == ov_std_res
+}
+
+test "M4-3a-adv: epoch boundary block with stale snapshot falls back to core and validates against new epoch" {
+    let cold_raw: [u8; 32] = [0x41u8; 32]
+    let cold_seed = aorta_crypto.SecretSeed.from_mut_bytes(mut cold_raw)
+    defer cold_seed.wipe()
+    let cold_pk = aorta_crypto.ed25519_public_key(cold_seed)?
+    let pool_id = aorta_crypto.pool_id_from_vkey(cold_pk)
+
+    let vrf_raw: [u8; 32] = [0x42u8; 32]
+    let vrf_seed = aorta_crypto.SecretSeed.from_mut_bytes(mut vrf_raw)
+    let (vrf_pk, vrf_sk) = aorta_crypto.vrf_keypair_from_seed(move vrf_seed)?
+    defer vrf_sk.wipe()
+    let vrf_kh = aorta_crypto.vrf_key_hash(vrf_pk)
+
+    let kes_raw: [u8; 32] = [0x43u8; 32]
+    let kes_seed = aorta_crypto.SecretSeed.from_mut_bytes(mut kes_raw)
+    let kes_sk = aorta_crypto.Sum6KesSecretKey.from_seed(move kes_seed)?
+    defer kes_sk.wipe()
+
+    let params = vp_test_params()
+    let nonce_ep0 = Nonce.Hash(aorta_types.Hash32 { bytes: [0x10u8; 32] })
+    let nonce_ep1 = Nonce.Hash(aorta_types.Hash32 { bytes: [0x20u8; 32] })
+    let stake_ep0: u64 = 1_000_000u64
+    let stake_ep1: u64 = 3_000_000u64
+    let ep1_start = params.epoch_length
+
+    let (win_slot_ep1, vrf_cert_ep1) = vp_find_winning_praos_slot(vrf_sk, nonce_ep1, stake_ep1, stake_ep1, params, ep1_start)?
+    let hdr_ep1 = vp_forge_header_for_era(
+        .Conway,
+        cold_seed,
+        vrf_pk,
+        kes_sk,
+        vrf_cert_ep1,
+        .None,
+        .None,
+        1u64,
+        win_slot_ep1,
+        .Some(aorta_types.Hash32 { bytes: [0x88u8; 32] }),
+        1u64,
+    )?
+
+    let stale_snap_ep0 = vp_make_snapshot(
+        0u64,
+        .Conway,
+        params,
+        nonce_ep0,
+        stake_ep0,
+        pool_id,
+        vrf_kh,
+        stake_ep0,
+        rational.Rational.zero(),
+        0u64,
+        Vec.new(),
+    )
+    assert preverify_header_vrf_against_snapshot(.Conway, hdr_ep1, stale_snap_ep0) is .None
+
+    let forced_stale_pv = PreverifiedHeaderVrf {
+        epoch: aorta_types.EpochNo { raw: 0u64 },
+        era: .Conway,
+        header_hash: hdr_ep1.hash_for_era(.Conway),
+        slot: aorta_types.SlotNo { raw: win_slot_ep1 },
+        pool_id,
+        vrf_key_hash: vrf_kh,
+        stake: stake_ep0,
+        epoch_nonce: nonce_ep0,
+        total_active_stake: stake_ep0,
+        praos_params: params.clone(),
+        decentralisation: rational.Rational.zero(),
+        epoch_first_slot: aorta_types.SlotNo { raw: 0u64 },
+        header_vrf_vkey: vrf_pk.bytes,
+        result: .Err(.InvalidVrfProof),
+    }
+
+    let ctx_ep1 = HeaderValidationContext {
+        params: params.clone(),
+        epoch_nonce: nonce_ep1,
+        total_active_stake: stake_ep1,
+        parent_tip: aorta_types.Tip {
+            point: aorta_types.Point.Block {
+                slot: aorta_types.SlotNo { raw: ep1_start - 1u64 },
+                hash: aorta_types.Hash32 { bytes: [0x88u8; 32] },
+            },
+            block_no: aorta_types.BlockNo { raw: 0u64 },
+        },
+        pool_info: .Some(PoolConsensusInfo {
+            pool_id,
+            vrf_key_hash: vrf_kh,
+            stake: stake_ep1,
+            last_ocert_counter: .Some(0u64),
+        }),
+        epoch_first_slot: aorta_types.SlotNo { raw: ep1_start },
+    }
+    let val_std = validate_header_for_era(.Conway, hdr_ep1, ctx_ep1)?
+    let val_fb = validate_header_for_era_with_preverified(
+        .Conway,
+        hdr_ep1,
+        ctx_ep1,
+        aorta_types.EpochNo { raw: 1u64 },
+        .Some(forced_stale_pv),
+    )?
+    assert val_fb == val_std
+
+    let bad_ep1_cert = aorta_codec.VrfCert {
+        output: [0xffu8; 64],
+        proof: hdr_ep1.body.vrf_result.proof,
+    }
+    let bad_hdr_ep1 = vp_forge_header_for_era(
+        .Conway,
+        cold_seed,
+        vrf_pk,
+        kes_sk,
+        bad_ep1_cert,
+        .None,
+        .None,
+        1u64,
+        win_slot_ep1,
+        .Some(aorta_types.Hash32 { bytes: [0x88u8; 32] }),
+        1u64,
+    )?
+    let stale_ok_pv = PreverifiedHeaderVrf {
+        epoch: aorta_types.EpochNo { raw: 0u64 },
+        era: .Conway,
+        header_hash: bad_hdr_ep1.hash_for_era(.Conway),
+        slot: aorta_types.SlotNo { raw: win_slot_ep1 },
+        pool_id,
+        vrf_key_hash: vrf_kh,
+        stake: stake_ep0,
+        epoch_nonce: nonce_ep0,
+        total_active_stake: stake_ep0,
+        praos_params: params,
+        decentralisation: rational.Rational.zero(),
+        epoch_first_slot: aorta_types.SlotNo { raw: 0u64 },
+        header_vrf_vkey: vrf_pk.bytes,
+        result: .Ok((aorta_types.Hash32 { bytes: [0u8; 32] }, aorta_types.Hash32 { bytes: [0u8; 32] }, [0u8; 64])),
+    }
+    let bad_ep1_res: Result<ValidatedHeader, ConsensusError> = try {
+        .Ok(validate_header_for_era_with_preverified(
+            .Conway,
+            bad_hdr_ep1,
+            ctx_ep1,
+            aorta_types.EpochNo { raw: 1u64 },
+            .Some(stale_ok_pv),
+        )?)
+    } catch {
+        err => .Err(err),
+    }
+    assert bad_ep1_res is .Err(.VrfOutputMismatch)
+}
+
+test "M4-3a-adv: same pool minting 2 blocks in same epoch hits preverified fast-path and enforces core ocert counter" {
+    let cold_raw: [u8; 32] = [0x44u8; 32]
+    let cold_seed = aorta_crypto.SecretSeed.from_mut_bytes(mut cold_raw)
+    defer cold_seed.wipe()
+    let cold_pk = aorta_crypto.ed25519_public_key(cold_seed)?
+    let pool_id = aorta_crypto.pool_id_from_vkey(cold_pk)
+
+    let vrf_raw: [u8; 32] = [0x45u8; 32]
+    let vrf_seed = aorta_crypto.SecretSeed.from_mut_bytes(mut vrf_raw)
+    let (vrf_pk, vrf_sk) = aorta_crypto.vrf_keypair_from_seed(move vrf_seed)?
+    defer vrf_sk.wipe()
+    let vrf_kh = aorta_crypto.vrf_key_hash(vrf_pk)
+
+    let kes_raw: [u8; 32] = [0x46u8; 32]
+    let kes_seed = aorta_crypto.SecretSeed.from_mut_bytes(mut kes_raw)
+    let kes_sk = aorta_crypto.Sum6KesSecretKey.from_seed(move kes_seed)?
+    defer kes_sk.wipe()
+
+    let params = vp_test_params()
+    let epoch_nonce = Nonce.Hash(aorta_types.Hash32 { bytes: [0x33u8; 32] })
+    let stake: u64 = 1_000_000u64
+
+    let (slot1, cert1) = vp_find_winning_praos_slot(vrf_sk, epoch_nonce, stake, stake, params, 1u64)?
+    let (slot2, cert2) = vp_find_winning_praos_slot(vrf_sk, epoch_nonce, stake, stake, params, slot1 + 1u64)?
+
+    let hdr1 = vp_forge_header_for_era(.Conway, cold_seed, vrf_pk, kes_sk, cert1, .None, .None, 0u64, slot1, .None, 10u64)?
+    let h1 = hdr1.hash_for_era(.Conway)
+    let hdr2 = vp_forge_header_for_era(.Conway, cold_seed, vrf_pk, kes_sk, cert2, .None, .None, 1u64, slot2, .Some(h1), 11u64)?
+
+    let snap = vp_make_snapshot(
+        0u64,
+        .Conway,
+        params,
+        epoch_nonce,
+        stake,
+        pool_id,
+        vrf_kh,
+        stake,
+        rational.Rational.zero(),
+        0u64,
+        Vec.new(),
+    )
+    let .Some(pv1) = preverify_header_vrf_against_snapshot(.Conway, hdr1, snap) else {
+        assert false
+        return
+    }
+    let .Some(pv2) = preverify_header_vrf_against_snapshot(.Conway, hdr2, snap) else {
+        assert false
+        return
+    }
+    assert pv1.result is .Ok(_)
+    assert pv2.result is .Ok(_)
+
+    let ctx1 = HeaderValidationContext {
+        params: params.clone(),
+        epoch_nonce,
+        total_active_stake: stake,
+        parent_tip: aorta_types.Tip { point: .Origin, block_no: aorta_types.BlockNo { raw: 0u64 } },
+        pool_info: .Some(PoolConsensusInfo {
+            pool_id,
+            vrf_key_hash: vrf_kh,
+            stake,
+            last_ocert_counter: .Some(9u64),
+        }),
+    }
+    let val1 = validate_header_for_era_with_preverified(.Conway, hdr1, ctx1, aorta_types.EpochNo { raw: 0u64 }, .Some(pv1))?
+    assert val1.ocert_seq_no == 10u64
+
+    let ctx2 = HeaderValidationContext {
+        params: params.clone(),
+        epoch_nonce,
+        total_active_stake: stake,
+        parent_tip: aorta_types.Tip {
+            point: aorta_types.Point.Block { slot: aorta_types.SlotNo { raw: slot1 }, hash: h1 },
+            block_no: aorta_types.BlockNo { raw: 0u64 },
+        },
+        pool_info: .Some(PoolConsensusInfo {
+            pool_id,
+            vrf_key_hash: vrf_kh,
+            stake,
+            last_ocert_counter: .Some(10u64),
+        }),
+    }
+    let val2_std = validate_header_for_era(.Conway, hdr2, ctx2)?
+    let val2_pv = validate_header_for_era_with_preverified(.Conway, hdr2, ctx2, aorta_types.EpochNo { raw: 0u64 }, .Some(pv2.clone()))?
+    assert val2_pv == val2_std
+    assert val2_pv.ocert_seq_no == 11u64
+
+    let sentinel_pv2 = PreverifiedHeaderVrf {
+        result: .Err(.NotSlotLeader),
+        ..pv2.clone()
+    }
+    let fast_path_res: Result<ValidatedHeader, ConsensusError> = try {
+        .Ok(validate_header_for_era_with_preverified(.Conway, hdr2, ctx2, aorta_types.EpochNo { raw: 0u64 }, .Some(sentinel_pv2))?)
+    } catch {
+        err => .Err(err),
+    }
+    assert fast_path_res is .Err(.NotSlotLeader)
+
+    let ctx2_stale_ctr = HeaderValidationContext {
+        pool_info: .Some(PoolConsensusInfo {
+            pool_id,
+            vrf_key_hash: vrf_kh,
+            stake,
+            last_ocert_counter: .Some(12u64),
+        }),
+        ..ctx2.clone()
+    }
+    let small_res: Result<ValidatedHeader, ConsensusError> = try {
+        .Ok(validate_header_for_era_with_preverified(.Conway, hdr2, ctx2_stale_ctr, aorta_types.EpochNo { raw: 0u64 }, .Some(pv2))?)
+    } catch {
+        err => .Err(err),
+    }
+    assert small_res is .Err(.OpCertCounterTooSmall)
+}
+
+test "M4-3a-adv: corrupted PreverifiedHeaderVrf fields force independent core verification and reject invalid headers" {
+    let cold_raw: [u8; 32] = [0x47u8; 32]
+    let cold_seed = aorta_crypto.SecretSeed.from_mut_bytes(mut cold_raw)
+    defer cold_seed.wipe()
+    let cold_pk = aorta_crypto.ed25519_public_key(cold_seed)?
+    let pool_id = aorta_crypto.pool_id_from_vkey(cold_pk)
+
+    let vrf_raw: [u8; 32] = [0x48u8; 32]
+    let vrf_seed = aorta_crypto.SecretSeed.from_mut_bytes(mut vrf_raw)
+    let (vrf_pk, vrf_sk) = aorta_crypto.vrf_keypair_from_seed(move vrf_seed)?
+    defer vrf_sk.wipe()
+    let vrf_kh = aorta_crypto.vrf_key_hash(vrf_pk)
+
+    let kes_raw: [u8; 32] = [0x49u8; 32]
+    let kes_seed = aorta_crypto.SecretSeed.from_mut_bytes(mut kes_raw)
+    let kes_sk = aorta_crypto.Sum6KesSecretKey.from_seed(move kes_seed)?
+    defer kes_sk.wipe()
+
+    let params = vp_test_params()
+    let epoch_nonce = Nonce.Hash(aorta_types.Hash32 { bytes: [0x51u8; 32] })
+    let stake: u64 = 1_000_000u64
+    let (win_slot, vrf_cert) = vp_find_winning_praos_slot(vrf_sk, epoch_nonce, stake, stake, params, 1u64)?
+    let hdr = vp_forge_header_for_era(.Conway, cold_seed, vrf_pk, kes_sk, vrf_cert, .None, .None, 0u64, win_slot, .None, 1u64)?
+
+    let snap = vp_make_snapshot(
+        0u64,
+        .Conway,
+        params,
+        epoch_nonce,
+        stake,
+        pool_id,
+        vrf_kh,
+        stake,
+        rational.Rational.zero(),
+        0u64,
+        Vec.new(),
+    )
+    let .Some(pv) = preverify_header_vrf_against_snapshot(.Conway, hdr, snap) else {
+        assert false
+        return
+    }
+    let ctx = HeaderValidationContext {
+        params: params.clone(),
+        epoch_nonce,
+        total_active_stake: stake,
+        parent_tip: aorta_types.Tip { point: .Origin, block_no: aorta_types.BlockNo { raw: 0u64 } },
+        pool_info: .Some(PoolConsensusInfo {
+            pool_id,
+            vrf_key_hash: vrf_kh,
+            stake,
+            last_ocert_counter: .None,
+        }),
+    }
+    let val_std = validate_header_for_era(.Conway, hdr, ctx)?
+
+    let bad_vrf_vk_pv = PreverifiedHeaderVrf {
+        header_vrf_vkey: [0x99u8; 32],
+        result: .Err(.InvalidVrfProof),
+        ..pv.clone()
+    }
+    assert validate_header_for_era_with_preverified(.Conway, hdr, ctx, aorta_types.EpochNo { raw: 0u64 }, .Some(bad_vrf_vk_pv))? == val_std
+
+    let bad_hash_pv = PreverifiedHeaderVrf {
+        header_hash: aorta_types.Hash32 { bytes: [0xaau8; 32] },
+        result: .Err(.InvalidVrfProof),
+        ..pv.clone()
+    }
+    assert validate_header_for_era_with_preverified(.Conway, hdr, ctx, aorta_types.EpochNo { raw: 0u64 }, .Some(bad_hash_pv))? == val_std
+
+    let bad_nonce_pv = PreverifiedHeaderVrf {
+        epoch_nonce: Nonce.Hash(aorta_types.Hash32 { bytes: [0xbbu8; 32] }),
+        result: .Err(.InvalidVrfProof),
+        ..pv.clone()
+    }
+    assert validate_header_for_era_with_preverified(.Conway, hdr, ctx, aorta_types.EpochNo { raw: 0u64 }, .Some(bad_nonce_pv))? == val_std
+
+    let bad_total_stake_pv = PreverifiedHeaderVrf {
+        total_active_stake: stake + 100u64,
+        result: .Err(.NotSlotLeader),
+        ..pv.clone()
+    }
+    assert validate_header_for_era_with_preverified(.Conway, hdr, ctx, aorta_types.EpochNo { raw: 0u64 }, .Some(bad_total_stake_pv))? == val_std
+
+    let bad_vrf_proof_hdr = vp_forge_header_for_era(
+        .Conway,
+        cold_seed,
+        vrf_pk,
+        kes_sk,
+        aorta_codec.VrfCert { output: [0xeeu8; 64], proof: [0xddu8; 80] },
+        .None,
+        .None,
+        0u64,
+        win_slot,
+        .None,
+        1u64,
+    )?
+    let forged_bad_res: Result<ValidatedHeader, ConsensusError> = try {
+        .Ok(validate_header_for_era_with_preverified(
+            .Conway,
+            bad_vrf_proof_hdr,
+            ctx,
+            aorta_types.EpochNo { raw: 0u64 },
+            .Some(pv),
+        )?)
+    } catch {
+        err => .Err(err),
+    }
+    assert forged_bad_res is .Err(.InvalidVrfProof)
+}
+
+test "M4-3a-adv: Mary and Alonzo d > 0 overlay slots reject invalid VRF despite forged preverified result" {
+    let cold_raw: [u8; 32] = [0x4au8; 32]
+    let cold_seed = aorta_crypto.SecretSeed.from_mut_bytes(mut cold_raw)
+    defer cold_seed.wipe()
+    let cold_pk = aorta_crypto.ed25519_public_key(cold_seed)?
+    let pool_id = aorta_crypto.pool_id_from_vkey(cold_pk)
+
+    let vrf_raw: [u8; 32] = [0x4bu8; 32]
+    let vrf_seed = aorta_crypto.SecretSeed.from_mut_bytes(mut vrf_raw)
+    let (vrf_pk, vrf_sk) = aorta_crypto.vrf_keypair_from_seed(move vrf_seed)?
+    defer vrf_sk.wipe()
+    let vrf_kh = aorta_crypto.vrf_key_hash(vrf_pk)
+
+    let kes_raw: [u8; 32] = [0x4cu8; 32]
+    let kes_seed = aorta_crypto.SecretSeed.from_mut_bytes(mut kes_raw)
+    let kes_sk = aorta_crypto.Sum6KesSecretKey.from_seed(move kes_seed)?
+    defer kes_sk.wipe()
+
+    let params = vp_test_params()
+    let epoch_nonce = Nonce.Hash(aorta_types.Hash32 { bytes: [0x71u8; 32] })
+    let stake: u64 = 1_000_000u64
+    let d_half = vp_test_rat(1, 2)
+
+    let ov_slot: u64 = 0u64
+    let non_ov_slot: u64 = 0u64
+    for s in 1u64..100u64 {
+        let sn = aorta_types.SlotNo { raw: s }
+        if is_overlay_slot(aorta_types.SlotNo { raw: 0u64 }, sn, d_half) {
+            if ov_slot == 0u64 {
+                ov_slot = s
+            }
+        } else if non_ov_slot == 0u64 {
+            non_ov_slot = s
+        }
+    }
+    assert ov_slot > 0u64 && non_ov_slot > 0u64
+
+    let gen_k = aorta_types.Hash28 { bytes: [0xcdu8; 28] }
+    let gds: Vec<(aorta_types.Hash28, aorta_types.Hash28, aorta_types.VrfKeyHash)> = [
+        (gen_k, pool_id.hash, vrf_kh),
+    ]
+
+    for era in [aorta_types.Era.Mary, aorta_types.Era.Alonzo] {
+        let ov_snap = vp_make_snapshot(
+            0u64,
+            era,
+            params,
+            epoch_nonce,
+            stake,
+            pool_id,
+            vrf_kh,
+            stake,
+            d_half,
+            0u64,
+            gds,
+        )
+        let bad_cert = aorta_codec.VrfCert { output: [0x12u8; 64], proof: [0x34u8; 80] }
+        let bad_ov_hdr = vp_forge_header_for_era(
+            era,
+            cold_seed,
+            vrf_pk,
+            kes_sk,
+            bad_cert.clone(),
+            .Some(bad_cert.clone()),
+            .Some(bad_cert),
+            0u64,
+            ov_slot,
+            .None,
+            0u64,
+        )?
+        assert preverify_header_vrf_against_snapshot(era, bad_ov_hdr, ov_snap) is .None
+
+        let bad_ov_hash = header_size_and_hash_for_era(era, bad_ov_hdr).1
+        let forged_ov_pv = PreverifiedHeaderVrf {
+            epoch: aorta_types.EpochNo { raw: 0u64 },
+            era,
+            header_hash: bad_ov_hash,
+            slot: aorta_types.SlotNo { raw: ov_slot },
+            pool_id,
+            vrf_key_hash: vrf_kh,
+            stake,
+            epoch_nonce,
+            total_active_stake: stake,
+            praos_params: params.clone(),
+            decentralisation: d_half.clone(),
+            epoch_first_slot: aorta_types.SlotNo { raw: 0u64 },
+            header_vrf_vkey: vrf_pk.bytes,
+            result: .Ok((aorta_types.Hash32 { bytes: [0u8; 32] }, aorta_types.Hash32 { bytes: [0u8; 32] }, [0u8; 64])),
+        }
+        let ov_ctx = HeaderValidationContext {
+            params: params.clone(),
+            epoch_nonce,
+            total_active_stake: stake,
+            parent_tip: aorta_types.Tip { point: .Origin, block_no: aorta_types.BlockNo { raw: 0u64 } },
+            pool_info: .Some(PoolConsensusInfo {
+                pool_id,
+                vrf_key_hash: vrf_kh,
+                stake,
+                last_ocert_counter: .None,
+            }),
+            decentralisation: d_half.clone(),
+            epoch_first_slot: aorta_types.SlotNo { raw: 0u64 },
+            gen_delegs: gds.clone(),
+        }
+        let ov_pv_res: Result<ValidatedHeader, ConsensusError> = try {
+            .Ok(validate_header_for_era_with_preverified(
+                era,
+                bad_ov_hdr,
+                ov_ctx,
+                aorta_types.EpochNo { raw: 0u64 },
+                .Some(forged_ov_pv),
+            )?)
+        } catch {
+            err => .Err(err),
+        }
+        let ov_std_res: Result<ValidatedHeader, ConsensusError> = try {
+            .Ok(validate_header_for_era(era, bad_ov_hdr, ov_ctx)?)
+        } catch {
+            err => .Err(err),
+        }
+        assert ov_pv_res == ov_std_res
+        assert ov_pv_res is .Err(_)
+
+        let (win_non_ov, l_cert, n_cert) = vp_find_winning_tpraos_slot(vrf_sk, epoch_nonce, stake, stake, params, non_ov_slot)?
+        if !is_overlay_slot(aorta_types.SlotNo { raw: 0u64 }, aorta_types.SlotNo { raw: win_non_ov }, d_half) {
+            let non_ov_hdr = vp_forge_header_for_era(
+                era,
+                cold_seed,
+                vrf_pk,
+                kes_sk,
+                l_cert.clone(),
+                .Some(l_cert),
+                .Some(n_cert),
+                0u64,
+                win_non_ov,
+                .None,
+                0u64,
+            )?
+            let .Some(pv_non_ov) = preverify_header_vrf_against_snapshot(era, non_ov_hdr, ov_snap) else {
+                assert false
+                return
+            }
+            assert pv_non_ov.result is .Ok(_)
+            let non_ov_std = validate_header_for_era(era, non_ov_hdr, ov_ctx)?
+            let non_ov_pv = validate_header_for_era_with_preverified(
+                era,
+                non_ov_hdr,
+                ov_ctx,
+                aorta_types.EpochNo { raw: 0u64 },
+                .Some(pv_non_ov),
+            )?
+            assert non_ov_pv == non_ov_std
+        }
+    }
+}

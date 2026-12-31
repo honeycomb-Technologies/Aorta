@@ -30,6 +30,9 @@ pub struct AppliedBlock {
     pub invalid_tx_count: u64,
     pub total_ex_units: aorta_codec.ExUnits,
     pub storage_delta: BlockStorageDelta,
+    pub plutus_eval_ns: u64 = 0u64,
+    pub plutus_worker_cpu_ns: u64 = 0u64,
+    pub header_vrf_ns: u64 = 0u64,
 }
 
 priv enum HeaderEnvelopeKind {
@@ -609,6 +612,218 @@ priv fn apply_dijkstra_leios_and_eb_announcement(
     }
 }
 
+priv fn tx_mutates_non_utxo_state(body: aorta_codec.TxBody) -> bool {
+    !body.certs.is_empty()
+        || !body.withdrawals.is_empty()
+        || !body.voting_procedures.is_empty()
+        || !body.proposal_procedures.is_empty()
+        || body.update.is_some()
+        || !body.sub_transactions.is_empty()
+        || !body.direct_deposits.is_empty()
+        || body.treasury_donation.is_some()
+}
+
+priv fn tx_conflicts_with_wave(
+    body: aorta_codec.TxBody,
+    mutates_non_utxo: bool,
+    wave_non_utxo: bool,
+    wave_created_tx_ids: std.Set<aorta_types.TxId>,
+    wave_spent_or_collateral: std.Set<LedgerUtxoKey>,
+) -> bool {
+    if wave_non_utxo || mutates_non_utxo {
+        return true
+    }
+    for inp in body.inputs {
+        if wave_created_tx_ids.contains(inp.tx_id) {
+            return true
+        }
+        if wave_spent_or_collateral.contains(LedgerUtxoKey.from_input(inp)) {
+            return true
+        }
+    }
+    for rinp in body.reference_inputs {
+        if wave_created_tx_ids.contains(rinp.tx_id) {
+            return true
+        }
+        if wave_spent_or_collateral.contains(LedgerUtxoKey.from_input(rinp)) {
+            return true
+        }
+    }
+    for cinp in body.collateral_inputs {
+        if wave_created_tx_ids.contains(cinp.tx_id) {
+            return true
+        }
+        if wave_spent_or_collateral.contains(LedgerUtxoKey.from_input(cinp)) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn record_tx_in_wave(
+    body: aorta_codec.TxBody,
+    tx_id: aorta_types.TxId,
+    mutates_non_utxo: bool,
+    mut wave_non_utxo: bool,
+    mut wave_created_tx_ids: std.Set<aorta_types.TxId>,
+    mut wave_spent_or_collateral: std.Set<LedgerUtxoKey>,
+) {
+    let _ = wave_created_tx_ids.insert(tx_id)
+    for inp in body.inputs {
+        let _ = wave_spent_or_collateral.insert(LedgerUtxoKey.from_input(inp))
+    }
+    for cinp in body.collateral_inputs {
+        let _ = wave_spent_or_collateral.insert(LedgerUtxoKey.from_input(cinp))
+    }
+    if mutates_non_utxo {
+        wave_non_utxo = true
+    }
+}
+
+pub fn partition_block_tx_waves(
+    tx_bodies: [aorta_codec.TxBody],
+    _invalid_txs: [u64],
+) -> Vec<(u64, u64)> {
+    let tx_count = tx_bodies.len()
+    if tx_count == 0u64 {
+        return Vec.new()
+    }
+    let waves: Vec<(u64, u64)> = Vec.new()
+    let w_start: u64 = 0u64
+    let wave_created_tx_ids: std.Set<aorta_types.TxId> = std.Set.new()
+    let wave_spent_or_collateral: std.Set<LedgerUtxoKey> = std.Set.new()
+    let wave_non_utxo: bool = false
+
+    for j in 0u64..tx_count {
+        let body = tx_bodies[j]
+        let tx_id = compute_tx_id(body)
+        let mutates_non_utxo = tx_mutates_non_utxo_state(body)
+        if j > w_start && tx_conflicts_with_wave(
+            body,
+            mutates_non_utxo,
+            wave_non_utxo,
+            wave_created_tx_ids,
+            wave_spent_or_collateral,
+        ) {
+            waves.push((w_start, j))
+            w_start = j
+            wave_created_tx_ids = std.Set.new()
+            wave_spent_or_collateral = std.Set.new()
+            wave_non_utxo = false
+        }
+        record_tx_in_wave(
+            body,
+            tx_id,
+            mutates_non_utxo,
+            mut wave_non_utxo,
+            mut wave_created_tx_ids,
+            mut wave_spent_or_collateral,
+        )
+    }
+    waves.push((w_start, tx_count))
+    waves
+}
+
+priv struct WaveTxPrepared {
+    pub tx_index: u64,
+    pub tx: aorta_codec.ConwayTx,
+    pub p1_res: Result<Phase1Outcome, LedgerError>,
+    pub p2_prep: Option<TxPhase2Prep>,
+}
+
+priv fn apply_post_tx_block_accounting(
+    state: LedgerState,
+    tx: aorta_codec.ConwayTx,
+    tx_res: TxValidationResult,
+    mut total_mem: u64,
+    mut total_steps: u64,
+    mut total_ref_script_bytes: u64,
+    mut invalid_tx_count: u64,
+    mut net_spent: Vec<LedgerUtxoKey>,
+    mut net_created: std.Map<LedgerUtxoKey, aorta_codec.TxOut>,
+) fails { LedgerError } {
+    if tx_res.is_collateral_only {
+        invalid_tx_count += 1u64
+    }
+
+    let (decl_mem, decl_steps) = count_tx_declared_ex_units(tx, !tx_res.is_collateral_only)?
+    let .Some(nm) = checked_add_u64(total_mem, decl_mem) else {
+        fail .ExUnitsExceeded
+    }
+    let .Some(ns) = checked_add_u64(total_steps, decl_steps) else {
+        fail .ExUnitsExceeded
+    }
+    if nm > state.pparams.max_block_ex_units.mem || ns > state.pparams.max_block_ex_units.steps {
+        fail .ExUnitsExceeded
+    }
+    total_mem = nm
+    total_steps = ns
+
+    if state.pparams.protocol_version.major >= 9u64 {
+        let .Some(nref) = checked_add_u64(total_ref_script_bytes, tx_res.ref_script_bytes) else {
+            fail .BlockBodySizeMismatch
+        }
+        if nref > state.pparams.max_ref_script_size_per_block {
+            fail .BlockBodySizeMismatch
+        }
+        total_ref_script_bytes = nref
+    }
+
+    for sp in tx_res.spent_utxos {
+        if net_created.contains(sp.0) {
+            let _ = net_created.remove(sp.0)
+        } else {
+            net_spent.push(sp.0)
+        }
+    }
+    for cr in tx_res.created_utxos {
+        net_created.insert(cr.0, cr.1.clone())
+    }
+}
+
+priv fn update_issuer_pool_counters(
+    mut state: LedgerState,
+    mut undo: LedgerUndo,
+    mut touched_pools: Vec<aorta_types.PoolId>,
+    block_slot: aorta_types.SlotNo,
+    issuer_pool_id: aorta_types.PoolId,
+    opcert_seq_no: u64,
+) {
+    let is_obft_overlay: bool = state.current_era.to_u8() < aorta_types.Era.Babbage.to_u8()
+        && !state.gen_delegs.is_empty()
+        && aorta_consensus.is_overlay_slot(
+            state.epoch_first_slot(state.current_epoch),
+            block_slot,
+            state.pparams.d_param,
+        )
+    undo.prev_ocert_counter = .Some((issuer_pool_id, state.ocert_counters.get_cloned(issuer_pool_id)))
+    state.ocert_counters.insert(issuer_pool_id, opcert_seq_no)
+    if state.pools.get_cloned(issuer_pool_id) is .Some(rec) {
+        record_undo_pool(mut undo, state.pools, issuer_pool_id)
+        let next_blocks = if is_obft_overlay {
+            rec.blocks_minted_in_epoch
+        } else {
+            rec.blocks_minted_in_epoch + 1u64
+        }
+        state.pools.insert(
+            issuer_pool_id,
+            PoolRecord {
+                params: rec.params,
+                retiring_epoch: rec.retiring_epoch,
+                last_ocert_counter: .Some(opcert_seq_no),
+                blocks_minted_in_epoch: next_blocks,
+                deposit: rec.deposit,
+                bls_key_state: rec.bls_key_state,
+            },
+        )
+        push_unique_pool(mut touched_pools, issuer_pool_id)
+    } else if !is_obft_overlay && pool_stake(state.snapshots.set, issuer_pool_id) > 0u64 {
+        undo.prev_extra_epoch_block = .Some((issuer_pool_id, state.extra_epoch_blocks.get_cloned(issuer_pool_id)))
+        let next_cnt = (state.extra_epoch_blocks.get_cloned(issuer_pool_id) ?? 0u64) + 1u64
+        state.extra_epoch_blocks.insert(issuer_pool_id, next_cnt)
+    }
+}
+
 priv fn apply_envelope_txs_and_pool_counters(
     mut state: LedgerState,
     mut undo: LedgerUndo,
@@ -650,84 +865,217 @@ priv fn apply_envelope_txs_and_pool_counters(
                 mut undo,
                 mut touched_pools,
             )?
+            apply_post_tx_block_accounting(
+                state,
+                tx,
+                tx_res,
+                mut total_mem,
+                mut total_steps,
+                mut total_ref_script_bytes,
+                mut invalid_tx_count,
+                mut net_spent,
+                mut net_created,
+            )?
+        }
+    } else {
+        invalid_tx_count = invalid_txs.len()
+    }
 
-            if tx_res.is_collateral_only {
-                invalid_tx_count += 1u64
-            }
+    update_issuer_pool_counters(
+        mut state,
+        mut undo,
+        mut touched_pools,
+        block_slot,
+        issuer_pool_id,
+        opcert_seq_no,
+    )
 
-            let (decl_mem, decl_steps) = count_tx_declared_ex_units(tx, !tx_res.is_collateral_only)?
-            let .Some(nm) = checked_add_u64(total_mem, decl_mem) else {
-                fail .ExUnitsExceeded
-            }
-            let .Some(ns) = checked_add_u64(total_steps, decl_steps) else {
-                fail .ExUnitsExceeded
-            }
-            if nm > state.pparams.max_block_ex_units.mem || ns > state.pparams.max_block_ex_units.steps {
-                fail .ExUnitsExceeded
-            }
-            total_mem = nm
-            total_steps = ns
+    (total_mem, total_steps, invalid_tx_count, move net_spent, move net_created)
+}
 
-            if state.pparams.protocol_version.major >= 9u64 {
-                let .Some(nref) = checked_add_u64(total_ref_script_bytes, tx_res.ref_script_bytes) else {
-                    fail .BlockBodySizeMismatch
+priv fn block_has_no_plutus_work(
+    era: aorta_types.Era,
+    tx_bodies: [aorta_codec.TxBody],
+    tx_witnesses: [aorta_codec.TxWitnessSet],
+    invalid_txs: [u64],
+) -> bool {
+    if tx_bodies.is_empty() || era.to_u8() < aorta_types.Era.Alonzo.to_u8() {
+        return true
+    }
+    if !invalid_txs.is_empty() {
+        return false
+    }
+    for i in 0u64..tx_bodies.len() {
+        let b = tx_bodies[i]
+        let w = tx_witnesses[i]
+        if !w.redeemers.is_empty()
+            || !w.plutus_v1_scripts.is_empty()
+            || !w.plutus_v2_scripts.is_empty()
+            || !w.plutus_v3_scripts.is_empty()
+            || !w.plutus_v4_scripts.is_empty()
+            || !b.reference_inputs.is_empty()
+            || !b.sub_transactions.is_empty()
+            || !b.guards.is_empty()
+        {
+            return false
+        }
+    }
+    true
+}
+
+priv fn apply_envelope_txs_and_pool_counters_parallel(
+    mut state: LedgerState,
+    mut undo: LedgerUndo,
+    mut touched_pools: Vec<aorta_types.PoolId>,
+    tx_bodies: [aorta_codec.TxBody],
+    tx_witnesses: [aorta_codec.TxWitnessSet],
+    aux_data: [aorta_codec.AuxDataEntry],
+    invalid_txs: [u64],
+    block_slot: aorta_types.SlotNo,
+    issuer_pool_id: aorta_types.PoolId,
+    opcert_seq_no: u64,
+    plutus_workers: u64,
+) -> (u64, u64, u64, Vec<LedgerUtxoKey>, std.Map<LedgerUtxoKey, aorta_codec.TxOut>, u64, u64) needs {
+    std.tasks.Tasks,
+    std.sys.Clock,
+} fails { LedgerError } {
+    if block_has_no_plutus_work(state.current_era, tx_bodies, tx_witnesses, invalid_txs) {
+        let (total_mem, total_steps, invalid_tx_count, net_spent, net_created) =
+            apply_envelope_txs_and_pool_counters(
+                mut state,
+                mut undo,
+                mut touched_pools,
+                tx_bodies,
+                tx_witnesses,
+                aux_data,
+                invalid_txs,
+                block_slot,
+                issuer_pool_id,
+                opcert_seq_no,
+            )?
+        return (total_mem, total_steps, invalid_tx_count, move net_spent, move net_created, 0u64, 0u64)
+    }
+
+    let total_mem: u64 = 0u64
+    let total_steps: u64 = 0u64
+    let total_ref_script_bytes: u64 = 0u64
+    let invalid_tx_count: u64 = 0u64
+    let net_spent: Vec<LedgerUtxoKey> = Vec.new()
+    let net_created: std.Map<LedgerUtxoKey, aorta_codec.TxOut> = std.Map.new()
+    let total_plutus_eval_ns: u64 = 0u64
+    let total_plutus_worker_cpu_ns: u64 = 0u64
+
+    if state.mode == .Full || state.mode == .DiskBackedFull {
+        let waves = partition_block_tx_waves(tx_bodies, invalid_txs)
+        for wave in waves {
+            let w_start = wave.0
+            let w_end = wave.1
+            let wave_txs: Vec<WaveTxPrepared> = Vec.with_capacity(w_end - w_start)
+            let wave_jobs: Vec<PreparedPlutusEval> = Vec.new()
+
+            for i in w_start..w_end {
+                let is_valid = !u64_in_slice(i, invalid_txs)
+                let aux = find_aux_data(aux_data, i)
+                let tx = aorta_codec.ConwayTx {
+                    body: tx_bodies[i].clone(),
+                    witness_set: tx_witnesses[i].clone(),
+                    is_valid,
+                    auxiliary_data: move aux,
                 }
-                if nref > state.pparams.max_ref_script_size_per_block {
-                    fail .BlockBodySizeMismatch
+                let tx_wire_size = tx.size_for_fee()
+                let p1_res: Result<Phase1Outcome, LedgerError> = try {
+                    .Ok(validate_tx_phase1(state, tx, tx_wire_size, block_slot)?)
+                } catch {
+                    e => .Err(e),
                 }
-                total_ref_script_bytes = nref
+                match move p1_res {
+                    .Ok(p1) => {
+                        let p2_prep = prepare_tx_phase2_invocations(state, tx, p1, i, mut wave_jobs)
+                        let has_prep_err = p2_prep.prep_err.is_some()
+                        wave_txs.push(WaveTxPrepared {
+                            tx_index: i,
+                            tx: move tx,
+                            p1_res: .Ok(move p1),
+                            p2_prep: .Some(move p2_prep),
+                        })
+                        if has_prep_err {
+                            break
+                        }
+                    },
+                    .Err(e) => {
+                        wave_txs.push(WaveTxPrepared {
+                            tx_index: i,
+                            tx: move tx,
+                            p1_res: .Err(e),
+                            p2_prep: .None,
+                        })
+                        break
+                    },
+                }
             }
 
-            for sp in tx_res.spent_utxos {
-                if net_created.contains(sp.0) {
-                    let _ = net_created.remove(sp.0)
-                } else {
-                    net_spent.push(sp.0)
+            let (eval_results, wave_wall_ns, wave_cpu_ns) = eval_prepared_plutus_parallel(
+                wave_jobs,
+                plutus_workers,
+            )
+            total_plutus_eval_ns += wave_wall_ns
+            total_plutus_worker_cpu_ns += wave_cpu_ns
+
+            for item in move wave_txs {
+                let p1 = match move item.p1_res {
+                    .Ok(p) => p,
+                    .Err(e) => fail e,
                 }
-            }
-            for cr in tx_res.created_utxos {
-                net_created.insert(cr.0, cr.1.clone())
+                let .Some(p2_prep) = move item.p2_prep else {
+                    fail .PlutusFailure
+                }
+                let p2 = fold_tx_phase2_outcome(state, item.tx, p2_prep, eval_results.view_of())?
+                let tx_res = apply_validated_tx_inner_at(
+                    mut state,
+                    item.tx,
+                    p1,
+                    p2,
+                    block_slot,
+                    item.tx_index,
+                    true,
+                    mut undo,
+                    mut touched_pools,
+                )?
+                apply_post_tx_block_accounting(
+                    state,
+                    item.tx,
+                    tx_res,
+                    mut total_mem,
+                    mut total_steps,
+                    mut total_ref_script_bytes,
+                    mut invalid_tx_count,
+                    mut net_spent,
+                    mut net_created,
+                )?
             }
         }
     } else {
         invalid_tx_count = invalid_txs.len()
     }
 
-    let is_obft_overlay: bool = state.current_era.to_u8() < aorta_types.Era.Babbage.to_u8()
-        && !state.gen_delegs.is_empty()
-        && aorta_consensus.is_overlay_slot(
-            state.epoch_first_slot(state.current_epoch),
-            block_slot,
-            state.pparams.d_param,
-        )
-    undo.prev_ocert_counter = .Some((issuer_pool_id, state.ocert_counters.get_cloned(issuer_pool_id)))
-    state.ocert_counters.insert(issuer_pool_id, opcert_seq_no)
-    if state.pools.get_cloned(issuer_pool_id) is .Some(rec) {
-        record_undo_pool(mut undo, state.pools, issuer_pool_id)
-        let next_blocks = if is_obft_overlay {
-            rec.blocks_minted_in_epoch
-        } else {
-            rec.blocks_minted_in_epoch + 1u64
-        }
-        state.pools.insert(
-            issuer_pool_id,
-            PoolRecord {
-                params: rec.params,
-                retiring_epoch: rec.retiring_epoch,
-                last_ocert_counter: .Some(opcert_seq_no),
-                blocks_minted_in_epoch: next_blocks,
-                deposit: rec.deposit,
-                bls_key_state: rec.bls_key_state,
-            },
-        )
-        push_unique_pool(mut touched_pools, issuer_pool_id)
-    } else if !is_obft_overlay && pool_stake(state.snapshots.set, issuer_pool_id) > 0u64 {
-        undo.prev_extra_epoch_block = .Some((issuer_pool_id, state.extra_epoch_blocks.get_cloned(issuer_pool_id)))
-        let next_cnt = (state.extra_epoch_blocks.get_cloned(issuer_pool_id) ?? 0u64) + 1u64
-        state.extra_epoch_blocks.insert(issuer_pool_id, next_cnt)
-    }
+    update_issuer_pool_counters(
+        mut state,
+        mut undo,
+        mut touched_pools,
+        block_slot,
+        issuer_pool_id,
+        opcert_seq_no,
+    )
 
-    (total_mem, total_steps, invalid_tx_count, move net_spent, move net_created)
+    (
+        total_mem,
+        total_steps,
+        invalid_tx_count,
+        move net_spent,
+        move net_created,
+        total_plutus_eval_ns,
+        total_plutus_worker_cpu_ns,
+    )
 }
 
 priv fn check_header_prot_ver(state: LedgerState, header_pv_major: u64) fails { LedgerError } {
@@ -738,18 +1086,14 @@ priv fn check_header_prot_ver(state: LedgerState, header_pv_major: u64) fails { 
     }
 }
 
-priv fn validate_post_byron_envelope(
+priv fn validate_post_byron_envelope_pre(
     mut state: LedgerState,
     mut undo: LedgerUndo,
     expected_era: Option<aorta_types.Era>,
     block: aorta_codec.ConwayBlock,
-    validate_header_sig: bool,
     preverified: Option<PreverifiedBlockCrypto>,
     block_slot: aorta_types.SlotNo,
-    block_number: aorta_types.BlockNo,
-    tx_count: u64,
-    target_epoch: aorta_types.EpochNo,
-) -> (aorta_types.Hash32, aorta_types.PoolId, u64) fails { LedgerError } {
+) -> (aorta_types.PoolId, Option<(aorta_types.Era, u64, u64, u64)>) fails { LedgerError } {
     if !state.future_gen_delegs.is_empty() {
         let saved_gd = state.gen_delegs.clone()
         let saved_fg = state.future_gen_delegs.clone()
@@ -798,14 +1142,33 @@ priv fn validate_post_byron_envelope(
     let pid = aorta_types.PoolId {
         hash: aorta_crypto.blake2b_224(block.header.body.issuer_vkey),
     }
-    let hhash: aorta_types.Hash32 = if validate_header_sig {
-        let pv_opcert_kes: Option<(aorta_types.Era, u64, u64, u64)> = match preverified {
-            .Some(pv) => pv.opcert_kes,
-            .None => .None,
-        }
+    let pv_opcert_kes: Option<(aorta_types.Era, u64, u64, u64)> = match preverified {
+        .Some(pv) => pv.opcert_kes,
+        .None => .None,
+    }
+    (pid, pv_opcert_kes)
+}
+
+priv fn validate_post_byron_header(
+    state: LedgerState,
+    block: aorta_codec.ConwayBlock,
+    validate_header_sig: bool,
+    pid: aorta_types.PoolId,
+    pv_opcert_kes: Option<(aorta_types.Era, u64, u64, u64)>,
+    preverified_vrf: Option<aorta_consensus.PreverifiedHeaderVrf>,
+    block_slot: aorta_types.SlotNo,
+    block_number: aorta_types.BlockNo,
+) -> aorta_types.Hash32 fails { LedgerError } {
+    if validate_header_sig {
         let ctx = build_header_validation_ctx(state, pid, pv_opcert_kes)
         let validated = try {
-            aorta_consensus.validate_header_for_era(state.current_era, block.header, ctx)?
+            aorta_consensus.validate_header_for_era_with_preverified(
+                state.current_era,
+                block.header,
+                ctx,
+                state.current_epoch,
+                preverified_vrf,
+            )?
         } catch {
             _ => fail .ConsensusFailure,
         }
@@ -819,6 +1182,18 @@ priv fn validate_post_byron_envelope(
         )?
         block.header.hash_for_era(state.current_era)
     }
+}
+
+priv fn validate_post_byron_envelope_post(
+    mut state: LedgerState,
+    mut undo: LedgerUndo,
+    block: aorta_codec.ConwayBlock,
+    hhash: aorta_types.Hash32,
+    pid: aorta_types.PoolId,
+    block_slot: aorta_types.SlotNo,
+    tx_count: u64,
+    target_epoch: aorta_types.EpochNo,
+) -> (aorta_types.Hash32, aorta_types.PoolId, u64) fails { LedgerError } {
     if state.current_era == .Dijkstra {
         apply_dijkstra_leios_and_eb_announcement(
             mut state,
@@ -834,16 +1209,99 @@ priv fn validate_post_byron_envelope(
     (hhash, pid, block.header.body.operational_cert.sequence_number)
 }
 
-priv fn validate_pq_dijkstra_envelope(
+priv fn validate_post_byron_envelope(
     mut state: LedgerState,
     mut undo: LedgerUndo,
-    blk: aorta_codec.PqEraBlock,
+    expected_era: Option<aorta_types.Era>,
+    block: aorta_codec.ConwayBlock,
     validate_header_sig: bool,
+    preverified: Option<PreverifiedBlockCrypto>,
+    preverified_vrf: Option<aorta_consensus.PreverifiedHeaderVrf>,
     block_slot: aorta_types.SlotNo,
     block_number: aorta_types.BlockNo,
     tx_count: u64,
     target_epoch: aorta_types.EpochNo,
 ) -> (aorta_types.Hash32, aorta_types.PoolId, u64) fails { LedgerError } {
+    let (pid, pv_opcert_kes) = validate_post_byron_envelope_pre(
+        mut state,
+        mut undo,
+        expected_era,
+        block,
+        preverified,
+        block_slot,
+    )?
+    let hhash = validate_post_byron_header(
+        state,
+        block,
+        validate_header_sig,
+        pid,
+        pv_opcert_kes,
+        preverified_vrf,
+        block_slot,
+        block_number,
+    )?
+    validate_post_byron_envelope_post(
+        mut state,
+        mut undo,
+        block,
+        hhash,
+        pid,
+        block_slot,
+        tx_count,
+        target_epoch,
+    )?
+}
+
+priv fn validate_post_byron_envelope_timed(
+    mut state: LedgerState,
+    mut undo: LedgerUndo,
+    expected_era: Option<aorta_types.Era>,
+    block: aorta_codec.ConwayBlock,
+    validate_header_sig: bool,
+    preverified: Option<PreverifiedBlockCrypto>,
+    preverified_vrf: Option<aorta_consensus.PreverifiedHeaderVrf>,
+    block_slot: aorta_types.SlotNo,
+    block_number: aorta_types.BlockNo,
+    tx_count: u64,
+    target_epoch: aorta_types.EpochNo,
+) -> (aorta_types.Hash32, aorta_types.PoolId, u64, u64) needs { std.sys.Clock } fails { LedgerError } {
+    let (pid, pv_opcert_kes) = validate_post_byron_envelope_pre(
+        mut state,
+        mut undo,
+        expected_era,
+        block,
+        preverified,
+        block_slot,
+    )?
+    let t_vrf0: u64 = if validate_header_sig { std.sys.Clock.now() } else { 0u64 }
+    let hhash = validate_post_byron_header(
+        state,
+        block,
+        validate_header_sig,
+        pid,
+        pv_opcert_kes,
+        preverified_vrf,
+        block_slot,
+        block_number,
+    )?
+    let header_vrf_ns: u64 = if validate_header_sig { std.sys.Clock.now() - t_vrf0 } else { 0u64 }
+    let (hh, out_pid, seq) = validate_post_byron_envelope_post(
+        mut state,
+        mut undo,
+        block,
+        hhash,
+        pid,
+        block_slot,
+        tx_count,
+        target_epoch,
+    )?
+    (hh, out_pid, seq, header_vrf_ns)
+}
+
+priv fn validate_pq_dijkstra_envelope_pre(
+    state: LedgerState,
+    blk: aorta_codec.PqEraBlock,
+) -> (aorta_types.PoolId, bool) fails { LedgerError } {
     if state.current_era != .Dijkstra {
         fail .ConsensusFailure
     }
@@ -867,14 +1325,26 @@ priv fn validate_pq_dijkstra_envelope(
     let .Some(pq_cfg) = state.pq_crypto else {
         fail .ConsensusFailure
     }
-    let hhash: aorta_types.Hash32 = if validate_header_sig {
+    (pid, pq_cfg.opcert_reuse)
+}
+
+priv fn validate_pq_dijkstra_header(
+    state: LedgerState,
+    blk: aorta_codec.PqEraBlock,
+    validate_header_sig: bool,
+    pid: aorta_types.PoolId,
+    opcert_reuse: bool,
+    block_slot: aorta_types.SlotNo,
+    block_number: aorta_types.BlockNo,
+) -> aorta_types.Hash32 fails { LedgerError } {
+    if validate_header_sig {
         let ctx = build_header_validation_ctx(state, pid, .None)
         let validated = try {
             aorta_consensus.validate_pq_header(
                 blk.header,
                 ctx,
                 state.pq_lav_params,
-                pq_cfg.opcert_reuse,
+                opcert_reuse,
                 state.introduced_opcerts,
             )?
         } catch {
@@ -890,6 +1360,18 @@ priv fn validate_pq_dijkstra_envelope(
         )?
         blk.header.block_hash()
     }
+}
+
+priv fn validate_pq_dijkstra_envelope_post(
+    mut state: LedgerState,
+    mut undo: LedgerUndo,
+    blk: aorta_codec.PqEraBlock,
+    hhash: aorta_types.Hash32,
+    pid: aorta_types.PoolId,
+    block_slot: aorta_types.SlotNo,
+    tx_count: u64,
+    target_epoch: aorta_types.EpochNo,
+) -> (aorta_types.Hash32, aorta_types.PoolId, u64) fails { LedgerError } {
     if blk.header.verify_opcert_inline() == .Some(true) {
         let oc_key = aorta_consensus.IntroducedOpCertKey {
             pool_id: pid,
@@ -914,37 +1396,92 @@ priv fn validate_pq_dijkstra_envelope(
     (hhash, pid, blk.header.body.operational_cert.sequence_number)
 }
 
-priv fn apply_envelope_txs_and_commit(
+priv fn validate_pq_dijkstra_envelope(
     mut state: LedgerState,
     mut undo: LedgerUndo,
-    mut touched_pools: Vec<aorta_types.PoolId>,
-    tx_bodies: [aorta_codec.TxBody],
-    tx_witnesses: [aorta_codec.TxWitnessSet],
-    aux_data: [aorta_codec.AuxDataEntry],
-    invalid_txs: [u64],
+    blk: aorta_codec.PqEraBlock,
+    validate_header_sig: bool,
+    block_slot: aorta_types.SlotNo,
+    block_number: aorta_types.BlockNo,
+    tx_count: u64,
+    target_epoch: aorta_types.EpochNo,
+) -> (aorta_types.Hash32, aorta_types.PoolId, u64) fails { LedgerError } {
+    let (pid, opcert_reuse) = validate_pq_dijkstra_envelope_pre(state, blk)?
+    let hhash = validate_pq_dijkstra_header(
+        state,
+        blk,
+        validate_header_sig,
+        pid,
+        opcert_reuse,
+        block_slot,
+        block_number,
+    )?
+    validate_pq_dijkstra_envelope_post(
+        mut state,
+        mut undo,
+        blk,
+        hhash,
+        pid,
+        block_slot,
+        tx_count,
+        target_epoch,
+    )?
+}
+
+priv fn validate_pq_dijkstra_envelope_timed(
+    mut state: LedgerState,
+    mut undo: LedgerUndo,
+    blk: aorta_codec.PqEraBlock,
+    validate_header_sig: bool,
+    block_slot: aorta_types.SlotNo,
+    block_number: aorta_types.BlockNo,
+    tx_count: u64,
+    target_epoch: aorta_types.EpochNo,
+) -> (aorta_types.Hash32, aorta_types.PoolId, u64, u64) needs { std.sys.Clock } fails { LedgerError } {
+    let (pid, opcert_reuse) = validate_pq_dijkstra_envelope_pre(state, blk)?
+    let t_vrf0: u64 = if validate_header_sig { std.sys.Clock.now() } else { 0u64 }
+    let hhash = validate_pq_dijkstra_header(
+        state,
+        blk,
+        validate_header_sig,
+        pid,
+        opcert_reuse,
+        block_slot,
+        block_number,
+    )?
+    let header_vrf_ns: u64 = if validate_header_sig { std.sys.Clock.now() - t_vrf0 } else { 0u64 }
+    let (hh, out_pid, seq) = validate_pq_dijkstra_envelope_post(
+        mut state,
+        mut undo,
+        blk,
+        hhash,
+        pid,
+        block_slot,
+        tx_count,
+        target_epoch,
+    )?
+    (hh, out_pid, seq, header_vrf_ns)
+}
+
+priv fn finalize_envelope_commit(
+    mut state: LedgerState,
+    mut undo: LedgerUndo,
+    touched_pools: [aorta_types.PoolId],
+    tx_count: u64,
+    total_mem: u64,
+    total_steps: u64,
+    invalid_tx_count: u64,
+    move net_spent: Vec<LedgerUtxoKey>,
+    net_created: std.Map<LedgerUtxoKey, aorta_codec.TxOut>,
     block_slot: aorta_types.SlotNo,
     block_number: aorta_types.BlockNo,
     header_hash: aorta_types.Hash32,
-    issuer_pool_id: aorta_types.PoolId,
-    opcert_seq_no: u64,
     epoch_changed: bool,
     envelope: HeaderEnvelopeKind,
-) -> AppliedBlock fails { LedgerError } {
-    let tx_count = tx_bodies.len()
-    let (total_mem, total_steps, invalid_tx_count, net_spent, net_created) =
-        apply_envelope_txs_and_pool_counters(
-            mut state,
-            mut undo,
-            mut touched_pools,
-            tx_bodies,
-            tx_witnesses,
-            aux_data,
-            invalid_txs,
-            block_slot,
-            issuer_pool_id,
-            opcert_seq_no,
-        )?
-
+    plutus_eval_ns: u64,
+    plutus_worker_cpu_ns: u64,
+    header_vrf_ns: u64 = 0u64,
+) -> AppliedBlock {
     match envelope {
         .PostByron { prev_hash, nonce_vrf_output, vrf_result_output } => {
             let is_tpraos: bool = match state.current_era {
@@ -1001,7 +1538,7 @@ priv fn apply_envelope_txs_and_commit(
         block_number,
         move net_spent,
         net_created,
-        touched_pools.view_of(),
+        touched_pools,
         undo,
         epoch_changed,
         false,
@@ -1016,7 +1553,123 @@ priv fn apply_envelope_txs_and_commit(
         invalid_tx_count,
         total_ex_units: aorta_codec.ExUnits { mem: total_mem, steps: total_steps },
         storage_delta: move delta,
+        plutus_eval_ns,
+        plutus_worker_cpu_ns,
+        header_vrf_ns,
     }
+}
+
+priv fn apply_envelope_txs_and_commit(
+    mut state: LedgerState,
+    mut undo: LedgerUndo,
+    mut touched_pools: Vec<aorta_types.PoolId>,
+    tx_bodies: [aorta_codec.TxBody],
+    tx_witnesses: [aorta_codec.TxWitnessSet],
+    aux_data: [aorta_codec.AuxDataEntry],
+    invalid_txs: [u64],
+    block_slot: aorta_types.SlotNo,
+    block_number: aorta_types.BlockNo,
+    header_hash: aorta_types.Hash32,
+    issuer_pool_id: aorta_types.PoolId,
+    opcert_seq_no: u64,
+    epoch_changed: bool,
+    envelope: HeaderEnvelopeKind,
+) -> AppliedBlock fails { LedgerError } {
+    let tx_count = tx_bodies.len()
+    let (total_mem, total_steps, invalid_tx_count, net_spent, net_created) =
+        apply_envelope_txs_and_pool_counters(
+            mut state,
+            mut undo,
+            mut touched_pools,
+            tx_bodies,
+            tx_witnesses,
+            aux_data,
+            invalid_txs,
+            block_slot,
+            issuer_pool_id,
+            opcert_seq_no,
+        )?
+
+    finalize_envelope_commit(
+        mut state,
+        mut undo,
+        touched_pools.view_of(),
+        tx_count,
+        total_mem,
+        total_steps,
+        invalid_tx_count,
+        move net_spent,
+        net_created,
+        block_slot,
+        block_number,
+        header_hash,
+        epoch_changed,
+        envelope,
+        0u64,
+        0u64,
+    )
+}
+
+priv fn apply_envelope_txs_and_commit_parallel(
+    mut state: LedgerState,
+    mut undo: LedgerUndo,
+    mut touched_pools: Vec<aorta_types.PoolId>,
+    tx_bodies: [aorta_codec.TxBody],
+    tx_witnesses: [aorta_codec.TxWitnessSet],
+    aux_data: [aorta_codec.AuxDataEntry],
+    invalid_txs: [u64],
+    block_slot: aorta_types.SlotNo,
+    block_number: aorta_types.BlockNo,
+    header_hash: aorta_types.Hash32,
+    issuer_pool_id: aorta_types.PoolId,
+    opcert_seq_no: u64,
+    epoch_changed: bool,
+    envelope: HeaderEnvelopeKind,
+    plutus_workers: u64,
+    header_vrf_ns: u64 = 0u64,
+) -> AppliedBlock needs { std.tasks.Tasks, std.sys.Clock } fails { LedgerError } {
+    let tx_count = tx_bodies.len()
+    let (
+        total_mem,
+        total_steps,
+        invalid_tx_count,
+        net_spent,
+        net_created,
+        plutus_eval_ns,
+        plutus_worker_cpu_ns,
+    ) = apply_envelope_txs_and_pool_counters_parallel(
+        mut state,
+        mut undo,
+        mut touched_pools,
+        tx_bodies,
+        tx_witnesses,
+        aux_data,
+        invalid_txs,
+        block_slot,
+        issuer_pool_id,
+        opcert_seq_no,
+        plutus_workers,
+    )?
+
+    finalize_envelope_commit(
+        mut state,
+        mut undo,
+        touched_pools.view_of(),
+        tx_count,
+        total_mem,
+        total_steps,
+        invalid_tx_count,
+        move net_spent,
+        net_created,
+        block_slot,
+        block_number,
+        header_hash,
+        epoch_changed,
+        envelope,
+        plutus_eval_ns,
+        plutus_worker_cpu_ns,
+        header_vrf_ns,
+    )
 }
 
 priv fn finish_envelope_result(
@@ -1057,6 +1710,7 @@ pub fn apply_post_byron_block_for_era_preverified(
     block: aorta_codec.ConwayBlock,
     validate_header_sig: bool,
     preverified: Option<PreverifiedBlockCrypto>,
+    preverified_vrf: Option<aorta_consensus.PreverifiedHeaderVrf> = .None,
 ) -> AppliedBlock fails { LedgerError } {
     let tx_count = block.tx_bodies.len()
     validate_tx_list_header(
@@ -1085,6 +1739,7 @@ pub fn apply_post_byron_block_for_era_preverified(
             block,
             validate_header_sig,
             preverified,
+            preverified_vrf,
             block_slot,
             block_number,
             tx_count,
@@ -1205,6 +1860,7 @@ pub fn apply_era_block_with_preverified(
     blk: aorta_codec.EraBlock,
     validate_header_sig: bool,
     preverified: Option<PreverifiedBlockCrypto>,
+    preverified_vrf: Option<aorta_consensus.PreverifiedHeaderVrf> = .None,
 ) -> AppliedBlock fails { LedgerError } {
     match blk {
         .ByronEbb(eb) => {
@@ -1441,10 +2097,194 @@ pub fn apply_era_block_with_preverified(
                 block,
                 validate_header_sig,
                 preverified,
+                preverified_vrf,
             )?
         },
         .PqDijkstra(pq_blk) => {
             apply_pq_dijkstra_block(mut state, pq_blk, validate_header_sig)?
+        },
+    }
+}
+
+priv fn apply_post_byron_block_for_era_parallel_plutus(
+    mut state: LedgerState,
+    expected_era: Option<aorta_types.Era>,
+    block: aorta_codec.ConwayBlock,
+    validate_header_sig: bool,
+    preverified: Option<PreverifiedBlockCrypto>,
+    preverified_vrf: Option<aorta_consensus.PreverifiedHeaderVrf>,
+    plutus_workers: u64,
+) -> AppliedBlock needs { std.tasks.Tasks, std.sys.Clock } fails { LedgerError } {
+    let tx_count = block.tx_bodies.len()
+    validate_tx_list_header(
+        tx_count,
+        block.tx_witnesses.len(),
+        block.invalid_txs.view_of(),
+    )?
+    let block_slot = block.header.body.slot
+    let block_number = block.header.body.block_number
+
+    let undo = empty_ledger_undo(state)
+    let touched_pools: Vec<aorta_types.PoolId> = Vec.new()
+
+    let res: Result<AppliedBlock, LedgerError> = try {
+        let target_epoch = state.slot_to_epoch(block_slot)
+        let epoch_changed = target_epoch.raw > state.current_epoch.raw
+        state.pending_rew_gen = .None
+        state.pending_snap_gen = .None
+        if epoch_changed {
+            tick_epoch_with_undo(mut state, target_epoch, mut undo, mut touched_pools)
+        }
+        let (header_hash, issuer_pool_id, opcert_seq_no, header_vrf_ns) = validate_post_byron_envelope_timed(
+            mut state,
+            mut undo,
+            expected_era,
+            block,
+            validate_header_sig,
+            preverified,
+            preverified_vrf,
+            block_slot,
+            block_number,
+            tx_count,
+            target_epoch,
+        )?
+        let nv_out: Option<[u8; 64]> = match block.header.body.nonce_vrf {
+            .Some(vc) => .Some(vc.output),
+            .None => .None,
+        }
+        let applied = apply_envelope_txs_and_commit_parallel(
+            mut state,
+            mut undo,
+            mut touched_pools,
+            block.tx_bodies.view_of(),
+            block.tx_witnesses.view_of(),
+            block.aux_data.view_of(),
+            block.invalid_txs.view_of(),
+            block_slot,
+            block_number,
+            header_hash,
+            issuer_pool_id,
+            opcert_seq_no,
+            epoch_changed,
+            .PostByron {
+                prev_hash: block.header.body.prev_hash,
+                nonce_vrf_output: nv_out,
+                vrf_result_output: block.header.body.vrf_result.output,
+            },
+            plutus_workers,
+            header_vrf_ns,
+        )?
+        .Ok(move applied)
+    } catch {
+        err => .Err(err),
+    }
+
+    finish_envelope_result(mut state, move undo, move res)?
+}
+
+priv fn apply_pq_dijkstra_block_parallel_plutus(
+    mut state: LedgerState,
+    blk: aorta_codec.PqEraBlock,
+    validate_header_sig: bool,
+    plutus_workers: u64,
+) -> AppliedBlock needs { std.tasks.Tasks, std.sys.Clock } fails { LedgerError } {
+    if !state.is_pq_enabled() {
+        fail .ConsensusFailure
+    }
+    if state.pq_crypto is .None || !state.pq_lav_params.is_initialized() {
+        fail .ConsensusFailure
+    }
+    let tx_count = blk.tx_bodies.len()
+    validate_tx_list_header(
+        tx_count,
+        blk.tx_witnesses.len(),
+        blk.invalid_txs.view_of(),
+    )?
+    let block_slot = blk.header.body.slot
+    let block_number = blk.header.body.block_number
+
+    let undo = empty_ledger_undo(state)
+    let touched_pools: Vec<aorta_types.PoolId> = Vec.new()
+
+    let res: Result<AppliedBlock, LedgerError> = try {
+        let target_epoch = state.slot_to_epoch(block_slot)
+        let epoch_changed = target_epoch.raw > state.current_epoch.raw
+        state.pending_rew_gen = .None
+        state.pending_snap_gen = .None
+        if epoch_changed {
+            tick_epoch_with_undo(mut state, target_epoch, mut undo, mut touched_pools)
+        }
+        let (header_hash, issuer_pool_id, opcert_seq_no, header_vrf_ns) = validate_pq_dijkstra_envelope_timed(
+            mut state,
+            mut undo,
+            blk,
+            validate_header_sig,
+            block_slot,
+            block_number,
+            tx_count,
+            target_epoch,
+        )?
+        let applied = apply_envelope_txs_and_commit_parallel(
+            mut state,
+            mut undo,
+            mut touched_pools,
+            blk.tx_bodies.view_of(),
+            blk.tx_witnesses.view_of(),
+            blk.aux_data.view_of(),
+            blk.invalid_txs.view_of(),
+            block_slot,
+            block_number,
+            header_hash,
+            issuer_pool_id,
+            opcert_seq_no,
+            epoch_changed,
+            .PqDijkstra {
+                prev_hash: blk.header.body.prev_hash,
+                vrf_nonce_value: aorta_consensus.vrf_nonce_value_bytes(
+                    blk.header.body.vrf_result.output.view_of(),
+                ),
+            },
+            plutus_workers,
+            header_vrf_ns,
+        )?
+        .Ok(move applied)
+    } catch {
+        err => .Err(err),
+    }
+
+    finish_envelope_result(mut state, move undo, move res)?
+}
+
+pub fn apply_era_block_parallel_plutus(
+    mut state: LedgerState,
+    blk: aorta_codec.EraBlock,
+    validate_header_sig: bool,
+    preverified: Option<PreverifiedBlockCrypto> = .None,
+    plutus_workers: u64 = PLUTUS_PARALLEL_WORKERS,
+    preverified_vrf: Option<aorta_consensus.PreverifiedHeaderVrf> = .None,
+) -> AppliedBlock needs { std.tasks.Tasks, std.sys.Clock } fails { LedgerError } {
+    match blk {
+        .ByronEbb(_) | .ByronMain(_) => {
+            apply_era_block_with_preverified(mut state, blk, validate_header_sig, preverified, preverified_vrf)?
+        },
+        .PostByron { era, block } => {
+            apply_post_byron_block_for_era_parallel_plutus(
+                mut state,
+                .Some(era),
+                block,
+                validate_header_sig,
+                preverified,
+                preverified_vrf,
+                plutus_workers,
+            )?
+        },
+        .PqDijkstra(pq_blk) => {
+            apply_pq_dijkstra_block_parallel_plutus(
+                mut state,
+                pq_blk,
+                validate_header_sig,
+                plutus_workers,
+            )?
         },
     }
 }

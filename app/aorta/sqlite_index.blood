@@ -3204,3 +3204,286 @@ test "C1 SqliteReplayBatch commits EBBs, chunk locations, and all 10 Aorta archi
         }
     }
 }
+
+pub const SQLITE_WRITER_QUEUE_CAP: u64 = 12u64
+
+pub linear enum SqliteWriterMsg {
+    CommitBatch { batch: SqliteReplayBatch },
+    UpdateLiveEpochStats { epoch: u64, output_lovelace: u64, fees_lovelace: u64 },
+    EpochBoundaryPruneAnalyze { history_mode: aorta_types.HistoryMode, slot_raw: u64 },
+    ForgedBlockCommit { batch: SqliteReplayBatch, ack: std.sync.Sink<Result<(), str>> },
+    FlushSync { ack: std.sync.Sink<Result<(), str>> },
+    Shutdown { ack: std.sync.Sink<Result<(), str>> },
+}
+
+pub fn SqliteWriterMsg.drop_quiet(move msg: SqliteWriterMsg) {
+    match move msg {
+        .CommitBatch { .. } => {},
+        .UpdateLiveEpochStats { .. } => {},
+        .EpochBoundaryPruneAnalyze { .. } => {},
+        .ForgedBlockCommit { ack, .. } => std.sync.Sink.release(move ack),
+        .FlushSync { ack } => std.sync.Sink.release(move ack),
+        .Shutdown { ack } => std.sync.Sink.release(move ack),
+    }
+}
+
+pub linear struct SqliteWriterHandle {
+    pub sink: std.sync.Sink<SqliteWriterMsg>,
+    pub failed: std.sync.Shared<std.sync.Atomic<u64>>,
+    pub cpu_ns: std.sync.Shared<std.sync.Atomic<u64>>,
+}
+
+pub fn create_sqlite_writer(
+    cap: u64 = SQLITE_WRITER_QUEUE_CAP,
+) -> (
+    SqliteWriterHandle,
+    std.sync.Channel<SqliteWriterMsg>,
+    std.sync.Shared<std.sync.Atomic<u64>>,
+    std.sync.Shared<std.sync.Atomic<u64>>,
+) {
+    let eff_cap = if cap == 0u64 { SQLITE_WRITER_QUEUE_CAP } else { cap }
+    let ch = std.sync.Channel.new<SqliteWriterMsg>(eff_cap)
+    let failed = std.sync.Shared.new(std.sync.Atomic.new(0u64))
+    let cpu_ns = std.sync.Shared.new(std.sync.Atomic.new(0u64))
+    let handle = SqliteWriterHandle {
+        sink: ch.sink(),
+        failed: failed.share(),
+        cpu_ns: cpu_ns.share(),
+    }
+    (move handle, move ch, move failed, move cpu_ns)
+}
+
+pub fn SqliteWriterHandle.is_failed(h: SqliteWriterHandle) -> bool {
+    h.failed.with(|a| a.load(.Acquire) != 0u64)
+}
+
+pub fn SqliteWriterHandle.writer_cpu_ns(h: SqliteWriterHandle) -> u64 {
+    h.cpu_ns.with(|a| a.load(.Acquire))
+}
+
+priv fn SqliteWriterHandle.send_msg(h: SqliteWriterHandle, move msg: SqliteWriterMsg) -> bool {
+    match h.sink.send(move msg) {
+        .Ok(()) => true,
+        .Err(.Full { item }) => {
+            item.drop_quiet()
+            false
+        }
+        .Err(.Closed { item }) => {
+            item.drop_quiet()
+            false
+        }
+    }
+}
+
+pub fn SqliteWriterHandle.enqueue_commit_batch(
+    h: SqliteWriterHandle,
+    move batch: SqliteReplayBatch,
+) -> Result<(), str> {
+    if h.is_failed() {
+        return .Err("sqlite writer latched failure")
+    }
+    if batch.is_empty() {
+        return .Ok(())
+    }
+    if !h.send_msg(.CommitBatch { batch }) {
+        return .Err("sqlite writer channel closed")
+    }
+    .Ok(())
+}
+
+pub fn SqliteWriterHandle.enqueue_update_live_epoch_stats(
+    h: SqliteWriterHandle,
+    epoch: u64,
+    output_lovelace: u64,
+    fees_lovelace: u64,
+) -> Result<(), str> {
+    if h.is_failed() {
+        return .Err("sqlite writer latched failure")
+    }
+    if !h.send_msg(.UpdateLiveEpochStats { epoch, output_lovelace, fees_lovelace }) {
+        return .Err("sqlite writer channel closed")
+    }
+    .Ok(())
+}
+
+pub fn SqliteWriterHandle.enqueue_epoch_boundary_prune_analyze(
+    h: SqliteWriterHandle,
+    history_mode: aorta_types.HistoryMode,
+    slot_raw: u64,
+) -> Result<(), str> {
+    if h.is_failed() {
+        return .Err("sqlite writer latched failure")
+    }
+    if !h.send_msg(.EpochBoundaryPruneAnalyze { history_mode, slot_raw }) {
+        return .Err("sqlite writer channel closed")
+    }
+    .Ok(())
+}
+
+pub fn SqliteWriterHandle.forged_block_commit(
+    h: SqliteWriterHandle,
+    move batch: SqliteReplayBatch,
+) -> Result<(), str> {
+    let ack_ch = std.sync.Channel.new<Result<(), str>>(1u64)
+    defer std.sync.Channel.release(move ack_ch)
+    if !h.send_msg(.ForgedBlockCommit { batch, ack: ack_ch.sink() }) {
+        return .Err("sqlite writer channel closed")
+    }
+    try {
+        ack_ch.recv()?
+    } catch {
+        std.sync.ChannelClosed => .Err("sqlite writer closed before forged commit ack"),
+    }
+}
+
+pub fn SqliteWriterHandle.flush_sync(h: SqliteWriterHandle) -> Result<(), str> {
+    let ack_ch = std.sync.Channel.new<Result<(), str>>(1u64)
+    defer std.sync.Channel.release(move ack_ch)
+    if !h.send_msg(.FlushSync { ack: ack_ch.sink() }) {
+        return .Err("sqlite writer channel closed")
+    }
+    try {
+        ack_ch.recv()?
+    } catch {
+        std.sync.ChannelClosed => .Err("sqlite writer closed before flush ack"),
+    }
+}
+
+pub fn SqliteWriterHandle.shutdown(h: SqliteWriterHandle) -> Result<(), str> {
+    let ack_ch = std.sync.Channel.new<Result<(), str>>(1u64)
+    defer std.sync.Channel.release(move ack_ch)
+    if !h.send_msg(.Shutdown { ack: ack_ch.sink() }) {
+        return .Err("sqlite writer already closed")
+    }
+    try {
+        ack_ch.recv()?
+    } catch {
+        std.sync.ChannelClosed => .Err("sqlite writer closed before shutdown ack"),
+    }
+}
+
+pub fn SqliteWriterHandle.release(move h: SqliteWriterHandle) {
+    let SqliteWriterHandle { sink, failed, cpu_ns } = move h
+    std.sync.Sink.close(sink)
+    std.sync.Sink.release(move sink)
+    failed.release()
+    cpu_ns.release()
+}
+
+pub fn sqlite_writer_loop(
+    ch: std.sync.Channel<SqliteWriterMsg>,
+    failed: std.sync.Shared<std.sync.Atomic<u64>>,
+    cpu_ns: std.sync.Shared<std.sync.Atomic<u64>>,
+) needs { sql.Db, std.sys.Clock } {
+    let writer_failed: bool = false
+    let latched_err: str = ""
+    loop {
+        let msg_res: Result<SqliteWriterMsg, std.sync.ChannelClosed> = try {
+            .Ok(ch.recv()?)
+        } catch {
+            err => .Err(err),
+        }
+        let .Ok(msg) = move msg_res else {
+            break
+        }
+        let t0: u64 = std.sys.Clock.now()
+        let should_exit: bool = match move msg {
+            .CommitBatch { batch } => {
+                if !writer_failed {
+                    let w_res: Result<u64, sql.Error> = try {
+                        .Ok(sqlite_index_commit_batch(batch)?)
+                    } catch {
+                        err => .Err(err),
+                    }
+                    if w_res is .Err(err) {
+                        writer_failed = true
+                        latched_err = "${err}"
+                        failed.with(|a| a.store(1u64, .Release))
+                    }
+                }
+                false
+            },
+            .UpdateLiveEpochStats { epoch, output_lovelace, fees_lovelace } => {
+                if !writer_failed {
+                    let u_res: Result<(), sql.Error> = try {
+                        sqlite_index_update_live_epoch_output_fees(epoch, output_lovelace, fees_lovelace)?
+                        .Ok(())
+                    } catch {
+                        err => .Err(err),
+                    }
+                    if u_res is .Err(err) {
+                        writer_failed = true
+                        latched_err = "${err}"
+                        failed.with(|a| a.store(1u64, .Release))
+                    }
+                }
+                false
+            },
+            .EpochBoundaryPruneAnalyze { history_mode, slot_raw } => {
+                if !writer_failed {
+                    let p_res: Result<(), sql.Error> = try {
+                        let _ = sqlite_index_prune_before_slot(history_mode, slot_raw)?
+                        sqlite_index_post_epoch_analyze()?
+                        .Ok(())
+                    } catch {
+                        err => .Err(err),
+                    }
+                    if p_res is .Err(err) {
+                        writer_failed = true
+                        latched_err = "${err}"
+                        failed.with(|a| a.store(1u64, .Release))
+                    }
+                }
+                false
+            },
+            .ForgedBlockCommit { batch, ack } => {
+                let reply: Result<(), str> = if writer_failed {
+                    .Err(latched_err.clone())
+                } else {
+                    let w_res: Result<u64, sql.Error> = try {
+                        .Ok(sqlite_index_commit_batch(batch)?)
+                    } catch {
+                        err => .Err(err),
+                    }
+                    match w_res {
+                        .Ok(_) => .Ok(()),
+                        .Err(err) => {
+                            writer_failed = true
+                            latched_err = "${err}"
+                            failed.with(|a| a.store(1u64, .Release))
+                            .Err(latched_err.clone())
+                        },
+                    }
+                }
+                let _ = ack.send(reply)
+                std.sync.Sink.release(move ack)
+                false
+            },
+            .FlushSync { ack } => {
+                let reply: Result<(), str> = if writer_failed {
+                    .Err(latched_err.clone())
+                } else {
+                    .Ok(())
+                }
+                let _ = ack.send(reply)
+                std.sync.Sink.release(move ack)
+                false
+            },
+            .Shutdown { ack } => {
+                let reply: Result<(), str> = if writer_failed {
+                    .Err(latched_err.clone())
+                } else {
+                    .Ok(())
+                }
+                let _ = ack.send(reply)
+                std.sync.Sink.release(move ack)
+                true
+            },
+        }
+        let dt = std.sys.Clock.now() - t0
+        let _ = cpu_ns.with(|a| a.fetch_add(dt, .Relaxed))
+        if should_exit {
+            break
+        }
+    }
+}

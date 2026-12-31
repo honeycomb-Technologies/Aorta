@@ -51,6 +51,21 @@ pub linear struct SortedBaseWriter {
     priv idx_buf: std.bytes.Bytes,
 }
 
+priv struct CachedSortedBlock {
+    pub block_buf: Vec<u8>,
+    pub entry_cnt: u64,
+    pub ref_bit: bool,
+}
+
+priv struct SortedBaseBlockCache {
+    pub cap_blocks: u64,
+    pub blocks: std.Map<u64, CachedSortedBlock>,
+    pub ring: Vec<u64>,
+    pub hand: u64,
+    pub hits: u64 = 0u64,
+    pub misses: u64 = 0u64,
+}
+
 pub linear struct SortedBaseReader {
     priv meta: SortedBaseMeta,
     priv stride: u64,
@@ -58,6 +73,7 @@ pub linear struct SortedBaseReader {
     priv idx_records: Vec<u8>,
     priv idx_fd: std.os.Fd,
     priv dat_fd: std.os.Fd,
+    priv block_cache: Option<std.sync.Shared<std.sync.Mutex<SortedBaseBlockCache>>> = .None,
 }
 
 pub struct SortedBaseCursor {
@@ -567,14 +583,22 @@ pub fn SortedBaseReader.open_opt(
     dir: str,
     stem: str,
 ) -> Option<SortedBaseReader> needs { std.sys.Fs } fails { StorageError } {
-    SortedBaseReader.open_opt_with_max_index_bytes(dir, stem, BASE_SPARSE_INDEX_MAX_BYTES)?
+    SortedBaseReader.open_opt_with_options(dir, stem, BASE_SPARSE_INDEX_MAX_BYTES, 0u64)?
 }
 
 pub fn SortedBaseReader.open_read_only(
     dir: str,
     stem: str,
 ) -> Option<SortedBaseReader> needs { std.sys.Fs } fails { StorageError } {
-    SortedBaseReader.open_opt_with_max_index_bytes(dir, stem, BASE_SPARSE_INDEX_MAX_BYTES)?
+    SortedBaseReader.open_opt_with_options(dir, stem, BASE_SPARSE_INDEX_MAX_BYTES, 0u64)?
+}
+
+pub fn SortedBaseReader.open_read_only_with_cache(
+    dir: str,
+    stem: str,
+    cache_blocks: u64,
+) -> Option<SortedBaseReader> needs { std.sys.Fs } fails { StorageError } {
+    SortedBaseReader.open_opt_with_options(dir, stem, BASE_SPARSE_INDEX_MAX_BYTES, cache_blocks)?
 }
 
 pub fn SortedBaseReader.open_gen_opt(
@@ -587,13 +611,22 @@ pub fn SortedBaseReader.open_gen_opt(
     } else {
         "${base_stem}_g${gen}"
     }
-    SortedBaseReader.open_opt_with_max_index_bytes(dir, stem, BASE_SPARSE_INDEX_MAX_BYTES)?
+    SortedBaseReader.open_opt_with_options(dir, stem, BASE_SPARSE_INDEX_MAX_BYTES, 0u64)?
 }
 
 pub fn SortedBaseReader.open_opt_with_max_index_bytes(
     dir: str,
     stem: str,
     max_idx_bytes: u64,
+) -> Option<SortedBaseReader> needs { std.sys.Fs } fails { StorageError } {
+    SortedBaseReader.open_opt_with_options(dir, stem, max_idx_bytes, 0u64)?
+}
+
+pub fn SortedBaseReader.open_opt_with_options(
+    dir: str,
+    stem: str,
+    max_idx_bytes: u64,
+    cache_blocks: u64,
 ) -> Option<SortedBaseReader> needs { std.sys.Fs } fails { StorageError } {
     let idx_path = base_idx_path(dir, stem)
     let idx_fd_opt: Option<std.os.Fd> = try {
@@ -741,6 +774,17 @@ pub fn SortedBaseReader.open_opt_with_max_index_bytes(
         fail err
     }
 
+    let block_cache: Option<std.sync.Shared<std.sync.Mutex<SortedBaseBlockCache>>> = if cache_blocks > 0u64 {
+        .Some(std.sync.Shared.new_mutex(SortedBaseBlockCache {
+            cap_blocks: cache_blocks,
+            blocks: std.Map.new(),
+            ring: Vec.with_capacity(cache_blocks),
+            hand: 0u64,
+        }))
+    } else {
+        .None
+    }
+
     .Some(SortedBaseReader {
         meta,
         stride,
@@ -748,6 +792,7 @@ pub fn SortedBaseReader.open_opt_with_max_index_bytes(
         idx_records,
         idx_fd,
         dat_fd,
+        block_cache,
     })
 }
 
@@ -791,6 +836,88 @@ pub fn read_sorted_base_meta_opt(
 pub fn SortedBaseReader.index_mem_bytes(r: SortedBaseReader) -> u64 { r.idx_records.len() }
 
 pub fn SortedBaseReader.sparse_step(r: SortedBaseReader) -> u64 { r.sparse_step }
+
+priv fn find_key_in_block_payload(
+    payload: [u8],
+    entry_cnt: u64,
+    klen: u64,
+    key: [u8],
+) -> Option<Vec<u8>> fails { StorageError } {
+    let pos: u64 = 0u64
+    for _ in 0u64..entry_cnt {
+        if pos + klen + 4u64 > payload.len() {
+            fail .CorruptChunk
+        }
+        let ek: [u8] = payload[pos..pos + klen]
+        let vlen: u64 = std.bytes.load_u32_be(payload, pos + klen).to_u64()
+        let vstart: u64 = pos + klen + 4u64
+        if vlen > payload.len() - vstart {
+            fail .CorruptChunk
+        }
+        let c: i32 = cmp_key_slices(ek, key)
+        if c == 0i32 {
+            return .Some(clone_u8_vec(payload[vstart..vstart + vlen]))
+        }
+        if c > 0i32 {
+            return .None
+        }
+        pos = vstart + vlen
+    }
+    .None
+}
+
+priv fn block_cache_insert(
+    mut c: SortedBaseBlockCache,
+    block_offset: u64,
+    move block_buf: Vec<u8>,
+    entry_cnt: u64,
+) {
+    if c.cap_blocks == 0u64 || c.blocks.contains(block_offset) {
+        return
+    }
+    if c.ring.len() < c.cap_blocks {
+        c.ring.push(block_offset)
+        c.blocks.insert(block_offset, CachedSortedBlock {
+            block_buf,
+            entry_cnt,
+            ref_bit: true,
+        })
+        return
+    }
+    let cap: u64 = c.ring.len()
+    let victim: u64 = 0u64
+    loop {
+        let cand_off: u64 = c.ring[c.hand]
+        let keep_looking: bool = match c.blocks.get_view(cand_off) {
+            .Some(entry) => entry.ref_bit,
+            .None => false,
+        }
+        if keep_looking {
+            let _ = c.blocks.modify(cand_off, |mut entry| {
+                entry.ref_bit = false
+            })
+            c.hand = (c.hand + 1u64) % cap
+        } else {
+            victim = cand_off
+            break
+        }
+    }
+    let _ = c.blocks.remove(victim)
+    c.ring[c.hand] = block_offset
+    c.hand = (c.hand + 1u64) % cap
+    c.blocks.insert(block_offset, CachedSortedBlock {
+        block_buf,
+        entry_cnt,
+        ref_bit: true,
+    })
+}
+
+pub fn SortedBaseReader.cache_stats(r: SortedBaseReader) -> (u64, u64) {
+    match r.block_cache {
+        .Some(bc) => bc.with_mutex(|c| (c.hits, c.misses)),
+        .None => (0u64, 0u64),
+    }
+}
 
 pub fn SortedBaseReader.get(
     r: SortedBaseReader,
@@ -865,30 +992,44 @@ pub fn SortedBaseReader.get(
         }
     }
 
+    if r.block_cache is .Some(bc) {
+        let hit_res: Option<Result<Option<Vec<u8>>, StorageError>> = bc.with_mutex(|mut c| {
+            let hit: bool = match c.blocks.get_view(block_offset) {
+                .Some(entry) => {
+                    let payload: [u8] = entry.block_buf.view_of()[BASE_BLOCK_HEADER_LEN..entry.block_buf.len()]
+                    let found_res: Result<Option<Vec<u8>>, StorageError> = try {
+                        Result.Ok(find_key_in_block_payload(payload, entry.entry_cnt, klen, key)?)
+                    } catch {
+                        err => Result.Err(err),
+                    }
+                    c.hits += 1u64
+                    let _ = c.blocks.modify(block_offset, |mut e| {
+                        e.ref_bit = true
+                    })
+                    return .Some(found_res)
+                },
+                .None => false,
+            }
+            if !hit {
+                c.misses += 1u64
+            }
+            .None
+        })
+        if hit_res is .Some(res) {
+            return res?
+        }
+        let (block_buf, entry_cnt) = base_read_verified_block(r.dat_fd, block_offset, block_total_len)?
+        let payload: [u8] = block_buf.view_of()[BASE_BLOCK_HEADER_LEN..block_total_len]
+        let out_opt = find_key_in_block_payload(payload, entry_cnt, klen, key)?
+        bc.with_mutex(|mut c| {
+            block_cache_insert(mut c, block_offset, move block_buf, entry_cnt)
+        })
+        return out_opt
+    }
+
     let (block_buf, entry_cnt) = base_read_verified_block(r.dat_fd, block_offset, block_total_len)?
     let payload: [u8] = block_buf.view_of()[BASE_BLOCK_HEADER_LEN..block_total_len]
-
-    let pos: u64 = 0u64
-    for _ in 0u64..entry_cnt {
-        if pos + klen + 4u64 > payload.len() {
-            fail .CorruptChunk
-        }
-        let ek: [u8] = payload[pos..pos + klen]
-        let vlen: u64 = std.bytes.load_u32_be(payload, pos + klen).to_u64()
-        let vstart: u64 = pos + klen + 4u64
-        if vlen > payload.len() - vstart {
-            fail .CorruptChunk
-        }
-        let c: i32 = cmp_key_slices(ek, key)
-        if c == 0i32 {
-            return .Some(clone_u8_vec(payload[vstart..vstart + vlen]))
-        }
-        if c > 0i32 {
-            return .None
-        }
-        pos = vstart + vlen
-    }
-    .None
+    find_key_in_block_payload(payload, entry_cnt, klen, key)?
 }
 
 pub fn SortedBaseReader.contains(
@@ -1096,7 +1237,10 @@ pub fn SortedBaseCursor.next(
 }
 
 pub fn SortedBaseReader.close(move r: SortedBaseReader) needs { std.sys.Fs } fails { StorageError } {
-    let SortedBaseReader { meta: _, stride: _, sparse_step: _, idx_records: _, idx_fd, dat_fd } = move r
+    let SortedBaseReader { meta: _, stride: _, sparse_step: _, idx_records: _, idx_fd, dat_fd, block_cache } = move r
+    if move block_cache is .Some(bc) {
+        std.sync.Shared.release_mutex(move bc)
+    }
     let dat_res: Result<(), std.sys.IoError> = try {
         std.sys.Fs.close(move dat_fd)?
         Result.Ok(())
@@ -1115,7 +1259,10 @@ pub fn SortedBaseReader.close(move r: SortedBaseReader) needs { std.sys.Fs } fai
 }
 
 pub fn SortedBaseReader.close_quiet(move r: SortedBaseReader) needs { std.sys.Fs } {
-    let SortedBaseReader { meta: _, stride: _, sparse_step: _, idx_records: _, idx_fd, dat_fd } = move r
+    let SortedBaseReader { meta: _, stride: _, sparse_step: _, idx_records: _, idx_fd, dat_fd, block_cache } = move r
+    if move block_cache is .Some(bc) {
+        std.sync.Shared.release_mutex(move bc)
+    }
     let _ = (try std.sys.Fs.close(move dat_fd)).ok()
     let _ = (try std.sys.Fs.close(move idx_fd)).ok()
 }
