@@ -36,6 +36,246 @@ priv struct PeerRuntimeShared {
     pub burst_peers: std.sync.Shared<std.sync.Mutex<BurstPeerState>>,
 }
 
+priv fn extract_block_leios_meta(blk_wire: [u8]) -> (bool, Option<(u64, aorta_types.Hash32, u64)>) {
+    let env_res: Result<aorta_codec.EraBlockEnvelope, aorta_types.CodecError> = try {
+        Result.Ok(aorta_codec.EraBlockEnvelope.decode(blk_wire)?)
+    } catch {
+        err => Result.Err(err),
+    }
+    let .Ok(env) = env_res else {
+        return (false, .None)
+    }
+    if env.era != .Dijkstra {
+        return (false, .None)
+    }
+    let blk_res: Result<aorta_codec.EraBlock, aorta_types.CodecError> = try {
+        Result.Ok(aorta_codec.EraBlock.decode_from_envelope(env)?)
+    } catch {
+        err => Result.Err(err),
+    }
+    let .Ok(eblk) = blk_res else {
+        return (false, .None)
+    }
+    match eblk {
+        .PostByron { block, .. } => {
+            let ann_opt: Option<(u64, aorta_types.Hash32, u64)> = match block.header.body.eb_references_announcement {
+                .Some(ann) => .Some((block.header.body.slot.raw, ann.eb_hash, ann.eb_size)),
+                .None => .None,
+            }
+            (block.leios_certificate.is_some(), ann_opt)
+        }
+        .PqDijkstra(pq) => {
+            let ann_opt: Option<(u64, aorta_types.Hash32, u64)> = match pq.header.body.eb_references_announcement {
+                .Some(ann) => .Some((pq.header.body.slot.raw, ann.eb_hash, ann.eb_size)),
+                .None => .None,
+            }
+            (pq.leios_certificate.is_some(), ann_opt)
+        }
+        .ByronEbb(_) | .ByronMain(_) => (false, .None),
+    }
+}
+
+priv fn queue_leios_tx_chunks(
+    mut lf_cli: aorta_net.LeiosFetchClientSession,
+    mut bearer: aorta_net.MuxBearer,
+    mut pending_leios_fetches: Vec<PendingLeiosFetch>,
+    eb_slot: u64,
+    eb_hash: aorta_types.Hash32,
+    refs: aorta_codec.DijkstraEbReferences,
+    missing: [u64],
+) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let chunks = chunk_leios_tx_indices(refs, missing, LEIOS_TXS_REQ_MAX_BYTES)
+    let pt = aorta_ouroboros.LeiosPoint {
+        slot: aorta_types.SlotNo { raw: eb_slot },
+        hash: eb_hash,
+    }
+    for ch in chunks {
+        if pending_leios_fetches.len() >= aorta_ouroboros.LEIOS_FETCH_PIPELINE_DEPTH
+            || lf_cli.in_flight >= aorta_ouroboros.LEIOS_FETCH_PIPELINE_DEPTH
+        {
+            break
+        }
+        let bmp_res: Result<aorta_ouroboros.TxsBitmap, aorta_types.CodecError> = try {
+            Result.Ok(aorta_ouroboros.TxsBitmap.from_indices(ch.view_of())?)
+        } catch {
+            err => Result.Err(err),
+        }
+        if move bmp_res is .Ok(bmp) {
+            let tx_req_res: Result<(), aorta_net.NetError> = try {
+                lf_cli.send_block_txs_request(mut bearer, pt, move bmp)?
+                Result.Ok(())
+            } catch {
+                err => Result.Err(err),
+            }
+            if tx_req_res is .Err(_) {
+                return false
+            }
+            pending_leios_fetches.push(.WantTxs {
+                slot: eb_slot,
+                eb_hash,
+                indices: ch.clone(),
+            })
+        }
+    }
+    true
+}
+
+priv fn drain_pending_leios_fetches(
+    mut lf_cli: aorta_net.LeiosFetchClientSession,
+    mut bearer: aorta_net.MuxBearer,
+    mut pending_leios_fetches: Vec<PendingLeiosFetch>,
+    rpc_sink: std.sync.Sink<NodeCommand>,
+) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+    while !pending_leios_fetches.is_empty() {
+        let resp_res: Result<aorta_net.LeiosFetchResponse, aorta_net.NetError> = try {
+            Result.Ok(lf_cli.recv_response(mut bearer)?)
+        } catch {
+            err => Result.Err(err),
+        }
+        let .Ok(lf_resp) = move resp_res else {
+            return false
+        }
+        let next_pending: PendingLeiosFetch = match pending_leios_fetches[0u64] {
+            .WantBlock { slot: ps_s, eb_hash: ph, eb_size: pz } => {
+                .WantBlock { slot: ps_s, eb_hash: ph, eb_size: pz }
+            }
+            .WantTxs { slot: ps_s, eb_hash: ph, indices: pidx } => {
+                .WantTxs { slot: ps_s, eb_hash: ph, indices: pidx.clone() }
+            }
+        }
+        let rem_pending: Vec<PendingLeiosFetch> = Vec.with_capacity(pending_leios_fetches.len() - 1u64)
+        for pi in 1u64..pending_leios_fetches.len() {
+            match pending_leios_fetches[pi] {
+                .WantBlock { slot: ps_s, eb_hash: ph, eb_size: pz } => {
+                    rem_pending.push(.WantBlock { slot: ps_s, eb_hash: ph, eb_size: pz })
+                }
+                .WantTxs { slot: ps_s, eb_hash: ph, indices: pidx } => {
+                    rem_pending.push(.WantTxs { slot: ps_s, eb_hash: ph, indices: pidx.clone() })
+                }
+            }
+        }
+        pending_leios_fetches = move rem_pending
+        match (move next_pending, move lf_resp) {
+            (.WantBlock { slot: eb_slot, eb_hash, eb_size }, .Block { eb_references_cbor }) => {
+                let _ = rpc_call_opt(
+                    rpc_sink,
+                    eb_references_cbor,
+                    |move rr, move reply| .StoreLeiosEbRefs {
+                        slot: eb_slot,
+                        eb_hash,
+                        expected_eb_size: eb_size,
+                        raw_refs: rr,
+                        reply,
+                    },
+                )
+            }
+            (.WantTxs { slot: eb_slot, eb_hash, indices }, .BlockTxs { txs_cbor }) => {
+                if rpc_get_leios_eb_refs(rpc_sink, eb_hash) is .Some(raw_refs) {
+                    if (try aorta_codec.DijkstraEbReferences.decode(raw_refs.view_of())) is .Ok(refs) {
+                        if verify_eb_tx_wires_off_core(refs, indices.view_of(), txs_cbor.view_of()) is .Some((tx_ids, _)) {
+                            let _ = rpc_store_verified_leios_tx_batch(rpc_sink, eb_slot, eb_hash, move tx_ids, move txs_cbor)
+                        }
+                    }
+                }
+            }
+            _ => return false,
+        }
+    }
+    true
+}
+
+priv fn fetch_leios_eb_on_demand(
+    mut lf_cli: aorta_net.LeiosFetchClientSession,
+    mut bearer: aorta_net.MuxBearer,
+    mut pending_leios_fetches: Vec<PendingLeiosFetch>,
+    rpc_sink: std.sync.Sink<NodeCommand>,
+    leios_feed: std.sync.Shared<std.sync.Mutex<LeiosRelayFeed>>,
+    eb_slot: u64,
+    eb_hash: aorta_types.Hash32,
+    eb_size: u64,
+) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+    if rpc_has_complete_leios_eb(rpc_sink, eb_hash) {
+        return true
+    }
+    if !drain_pending_leios_fetches(mut lf_cli, mut bearer, mut pending_leios_fetches, rpc_sink) {
+        return false
+    }
+    let pt = aorta_ouroboros.LeiosPoint {
+        slot: aorta_types.SlotNo { raw: eb_slot },
+        hash: eb_hash,
+    }
+    let raw_refs: Vec<u8> = match rpc_get_leios_eb_refs(rpc_sink, eb_hash) {
+        .Some(rr) => rr,
+        .None => {
+            let req_res: Result<Vec<u8>, aorta_net.NetError> = try {
+                Result.Ok(lf_cli.request_block(mut bearer, pt)?)
+            } catch {
+                err => Result.Err(err),
+            }
+            let .Ok(rr) = move req_res else {
+                return false
+            }
+            rr
+        }
+    }
+    let refs_res: Result<aorta_codec.DijkstraEbReferences, aorta_types.CodecError> = try {
+        Result.Ok(aorta_codec.DijkstraEbReferences.decode(raw_refs.view_of())?)
+    } catch {
+        err => Result.Err(err),
+    }
+    let .Ok(refs) = refs_res else {
+        return false
+    }
+    if refs.eb_hash() != eb_hash || refs.eb_size() != eb_size {
+        return false
+    }
+    let .Some(missing) = rpc_call_opt(
+        rpc_sink,
+        raw_refs,
+        |move rr, move reply| .StoreLeiosEbRefs {
+            slot: eb_slot,
+            eb_hash,
+            expected_eb_size: eb_size,
+            raw_refs: rr,
+            reply,
+        },
+    ) else {
+        return false
+    }
+    leios_feed.with_mutex(|mut f| f.push_block_offer(eb_slot, eb_hash, eb_size))
+    if !missing.is_empty() {
+        let chunks = chunk_leios_tx_indices(refs, missing.view_of(), LEIOS_TXS_REQ_MAX_BYTES)
+        for ch in chunks {
+            let bmp_res: Result<aorta_ouroboros.TxsBitmap, aorta_types.CodecError> = try {
+                Result.Ok(aorta_ouroboros.TxsBitmap.from_indices(ch.view_of())?)
+            } catch {
+                err => Result.Err(err),
+            }
+            let .Ok(bmp) = move bmp_res else {
+                return false
+            }
+            let txs_res: Result<Vec<Vec<u8>>, aorta_net.NetError> = try {
+                Result.Ok(lf_cli.request_block_txs(mut bearer, pt, move bmp)?)
+            } catch {
+                err => Result.Err(err),
+            }
+            let .Ok(txs_cbor) = move txs_res else {
+                return false
+            }
+            let .Some((tx_ids, _)) = verify_eb_tx_wires_off_core(refs, ch.view_of(), txs_cbor.view_of()) else {
+                return false
+            }
+            let .Some(store_rep) = rpc_store_verified_leios_tx_batch(rpc_sink, eb_slot, eb_hash, move tx_ids, move txs_cbor) else {
+                return false
+            }
+            if !store_rep.stored_ok {
+                return false
+            }
+        }
+    }
+    rpc_has_complete_leios_eb(rpc_sink, eb_hash)
+}
+
 priv fn peer_runtime_shared_share(p: PeerRuntimeShared) -> PeerRuntimeShared {
     PeerRuntimeShared {
         magic: p.magic,
@@ -1202,29 +1442,23 @@ priv fn run_peer_session(
                     .BlockTxsOffer { point } => {
                         ps.metrics.with_mutex(|mut m| { let _ = m.leios_announcements_received_total.fetch_add(1u64, .Relaxed) })
                         if rpc_get_leios_eb_refs(ps.rpc_sink, point.hash) is .Some(raw_refs) {
-                            if missing_tx_indices_from_refs_wire(raw_refs.view_of()) is .Some((_, missing)) {
-                                if !missing.is_empty() && pending_leios_fetches.len() < aorta_ouroboros.LEIOS_FETCH_PIPELINE_DEPTH && sess.leios_fetch.in_flight < aorta_ouroboros.LEIOS_FETCH_PIPELINE_DEPTH {
-                                    let bmp_res: Result<aorta_ouroboros.TxsBitmap, aorta_types.CodecError> = try {
-                                        Result.Ok(aorta_ouroboros.TxsBitmap.from_indices(missing.view_of())?)
-                                    } catch {
-                                        err => Result.Err(err),
-                                    }
-                                    if bmp_res is .Ok(bmp) {
-                                        let tx_req_res: Result<(), aorta_net.NetError> = try {
-                                            sess.leios_fetch.send_block_txs_request(mut bearer, point, move bmp)?
-                                            Result.Ok(())
-                                        } catch {
-                                            err => Result.Err(err),
-                                        }
-                                        if tx_req_res is .Err(_) {
-                                            leios_client_failed = true
-                                            break
-                                        }
-                                        pending_leios_fetches.push(.WantTxs {
-                                            slot: point.slot.raw,
-                                            eb_hash: point.hash,
-                                            indices: missing,
-                                        })
+                            if (try aorta_codec.DijkstraEbReferences.decode(raw_refs.view_of())) is .Ok(refs) {
+                                let all_idxs: Vec<u64> = Vec.with_capacity(refs.entries.len())
+                                for ti in 0u64..refs.entries.len() {
+                                    all_idxs.push(ti)
+                                }
+                                if !all_idxs.is_empty() {
+                                    if !queue_leios_tx_chunks(
+                                        mut sess.leios_fetch,
+                                        mut bearer,
+                                        mut pending_leios_fetches,
+                                        point.slot.raw,
+                                        point.hash,
+                                        refs,
+                                        all_idxs.view_of(),
+                                    ) {
+                                        leios_client_failed = true
+                                        break
                                     }
                                 }
                             }
@@ -1344,32 +1578,25 @@ priv fn run_peer_session(
                                     break
                                 }
                             }
-                        } else if pending_leios_fetches.len() < aorta_ouroboros.LEIOS_FETCH_PIPELINE_DEPTH && sess.leios_fetch.in_flight < aorta_ouroboros.LEIOS_FETCH_PIPELINE_DEPTH {
-                            let bmp_res: Result<aorta_ouroboros.TxsBitmap, aorta_types.CodecError> = try {
-                                Result.Ok(aorta_ouroboros.TxsBitmap.from_indices(missing.view_of())?)
+                        } else {
+                            let refs_res: Result<aorta_codec.DijkstraEbReferences, aorta_types.CodecError> = try {
+                                Result.Ok(aorta_codec.DijkstraEbReferences.decode(raw_refs_copy.view_of())?)
                             } catch {
                                 err => Result.Err(err),
                             }
-                            if move bmp_res is .Ok(bmp) {
-                                let pt = aorta_ouroboros.LeiosPoint {
-                                    slot: aorta_types.SlotNo { raw: eb_slot },
-                                    hash: eb_hash,
-                                }
-                                let tx_req_res: Result<(), aorta_net.NetError> = try {
-                                    sess.leios_fetch.send_block_txs_request(mut bearer, pt, move bmp)?
-                                    Result.Ok(())
-                                } catch {
-                                    err => Result.Err(err),
-                                }
-                                if tx_req_res is .Err(_) {
+                            if refs_res is .Ok(refs) {
+                                if !queue_leios_tx_chunks(
+                                    mut sess.leios_fetch,
+                                    mut bearer,
+                                    mut pending_leios_fetches,
+                                    eb_slot,
+                                    eb_hash,
+                                    refs,
+                                    missing.view_of(),
+                                ) {
                                     leios_client_failed = true
                                     break
                                 }
-                                pending_leios_fetches.push(.WantTxs {
-                                    slot: eb_slot,
-                                    eb_hash,
-                                    indices: missing,
-                                })
                             }
                         }
                     }
@@ -1840,6 +2067,36 @@ priv fn run_peer_session(
                         )
                         for bi in 0u64..blocks.len() {
                             let blk_wire = blocks[bi]
+                            let (has_cert, _) = extract_block_leios_meta(blk_wire.view_of())
+                            if has_cert {
+                                if !leios_active {
+                                    release_batch_claims(ps.recent_blocks, batch_pts.view_of(), bi)
+                                    break
+                                }
+                                let ann_info: Option<(u64, aorta_types.Hash32, u64, bool)> = if bi > 0u64 {
+                                    match extract_block_leios_meta(blocks[bi - 1u64].view_of()).1 {
+                                        .Some((es, eh, ez)) => .Some((es, eh, ez, false)),
+                                        .None => .None,
+                                    }
+                                } else {
+                                    rpc_get_pending_leios_eb(ps.cmd_sink)
+                                }
+                                if ann_info is .Some((eb_slot, eb_hash, eb_size, already_done)) && !already_done {
+                                    if !fetch_leios_eb_on_demand(
+                                        mut sess.leios_fetch,
+                                        mut bearer,
+                                        mut pending_leios_fetches,
+                                        ps.rpc_sink,
+                                        ps.leios_feed,
+                                        eb_slot,
+                                        eb_hash,
+                                        eb_size,
+                                    ) {
+                                        release_batch_claims(ps.recent_blocks, batch_pts.view_of(), bi)
+                                        break
+                                    }
+                                }
+                            }
                             let prep_item: Option<PreparedInboundBlock> = if bi < prepared_batch.len() {
                                 std.mem.replace(mut prepared_batch[bi], .None)
                             } else {
