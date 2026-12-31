@@ -19,7 +19,7 @@ See [SECURITY.md](SECURITY.md) for scope details and vulnerability reporting.
 Download the latest Linux x86_64 archive and checksum file from [GitHub Releases](https://github.com/honeycomb-Technologies/Aorta/releases), verify the SHA-256 hash, and extract `aorta`.
 
 ```sh
-ver=v0.2.22
+ver=v0.2.23
 pkg="aorta-${ver}-linux-x86_64"
 base="https://github.com/honeycomb-Technologies/Aorta/releases/download/${ver}"
 curl -fsSL "${base}/${pkg}.tar.gz" -o "${pkg}.tar.gz"
