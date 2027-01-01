@@ -693,30 +693,78 @@ priv fn flush_pending_sqlite_batch(
     mut pending_last_bno: u64,
     mut pending_tx_cnt: u64,
     mut cached_idx_stats: SqliteIndexStats,
+    mut idx_running: bool,
+    sql_writer: SqliteWriterHandle,
     active_core: NodeCore,
-) needs { sql.Db, std.sys.Clock, std.sys.Stdio } {
-    if pending_batch.is_empty() {
+) needs { std.sys.Clock, std.sys.Stdio } {
+    if !idx_running || pending_batch.is_empty() {
+        return ()
+    }
+    if sql_writer.is_failed() {
+        pending_batch.clear()
+        pending_last_slot = 0u64
+        pending_last_bno = 0u64
+        pending_tx_cnt = 0u64
+        idx_running = false
+        active_core.logger.warn("index", "SQLite async writer latched failure; disabling indexer", [])
         return ()
     }
     let committed_cnt: u64 = pending_batch.blocks.len()
     let batch_to_write = std.mem.replace(mut pending_batch, SqliteReplayBatch.new())
-    let w_res = try { sqlite_index_commit_batch(batch_to_write)? }
-    if w_res is .Err(werr) {
-        active_core.logger.warn("index", "SQLite block batch write failed", [kv_str("error", "${werr}")])
-    } else if cached_idx_stats.blocks == 0u64 || pending_last_bno > cached_idx_stats.tip_height {
-        cached_idx_stats.blocks += committed_cnt
-        cached_idx_stats.tip_height = pending_last_bno
-        cached_idx_stats.tip_slot = pending_last_slot
-        cached_idx_stats.txs += pending_tx_cnt
-    } else {
-        if (try { sqlite_index_stats()? }) is .Ok(st) {
-            cached_idx_stats = st
+    match sql_writer.enqueue_commit_batch(move batch_to_write) {
+        .Ok(()) => {
+            if cached_idx_stats.blocks == 0u64 || pending_last_bno > cached_idx_stats.tip_height {
+                cached_idx_stats.blocks += committed_cnt
+                cached_idx_stats.tip_height = pending_last_bno
+                cached_idx_stats.tip_slot = pending_last_slot
+                cached_idx_stats.txs += pending_tx_cnt
+            }
+            sync_metrics_from_index_stats(active_core.metrics, cached_idx_stats)
+        }
+        .Err(werr) => {
+            idx_running = false
+            active_core.logger.warn("index", "SQLite async block batch enqueue failed; disabling indexer", [kv_str("error", werr)])
         }
     }
     pending_last_slot = 0u64
     pending_last_bno = 0u64
     pending_tx_cnt = 0u64
-    sync_metrics_from_index_stats(active_core.metrics, cached_idx_stats)
+}
+
+priv fn barrier_flush_sqlite_writer(
+    mut pending_batch: SqliteReplayBatch,
+    mut pending_last_slot: u64,
+    mut pending_last_bno: u64,
+    mut pending_tx_cnt: u64,
+    mut cached_idx_stats: SqliteIndexStats,
+    mut idx_running: bool,
+    sql_writer: SqliteWriterHandle,
+    active_core: NodeCore,
+) -> bool needs { std.sys.Clock, std.sys.Stdio } {
+    if !idx_running {
+        return false
+    }
+    flush_pending_sqlite_batch(
+        mut pending_batch,
+        mut pending_last_slot,
+        mut pending_last_bno,
+        mut pending_tx_cnt,
+        mut cached_idx_stats,
+        mut idx_running,
+        sql_writer,
+        active_core,
+    )
+    if !idx_running {
+        return false
+    }
+    match sql_writer.flush_sync() {
+        .Ok(()) => true,
+        .Err(err) => {
+            idx_running = false
+            active_core.logger.warn("index", "SQLite async writer failed on flush barrier; disabling indexer", [kv_str("error", err)])
+            false
+        }
+    }
 }
 
 priv fn poll_pending_signals(
@@ -948,6 +996,7 @@ priv struct NodeActiveScopeContext {
     pub tuning: RuntimePowerTuning,
     pub burst_cfg: BurstSyncConfig,
     pub burst_peers: std.sync.Shared<std.sync.Mutex<BurstPeerState>>,
+    pub vrf_snapshot_shared: std.sync.Shared<std.sync.Mutex<Option<aorta_consensus.EpochVrfSnapshot>>>,
     pub logger: NodeLogger,
 }
 
@@ -966,6 +1015,7 @@ priv fn node_active_scope_ctx_release(move ctx: NodeActiveScopeContext) needs { 
         rpc_ch,
         root_metrics,
         burst_peers,
+        vrf_snapshot_shared,
         ..
     } = move ctx
     std.sync.Shared.release_mutex(move shared_peers)
@@ -976,6 +1026,7 @@ priv fn node_active_scope_ctx_release(move ctx: NodeActiveScopeContext) needs { 
     std.sync.Shared.release_mutex(move canon_tail)
     std.sync.Shared.release_mutex(move root_metrics)
     std.sync.Shared.release_mutex(move burst_peers)
+    std.sync.Shared.release_mutex(move vrf_snapshot_shared)
     std.sync.Channel.close_drain(move cmd_ch, |move c| c.drop_quiet())
     std.sync.Channel.close_drain(move rpc_ch, |move c| c.drop_quiet())
     std.sync.Channel.close_drain(move ntn_fd_ch, |move f| std.sys.Net.close_quiet(move f))
@@ -986,12 +1037,13 @@ priv fn node_active_scope_ctx_release(move ctx: NodeActiveScopeContext) needs { 
 priv fn dispatch_scope_rpc(
     move active_core: NodeCore,
     move rcmd: NodeCommand,
-    idx_running: bool,
+    mut idx_running: bool,
     mut pending_sql_batch: SqliteReplayBatch,
     mut pending_sql_last_slot: u64,
     mut pending_sql_last_bno: u64,
     mut pending_sql_tx_cnt: u64,
     mut cached_idx_stats: SqliteIndexStats,
+    sql_writer: SqliteWriterHandle,
 ) -> (NodeCore, bool) needs {
     std.sys.Fs,
     std.sys.Unix,
@@ -1006,33 +1058,45 @@ priv fn dispatch_scope_rpc(
     }
     match move rcmd {
         .LocalQuery { query_cbor, query_version, reply } => {
-            flush_pending_sqlite_batch(
+            let ready = barrier_flush_sqlite_writer(
                 mut pending_sql_batch,
                 mut pending_sql_last_slot,
                 mut pending_sql_last_bno,
                 mut pending_sql_tx_cnt,
                 mut cached_idx_stats,
+                mut idx_running,
+                sql_writer,
                 active_core,
             )
-            let resp = active_core.on_local_query_with_index_for_version(query_cbor.view_of(), query_version)
+            let resp = if ready {
+                active_core.on_local_query_with_index_for_version(query_cbor.view_of(), query_version)
+            } else {
+                active_core.on_local_query_for_version(query_cbor.view_of(), query_version)
+            }
             send_reply_quiet(move reply, move resp)
             (move active_core, true)
         }
         .LsqQueryPin { pin_id, query_cbor, query_version, reply } => {
-            flush_pending_sqlite_batch(
+            let ready = barrier_flush_sqlite_writer(
                 mut pending_sql_batch,
                 mut pending_sql_last_slot,
                 mut pending_sql_last_bno,
                 mut pending_sql_tx_cnt,
                 mut cached_idx_stats,
+                mut idx_running,
+                sql_writer,
                 active_core,
             )
-            let resp_opt = dispatch_lsq_query_pin_with_index(
-                mut active_core,
-                pin_id,
-                query_cbor.view_of(),
-                query_version,
-            )
+            let resp_opt = if ready {
+                dispatch_lsq_query_pin_with_index(
+                    mut active_core,
+                    pin_id,
+                    query_cbor.view_of(),
+                    query_version,
+                )
+            } else {
+                active_core.on_local_query_pin_for_version(pin_id, query_cbor.view_of(), query_version)
+            }
             send_reply_quiet(move reply, move resp_opt)
             (move active_core, true)
         }
@@ -1234,6 +1298,17 @@ priv fn run_node_active_scope(
         let pending_sql_last_slot: u64 = 0u64
         let pending_sql_last_bno: u64 = 0u64
         let pending_sql_tx_cnt: u64 = 0u64
+        let (sql_writer, w_ch, w_failed, w_cpu) = create_sqlite_writer(SQLITE_WRITER_QUEUE_CAP)
+        let start_sql_writer: bool = idx_running
+        let sql_writer_task = fork {
+            if start_sql_writer {
+                let wf = w_failed.share()
+                defer wf.release()
+                let wc = w_cpu.share()
+                defer wc.release()
+                sqlite_writer_loop(w_ch, wf, wc)
+            }
+        }
         let keep_loop: bool = true
 
         while keep_loop {
@@ -1250,12 +1325,13 @@ priv fn run_node_active_scope(
                         let (next_core, keep_running) = dispatch_scope_rpc(
                             move active_core,
                             move rcmd,
-                            idx_running,
+                            mut idx_running,
                             mut pending_sql_batch,
                             mut pending_sql_last_slot,
                             mut pending_sql_last_bno,
                             mut pending_sql_tx_cnt,
                             mut cached_idx_stats,
+                            sql_writer,
                         )
                         active_core = move next_core
                         if !keep_running {
@@ -1282,7 +1358,7 @@ priv fn run_node_active_scope(
                             while cur_wire_opt is .Some(cur_wire) {
                                 let prev_cseq: u64 = active_core.chain_db.ledger.chain_seq().raw
                                 let this_prep = std.mem.replace(mut cur_prep_opt, .None)
-                                let (ib_out, maybe_vote, pre_idx_opt) = active_core.on_prepared_inbound_block_with_leios_vote(cur_wire, move this_prep)
+                                let (ib_out, maybe_vote, pre_idx_opt) = active_core.on_prepared_inbound_block_with_leios_vote_parallel(cur_wire, move this_prep)
                                 if maybe_vote is .Some(v) {
                                     ctx.leios_feed.with_mutex(|mut f| f.push_vote(v.announcing_rb_hash, v.voter_id, v.vote_signature))
                                 }
@@ -1294,138 +1370,162 @@ priv fn run_node_active_scope(
                                         if idx_running {
                                             let adopted_cseq = active_core.chain_db.ledger.chain_seq().raw
                                             if rolled_back > 0u64 {
-                                                flush_pending_sqlite_batch(
+                                                if barrier_flush_sqlite_writer(
                                                     mut pending_sql_batch,
                                                     mut pending_sql_last_slot,
                                                     mut pending_sql_last_bno,
                                                     mut pending_sql_tx_cnt,
                                                     mut cached_idx_stats,
+                                                    mut idx_running,
+                                                    sql_writer,
                                                     active_core,
-                                                )
-                                                let anc_cseq: u64 = if prev_cseq >= rolled_back {
-                                                    prev_cseq - rolled_back
-                                                } else {
-                                                    0u64
+                                                ) {
+                                                    let anc_cseq: u64 = if prev_cseq >= rolled_back {
+                                                        prev_cseq - rolled_back
+                                                    } else {
+                                                        0u64
+                                                    }
+                                                    let rb_res: Result<(), sql.Error> = try {
+                                                        let _ = sqlite_index_rewind_to_chain_seq(anc_cseq)?
+                                                        sqlite_index_backfill_canonical_after(
+                                                            active_core,
+                                                            0u64,
+                                                            .None,
+                                                            ctx.expanded_enabled,
+                                                            .Some(anc_cseq),
+                                                            .Some(adopted_cseq),
+                                                        )?
+                                                        Result.Ok(())
+                                                    } catch {
+                                                        err => Result.Err(err),
+                                                    }
+                                                    if rb_res is .Err(rerr) {
+                                                        active_core.logger.warn("index", "SQLite rewind failed", [kv_str("error", "${rerr}")])
+                                                    }
                                                 }
-                                                let rb_res: Result<(), sql.Error> = try {
-                                                    let _ = sqlite_index_rewind_to_chain_seq(anc_cseq)?
-                                                    sqlite_index_backfill_canonical_after(
+                                            }
+                                            if idx_running {
+                                                let (prev_hex, tx_hashes, exp_opt): (str, Vec<str>, Option<ExpandedBlockPayload>) = match move pre_idx_opt {
+                                                    .Some(triple) => triple,
+                                                    .None => extract_index_fields_from_core(
                                                         active_core,
-                                                        0u64,
+                                                        header_hash,
                                                         .None,
                                                         ctx.expanded_enabled,
-                                                        .Some(anc_cseq),
-                                                        .Some(adopted_cseq),
-                                                    )?
-                                                    Result.Ok(())
-                                                } catch {
-                                                    err => Result.Err(err),
+                                                    ),
                                                 }
-                                                if rb_res is .Err(rerr) {
-                                                    active_core.logger.warn("index", "SQLite rewind failed", [kv_str("error", "${rerr}")])
-                                                }
-                                            }
-                                            let (prev_hex, tx_hashes, exp_opt): (str, Vec<str>, Option<ExpandedBlockPayload>) = match move pre_idx_opt {
-                                                .Some(triple) => triple,
-                                                .None => extract_index_fields_from_core(
+                                                let ep: u64 = epoch_no_for_slot(active_core.slot_clock, slot).raw
+                                                let tx_cnt = tx_hashes.len()
+                                                let (cs, bno_opt, is_ebb, cno, coff, blen) = lookup_block_loc_for_sqlite(
                                                     active_core,
                                                     header_hash,
-                                                    .None,
-                                                    ctx.expanded_enabled,
-                                                ),
-                                            }
-                                            let ep: u64 = epoch_no_for_slot(active_core.slot_clock, slot).raw
-                                            let tx_cnt = tx_hashes.len()
-                                            let (cs, bno_opt, is_ebb, cno, coff, blen) = lookup_block_loc_for_sqlite(
-                                                active_core,
-                                                header_hash,
-                                                adopted_cseq,
-                                                block_no.raw,
-                                                false,
-                                            )
-                                            let blk_hash_hex = header_hash.hex()
-                                            pending_sql_batch.push_block(SqliteBatchBlockRow {
-                                                chain_seq: cs,
-                                                block_no: bno_opt,
-                                                is_ebb,
-                                                slot: slot.raw,
-                                                epoch: ep,
-                                                hash_hex: blk_hash_hex.clone(),
-                                                prev_hash_hex: prev_hex,
-                                                tx_hashes,
-                                                forged: false,
-                                                adopted_unix_ms: wall_unix_ms(),
-                                                chunk_no: cno,
-                                                chunk_offset: coff,
-                                                block_len: blen,
-                                                expanded_opt: exp_opt,
-                                            })
-                                            if ctx.expanded_enabled {
-                                                if active_core.volatile_envelopes.get_view(header_hash) is .Some(raw_env) {
-                                                    if (try aorta_codec.EraBlockEnvelope.decode(raw_env.view_of())) is .Ok(env) {
-                                                        if (try aorta_codec.EraBlock.decode_from_envelope(env)) is .Ok(eblk) {
-                                                            extract_block_archive_rows(
-                                                                mut pending_sql_batch,
-                                                                eblk,
-                                                                cs,
-                                                                block_no.raw,
-                                                                slot.raw,
-                                                                ep,
-                                                                blk_hash_hex,
-                                                                active_core.last_spent_tx_outs.view_of(),
-                                                            )
+                                                    adopted_cseq,
+                                                    block_no.raw,
+                                                    false,
+                                                )
+                                                let blk_hash_hex = header_hash.hex()
+                                                pending_sql_batch.push_block(SqliteBatchBlockRow {
+                                                    chain_seq: cs,
+                                                    block_no: bno_opt,
+                                                    is_ebb,
+                                                    slot: slot.raw,
+                                                    epoch: ep,
+                                                    hash_hex: blk_hash_hex.clone(),
+                                                    prev_hash_hex: prev_hex,
+                                                    tx_hashes,
+                                                    forged: false,
+                                                    adopted_unix_ms: wall_unix_ms(),
+                                                    chunk_no: cno,
+                                                    chunk_offset: coff,
+                                                    block_len: blen,
+                                                    expanded_opt: exp_opt,
+                                                })
+                                                if ctx.expanded_enabled {
+                                                    if active_core.volatile_envelopes.get_view(header_hash) is .Some(raw_env) {
+                                                        if (try aorta_codec.EraBlockEnvelope.decode(raw_env.view_of())) is .Ok(env) {
+                                                            if (try aorta_codec.EraBlock.decode_from_envelope(env)) is .Ok(eblk) {
+                                                                extract_block_archive_rows(
+                                                                    mut pending_sql_batch,
+                                                                    eblk,
+                                                                    cs,
+                                                                    block_no.raw,
+                                                                    slot.raw,
+                                                                    ep,
+                                                                    blk_hash_hex,
+                                                                    active_core.last_spent_tx_outs.view_of(),
+                                                                )
+                                                            }
                                                         }
                                                     }
-                                                }
-                                                if !active_core.ledger.pending_epoch_archives.is_empty() {
-                                                    let archs = std.mem.take(mut active_core.ledger.pending_epoch_archives)
-                                                    append_epoch_boundary_archives_to_batch(
-                                                        mut pending_sql_batch,
-                                                        archs.view_of(),
-                                                        cs,
-                                                        slot.raw,
-                                                        active_core.last_block_prev_epoch_output,
-                                                        active_core.last_block_prev_epoch_byron_fees,
-                                                    )
-                                                }
-                                            }
-                                            pending_sql_last_slot = slot.raw
-                                            pending_sql_last_bno = block_no.raw
-                                            pending_sql_tx_cnt += tx_cnt
-                                            if !active_core.selector.is_syncing
-                                                || rolled_back > 0u64
-                                                || ep > last_sqlite_epoch
-                                                || pending_sql_batch.blocks.len() >= SQLITE_CATCHUP_BATCH_LIMIT
-                                            {
-                                                flush_pending_sqlite_batch(
-                                                    mut pending_sql_batch,
-                                                    mut pending_sql_last_slot,
-                                                    mut pending_sql_last_bno,
-                                                    mut pending_sql_tx_cnt,
-                                                    mut cached_idx_stats,
-                                                    active_core,
-                                                )
-                                                if ctx.expanded_enabled && !active_core.selector.is_syncing {
-                                                    let cur_fees = if active_core.ledger.current_era == .Byron {
-                                                        active_core.cur_epoch_byron_fees
-                                                    } else {
-                                                        active_core.ledger.treasury.fee_pot.lovelace
+                                                    if !active_core.ledger.pending_epoch_archives.is_empty() {
+                                                        let archs = std.mem.take(mut active_core.ledger.pending_epoch_archives)
+                                                        append_epoch_boundary_archives_to_batch(
+                                                            mut pending_sql_batch,
+                                                            archs.view_of(),
+                                                            cs,
+                                                            slot.raw,
+                                                            active_core.last_block_prev_epoch_output,
+                                                            active_core.last_block_prev_epoch_byron_fees,
+                                                        )
                                                     }
-                                                    let _ = (try sqlite_index_update_live_epoch_output_fees(
-                                                        ep,
-                                                        active_core.cur_epoch_output_lovelace,
-                                                        cur_fees,
-                                                    )).ok()
                                                 }
-                                                if ep > last_sqlite_epoch {
-                                                    let _ = (try { sqlite_index_prune_before_slot(active_core.history_mode, slot.raw)? }).ok()
-                                                    let _ = (try { sqlite_index_post_epoch_analyze()? }).ok()
-                                                    last_sqlite_epoch = ep
-                                                }
-                                                if rolled_back > 0u64 {
-                                                    if (try { sqlite_index_stats()? }) is .Ok(st) {
-                                                        cached_idx_stats = st
-                                                        sync_metrics_from_index_stats(active_core.metrics, cached_idx_stats)
+                                                pending_sql_last_slot = slot.raw
+                                                pending_sql_last_bno = block_no.raw
+                                                pending_sql_tx_cnt += tx_cnt
+                                                if !active_core.selector.is_syncing
+                                                    || rolled_back > 0u64
+                                                    || ep > last_sqlite_epoch
+                                                    || pending_sql_batch.blocks.len() >= SQLITE_CATCHUP_BATCH_LIMIT
+                                                {
+                                                    flush_pending_sqlite_batch(
+                                                        mut pending_sql_batch,
+                                                        mut pending_sql_last_slot,
+                                                        mut pending_sql_last_bno,
+                                                        mut pending_sql_tx_cnt,
+                                                        mut cached_idx_stats,
+                                                        mut idx_running,
+                                                        sql_writer,
+                                                        active_core,
+                                                    )
+                                                    if idx_running && ctx.expanded_enabled && !active_core.selector.is_syncing {
+                                                        let cur_fees = if active_core.ledger.current_era == .Byron {
+                                                            active_core.cur_epoch_byron_fees
+                                                        } else {
+                                                            active_core.ledger.treasury.fee_pot.lovelace
+                                                        }
+                                                        if sql_writer.enqueue_update_live_epoch_stats(
+                                                            ep,
+                                                            active_core.cur_epoch_output_lovelace,
+                                                            cur_fees,
+                                                        ) is .Err(uerr) {
+                                                            idx_running = false
+                                                            active_core.logger.warn("index", "SQLite async live stats enqueue failed; disabling indexer", [kv_str("error", uerr)])
+                                                        }
+                                                    }
+                                                    if idx_running && ep > last_sqlite_epoch {
+                                                        if sql_writer.enqueue_epoch_boundary_prune_analyze(active_core.history_mode, slot.raw) is .Err(perr) {
+                                                            idx_running = false
+                                                            active_core.logger.warn("index", "SQLite async epoch prune enqueue failed; disabling indexer", [kv_str("error", perr)])
+                                                        } else {
+                                                            last_sqlite_epoch = ep
+                                                        }
+                                                    }
+                                                    if idx_running && rolled_back > 0u64 {
+                                                        if barrier_flush_sqlite_writer(
+                                                            mut pending_sql_batch,
+                                                            mut pending_sql_last_slot,
+                                                            mut pending_sql_last_bno,
+                                                            mut pending_sql_tx_cnt,
+                                                            mut cached_idx_stats,
+                                                            mut idx_running,
+                                                            sql_writer,
+                                                            active_core,
+                                                        ) {
+                                                            if (try { sqlite_index_stats()? }) is .Ok(st) {
+                                                                cached_idx_stats = st
+                                                                sync_metrics_from_index_stats(active_core.metrics, cached_idx_stats)
+                                                            }
+                                                        }
                                                     }
                                                 }
                                             }
@@ -1457,114 +1557,123 @@ priv fn run_node_active_scope(
                             match move out {
                                 .ForgedAndAdopted { slot: fslot, block_no, header_hash, envelope_wire, .. } => {
                                     refresh_canon_tail_snapshot(ctx.canon_tail, nc)
-                                    flush_pending_sqlite_batch(
-                                        mut pending_sql_batch,
-                                        mut pending_sql_last_slot,
-                                        mut pending_sql_last_bno,
-                                        mut pending_sql_tx_cnt,
-                                        mut cached_idx_stats,
-                                        nc,
-                                    )
                                     let (prev_hex, tx_hashes, exp_opt): (str, Vec<str>, Option<ExpandedBlockPayload>) = match extract_block_full_index_fields(envelope_wire.view_of(), ctx.expanded_enabled) {
                                         .Some((ph, ths, exp)) => (ph, ths, if ctx.expanded_enabled { .Some(exp) } else { .None }),
                                         .None => ("", Vec.new<str>(), .None),
                                     }
                                     let switched: bool = block_no.raw <= old_tip_h
                                         || (old_tip_point is .Block { hash: old_h, .. } && prev_hex != old_h.hex())
-                                    if switched {
-                                        let max_anc_opt: Option<u64> = if block_no.raw > 0u64 {
-                                            .Some(block_no.raw - 1u64)
-                                        } else {
-                                            .Some(0u64)
-                                        }
-                                        let rec_res: Result<(), sql.Error> = try {
-                                            let keep_h = sqlite_index_reconcile_with_canonical(nc, max_anc_opt)?
-                                            sqlite_index_backfill_canonical_after(nc, keep_h, .Some(block_no.raw), ctx.expanded_enabled)?
-                                            Result.Ok(())
-                                        } catch {
-                                            err => Result.Err(err),
-                                        }
-                                        if rec_res is .Err(rerr) {
-                                            nc.logger.warn("index", "SQLite forged-fork rewind failed", [kv_str("error", "${rerr}")])
-                                        }
-                                    }
-                                    let ep: u64 = epoch_no_for_slot(nc.slot_clock, fslot).raw
-                                    let tx_cnt = tx_hashes.len()
-                                    let (cs, bno_opt, is_ebb, cno, coff, blen) = lookup_block_loc_for_sqlite(
+                                    if barrier_flush_sqlite_writer(
+                                        mut pending_sql_batch,
+                                        mut pending_sql_last_slot,
+                                        mut pending_sql_last_bno,
+                                        mut pending_sql_tx_cnt,
+                                        mut cached_idx_stats,
+                                        mut idx_running,
+                                        sql_writer,
                                         nc,
-                                        header_hash,
-                                        nc.chain_db.ledger.chain_seq().raw,
-                                        block_no.raw,
-                                        false,
-                                    )
-                                    let fbatch = SqliteReplayBatch.new()
-                                    let fhash_hex = header_hash.hex()
-                                    fbatch.push_block(SqliteBatchBlockRow {
-                                        chain_seq: cs,
-                                        block_no: bno_opt,
-                                        is_ebb,
-                                        slot: fslot.raw,
-                                        epoch: ep,
-                                        hash_hex: fhash_hex.clone(),
-                                        prev_hash_hex: prev_hex,
-                                        tx_hashes,
-                                        forged: true,
-                                        adopted_unix_ms: wall_unix_ms(),
-                                        chunk_no: cno,
-                                        chunk_offset: coff,
-                                        block_len: blen,
-                                        expanded_opt: exp_opt,
-                                    })
-                                    if ctx.expanded_enabled {
-                                        if (try aorta_codec.EraBlockEnvelope.decode(envelope_wire.view_of())) is .Ok(env) {
-                                            if (try aorta_codec.EraBlock.decode_from_envelope(env)) is .Ok(eblk) {
-                                                extract_block_archive_rows(
+                                    ) {
+                                        if switched {
+                                            let max_anc_opt: Option<u64> = if block_no.raw > 0u64 {
+                                                .Some(block_no.raw - 1u64)
+                                            } else {
+                                                .Some(0u64)
+                                            }
+                                            let rec_res: Result<(), sql.Error> = try {
+                                                let keep_h = sqlite_index_reconcile_with_canonical(nc, max_anc_opt)?
+                                                sqlite_index_backfill_canonical_after(nc, keep_h, .Some(block_no.raw), ctx.expanded_enabled)?
+                                                Result.Ok(())
+                                            } catch {
+                                                err => Result.Err(err),
+                                            }
+                                            if rec_res is .Err(rerr) {
+                                                nc.logger.warn("index", "SQLite forged-fork rewind failed", [kv_str("error", "${rerr}")])
+                                            }
+                                        }
+                                        let ep: u64 = epoch_no_for_slot(nc.slot_clock, fslot).raw
+                                        let tx_cnt = tx_hashes.len()
+                                        let (cs, bno_opt, is_ebb, cno, coff, blen) = lookup_block_loc_for_sqlite(
+                                            nc,
+                                            header_hash,
+                                            nc.chain_db.ledger.chain_seq().raw,
+                                            block_no.raw,
+                                            false,
+                                        )
+                                        let fbatch = SqliteReplayBatch.new()
+                                        let fhash_hex = header_hash.hex()
+                                        fbatch.push_block(SqliteBatchBlockRow {
+                                            chain_seq: cs,
+                                            block_no: bno_opt,
+                                            is_ebb,
+                                            slot: fslot.raw,
+                                            epoch: ep,
+                                            hash_hex: fhash_hex.clone(),
+                                            prev_hash_hex: prev_hex,
+                                            tx_hashes,
+                                            forged: true,
+                                            adopted_unix_ms: wall_unix_ms(),
+                                            chunk_no: cno,
+                                            chunk_offset: coff,
+                                            block_len: blen,
+                                            expanded_opt: exp_opt,
+                                        })
+                                        if ctx.expanded_enabled {
+                                            if (try aorta_codec.EraBlockEnvelope.decode(envelope_wire.view_of())) is .Ok(env) {
+                                                if (try aorta_codec.EraBlock.decode_from_envelope(env)) is .Ok(eblk) {
+                                                    extract_block_archive_rows(
+                                                        mut fbatch,
+                                                        eblk,
+                                                        cs,
+                                                        block_no.raw,
+                                                        fslot.raw,
+                                                        ep,
+                                                        fhash_hex,
+                                                        [],
+                                                    )
+                                                }
+                                            }
+                                            if !nc.ledger.pending_epoch_archives.is_empty() {
+                                                let archs = std.mem.take(mut nc.ledger.pending_epoch_archives)
+                                                append_epoch_boundary_archives_to_batch(
                                                     mut fbatch,
-                                                    eblk,
+                                                    archs.view_of(),
                                                     cs,
-                                                    block_no.raw,
                                                     fslot.raw,
-                                                    ep,
-                                                    fhash_hex,
-                                                    [],
+                                                    nc.cur_epoch_output_lovelace,
+                                                    nc.cur_epoch_byron_fees,
                                                 )
                                             }
                                         }
-                                        if !nc.ledger.pending_epoch_archives.is_empty() {
-                                            let archs = std.mem.take(mut nc.ledger.pending_epoch_archives)
-                                            append_epoch_boundary_archives_to_batch(
-                                                mut fbatch,
-                                                archs.view_of(),
-                                                cs,
-                                                fslot.raw,
-                                                nc.cur_epoch_output_lovelace,
-                                                nc.cur_epoch_byron_fees,
-                                            )
+                                        let w_res = sql_writer.forged_block_commit(move fbatch)
+                                        if w_res is .Err(werr) {
+                                            idx_running = false
+                                            nc.logger.warn("index", "SQLite forged block write failed; disabling indexer", [kv_str("error", werr)])
+                                        } else {
+                                            if ep > last_sqlite_epoch {
+                                                if sql_writer.enqueue_epoch_boundary_prune_analyze(nc.history_mode, fslot.raw) is .Err(perr) {
+                                                    idx_running = false
+                                                    nc.logger.warn("index", "SQLite forged epoch prune enqueue failed; disabling indexer", [kv_str("error", perr)])
+                                                } else {
+                                                    last_sqlite_epoch = ep
+                                                }
+                                            }
+                                            if switched {
+                                                if (try { sqlite_index_stats()? }) is .Ok(st) {
+                                                    cached_idx_stats = st
+                                                }
+                                            } else if cached_idx_stats.blocks == 0u64 || block_no.raw > cached_idx_stats.tip_height {
+                                                cached_idx_stats.blocks += 1u64
+                                                cached_idx_stats.tip_height = block_no.raw
+                                                cached_idx_stats.tip_slot = fslot.raw
+                                                cached_idx_stats.txs += tx_cnt
+                                            } else {
+                                                if (try { sqlite_index_stats()? }) is .Ok(st) {
+                                                    cached_idx_stats = st
+                                                }
+                                            }
+                                            sync_metrics_from_index_stats(nc.metrics, cached_idx_stats)
                                         }
                                     }
-                                    let w_res = try { sqlite_index_commit_batch(fbatch)? }
-                                    if ep > last_sqlite_epoch {
-                                        let _ = (try { sqlite_index_prune_before_slot(nc.history_mode, fslot.raw)? }).ok()
-                                        let _ = (try { sqlite_index_post_epoch_analyze()? }).ok()
-                                        last_sqlite_epoch = ep
-                                    }
-                                    if w_res is .Err(werr) {
-                                        nc.logger.warn("index", "SQLite forged block write failed", [kv_str("error", "${werr}")])
-                                    } else if switched {
-                                        if (try { sqlite_index_stats()? }) is .Ok(st) {
-                                            cached_idx_stats = st
-                                        }
-                                    } else if cached_idx_stats.blocks == 0u64 || block_no.raw > cached_idx_stats.tip_height {
-                                        cached_idx_stats.blocks += 1u64
-                                        cached_idx_stats.tip_height = block_no.raw
-                                        cached_idx_stats.tip_slot = fslot.raw
-                                        cached_idx_stats.txs += tx_cnt
-                                    } else {
-                                        if (try { sqlite_index_stats()? }) is .Ok(st) {
-                                            cached_idx_stats = st
-                                        }
-                                    }
-                                    sync_metrics_from_index_stats(nc.metrics, cached_idx_stats)
                                 }
                                 .ForgeSkipped { slot: skipped_slot, reason } => {
                                     nc.logger.debug(
@@ -1581,12 +1690,13 @@ priv fn run_node_active_scope(
                         other => dispatch_scope_rpc(
                             move active_core,
                             move other,
-                            idx_running,
+                            mut idx_running,
                             mut pending_sql_batch,
                             mut pending_sql_last_slot,
                             mut pending_sql_last_bno,
                             mut pending_sql_tx_cnt,
                             mut cached_idx_stats,
+                            sql_writer,
                         ),
                     }
                     active_core = move next_core
@@ -1602,6 +1712,8 @@ priv fn run_node_active_scope(
                             mut pending_sql_last_bno,
                             mut pending_sql_tx_cnt,
                             mut cached_idx_stats,
+                            mut idx_running,
+                            sql_writer,
                             active_core,
                         )
                     }
@@ -1611,12 +1723,13 @@ priv fn run_node_active_scope(
                                 let (next_core, keep_running) = dispatch_scope_rpc(
                                     move active_core,
                                     move rcmd,
-                                    idx_running,
+                                    mut idx_running,
                                     mut pending_sql_batch,
                                     mut pending_sql_last_slot,
                                     mut pending_sql_last_bno,
                                     mut pending_sql_tx_cnt,
                                     mut cached_idx_stats,
+                                    sql_writer,
                                 )
                                 active_core = move next_core
                                 if !keep_running {
@@ -1639,11 +1752,32 @@ priv fn run_node_active_scope(
                 mut pending_sql_last_bno,
                 mut pending_sql_tx_cnt,
                 mut cached_idx_stats,
+                mut idx_running,
+                sql_writer,
                 active_core,
             )
-            if (try { sqlite_index_checkpoint()? }) is .Err(cerr) {
-                active_core.logger.warn("index", "SQLite WAL checkpoint failed", [kv_str("error", "${cerr}")])
+        }
+        if start_sql_writer {
+            if sql_writer.shutdown() is .Err(serr) {
+                idx_running = false
+                active_core.logger.warn("index", "SQLite async writer shutdown failed", [kv_str("error", serr)])
             }
+            SqliteWriterHandle.release(move sql_writer)
+            std.tasks.Task.join_ok(move sql_writer_task)
+            w_failed.release()
+            w_cpu.release()
+            std.sync.Channel.close_drain(move w_ch, |move msg| msg.drop_quiet())
+            if idx_running {
+                if (try { sqlite_index_checkpoint()? }) is .Err(cerr) {
+                    active_core.logger.warn("index", "SQLite WAL checkpoint failed", [kv_str("error", "${cerr}")])
+                }
+            }
+        } else {
+            SqliteWriterHandle.release(move sql_writer)
+            std.tasks.Task.join_ok(move sql_writer_task)
+            w_failed.release()
+            w_cpu.release()
+            std.sync.Channel.close_drain(move w_ch, |move msg| msg.drop_quiet())
         }
 
         external_shutdown.store(1u64, .Relaxed)
@@ -2202,6 +2336,7 @@ priv fn run_node_core_with_signer_and_query(
         tuning,
         burst_cfg,
         burst_peers: burst_peers.share(),
+        vrf_snapshot_shared: core.vrf_snapshot_shared.share(),
         logger,
     }
 

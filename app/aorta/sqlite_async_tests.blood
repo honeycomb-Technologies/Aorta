@@ -1,0 +1,333 @@
+namespace aorta
+
+priv fn async_test_block_row(
+    cseq: u64,
+    slot: u64,
+    epoch: u64,
+    hash_hex: str,
+    prev_hash_hex: str,
+    tx_hashes: Vec<str>,
+    forged: bool,
+) -> SqliteBatchBlockRow {
+    SqliteBatchBlockRow {
+        chain_seq: cseq,
+        block_no: Option.Some(cseq),
+        is_ebb: false,
+        slot,
+        epoch,
+        hash_hex: hash_hex.clone(),
+        prev_hash_hex: prev_hash_hex.clone(),
+        tx_hashes: tx_hashes.clone(),
+        forged,
+        adopted_unix_ms: 1_000_000u64 + slot * 1_000u64,
+        chunk_no: 0i64,
+        chunk_offset: 0i64,
+        block_len: 128i64,
+        expanded_opt: .None,
+    }
+}
+
+test "M4-1: async SqliteWriter commits batches in FIFO order and honors FlushSync and ForgedBlockCommit barriers" {
+    provide { std.sys.Host, std.tasks.PoolTasks, sql.sqlite.Memory } {
+        sqlite_index_init()?
+        let (writer, w_ch, w_failed, w_cpu) = create_sqlite_writer(8u64)
+        let test_res: Result<(), str> = .Ok(())
+        scope {
+            let wt = fork {
+                let wf = w_failed.share()
+                defer wf.release()
+                let wc = w_cpu.share()
+                defer wc.release()
+                sqlite_writer_loop(w_ch, wf, wc)
+            }
+
+            let step_res: Result<(), sql.Error> = try {
+                let b1 = SqliteReplayBatch.new()
+                b1.push_block(async_test_block_row(1u64, 10u64, 0u64, "async_h1", "", ["atx1a", "atx1b"], false))
+                assert writer.enqueue_commit_batch(move b1) is .Ok(())
+
+                let b2 = SqliteReplayBatch.new()
+                b2.push_block(async_test_block_row(2u64, 20u64, 0u64, "async_h2", "async_h1", ["atx2a"], false))
+                b2.push_block(async_test_block_row(3u64, 30u64, 0u64, "async_h3", "async_h2", [], false))
+                assert writer.enqueue_commit_batch(move b2) is .Ok(())
+                assert writer.enqueue_update_live_epoch_stats(0u64, 5_000_000u64, 250_000u64) is .Ok(())
+
+                assert writer.flush_sync() is .Ok(())
+                assert !writer.is_failed()
+
+                let st1 = sqlite_index_stats()?
+                assert st1.blocks == 3u64
+                assert st1.txs == 3u64
+                assert st1.tip_height == 3u64
+                assert st1.tip_slot == 30u64
+                assert sqlite_index_find_block_by_hash("async_h1")? is .Some(r1) && r1.height == 1i64
+                assert sqlite_index_find_block_by_hash("async_h2")? is .Some(r2) && r2.height == 2i64
+                assert sqlite_index_find_block_by_hash("async_h3")? is .Some(r3) && r3.height == 3i64
+                assert sqlite_index_find_tx("atx1b")? is .Some(t1) && t1.block_height == 1i64
+
+                let forged_b = SqliteReplayBatch.new()
+                forged_b.push_block(async_test_block_row(4u64, 40u64, 0u64, "async_h4", "async_h3", ["atx4a"], true))
+                assert writer.forged_block_commit(move forged_b) is .Ok(())
+                assert sqlite_index_find_block_by_hash("async_h4")? is .Some(r4) && r4.forged && r4.height == 4i64
+                .Ok(())
+            } catch {
+                err => .Err(err),
+            }
+            if step_res is .Err(e) {
+                test_res = .Err("${e}")
+            }
+            if writer.shutdown() is .Err(se) {
+                test_res = .Err(se)
+            }
+            std.tasks.Task.join_ok(move wt)
+        }
+        SqliteWriterHandle.release(move writer)
+        w_failed.release()
+        w_cpu.release()
+        std.sync.Channel.close_drain(move w_ch, |move msg| msg.drop_quiet())
+        assert test_res is .Ok(())
+    }
+}
+
+test "M4-2: async SqliteWriter handles EpochBoundaryPruneAnalyze and rollback FlushSync barrier" {
+    provide { std.sys.Host, std.tasks.PoolTasks, sql.sqlite.Memory } {
+        sqlite_index_init()?
+        let (writer, w_ch, w_failed, w_cpu) = create_sqlite_writer(8u64)
+        let test_res: Result<(), str> = .Ok(())
+        scope {
+            let wt = fork {
+                let wf = w_failed.share()
+                defer wf.release()
+                let wc = w_cpu.share()
+                defer wc.release()
+                sqlite_writer_loop(w_ch, wf, wc)
+            }
+
+            let step_res: Result<(), sql.Error> = try {
+                let b1 = SqliteReplayBatch.new()
+                b1.push_block(async_test_block_row(1u64, 100u64, 1u64, "rb_h1", "", ["rbtx1"], false))
+                b1.push_block(async_test_block_row(2u64, 200u64, 1u64, "rb_h2", "rb_h1", ["rbtx2"], false))
+                b1.push_block(async_test_block_row(3u64, 300u64, 1u64, "rb_h3_old", "rb_h2", ["rbtx3_old"], false))
+                assert writer.enqueue_commit_batch(move b1) is .Ok(())
+                assert writer.enqueue_epoch_boundary_prune_analyze(aorta_types.HistoryMode.Full, 300u64) is .Ok(())
+
+                assert writer.flush_sync() is .Ok(())
+                let deleted = sqlite_index_rewind_to_chain_seq(2u64)?
+                assert deleted == 1u64
+                assert sqlite_index_find_block_by_hash("rb_h3_old")? is .None
+
+                let b_fork = SqliteReplayBatch.new()
+                b_fork.push_block(async_test_block_row(3u64, 310u64, 1u64, "rb_h3_new", "rb_h2", ["rbtx3_new"], false))
+                assert writer.enqueue_commit_batch(move b_fork) is .Ok(())
+                assert writer.flush_sync() is .Ok(())
+
+                assert sqlite_index_find_block_by_hash("rb_h3_new")? is .Some(rn) && rn.slot == 310i64
+                let st2 = sqlite_index_stats()?
+                assert st2.blocks == 3u64
+                assert st2.rollbacks == 1u64
+                .Ok(())
+            } catch {
+                err => .Err(err),
+            }
+            if step_res is .Err(e) {
+                test_res = .Err("${e}")
+            }
+            if writer.shutdown() is .Err(se) {
+                test_res = .Err(se)
+            }
+            std.tasks.Task.join_ok(move wt)
+        }
+        SqliteWriterHandle.release(move writer)
+        w_failed.release()
+        w_cpu.release()
+        std.sync.Channel.close_drain(move w_ch, |move msg| msg.drop_quiet())
+        assert test_res is .Ok(())
+    }
+}
+
+test "M4-3: async SqliteWriter latches batch errors and skips subsequent batches to prevent gaps" {
+    provide { std.sys.Host, std.tasks.PoolTasks, sql.sqlite.Memory } {
+        sqlite_index_init()?
+        let (writer, w_ch, w_failed, w_cpu) = create_sqlite_writer(8u64)
+        let test_res: Result<(), str> = .Ok(())
+        let saw_shutdown_err: bool = false
+        scope {
+            let wt = fork {
+                let wf = w_failed.share()
+                defer wf.release()
+                let wc = w_cpu.share()
+                defer wc.release()
+                sqlite_writer_loop(w_ch, wf, wc)
+            }
+
+            let step_res: Result<(), sql.Error> = try {
+                let b_ok = SqliteReplayBatch.new()
+                b_ok.push_block(async_test_block_row(1u64, 10u64, 0u64, "good1", "", ["tx_good1"], false))
+                assert writer.enqueue_commit_batch(move b_ok) is .Ok(())
+                assert writer.flush_sync() is .Ok(())
+
+                sql.Db.exec_script("CREATE TRIGGER test_fail_blk BEFORE INSERT ON blocks WHEN NEW.hash = 'trigger_fail' BEGIN SELECT RAISE(ABORT, 'simulated disk error'); END")?
+
+                let b_fail = SqliteReplayBatch.new()
+                b_fail.push_block(async_test_block_row(2u64, 20u64, 0u64, "trigger_fail", "good1", ["tx_dup"], false))
+                assert writer.enqueue_commit_batch(move b_fail) is .Ok(())
+
+                let b_after_gap = SqliteReplayBatch.new()
+                b_after_gap.push_block(async_test_block_row(3u64, 30u64, 0u64, "gap_block_3", "trigger_fail", ["tx_gap3"], false))
+                let _ = writer.enqueue_commit_batch(move b_after_gap)
+
+                assert writer.flush_sync() is .Err(_)
+                assert writer.is_failed()
+                assert sqlite_index_find_block_by_hash("gap_block_3")? is .None
+                let st_latched = sqlite_index_stats()?
+                assert st_latched.blocks == 1u64
+
+                let b_latched = SqliteReplayBatch.new()
+                b_latched.push_block(async_test_block_row(4u64, 40u64, 0u64, "gap_block_4", "good1", [], false))
+                assert writer.enqueue_commit_batch(move b_latched) is .Err(_)
+                .Ok(())
+            } catch {
+                err => .Err(err),
+            }
+            if step_res is .Err(e) {
+                test_res = .Err("${e}")
+            }
+            saw_shutdown_err = writer.shutdown() is .Err(_)
+            std.tasks.Task.join_ok(move wt)
+        }
+        SqliteWriterHandle.release(move writer)
+        w_failed.release()
+        w_cpu.release()
+        std.sync.Channel.close_drain(move w_ch, |move msg| msg.drop_quiet())
+        assert test_res is .Ok(())
+        assert saw_shutdown_err
+    }
+}
+
+test "M4-4: async SqliteWriter latches UpdateLiveEpochStats failure and blocks subsequent CommitBatch and ForgedBlockCommit" {
+    provide { std.sys.Host, std.tasks.PoolTasks, sql.sqlite.Memory } {
+        sqlite_index_init()?
+        let (writer, w_ch, w_failed, w_cpu) = create_sqlite_writer(8u64)
+        let test_res: Result<(), str> = .Ok(())
+        let saw_shutdown_err: bool = false
+        scope {
+            let wt = fork {
+                let wf = w_failed.share()
+                defer wf.release()
+                let wc = w_cpu.share()
+                defer wc.release()
+                sqlite_writer_loop(w_ch, wf, wc)
+            }
+
+            let step_res: Result<(), sql.Error> = try {
+                let b1 = SqliteReplayBatch.new()
+                b1.push_block(async_test_block_row(1u64, 10u64, 0u64, "es_h1", "", ["estx1"], false))
+                assert writer.enqueue_commit_batch(move b1) is .Ok(())
+                assert writer.flush_sync() is .Ok(())
+
+                sql.Db.exec_script("INSERT OR REPLACE INTO epoch_params(epoch, chain_seq, slot, output_lovelace, nonce, pparams_json) VALUES(1, 1, 10, 0, '', '{}'); CREATE TRIGGER test_fail_ep BEFORE UPDATE ON epoch_params BEGIN SELECT RAISE(ABORT, 'simulated epoch_params error'); END")?
+
+                assert writer.enqueue_update_live_epoch_stats(1u64, 10_000_000u64, 500_000u64) is .Ok(())
+
+                let b2 = SqliteReplayBatch.new()
+                b2.push_block(async_test_block_row(2u64, 20u64, 1u64, "es_h2_gap", "es_h1", ["estx2"], false))
+                let _ = writer.enqueue_commit_batch(move b2)
+
+                assert writer.flush_sync() is .Err(_)
+                assert writer.is_failed()
+                assert sqlite_index_find_block_by_hash("es_h2_gap")? is .None
+                assert sqlite_index_stats()?.blocks == 1u64
+
+                let b_forged = SqliteReplayBatch.new()
+                b_forged.push_block(async_test_block_row(3u64, 30u64, 1u64, "es_h3_forged", "es_h1", [], true))
+                assert writer.forged_block_commit(move b_forged) is .Err(_)
+                assert sqlite_index_find_block_by_hash("es_h3_forged")? is .None
+                assert sqlite_index_stats()?.blocks == 1u64
+                .Ok(())
+            } catch {
+                err => .Err(err),
+            }
+            if step_res is .Err(e) {
+                test_res = .Err("${e}")
+            }
+            saw_shutdown_err = writer.shutdown() is .Err(_)
+            std.tasks.Task.join_ok(move wt)
+        }
+        SqliteWriterHandle.release(move writer)
+        w_failed.release()
+        w_cpu.release()
+        std.sync.Channel.close_drain(move w_ch, |move msg| msg.drop_quiet())
+        assert test_res is .Ok(())
+        assert saw_shutdown_err
+    }
+}
+
+test "M4-5: async SqliteWriter handles bounded queue backpressure and interleaved ops under concurrent tasks" {
+    provide { std.sys.Host, std.tasks.PoolTasks, sql.sqlite.Memory } {
+        sqlite_index_init()?
+        let (writer, w_ch, w_failed, w_cpu) = create_sqlite_writer(4u64)
+        let test_res: Result<(), str> = .Ok(())
+        scope {
+            let wt = fork {
+                let wf = w_failed.share()
+                defer wf.release()
+                let wc = w_cpu.share()
+                defer wc.release()
+                sqlite_writer_loop(w_ch, wf, wc)
+            }
+
+            let step_res: Result<(), sql.Error> = try {
+                let prev: str = ""
+                for i in 1u64..25u64 {
+                    let h = "bp_h${i}"
+                    let tx = "bp_tx${i}"
+                    let ep = (i - 1u64) / 8u64
+                    let b = SqliteReplayBatch.new()
+                    b.push_block(async_test_block_row(i, i * 10u64, ep, h, prev, [tx], false))
+                    assert writer.enqueue_commit_batch(move b) is .Ok(())
+                    if i % 4u64 == 0u64 {
+                        assert writer.enqueue_update_live_epoch_stats(ep, i * 1_000_000u64, i * 50_000u64) is .Ok(())
+                    }
+                    if i % 8u64 == 0u64 {
+                        assert writer.enqueue_epoch_boundary_prune_analyze(aorta_types.HistoryMode.Full, i * 10u64) is .Ok(())
+                    }
+                    if i == 12u64 {
+                        assert writer.flush_sync() is .Ok(())
+                        assert sqlite_index_stats()?.blocks == 12u64
+                    }
+                    prev = h
+                }
+
+                assert writer.flush_sync() is .Ok(())
+                let fb = SqliteReplayBatch.new()
+                fb.push_block(async_test_block_row(25u64, 250u64, 3u64, "bp_h25", prev, ["bp_tx25"], true))
+                assert writer.forged_block_commit(move fb) is .Ok(())
+
+                let st = sqlite_index_stats()?
+                assert st.blocks == 25u64
+                assert st.txs == 25u64
+                assert st.tip_height == 25u64
+                assert st.tip_slot == 250u64
+                for i in 1u64..=25u64 {
+                    assert sqlite_index_find_block_by_hash("bp_h${i}")? is .Some(row) && row.height == i.to_i64()
+                }
+                assert !writer.is_failed()
+                .Ok(())
+            } catch {
+                err => .Err(err),
+            }
+            if step_res is .Err(e) {
+                test_res = .Err("${e}")
+            }
+            if writer.shutdown() is .Err(se) {
+                test_res = .Err(se)
+            }
+            std.tasks.Task.join_ok(move wt)
+        }
+        SqliteWriterHandle.release(move writer)
+        w_failed.release()
+        w_cpu.release()
+        std.sync.Channel.close_drain(move w_ch, |move msg| msg.drop_quiet())
+        assert test_res is .Ok(())
+    }
+}
