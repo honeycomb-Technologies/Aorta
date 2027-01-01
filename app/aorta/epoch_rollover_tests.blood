@@ -4050,3 +4050,133 @@ test "prefill_epoch_crossing_from_db preserves prev_base_rew for untouched targe
         assert active_after_compact.reward_balance.lovelace == expected_active_rew
     }
 }
+
+priv fn sb_make_signed_tx(
+    cold_seed: aorta_crypto.SecretSeed,
+    cold_pk: aorta_crypto.Ed25519PublicKey,
+    addr: [u8],
+    inp: aorta_codec.TxInput,
+    out_lovelace: u64,
+    fee_lovelace: u64,
+) -> (aorta_codec.ConwayTx, aorta_types.TxId) fails { aorta_crypto.CryptoError } {
+    let out_addr: Vec<u8> = Vec.with_capacity(addr.len())
+    for b in addr {
+        out_addr.push(b)
+    }
+    let body = aorta_codec.TxBody {
+        inputs: [inp],
+        outputs: [aorta_codec.TxOut {
+            address: out_addr,
+            value: aorta_codec.Value.lovelace(out_lovelace),
+        }],
+        fee: aorta_types.Coin { lovelace: fee_lovelace },
+    }
+    let tx_id = aorta_ledger.compute_tx_id(body)
+    let sig = aorta_crypto.ed25519_sign(cold_seed, tx_id.hash.bytes)?
+    let tx = aorta_codec.ConwayTx {
+        body,
+        witness_set: aorta_codec.TxWitnessSet {
+            vkey_witnesses: [aorta_codec.VkeyWitness { vkey: cold_pk.bytes, signature: sig.bytes }],
+            redeemers_as_map: true,
+        },
+        is_valid: true,
+        auxiliary_data: .None,
+    }
+    (tx, tx_id)
+}
+
+test "DiskBackedFull slot-battle preserves rollback overlay across fork validation and switch" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("aorta_sb_rb_")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let (manifest, _snap_db, core, metrics, _base_led, p0_kh, _p0_pid) = m10_setup_disk_backed_full_node_with_epoch(td.path(), 20u64, 200u64, 40270u16)?
+        defer std.sync.Shared.release_mutex(move metrics)
+        defer core.close()
+
+        let p0 = manifest.pools[0].clone()
+        let p1 = manifest.pools[1].clone()
+        let p0_paths = test_pool_key_paths(p0)
+        let p1_paths = test_pool_key_paths(p1)
+
+        let cold0_seed = aorta_keys.load_cold_skey_file(p0.cold_skey_path)?
+        defer cold0_seed.wipe()
+        let cold0_pk = aorta_crypto.ed25519_public_key(cold0_seed)?
+        let p0_addr = aorta_ledger.encode_base_address(0u8, .Key(p0_kh), .Key(p0_kh))
+
+        let u_txid = aorta_types.TxId { hash: aorta_types.Hash32 { bytes: [0x11u8; 32] } }
+        let u_inp = aorta_codec.TxInput { tx_id: u_txid, index: 0u64 }
+        let u_key = aorta_ledger.LedgerUtxoKey { tx_id: u_txid, output_index: 0u64 }
+        let u_amt: u64 = 50_000_000_000u64
+        let u_out = aorta_codec.TxOut {
+            address: p0_addr.clone(),
+            value: aorta_codec.Value.lovelace(u_amt),
+        }
+
+        let parent_slot = m10_point_slot(core.ledger.tip.point)
+        let parent_led = core.ledger.clone_without_disk_cache()
+        parent_led.mode = .Full
+        parent_led.utxos.insert(u_key, u_out.clone())
+
+        let fee_a: u64 = 200_000u64
+        let out_a: u64 = u_amt - fee_a
+        let (tx_a, txid_a) = sb_make_signed_tx(cold0_seed, cold0_pk, p0_addr.view_of(), u_inp, out_a, fee_a)?
+        let led_a = parent_led.clone()
+        let fb_a = m10_forge_next_conway_block(mut led_a, p1_paths, parent_slot + 1u64, [tx_a])?
+        let va_key = aorta_ledger.LedgerUtxoKey { tx_id: txid_a, output_index: 0u64 }
+        let va_sk = aorta_storage.UtxoKey { tx_id: txid_a, output_index: 0u64 }
+
+        let res_a = core.on_inbound_block(fb_a.envelope_wire.clone())
+        assert res_a is .Adopted { rolled_back: 0u64, .. }
+        assert core.chain_db.ledger.get_utxo_decoded(va_sk)?.is_some()
+        assert core.chain_db.ledger.get_utxo_decoded(aorta_storage.UtxoKey { tx_id: u_txid, output_index: 0u64 })?.is_none()
+
+        let fee_c: u64 = 210_000u64
+        let (tx_c, _txid_c) = sb_make_signed_tx(
+            cold0_seed,
+            cold0_pk,
+            p0_addr.view_of(),
+            aorta_codec.TxInput { tx_id: txid_a, index: 0u64 },
+            out_a - fee_c,
+            fee_c,
+        )?
+        let led_c = parent_led.clone()
+        led_c.utxos.insert(
+            va_key,
+            aorta_codec.TxOut { address: p0_addr.clone(), value: aorta_codec.Value.lovelace(out_a) },
+        )
+        let fb_c = m10_forge_next_conway_block(mut led_c, p0_paths, parent_slot + 1u64, [tx_c])?
+        let res_c = core.on_inbound_block(fb_c.envelope_wire.clone())
+        assert res_c is .Rejected { reason: "invalid-fork-block" }
+
+        let fee_b1: u64 = 250_000u64
+        let out_b1: u64 = u_amt - fee_b1
+        let (tx_b1, txid_b1) = sb_make_signed_tx(cold0_seed, cold0_pk, p0_addr.view_of(), u_inp, out_b1, fee_b1)?
+        let led_b = parent_led.clone()
+        let fb_b1 = m10_forge_next_conway_block(mut led_b, p0_paths, parent_slot + 1u64, [tx_b1])?
+        let vb_sk = aorta_storage.UtxoKey { tx_id: txid_b1, output_index: 0u64 }
+
+        let res_b1 = core.on_inbound_block(fb_b1.envelope_wire.clone())
+        assert res_b1 is .StoredFork { .. }
+
+        let fee_b2: u64 = 220_000u64
+        let out_b2: u64 = out_b1 - fee_b2
+        let (tx_b2, txid_b2) = sb_make_signed_tx(
+            cold0_seed,
+            cold0_pk,
+            p0_addr.view_of(),
+            aorta_codec.TxInput { tx_id: txid_b1, index: 0u64 },
+            out_b2,
+            fee_b2,
+        )?
+        let fb_b2 = m10_forge_next_conway_block(mut led_b, p0_paths, fb_b1.slot.raw + 1u64, [tx_b2])?
+        let vb2_sk = aorta_storage.UtxoKey { tx_id: txid_b2, output_index: 0u64 }
+
+        let res_b2 = core.on_inbound_block(fb_b2.envelope_wire.clone())
+        assert res_b2 is .Adopted { rolled_back: 1u64, .. }
+        assert core.ledger.tip.point == aorta_types.Point.Block { slot: fb_b2.slot, hash: fb_b2.header_hash }
+        assert core.chain_db.ledger.get_utxo_decoded(va_sk)?.is_none()
+        assert core.chain_db.ledger.get_utxo_decoded(vb_sk)?.is_none()
+        assert core.chain_db.ledger.get_utxo_decoded(vb2_sk)?.is_some()
+        assert !core.ledger.utxos.contains(va_key)
+    }
+}
