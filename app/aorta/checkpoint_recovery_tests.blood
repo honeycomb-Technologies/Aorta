@@ -2400,3 +2400,310 @@ test "W3-03 W3-18 and CommitteeState.elected: v1 checkpoint shutdown and reopen 
         assert reopened.ledger.introduced_opcerts.contains(oc_key)
     }
 }
+
+test "M3-4: SYNC_OVERLAY_COMPACT_DELTA_THRESHOLD is 2_048_000 while OVERLAY_COMPACT_DELTA_THRESHOLD stays 64_000 and promote_finalized_prefix respects threshold cadence" {
+    provide {
+        std.sys.Host,
+    } {
+        assert OVERLAY_COMPACT_DELTA_THRESHOLD == 64_000u64
+        assert SYNC_OVERLAY_COMPACT_DELTA_THRESHOLD == 2_048_000u64
+        assert SYNC_EPOCH_COMPACT_MIN_DELTAS == 64_000u64
+
+        let td = std.r#test.TempDir.with_prefix("m3_compact_thresh_")?
+        defer std.r#test.TempDir.close_quiet(move td)
+
+        let dev = run_devnet_init(DevnetInitArgs {
+            out_dir: td.path(),
+            pools: 1u64,
+            magic: aorta_types.DEVNET_MAGIC,
+            slot_length_ms: 1_000u64,
+            epoch_length: 20u64,
+            slots_per_kes_period: 100u64,
+            base_port: 40790u16,
+        })?
+        let p0 = dev.pools[0].clone()
+        let _ = patch_single_config_shelley_start(dev.shelley_genesis_path, p0.config_path, 300_000_000_000i64)?
+
+        let cold0_seed = aorta_keys.load_cold_skey_file(p0.cold_skey_path)?
+        defer cold0_seed.wipe()
+        let cold0_pk = aorta_crypto.ed25519_public_key(cold0_seed)?
+        let p0_kh = aorta_types.KeyHash { hash: aorta_crypto.blake2b_224(cold0_pk.bytes) }
+        let p0_addr = aorta_ledger.encode_enterprise_address(0u8, .Key(p0_kh))
+
+        let ep0_blocks: Vec<Vec<u8>> = Vec.new()
+        let ep1_blocks: Vec<Vec<u8>> = Vec.new()
+        let m_gen = std.sync.Shared.new_mutex(NodeMetrics.new(true))
+        defer std.sync.Shared.release_mutex(move m_gen)
+        let gen_core = NodeCore.open(RunArgs {
+            slot_length_ms: .Some(1_000u64),
+            system_start_now: true,
+            disable_peer_sync: true,
+            ..test_local_bp_run_args(p0, p0.db_path)
+        }, m_gen.share(), NodeLogger.new(.Error, .Json))?
+        {
+            defer gen_core.close()
+            let s: u64 = 1u64
+            while s < 20u64 && ep0_blocks.len() < 7u64 {
+                let (nc, out) = gen_core.on_slot_tick(aorta_types.SlotNo { raw: s })
+                gen_core = move nc
+                if out is .ForgedAndAdopted { envelope_wire, .. } {
+                    ep0_blocks.push(envelope_wire)
+                }
+                s += 1u64
+            }
+            assert ep0_blocks.len() == 7u64
+            let es: u64 = 20u64
+            while es < 60u64 && ep1_blocks.len() < 5u64 {
+                let (nc, out) = gen_core.on_slot_tick(aorta_types.SlotNo { raw: es })
+                gen_core = move nc
+                if out is .ForgedAndAdopted { envelope_wire, .. } {
+                    ep1_blocks.push(envelope_wire)
+                }
+                es += 1u64
+            }
+            assert ep1_blocks.len() == 5u64
+        }
+
+        let (rel_cfg, _) = write_genesis_and_reopen_cfgs(td.path(), p0.config_path, td.path())?
+        let sync_db = std.r#test.TempDir.join(td, "sync-thresh-db")?
+        let m_sync = std.sync.Shared.new_mutex(NodeMetrics.new(false))
+        defer std.sync.Shared.release_mutex(move m_sync)
+        let core = NodeCore.open(RunArgs {
+            history_mode: .Some(.None),
+            disable_peer_sync: false,
+            ..test_relay_run_args(rel_cfg, p0.topology_path, sync_db)
+        }, m_sync.share(), NodeLogger.new(.Error, .Json))?
+        defer core.close()
+
+        let seed_entries: Vec<(aorta_storage.UtxoKey, Vec<u8>, u64)> = Vec.with_capacity(1_010u64)
+        core.ledger.utxos.for_each(|uk: aorta_ledger.LedgerUtxoKey, tx_out: aorta_codec.TxOut| {
+            seed_entries.push((
+                aorta_storage.UtxoKey { tx_id: uk.tx_id, output_index: uk.output_index },
+                tx_out.encode(),
+                tx_out.value.coin.lovelace,
+            ))
+        })
+        let dummy_txout_wire = (aorta_codec.TxOut {
+            address: p0_addr,
+            value: aorta_codec.Value.lovelace(2_000_000u64),
+        }).encode()
+        for idx in 0u64..1_005u64 {
+            let h_bytes: [u8; 32] = [0x99u8; 32]
+            h_bytes[0u64] = (idx & 0xffu64).to_u8()
+            h_bytes[1u64] = ((idx >> 8u64) & 0xffu64).to_u8()
+            seed_entries.push((
+                aorta_storage.UtxoKey {
+                    tx_id: aorta_types.TxId { hash: aorta_types.Hash32 { bytes: h_bytes } },
+                    output_index: 0u64,
+                },
+                dummy_txout_wire.clone(),
+                2_000_000u64,
+            ))
+        }
+        core.ledger.mode = .DiskBackedFull
+        core.chain_db.ledger.seed_existing_origin(seed_entries.view_of(), core.ledger.era_history.view_of(), false)?
+        core.ledger.evict_disk_cache(seed_entries.len())
+        let init_cp = encode_ledger_checkpoint_cbor(core.ledger, core.chain_db, .Origin, 0u64)
+        aorta_storage.write_ledger_checkpoint(core.chain_db.ledger.dir(), init_cp.view_of())?
+
+        core.set_loe_anchor_seq(20u64)
+        assert core.selector.is_syncing
+        for i in 0u64..5u64 {
+            assert core.on_inbound_block(ep0_blocks[i].clone()) is .Adopted { .. }
+        }
+        let imm_slot0: u64 = match core.chain_db.immutable.tip().point {
+            .Block { slot, .. } => slot.raw,
+            .Origin => 0u64,
+        }
+        assert imm_slot0 > 0u64
+        let _ = core.chain_db.ledger.compact_overlay_at_slot(false, imm_slot0)?
+        core.last_compacted_imm_epoch = 0u64
+        let um_opt = core.chain_db.ledger.utxo_base_meta()
+        assert um_opt is .Some(um) && um.entry_count >= 1_005u64
+
+        core.overlay_deltas_since_compact = 300_000u64
+        assert core.on_inbound_block(ep0_blocks[5u64].clone()) is .Adopted { .. }
+        assert core.overlay_deltas_since_compact >= 300_000u64
+
+        core.overlay_deltas_since_compact = 2_048_000u64
+        assert core.on_inbound_block(ep0_blocks[6u64].clone()) is .Adopted { .. }
+        assert core.overlay_deltas_since_compact == 0u64
+
+        for i in 0u64..4u64 {
+            assert core.on_inbound_block(ep1_blocks[i].clone()) is .Adopted { .. }
+        }
+        assert core.last_compacted_imm_epoch == 0u64
+        let .Block { slot: imm_ep1_slot, .. } = core.chain_db.immutable.tip().point else {
+            assert false
+            return
+        }
+        assert epoch_no_for_slot(core.slot_clock, imm_ep1_slot).raw >= 1u64
+
+        core.overlay_deltas_since_compact = 64_000u64
+        assert core.on_inbound_block(ep1_blocks[4u64].clone()) is .Adopted { .. }
+        assert core.overlay_deltas_since_compact == 0u64
+        assert core.last_compacted_imm_epoch >= 1u64
+    }
+}
+
+test "M3-5: NodeCore.open_with_config purges live tags on --history-mode none reopen, syncs cleanly, and rebuilds on full reopen" {
+    provide {
+        std.sys.Host,
+    } {
+        let td = std.r#test.TempDir.with_prefix("m3_reopen_purge_")?
+        defer std.r#test.TempDir.close_quiet(move td)
+
+        let dev = run_devnet_init(DevnetInitArgs {
+            out_dir: td.path(),
+            pools: 1u64,
+            magic: aorta_types.DEVNET_MAGIC,
+            slot_length_ms: 1_000u64,
+            epoch_length: 100u64,
+            slots_per_kes_period: 1_000u64,
+            base_port: 40810u16,
+        })?
+        let p0 = dev.pools[0].clone()
+        let _ = patch_single_config_shelley_start(dev.shelley_genesis_path, p0.config_path, 300_000_000_000i64)?
+
+        let cold0_seed = aorta_keys.load_cold_skey_file(p0.cold_skey_path)?
+        defer cold0_seed.wipe()
+        let cold0_pk = aorta_crypto.ed25519_public_key(cold0_seed)?
+        let p0_kh = aorta_types.KeyHash { hash: aorta_crypto.blake2b_224(cold0_pk.bytes) }
+        let p0_addr = aorta_ledger.encode_enterprise_address(0u8, .Key(p0_kh))
+
+        let blocks: Vec<(u64, Vec<u8>)> = Vec.new()
+        let m_gen = std.sync.Shared.new_mutex(NodeMetrics.new(true))
+        defer std.sync.Shared.release_mutex(move m_gen)
+        let gen_core = NodeCore.open(RunArgs {
+            slot_length_ms: .Some(1_000u64),
+            system_start_now: true,
+            disable_peer_sync: true,
+            ..test_local_bp_run_args(p0, p0.db_path)
+        }, m_gen.share(), NodeLogger.new(.Error, .Json))?
+        {
+            defer gen_core.close()
+            let gen_keys = gen_core.ledger.utxos.keys()
+            assert !gen_keys.is_empty()
+            let cur_uk = gen_keys[0u64]
+            let .Some(init_utxo) = gen_core.ledger.utxos.get_cloned(cur_uk) else { assert false; return }
+            let cur_tx_id = cur_uk.tx_id
+            let cur_idx = cur_uk.output_index
+            let cur_coin = init_utxo.value.coin.lovelace
+
+            let s: u64 = 1u64
+            while s < 50u64 && blocks.len() < 4u64 {
+                let send_amt: u64 = 5_000_000u64
+                let fee_amt: u64 = 500_000u64
+                let tx = build_devnet_signed_tx(
+                    cur_tx_id,
+                    cur_idx,
+                    cur_coin,
+                    send_amt,
+                    fee_amt,
+                    p0_addr.view_of(),
+                    p0_addr.view_of(),
+                    500u64,
+                    cold0_seed,
+                    cold0_pk,
+                )?
+                let next_id = aorta_ledger.compute_tx_id(tx.body)
+                let next_coin = cur_coin - send_amt - fee_amt
+                assert gen_core.on_submit_tx(6u16, tx.encode()) is .Ok(_)
+                let forged_one: bool = false
+                while s < 50u64 && !forged_one {
+                    let (nc, out) = gen_core.on_slot_tick(aorta_types.SlotNo { raw: s })
+                    gen_core = move nc
+                    if out is .ForgedAndAdopted { slot, envelope_wire, .. } {
+                        blocks.push((slot.raw, envelope_wire))
+                        forged_one = true
+                    }
+                    s += 1u64
+                }
+                assert forged_one
+                cur_tx_id = next_id
+                cur_idx = 1u64
+                cur_coin = next_coin
+            }
+            assert blocks.len() == 4u64
+        }
+
+        let (rel_cfg, reopen_cfg) = write_genesis_and_reopen_cfgs(td.path(), p0.config_path, td.path())?
+        let db_path = std.r#test.TempDir.join(td, "reopen-purge-db")?
+
+        let m_full1 = std.sync.Shared.new_mutex(NodeMetrics.new(false))
+        defer std.sync.Shared.release_mutex(move m_full1)
+        let cnt_before: u64 = {
+            let full1 = NodeCore.open(RunArgs {
+                history_mode: .Some(.Full),
+                disable_peer_sync: false,
+                ..test_relay_run_args(rel_cfg, p0.topology_path, db_path.clone())
+            }, m_full1.share(), NodeLogger.new(.Error, .Json))?
+            defer full1.close()
+            full1.ledger.mode = .DiskBackedFull
+            let seed_entries: Vec<(aorta_storage.UtxoKey, Vec<u8>, u64)> = Vec.new()
+            full1.ledger.utxos.for_each(|uk: aorta_ledger.LedgerUtxoKey, tx_out: aorta_codec.TxOut| {
+                seed_entries.push((
+                    aorta_storage.UtxoKey { tx_id: uk.tx_id, output_index: uk.output_index },
+                    tx_out.encode(),
+                    tx_out.value.coin.lovelace,
+                ))
+            })
+            full1.chain_db.ledger.seed_existing_origin(seed_entries.view_of(), full1.ledger.era_history.view_of(), true)?
+            full1.ledger.evict_disk_cache(seed_entries.len())
+            let cp0 = encode_ledger_checkpoint_cbor(full1.ledger, full1.chain_db, .Origin, 0u64)
+            aorta_storage.write_ledger_checkpoint(full1.chain_db.ledger.dir(), cp0.view_of())?
+            assert full1.chain_db.ledger.enable_live_tags()
+            assert full1.on_inbound_block(blocks[0u64].1.clone()) is .Adopted { .. }
+            assert full1.on_inbound_block(blocks[1u64].1.clone()) is .Adopted { .. }
+            let tags_before = full1.chain_db.ledger.scan_state_tag_utxo_keys(aorta_storage.STATE_TAG_ADDRESS, p0_addr.view_of())?
+            assert !tags_before.is_empty()
+            let cnt = full1.chain_db.ledger.utxo_count()?
+            write_tip_checkpoint_on_shutdown(mut full1)
+            cnt
+        }
+
+        let m_none = std.sync.Shared.new_mutex(NodeMetrics.new(false))
+        defer std.sync.Shared.release_mutex(move m_none)
+        let (final_tip, final_cnt) = {
+            let none_core = NodeCore.open(RunArgs {
+                history_mode: .Some(.None),
+                disable_peer_sync: false,
+                validate_db: true,
+                ..test_relay_run_args(reopen_cfg, p0.topology_path, db_path.clone())
+            }, m_none.share(), NodeLogger.new(.Error, .Json))?
+            defer none_core.close()
+            assert !none_core.chain_db.ledger.enable_live_tags()
+            assert none_core.chain_db.ledger.scan_state_tag_utxo_keys(aorta_storage.STATE_TAG_ADDRESS, p0_addr.view_of())?.is_empty()
+            assert none_core.chain_db.ledger.utxo_count()? == cnt_before
+            assert none_core.chain_db.ledger.utxo_count()? == none_core.chain_db.ledger.scan_exact_utxo_count_for_verify()?
+
+            none_core.chain_db.set_bulk_sync_mode(true)?
+            assert none_core.selector.is_syncing
+            assert none_core.on_inbound_block(blocks[2u64].1.clone()) is .Adopted { .. }
+            assert none_core.on_inbound_block(blocks[3u64].1.clone()) is .Adopted { .. }
+            let (none_after_tick, _) = none_core.on_slot_tick(aorta_types.SlotNo { raw: blocks[3u64].0 })
+            none_core = move none_after_tick
+            assert !none_core.selector.is_syncing
+            assert none_core.chain_db.ledger.scan_state_tag_utxo_keys(aorta_storage.STATE_TAG_ADDRESS, p0_addr.view_of())?.is_empty()
+            let f_tip = none_core.ledger.tip
+            let f_cnt = none_core.chain_db.ledger.utxo_count()?
+            write_tip_checkpoint_on_shutdown(mut none_core)
+            (f_tip, f_cnt)
+        }
+
+        let m_full2 = std.sync.Shared.new_mutex(NodeMetrics.new(false))
+        defer std.sync.Shared.release_mutex(move m_full2)
+        let full2 = NodeCore.open(RunArgs {
+            history_mode: .Some(.Full),
+            validate_db: true,
+            ..test_relay_run_args(reopen_cfg, p0.topology_path, db_path)
+        }, m_full2.share(), NodeLogger.new(.Error, .Json))?
+        defer full2.close()
+        assert full2.chain_db.ledger.enable_live_tags()
+        assert full2.ledger.tip == final_tip
+        assert full2.chain_db.ledger.utxo_count()? == final_cnt
+        assert full2.chain_db.ledger.utxo_count()? == full2.chain_db.ledger.scan_exact_utxo_count_for_verify()?
+        let tags_rebuilt = full2.chain_db.ledger.scan_state_tag_utxo_keys(aorta_storage.STATE_TAG_ADDRESS, p0_addr.view_of())?
+        assert !tags_rebuilt.is_empty()
+    }
+}

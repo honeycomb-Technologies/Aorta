@@ -3659,3 +3659,491 @@ test "M2-2b: SortedBaseReader CRC32C failure on cache miss never poisons cache a
         assert rc.cache_stats() == (2u64, 3u64)
     }
 }
+
+test "R1: reconcile_live_tags recovers cleanly from mid-purge partial state (meta=0 with stale PREFIX_STATE_TAG)" {
+    provide { std.sys.MemFs } {
+        let addr1 = make_shelley_enterprise_addr(0x11u8, false)
+        let addr2 = make_shelley_enterprise_addr(0x12u8, false)
+        let addr3 = make_shelley_enterprise_addr(0x13u8, true)
+
+        let uk1 = test_utxo(0x11u8, 0u64)
+        let uk2 = test_utxo(0x12u8, 0u64)
+        let uk3 = test_utxo(0x13u8, 0u64)
+
+        let out1 = aorta_codec.TxOut { address: addr1.clone(), value: aorta_codec.Value.lovelace(2_000_000u64) }
+        let out2 = aorta_codec.TxOut { address: addr2.clone(), value: aorta_codec.Value.lovelace(3_000_000u64) }
+        let out3 = aorta_codec.TxOut { address: addr3.clone(), value: aorta_codec.Value.lovelace(4_000_000u64) }
+
+        let b1 = make_test_block(10u64, 1u64, 0x91u8, .None)?
+
+        let root_a: str = "/chain_mid_purge_disable"
+        let root_b: str = "/chain_mid_purge_rebuild"
+        for root in [root_a.clone(), root_b.clone()] {
+            let db = ChainDb.open(root, ChainDbConfig { enable_live_tags: true })?
+            defer ChainDb.close_quiet(move db)
+            db.ledger.seed_existing_origin(
+                [(uk1, out1.encode(), 2_000_000u64), (uk2, out2.encode(), 3_000_000u64)],
+                [],
+                true,
+            )?
+            db.add_and_apply_block(
+                b1.clone_block(),
+                make_delta(b1.clone_block(), [uk1], [(uk3, out3.encode())], [], .None),
+            )?
+
+            let crash_batch = kv.WriteBatch.new()
+            crash_batch.put(meta_enable_live_tags_key().view_of(), [0u8])
+            let uk3_tags = extract_state_tag_keys_from_cbor_best_effort(out3.encode().view_of(), uk3)?
+            for tk in uk3_tags {
+                crash_batch.delete(tk.view_of())
+            }
+            let stale_uk1_tags = extract_state_tag_keys_from_cbor_best_effort(out1.encode().view_of(), uk1)?
+            for stk in stale_uk1_tags {
+                crash_batch.put(stk.view_of(), [1u8])
+            }
+            kv_write_batch_wrapped(mut db.ledger.kv, crash_batch, kv.Durability.Stable)?
+        }
+
+        {
+            let db_a = ChainDb.open(root_a, ChainDbConfig { live_tags_override: .Some(false) })?
+            defer ChainDb.close_quiet(move db_a)
+            assert !db_a.ledger.enable_live_tags()
+            assert db_a.ledger.utxo_count()? == 2u64
+            let remaining: Vec<kv.Entry> = try {
+                db_a.ledger.kv.scan_prefix([PREFIX_STATE_TAG])?
+            } catch {
+                e => fail map_kv_err(e),
+            }
+            assert remaining.is_empty()
+            let mv = kv_get_wrapped(mut db_a.ledger.kv, meta_enable_live_tags_key().view_of())?
+            assert mv == .Some(bytes_vec([0u8]))
+
+            db_a.ledger.reconcile_live_tags(true)?
+            assert db_a.ledger.enable_live_tags()
+            assert db_a.ledger.scan_state_tag_utxo_keys(STATE_TAG_ADDRESS, addr1.view_of())?.is_empty()
+            assert db_a.ledger.scan_state_tag_utxo_keys(STATE_TAG_ADDRESS, addr2.view_of())? == [uk2]
+            assert db_a.ledger.scan_state_tag_utxo_keys(STATE_TAG_ADDRESS, addr3.view_of())? == [uk3]
+            db_a.verify_integrity()?
+        }
+
+        {
+            let db_b = ChainDb.open(root_b, ChainDbConfig { live_tags_override: .Some(true) })?
+            defer ChainDb.close_quiet(move db_b)
+            assert db_b.ledger.enable_live_tags()
+            assert db_b.ledger.utxo_count()? == 2u64
+            let mv = kv_get_wrapped(mut db_b.ledger.kv, meta_enable_live_tags_key().view_of())?
+            assert mv == .Some(bytes_vec([1u8]))
+            assert db_b.ledger.scan_state_tag_utxo_keys(STATE_TAG_ADDRESS, addr1.view_of())?.is_empty()
+            assert db_b.ledger.scan_state_tag_utxo_keys(STATE_TAG_ADDRESS, addr2.view_of())? == [uk2]
+            assert db_b.ledger.scan_state_tag_utxo_keys(STATE_TAG_ADDRESS, addr3.view_of())? == [uk3]
+            db_b.verify_integrity()?
+        }
+    }
+}
+
+test "R1: ChainDb live_tags_override purge, idempotence, Origin-safe persistence, default_config preservation, and rebuild parity" {
+    provide { std.sys.MemFs } {
+        let root: str = "/chain_reconcile_tags"
+
+        let addr_base_keep = make_shelley_base_addr(0x11u8, false, 0x12u8, false)
+        let addr_base_spend = make_shelley_base_addr(0x21u8, true, 0x22u8, false)
+        let addr_base_later = make_shelley_enterprise_addr(0x31u8, false)
+        let addr_kv_spend = make_shelley_enterprise_addr(0x41u8, true)
+        let addr_kv_keep = make_shelley_base_addr(0x51u8, false, 0x52u8, true)
+
+        let uk_base_keep = test_utxo(0x11u8, 0u64)
+        let uk_base_spend = test_utxo(0x12u8, 0u64)
+        let uk_base_later = test_utxo(0x13u8, 0u64)
+        let uk_kv_spend = test_utxo(0x14u8, 0u64)
+        let uk_kv_keep = test_utxo(0x15u8, 0u64)
+
+        let out_base_keep = aorta_codec.TxOut { address: addr_base_keep.clone(), value: aorta_codec.Value.lovelace(2_000_000u64) }
+        let out_base_spend = aorta_codec.TxOut { address: addr_base_spend.clone(), value: aorta_codec.Value.lovelace(3_000_000u64) }
+        let out_base_later = aorta_codec.TxOut { address: addr_base_later.clone(), value: aorta_codec.Value.lovelace(4_000_000u64) }
+        let out_kv_spend = aorta_codec.TxOut { address: addr_kv_spend.clone(), value: aorta_codec.Value.lovelace(1_500_000u64) }
+        let out_kv_keep = aorta_codec.TxOut { address: addr_kv_keep.clone(), value: aorta_codec.Value.lovelace(2_500_000u64) }
+
+        let b1 = make_test_block(10u64, 1u64, 0x81u8, .None)?
+        let b2 = make_test_block(20u64, 2u64, 0x82u8, .Some(0x81u8))?
+        let b3 = make_test_block(30u64, 3u64, 0x83u8, .Some(0x82u8))?
+
+        {
+            let db = ChainDb.open(root, ChainDbConfig { enable_live_tags: true })?
+            defer ChainDb.close_quiet(move db)
+            db.ledger.seed_existing_origin(
+                [
+                    (uk_base_keep, out_base_keep.encode(), 2_000_000u64),
+                    (uk_base_spend, out_base_spend.encode(), 3_000_000u64),
+                    (uk_base_later, out_base_later.encode(), 4_000_000u64),
+                ],
+                [],
+                true,
+            )?
+            db.add_and_apply_block(
+                b1.clone_block(),
+                make_delta(b1.clone_block(), [uk_base_spend], [(uk_kv_spend, out_kv_spend.encode())], [], .None),
+            )?
+            db.add_and_apply_block(
+                b2.clone_block(),
+                make_delta(b2.clone_block(), [uk_kv_spend], [(uk_kv_keep, out_kv_keep.encode())], [], .None),
+            )?
+            assert db.ledger.enable_live_tags()
+            assert db.ledger.utxo_count()? == 3u64
+            assert db.ledger.scan_state_tag_utxo_keys(STATE_TAG_ADDRESS, addr_base_keep.view_of())? == [uk_base_keep]
+            assert db.ledger.scan_state_tag_utxo_keys(STATE_TAG_ADDRESS, addr_base_spend.view_of())?.is_empty()
+            assert db.ledger.scan_state_tag_utxo_keys(STATE_TAG_ADDRESS, addr_kv_keep.view_of())? == [uk_kv_keep]
+        }
+
+        {
+            let db_def = ChainDb.open(root, ChainDbConfig.default_config())?
+            defer ChainDb.close_quiet(move db_def)
+            assert db_def.ledger.enable_live_tags()
+            assert db_def.ledger.scan_state_tag_utxo_keys(STATE_TAG_ADDRESS, addr_base_keep.view_of())? == [uk_base_keep]
+            assert db_def.ledger.scan_state_tag_utxo_keys(STATE_TAG_ADDRESS, addr_kv_keep.view_of())? == [uk_kv_keep]
+        }
+
+        {
+            let db_off = ChainDb.open(root, ChainDbConfig { live_tags_override: .Some(false) })?
+            defer ChainDb.close_quiet(move db_off)
+            assert !db_off.ledger.enable_live_tags()
+            assert db_off.ledger.utxo_count()? == 3u64
+            assert db_off.ledger.utxo_count()? == db_off.ledger.scan_exact_utxo_count_for_verify()?
+
+            let remaining_tags: Vec<kv.Entry> = try {
+                db_off.ledger.kv.scan_prefix([PREFIX_STATE_TAG])?
+            } catch {
+                e => fail map_kv_err(e),
+            }
+            assert remaining_tags.is_empty()
+
+            let meta_val = kv_get_wrapped(mut db_off.ledger.kv, meta_enable_live_tags_key().view_of())?
+            assert meta_val == .Some(bytes_vec([0u8]))
+
+            let d3 = make_delta(b3.clone_block(), [uk_base_later], [], [], .None)
+            d3.validated_fresh_utxos = true
+            db_off.add_and_apply_block(b3.clone_block(), d3)?
+            assert db_off.ledger.utxo_count()? == 2u64
+            assert db_off.ledger.utxo_count()? == db_off.ledger.scan_exact_utxo_count_for_verify()?
+            assert db_off.ledger.get_utxo(uk_base_later)?.is_none()
+
+            let after_spend_tags: Vec<kv.Entry> = try {
+                db_off.ledger.kv.scan_prefix([PREFIX_STATE_TAG])?
+            } catch {
+                e => fail map_kv_err(e),
+            }
+            assert after_spend_tags.is_empty()
+        }
+
+        {
+            let db_off_again = ChainDb.open(root, ChainDbConfig { live_tags_override: .Some(false) })?
+            defer ChainDb.close_quiet(move db_off_again)
+            assert !db_off_again.ledger.enable_live_tags()
+            assert db_off_again.ledger.utxo_count()? == 2u64
+        }
+
+        {
+            let db_rebuilt = ChainDb.open(root, ChainDbConfig { live_tags_override: .Some(true) })?
+            defer ChainDb.close_quiet(move db_rebuilt)
+            assert db_rebuilt.ledger.enable_live_tags()
+            assert db_rebuilt.ledger.utxo_count()? == 2u64
+            let meta_val = kv_get_wrapped(mut db_rebuilt.ledger.kv, meta_enable_live_tags_key().view_of())?
+            assert meta_val == .Some(bytes_vec([1u8]))
+            assert db_rebuilt.ledger.scan_state_tag_utxo_keys(STATE_TAG_ADDRESS, addr_base_keep.view_of())? == [uk_base_keep]
+            assert db_rebuilt.ledger.scan_state_tag_utxo_keys(STATE_TAG_ADDRESS, addr_kv_keep.view_of())? == [uk_kv_keep]
+            assert db_rebuilt.ledger.scan_state_tag_utxo_keys(STATE_TAG_ADDRESS, addr_base_spend.view_of())?.is_empty()
+            assert db_rebuilt.ledger.scan_state_tag_utxo_keys(STATE_TAG_ADDRESS, addr_base_later.view_of())?.is_empty()
+            assert db_rebuilt.ledger.scan_state_tag_utxo_keys(STATE_TAG_ADDRESS, addr_kv_spend.view_of())?.is_empty()
+            db_rebuilt.verify_integrity()?
+        }
+
+        let origin_root: str = "/chain_reconcile_origin"
+        {
+            let db_orig = ChainDb.open(origin_root, ChainDbConfig {
+                enable_live_tags: true,
+                ledger_config: kv.Config { durability: kv.Durability.Async },
+            })?
+            defer ChainDb.close_quiet(move db_orig)
+            db_orig.ledger.seed_existing_origin(
+                [(uk_base_keep, out_base_keep.encode(), 2_000_000u64)],
+                [],
+                true,
+            )?
+            assert db_orig.ledger.tip().point is .Origin
+            db_orig.ledger.reconcile_live_tags(false)?
+            assert !db_orig.ledger.enable_live_tags()
+        }
+        {
+            let db_orig_reopen = ChainDb.open(origin_root, ChainDbConfig.default_config())?
+            defer ChainDb.close_quiet(move db_orig_reopen)
+            assert !db_orig_reopen.ledger.enable_live_tags()
+            let tags_after_origin: Vec<kv.Entry> = try {
+                db_orig_reopen.ledger.kv.scan_prefix([PREFIX_STATE_TAG])?
+            } catch {
+                e => fail map_kv_err(e),
+            }
+            assert tags_after_origin.is_empty()
+            db_orig_reopen.ledger.reconcile_live_tags(true)?
+            assert db_orig_reopen.ledger.enable_live_tags()
+            assert db_orig_reopen.ledger.scan_state_tag_utxo_keys(STATE_TAG_ADDRESS, addr_base_keep.view_of())? == [uk_base_keep]
+        }
+        {
+            let db_orig_final = ChainDb.open(origin_root, ChainDbConfig.default_config())?
+            defer ChainDb.close_quiet(move db_orig_final)
+            assert db_orig_final.ledger.enable_live_tags()
+            assert db_orig_final.ledger.scan_state_tag_utxo_keys(STATE_TAG_ADDRESS, addr_base_keep.view_of())? == [uk_base_keep]
+        }
+
+        let empty_origin_root: str = "/chain_reconcile_empty_origin"
+        {
+            let db_empty = ChainDb.open(empty_origin_root, ChainDbConfig { live_tags_override: .Some(true) })?
+            defer ChainDb.close_quiet(move db_empty)
+            assert db_empty.ledger.enable_live_tags()
+        }
+        {
+            let db_empty_reopen = ChainDb.open(empty_origin_root, ChainDbConfig.default_config())?
+            defer ChainDb.close_quiet(move db_empty_reopen)
+            assert db_empty_reopen.ledger.enable_live_tags()
+        }
+    }
+}
+
+test "R1/R4: Async compact_overlay flushes WAL before purging_dirty=false and set_bulk_sync_mode(false) runs deferred compact" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("aorta_async_compact_")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = td.path()
+
+        let uk1 = test_utxo(0x01u8, 0u64)
+        let uk2 = test_utxo(0x02u8, 0u64)
+        let uk3 = test_utxo(0x03u8, 0u64)
+        let v1 = make_test_txout_cbor(0x11u8, 2_000_000u64)
+        let v2 = make_test_txout_cbor(0x12u8, 3_000_000u64)
+        let v3 = make_test_txout_cbor(0x13u8, 4_000_000u64)
+
+        let b1 = make_test_block(10u64, 1u64, 0x31u8, .None)?
+        let b2 = make_test_block(20u64, 2u64, 0x32u8, .Some(0x31u8))?
+
+        {
+            let db = ChainDb.open(root, ChainDbConfig.production_node_config())?
+            defer ChainDb.close_quiet(move db)
+
+            db.set_bulk_sync_mode(true)?
+            assert db.ledger.durability == kv.Durability.Async
+            assert !db.ledger.kv_compaction_pending
+
+            let d1 = make_delta(b1.clone_block(), [], [(uk1, v1.clone()), (uk2, v2.clone())], [], .None)
+            d1.validated_fresh_utxos = true
+            db.add_and_apply_block(b1.clone_block(), d1)?
+
+            let d2 = make_delta(b2.clone_block(), [uk1], [(uk3, v3.clone())], [], .None)
+            d2.validated_fresh_utxos = true
+            db.add_and_apply_block(b2.clone_block(), d2)?
+
+            let _ = db.promote_immutable([test_hash32(0x31u8)])?
+            let compacted = db.ledger.compact_overlay_at_slot(false, 10u64)?
+            assert compacted > 0u64
+            assert db.ledger.kv_compaction_pending
+            assert !db.ledger.base_manifest.purging_dirty
+            assert db.ledger.utxo_count()? == 2u64
+            assert db.ledger.utxo_count()? == db.ledger.scan_exact_utxo_count_for_verify()?
+
+            db.set_bulk_sync_mode(false)?
+            assert !db.ledger.kv_compaction_pending
+            assert db.ledger.durability == kv.Durability.Stable
+            assert db.ledger.utxo_count()? == 2u64
+            assert db.ledger.utxo_count()? == db.ledger.scan_exact_utxo_count_for_verify()?
+            db.verify_integrity()?
+        }
+
+        {
+            let reopened = ChainDb.open(root, ChainDbConfig.production_node_config())?
+            defer ChainDb.close_quiet(move reopened)
+            assert reopened.ledger.utxo_count()? == 2u64
+            assert reopened.ledger.utxo_count()? == reopened.ledger.scan_exact_utxo_count_for_verify()?
+            assert reopened.ledger.get_utxo(uk1)?.is_none()
+            assert reopened.ledger.get_utxo(uk2)? == .Some(v2.clone())
+            assert reopened.ledger.get_utxo(uk3)? == .Some(v3.clone())
+        }
+
+        let td_orig = std.r#test.TempDir.with_prefix("aorta_async_orig_compact_")?
+        defer std.r#test.TempDir.close_quiet(move td_orig)
+        let orig_dir: str = td_orig.path()
+        {
+            let ldb = LedgerDb.seed_from_origin_with(
+                orig_dir,
+                kv.Config { durability: kv.Durability.Async },
+                [(uk1, v1.clone(), 2_000_000u64), (uk2, v2.clone(), 3_000_000u64)],
+                [],
+                false,
+            )?
+            defer LedgerDb.close_quiet(move ldb)
+            assert ldb.tip().point is .Origin
+            assert ldb.tombstone_utxos_batch([uk1])? == 1u64
+            let comp = ldb.compact_overlay(false)?
+            assert comp > 0u64
+            assert ldb.kv_compaction_pending
+            assert !ldb.base_manifest.purging_dirty
+            assert ldb.utxo_count()? == 1u64
+        }
+        {
+            let ldb_reopen = LedgerDb.open(orig_dir)?
+            defer LedgerDb.close_quiet(move ldb_reopen)
+            assert ldb_reopen.utxo_count()? == 1u64
+            assert ldb_reopen.utxo_count()? == ldb_reopen.scan_exact_utxo_count_for_verify()?
+            assert ldb_reopen.get_utxo(uk1)?.is_none()
+            assert ldb_reopen.get_utxo(uk2)? == .Some(v2)
+        }
+    }
+}
+
+test "R5: validated_fresh_utxos preserves exact utxo_count and rollback fidelity across base spends, KV spends, intra-delta spent-created, and compaction" {
+    provide { std.sys.MemFs } {
+        for live_tags in [false, true] {
+            let dir: str = if live_tags { "/ledger_fresh_tags" } else { "/ledger_fresh_notags" }
+            let uk1 = test_utxo(0x21u8, 0u64)
+            let uk2 = test_utxo(0x22u8, 0u64)
+            let uk3 = test_utxo(0x23u8, 0u64)
+            let uk_kv1 = test_utxo(0x24u8, 0u64)
+            let uk_kv2 = test_utxo(0x25u8, 0u64)
+            let uk_kv3 = test_utxo(0x26u8, 0u64)
+
+            let v1 = make_test_txout_cbor(0x31u8, 2_000_000u64)
+            let v2 = make_test_txout_cbor(0x32u8, 3_000_000u64)
+            let v3 = make_test_txout_cbor(0x33u8, 4_000_000u64)
+            let v_kv1 = make_test_txout_cbor(0x34u8, 5_000_000u64)
+            let v_kv2 = make_test_txout_cbor(0x35u8, 6_000_000u64)
+            let v_kv3 = make_test_txout_cbor(0x36u8, 7_000_000u64)
+            let v2_new = make_test_txout_cbor(0x37u8, 8_000_000u64)
+
+            let db = LedgerDb.seed_from_origin(
+                dir,
+                [
+                    (uk1, v1.clone(), 2_000_000u64),
+                    (uk2, v2.clone(), 3_000_000u64),
+                    (uk3, v3.clone(), 4_000_000u64),
+                ],
+                [],
+                live_tags,
+            )?
+            defer LedgerDb.close_quiet(move db)
+            assert db.utxo_count()? == 3u64
+            assert db.utxo_count()? == db.scan_exact_utxo_count_for_verify()?
+
+            let b1 = make_test_block(10u64, 1u64, 0x41u8, .None)?
+            let d1 = make_delta(
+                b1.clone_block(),
+                [uk1],
+                [(uk_kv1, v_kv1.clone()), (uk_kv2, v_kv2.clone())],
+                [],
+                .None,
+            )
+            d1.validated_fresh_utxos = true
+            db.apply_block(d1)?
+            assert db.utxo_count()? == 4u64
+            assert db.utxo_count()? == db.scan_exact_utxo_count_for_verify()?
+            assert db.get_utxo(uk1)?.is_none()
+            assert db.get_utxo(uk_kv1)? == .Some(v_kv1.clone())
+
+            let b2 = make_test_block(20u64, 2u64, 0x42u8, .Some(0x41u8))?
+            let d2 = make_delta(
+                b2.clone_block(),
+                [uk_kv1, uk3],
+                [(uk_kv1, v2_new.clone()), (uk_kv3, v_kv3.clone())],
+                [],
+                .None,
+            )
+            d2.validated_fresh_utxos = true
+            db.apply_block(d2)?
+            assert db.utxo_count()? == 4u64
+            assert db.utxo_count()? == db.scan_exact_utxo_count_for_verify()?
+            assert db.get_utxo(uk3)?.is_none()
+            assert db.get_utxo(uk2)? == .Some(v2.clone())
+            assert db.get_utxo(uk_kv1)? == .Some(v2_new.clone())
+            assert db.get_utxo(uk_kv2)? == .Some(v_kv2.clone())
+            assert db.get_utxo(uk_kv3)? == .Some(v_kv3.clone())
+
+            let b2b = make_test_block(25u64, 3u64, 0x43u8, .Some(0x42u8))?
+            let d2b = make_delta(
+                b2b.clone_block(),
+                [uk2],
+                [(uk2, v2_new.clone())],
+                [],
+                .None,
+            )
+            d2b.validated_fresh_utxos = true
+            db.apply_block(d2b)?
+            assert db.utxo_count()? == db.scan_exact_utxo_count_for_verify()?
+            assert db.get_utxo(uk2)? == .Some(v2_new.clone())
+
+            assert db.rollback_to(b1.meta.point)? == 2u64
+            assert db.utxo_count()? == 4u64
+            assert db.utxo_count()? == db.scan_exact_utxo_count_for_verify()?
+            assert db.get_utxo(uk_kv1)? == .Some(v_kv1.clone())
+            assert db.get_utxo(uk2)? == .Some(v2.clone())
+            assert db.get_utxo(uk3)? == .Some(v3.clone())
+            assert db.get_utxo(uk_kv3)?.is_none()
+
+            let d2_retry = make_delta(
+                b2.clone_block(),
+                [uk_kv1, uk2, uk3],
+                [(uk_kv1, v2_new.clone()), (uk_kv3, v_kv3.clone())],
+                [],
+                .None,
+            )
+            d2_retry.validated_fresh_utxos = true
+            db.apply_block(d2_retry)?
+            assert db.utxo_count()? == 3u64
+            assert db.utxo_count()? == db.scan_exact_utxo_count_for_verify()?
+
+            let _ = db.compact_overlay(false)?
+            assert db.utxo_count()? == 3u64
+            assert db.utxo_count()? == db.scan_exact_utxo_count_for_verify()?
+            assert db.get_utxo(uk_kv1)? == .Some(v2_new)
+            assert db.get_utxo(uk_kv2)? == .Some(v_kv2)
+            assert db.get_utxo(uk_kv3)? == .Some(v_kv3)
+            db.fsck()?
+        }
+    }
+}
+
+test "R4: ChainDbConfig.production_node_config tuning, default_config preservation, and kv_get_wrapped block cache" {
+    let prod = ChainDbConfig.production_node_config()
+    assert prod.ledger_config.memtable_bytes == 67_108_864u64
+    assert prod.ledger_config.l1_max_bytes == 268_435_456u64
+    assert prod.ledger_config.target_file_bytes == 33_554_432u64
+    assert prod.ledger_config.blob_threshold == 4_096u64
+    assert prod.ledger_config.l0_trigger == 8u32
+    assert prod.ledger_config.block_cache_slots == 32_768u64
+    assert prod.ledger_config.durability == kv.Durability.Stable
+    assert prod.live_tags_override is .None
+
+    let def_cfg = ChainDbConfig.default_config()
+    assert def_cfg.ledger_config.memtable_bytes == 524_288u64
+    assert def_cfg.ledger_config.l1_max_bytes == 8_388_608u64
+    assert def_cfg.ledger_config.target_file_bytes == 2_097_152u64
+    assert def_cfg.ledger_config.block_cache_slots == 32u64
+    assert def_cfg.live_tags_override is .None
+
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("aorta_prod_cfg_")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = td.path()
+
+        let db = ChainDb.open(root, ChainDbConfig.production_node_config())?
+        defer ChainDb.close_quiet(move db)
+        let uk = test_utxo(0x71u8, 0u64)
+        let val = make_test_txout_cbor(0x72u8, 9_000_000u64)
+        let b1 = make_test_block(10u64, 1u64, 0x73u8, .None)?
+        let d1 = make_delta(b1.clone_block(), [], [(uk, val.clone())], [], .None)
+        d1.validated_fresh_utxos = true
+        db.add_and_apply_block(b1, d1)?
+        try {
+            db.ledger.kv.flush()?
+        } catch {
+            e => fail map_kv_err(e),
+        }
+        assert db.ledger.get_utxo(uk)? == .Some(val.clone())
+        assert db.ledger.get_utxo(uk)? == .Some(val)
+        db.verify_integrity()?
+    }
+}

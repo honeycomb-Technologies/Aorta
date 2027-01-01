@@ -486,6 +486,170 @@ pub fn LedgerDb.set_enable_live_tags(mut db: LedgerDb, enable: bool) {
     db.enable_live_tags = enable
 }
 
+pub fn LedgerDb.reconcile_live_tags(
+    mut db: LedgerDb,
+    enable: bool,
+) needs { std.sys.Fs } fails { StorageError } {
+    let elt_key: Vec<u8> = meta_enable_live_tags_key()
+    let meta_val_opt: Option<Vec<u8>> = kv_get_wrapped(mut db.kv, elt_key.view_of())?
+    if !enable {
+        let meta_is_zero: bool = match meta_val_opt {
+            .Some(raw) => raw.len() == 1u64 && raw[0u64] == 0u8,
+            .None => false,
+        }
+        let has_state_tags: bool = false
+        let _ = try {
+            db.kv.scan_prefix_each_while([PREFIX_STATE_TAG], |_k: [u8], _v: [u8]| -> bool {
+                has_state_tags = true
+                false
+            })?
+        } catch {
+            e => fail map_kv_err(e),
+        }
+        if !db.enable_live_tags && meta_is_zero && !has_state_tags {
+            return
+        }
+        let meta_batch: kv.WriteBatch = kv.WriteBatch.new()
+        meta_batch.put(elt_key.view_of(), [0u8])
+        kv_write_batch_wrapped(mut db.kv, meta_batch, kv.Durability.Stable)?
+        db.enable_live_tags = false
+        let deleted: u64 = if has_state_tags {
+            delete_prefix_chunked(mut db.kv, kv.Durability.Async, PREFIX_STATE_TAG, |_k: [u8]| -> bool { true })?
+        } else {
+            0u64
+        }
+        if deleted > 0u64 {
+            try {
+                db.kv.compact()?
+            } catch {
+                e => fail map_kv_err(e),
+            }
+        }
+        return
+    }
+
+    let meta_is_one: bool = match meta_val_opt {
+        .Some(raw) => raw.len() == 1u64 && raw[0u64] == 1u8,
+        .None => false,
+    }
+    if db.enable_live_tags && meta_is_one {
+        return
+    }
+    let has_utxos: bool = db.overlay_utxo_put_count > 0u64
+        || (db.utxo_base_meta() is .Some(m) && m.entry_count > 0u64)
+    if !db.enable_live_tags && has_utxos {
+        let has_existing_tags: bool = false
+        let _ = try {
+            db.kv.scan_prefix_each_while([PREFIX_STATE_TAG], |_k: [u8], _v: [u8]| -> bool {
+                has_existing_tags = true
+                false
+            })?
+        } catch {
+            e => fail map_kv_err(e),
+        }
+        let deleted_stale: u64 = if has_existing_tags {
+            delete_prefix_chunked(mut db.kv, kv.Durability.Async, PREFIX_STATE_TAG, |_k: [u8]| -> bool { true })?
+        } else {
+            0u64
+        }
+
+        let tombstones: std.Set<UtxoKey> = std.Set.new()
+        let bad_tomb: bool = false
+        let _ = try {
+            db.kv.scan_prefix_each_while([PREFIX_UTXO_TOMBSTONE], |k: [u8], _v: [u8]| -> bool {
+                let .Some(uk) = decode_prefixed_utxo_key(k) else {
+                    bad_tomb = true
+                    return false
+                }
+                let _ = tombstones.insert(uk)
+                true
+            })?
+        } catch {
+            e => fail map_kv_err(e),
+        }
+        if bad_tomb {
+            fail .IntegrityError
+        }
+
+        let overlay_keys: std.Set<UtxoKey> = std.Set.new()
+        let batch: kv.WriteBatch = kv.WriteBatch.new()
+        let batch_ops: u64 = 0u64
+        let wrote_tags: u64 = 0u64
+
+        let put_cur = kv_cursor_open(db.kv, PREFIX_UTXO)?
+        while kv_cursor_valid(put_cur) {
+            let k: [u8] = kv_cursor_key(put_cur)
+            let .Some(uk) = decode_prefixed_utxo_key(k) else {
+                fail .IntegrityError
+            }
+            let _ = overlay_keys.insert(uk)
+            if !tombstones.contains(uk) {
+                let tag_keys = extract_state_tag_keys_from_cbor_best_effort(kv_cursor_val(put_cur), uk)?
+                for stk in tag_keys {
+                    batch.put(stk.view_of(), [1u8])
+                    batch_ops += 1u64
+                    wrote_tags += 1u64
+                    if batch_ops >= KV_CHUNK_LIMIT {
+                        kv_write_batch_wrapped(mut db.kv, batch, kv.Durability.Async)?
+                        batch = kv.WriteBatch.new()
+                        batch_ops = 0u64
+                    }
+                }
+            }
+            kv_cursor_next(mut put_cur, db.kv)?
+        }
+
+        if db.utxo_base is .Some(ub) {
+            let bc = SortedBaseCursor.open(ub)?
+            while bc.valid() {
+                let k: [u8] = bc.key_view()
+                let inp = try {
+                    aorta_codec.decode_mempack_txin(k)?
+                } catch {
+                    cause => fail .CodecError { cause },
+                }
+                let uk = UtxoKey { tx_id: inp.tx_id, output_index: inp.index }
+                if !tombstones.contains(uk) && !overlay_keys.contains(uk) {
+                    let cbor_bytes = decode_base_utxo_cbor_bytes(bc.val_view())?
+                    let tag_keys = extract_state_tag_keys_from_cbor_best_effort(cbor_bytes.view_of(), uk)?
+                    for stk in tag_keys {
+                        batch.put(stk.view_of(), [1u8])
+                        batch_ops += 1u64
+                        wrote_tags += 1u64
+                        if batch_ops >= KV_CHUNK_LIMIT {
+                            kv_write_batch_wrapped(mut db.kv, batch, kv.Durability.Async)?
+                            batch = kv.WriteBatch.new()
+                            batch_ops = 0u64
+                        }
+                    }
+                }
+                bc.next(ub)?
+            }
+        }
+
+        if batch_ops > 0u64 {
+            kv_write_batch_wrapped(mut db.kv, batch, kv.Durability.Async)?
+        }
+        let meta_batch: kv.WriteBatch = kv.WriteBatch.new()
+        meta_batch.put(elt_key.view_of(), [1u8])
+        kv_write_batch_wrapped(mut db.kv, meta_batch, kv.Durability.Stable)?
+        db.enable_live_tags = true
+        if wrote_tags > 0u64 || deleted_stale > 0u64 {
+            try {
+                db.kv.compact()?
+            } catch {
+                e => fail map_kv_err(e),
+            }
+        }
+        return
+    }
+
+    let meta_batch: kv.WriteBatch = kv.WriteBatch.new()
+    meta_batch.put(elt_key.view_of(), [1u8])
+    kv_write_batch_wrapped(mut db.kv, meta_batch, kv.Durability.Stable)?
+    db.enable_live_tags = true
+}
+
 pub fn LedgerDb.get_era_history_cbor(mut db: LedgerDb) -> Option<Vec<u8>> needs { std.sys.Fs } fails { StorageError } {
     let eh_key: Vec<u8> = meta_era_history_key()
     kv_get_wrapped(mut db.kv, eh_key.view_of())?
