@@ -2102,12 +2102,448 @@ priv fn prefill_committed_replay_utxos(
     }
 }
 
+priv struct CommittedReplayGap {
+    pub utxos: std.Map<aorta_ledger.LedgerUtxoKey, aorta_codec.TxOut>,
+    pub spent: std.Set<aorta_ledger.LedgerUtxoKey>,
+    pub accounts: std.Map<aorta_codec.Credential, aorta_ledger.StakeAccount>,
+    pub deleted_accounts: std.Set<aorta_codec.Credential>,
+    pub dreps: std.Map<aorta_codec.Credential, aorta_ledger.DRepRecord>,
+    pub deleted_dreps: std.Set<aorta_codec.Credential>,
+    pub ptrs: std.Map<aorta_ledger.StakingPointer, aorta_codec.Credential>,
+    pub deleted_ptrs: std.Set<aorta_ledger.StakingPointer>,
+}
+
+priv fn new_committed_replay_gap() -> CommittedReplayGap {
+    CommittedReplayGap {
+        utxos: std.Map.new(),
+        spent: std.Set.new(),
+        accounts: std.Map.new(),
+        deleted_accounts: std.Set.new(),
+        dreps: std.Map.new(),
+        deleted_dreps: std.Set.new(),
+        ptrs: std.Map.new(),
+        deleted_ptrs: std.Set.new(),
+    }
+}
+
+priv fn gap_load_account(
+    gap: CommittedReplayGap,
+    mut chain_db: aorta_storage.ChainDb,
+    cred: aorta_codec.Credential,
+    apply_base_rewards: bool,
+) -> Option<aorta_ledger.StakeAccount> needs { std.sys.Fs } {
+    match gap.accounts.get_cloned(cred) {
+        .Some(acct) => .Some(acct),
+        .None => {
+            if gap.deleted_accounts.contains(cred) {
+                .None
+            } else {
+                let k29 = aorta_ledger.encode_credential_key29(cred)
+                read_effective_disk_account(mut chain_db, k29, true, apply_base_rewards)
+            }
+        },
+    }
+}
+
+priv fn gap_load_drep(
+    gap: CommittedReplayGap,
+    mut chain_db: aorta_storage.ChainDb,
+    cred: aorta_codec.Credential,
+) -> Option<aorta_ledger.DRepRecord> needs { std.sys.Fs } {
+    match gap.dreps.get_cloned(cred) {
+        .Some(rec) => .Some(rec),
+        .None => {
+            if gap.deleted_dreps.contains(cred) {
+                .None
+            } else {
+                let k29 = aorta_ledger.encode_credential_key29(cred)
+                let lookup: Result<Option<Vec<u8>>, aorta_storage.StorageError> = try {
+                    Result.Ok(chain_db.ledger.get_base_drep_raw(k29)?)
+                } catch {
+                    err => Result.Err(err),
+                }
+                if lookup is .Ok(.Some(raw)) {
+                    let dec: Result<aorta_ledger.DRepRecord, aorta_ledger.LedgerError> = try {
+                        Result.Ok(aorta_ledger.decode_drep_record(raw.view_of())?)
+                    } catch {
+                        err => Result.Err(err),
+                    }
+                    dec.ok()
+                } else {
+                    .None
+                }
+            }
+        },
+    }
+}
+
+priv fn gap_remove_ptrs_for_cred(
+    mut gap: CommittedReplayGap,
+    cred: aorta_codec.Credential,
+) {
+    let to_remove: Vec<aorta_ledger.StakingPointer> = Vec.new()
+    gap.ptrs.for_each(|ptr: aorta_ledger.StakingPointer, c: aorta_codec.Credential| {
+        if c == cred {
+            to_remove.push(ptr)
+        }
+    })
+    for ptr in to_remove {
+        let _ = gap.ptrs.remove(ptr)
+        let _ = gap.deleted_ptrs.insert(ptr)
+    }
+}
+
+priv fn record_tx_bodies_account_drep_ptr_diff(
+    tx_bodies: [aorta_codec.TxBody],
+    invalid_txs: [u64],
+    block_slot: u64,
+    block_epoch: u64,
+    key_deposit: aorta_types.Coin,
+    drep_activity: u64,
+    track_ptrs: bool,
+    apply_base_rewards: bool,
+    mut chain_db: aorta_storage.ChainDb,
+    mut gap: CommittedReplayGap,
+    record_accts: bool,
+    record_dreps: bool,
+) needs { std.sys.Fs } {
+    if !record_accts && !record_dreps {
+        return ()
+    }
+    for ti in 0u64..tx_bodies.len() {
+        if tx_index_is_invalid(ti, invalid_txs) {
+            continue
+        }
+        let tb = tx_bodies[ti]
+        if record_accts {
+            for w in tb.withdrawals {
+                if aorta_ledger.extract_reward_account_cred(w.reward_account.view_of()) is .Some(cred) {
+                    if gap_load_account(gap, mut chain_db, cred, apply_base_rewards) is .Some(acct) {
+                        let rem = acct.reward_balance.lovelace.saturating_sub(w.coin.lovelace)
+                        gap.accounts.insert(cred, aorta_ledger.StakeAccount {
+                            registered: acct.registered,
+                            deposit: acct.deposit,
+                            reward_balance: aorta_types.Coin { lovelace: rem },
+                            delegated_pool: acct.delegated_pool,
+                            delegated_drep: acct.delegated_drep,
+                        })
+                        let _ = gap.deleted_accounts.remove(cred)
+                    }
+                }
+            }
+            for ci in 0u64..tb.certs.len() {
+                match tb.certs[ci] {
+                    .AccountRegistration { credential } => {
+                        gap.accounts.insert(credential, aorta_ledger.StakeAccount {
+                            registered: true,
+                            deposit: key_deposit,
+                            reward_balance: aorta_types.Coin { lovelace: 0u64 },
+                            delegated_pool: .None,
+                            delegated_drep: .None,
+                        })
+                        let _ = gap.deleted_accounts.remove(credential)
+                        if track_ptrs {
+                            let ptr = aorta_ledger.StakingPointer { slot: block_slot, tx_ix: ti, cert_ix: ci }
+                            gap.ptrs.insert(ptr, credential)
+                            let _ = gap.deleted_ptrs.remove(ptr)
+                        }
+                    },
+                    .AccountRegistrationDeposit { credential, deposit } => {
+                        gap.accounts.insert(credential, aorta_ledger.StakeAccount {
+                            registered: true,
+                            deposit,
+                            reward_balance: aorta_types.Coin { lovelace: 0u64 },
+                            delegated_pool: .None,
+                            delegated_drep: .None,
+                        })
+                        let _ = gap.deleted_accounts.remove(credential)
+                        if track_ptrs {
+                            let ptr = aorta_ledger.StakingPointer { slot: block_slot, tx_ix: ti, cert_ix: ci }
+                            gap.ptrs.insert(ptr, credential)
+                            let _ = gap.deleted_ptrs.remove(ptr)
+                        }
+                    },
+                    .AccountUnregistration { credential } | .AccountUnregistrationDeposit { credential, .. } => {
+                        let _ = gap.accounts.remove(credential)
+                        let _ = gap.deleted_accounts.insert(credential)
+                        if track_ptrs {
+                            gap_remove_ptrs_for_cred(mut gap, credential)
+                        }
+                    },
+                    .StakeDelegation { credential, pool_id } => {
+                        if gap_load_account(gap, mut chain_db, credential, apply_base_rewards) is .Some(acct) {
+                            gap.accounts.insert(credential, aorta_ledger.StakeAccount {
+                                registered: acct.registered,
+                                deposit: acct.deposit,
+                                reward_balance: acct.reward_balance,
+                                delegated_pool: .Some(pool_id),
+                                delegated_drep: acct.delegated_drep,
+                            })
+                            let _ = gap.deleted_accounts.remove(credential)
+                        }
+                    },
+                    .VoteDelegation { credential, drep } => {
+                        if gap_load_account(gap, mut chain_db, credential, apply_base_rewards) is .Some(acct) {
+                            gap.accounts.insert(credential, aorta_ledger.StakeAccount {
+                                registered: acct.registered,
+                                deposit: acct.deposit,
+                                reward_balance: acct.reward_balance,
+                                delegated_pool: acct.delegated_pool,
+                                delegated_drep: .Some(drep),
+                            })
+                            let _ = gap.deleted_accounts.remove(credential)
+                        }
+                    },
+                    .StakeVoteDelegation { credential, pool_id, drep } => {
+                        if gap_load_account(gap, mut chain_db, credential, apply_base_rewards) is .Some(acct) {
+                            gap.accounts.insert(credential, aorta_ledger.StakeAccount {
+                                registered: acct.registered,
+                                deposit: acct.deposit,
+                                reward_balance: acct.reward_balance,
+                                delegated_pool: .Some(pool_id),
+                                delegated_drep: .Some(drep),
+                            })
+                            let _ = gap.deleted_accounts.remove(credential)
+                        }
+                    },
+                    .AccountRegStakeDelegation { credential, pool_id, deposit } => {
+                        gap.accounts.insert(credential, aorta_ledger.StakeAccount {
+                            registered: true,
+                            deposit,
+                            reward_balance: aorta_types.Coin { lovelace: 0u64 },
+                            delegated_pool: .Some(pool_id),
+                            delegated_drep: .None,
+                        })
+                        let _ = gap.deleted_accounts.remove(credential)
+                    },
+                    .AccountRegVoteDelegation { credential, drep, deposit } => {
+                        gap.accounts.insert(credential, aorta_ledger.StakeAccount {
+                            registered: true,
+                            deposit,
+                            reward_balance: aorta_types.Coin { lovelace: 0u64 },
+                            delegated_pool: .None,
+                            delegated_drep: .Some(drep),
+                        })
+                        let _ = gap.deleted_accounts.remove(credential)
+                    },
+                    .AccountRegStakeVoteDelegation { credential, pool_id, drep, deposit } => {
+                        gap.accounts.insert(credential, aorta_ledger.StakeAccount {
+                            registered: true,
+                            deposit,
+                            reward_balance: aorta_types.Coin { lovelace: 0u64 },
+                            delegated_pool: .Some(pool_id),
+                            delegated_drep: .Some(drep),
+                        })
+                        let _ = gap.deleted_accounts.remove(credential)
+                    },
+                    .PoolRegistration { .. }
+                    | .PoolRetirement { .. }
+                    | .GenesisDelegation { .. }
+                    | .MoveInstantaneousRewards { .. }
+                    | .CommitteeAuthorization { .. }
+                    | .CommitteeResignation { .. }
+                    | .DRepRegistration { .. }
+                    | .DRepUnregistration { .. }
+                    | .DRepUpdate { .. } => {},
+                }
+            }
+        }
+        if record_dreps {
+            for cert in tb.certs {
+                match cert {
+                    .DRepRegistration { credential, deposit, anchor } => {
+                        gap.dreps.insert(credential, aorta_ledger.DRepRecord {
+                            deposit,
+                            expiry_epoch: aorta_types.EpochNo { raw: block_epoch + drep_activity },
+                            anchor: anchor.clone(),
+                        })
+                        let _ = gap.deleted_dreps.remove(credential)
+                    },
+                    .DRepUpdate { credential, anchor } => {
+                        if gap_load_drep(gap, mut chain_db, credential) is .Some(rec) {
+                            gap.dreps.insert(credential, aorta_ledger.DRepRecord {
+                                deposit: rec.deposit,
+                                expiry_epoch: aorta_types.EpochNo { raw: block_epoch + drep_activity },
+                                anchor: anchor.clone(),
+                            })
+                            let _ = gap.deleted_dreps.remove(credential)
+                        }
+                    },
+                    .DRepUnregistration { credential, .. } => {
+                        let _ = gap.dreps.remove(credential)
+                        let _ = gap.deleted_dreps.insert(credential)
+                    },
+                    .AccountRegistration { .. }
+                    | .AccountUnregistration { .. }
+                    | .StakeDelegation { .. }
+                    | .PoolRegistration { .. }
+                    | .PoolRetirement { .. }
+                    | .GenesisDelegation { .. }
+                    | .MoveInstantaneousRewards { .. }
+                    | .AccountRegistrationDeposit { .. }
+                    | .AccountUnregistrationDeposit { .. }
+                    | .VoteDelegation { .. }
+                    | .StakeVoteDelegation { .. }
+                    | .AccountRegStakeDelegation { .. }
+                    | .AccountRegVoteDelegation { .. }
+                    | .AccountRegStakeVoteDelegation { .. }
+                    | .CommitteeAuthorization { .. }
+                    | .CommitteeResignation { .. } => {},
+                }
+            }
+        }
+    }
+}
+
+priv fn record_era_block_committed_gap_diff(
+    eblk: aorta_codec.EraBlock,
+    block_slot: u64,
+    block_epoch: u64,
+    ub_slot: u64,
+    ab_slot: u64,
+    db_slot: u64,
+    key_deposit: aorta_types.Coin,
+    drep_activity: u64,
+    track_ptrs: bool,
+    apply_base_rewards: bool,
+    mut chain_db: aorta_storage.ChainDb,
+    mut gap: CommittedReplayGap,
+) needs { std.sys.Fs } {
+    let record_utxos = block_slot > ub_slot
+    let record_accts = block_slot > ab_slot
+    let record_dreps = block_slot > db_slot
+    if !record_utxos && !record_accts && !record_dreps {
+        return ()
+    }
+    match eblk {
+        .ByronEbb(_) => {},
+        .ByronMain(_) => {
+            if record_utxos {
+                record_era_block_utxo_diff(eblk, mut gap.utxos, mut gap.spent)
+            }
+        },
+        .PostByron { block, .. } => {
+            if record_utxos {
+                record_tx_bodies_utxo_diff(block.tx_bodies.view_of(), block.invalid_txs.view_of(), mut gap.utxos, mut gap.spent)
+            }
+            record_tx_bodies_account_drep_ptr_diff(
+                block.tx_bodies.view_of(),
+                block.invalid_txs.view_of(),
+                block_slot,
+                block_epoch,
+                key_deposit,
+                drep_activity,
+                track_ptrs,
+                apply_base_rewards,
+                mut chain_db,
+                mut gap,
+                record_accts,
+                record_dreps,
+            )
+        },
+        .PqDijkstra(pq) => {
+            if record_utxos {
+                record_tx_bodies_utxo_diff(pq.tx_bodies.view_of(), pq.invalid_txs.view_of(), mut gap.utxos, mut gap.spent)
+            }
+            record_tx_bodies_account_drep_ptr_diff(
+                pq.tx_bodies.view_of(),
+                pq.invalid_txs.view_of(),
+                block_slot,
+                block_epoch,
+                key_deposit,
+                drep_activity,
+                false,
+                apply_base_rewards,
+                mut chain_db,
+                mut gap,
+                record_accts,
+                record_dreps,
+            )
+        },
+    }
+}
+
+priv fn prefill_committed_replay_accounts(
+    mut ledger: aorta_ledger.LedgerState,
+    mut chain_db: aorta_storage.ChainDb,
+    creds: [aorta_codec.Credential],
+    gap: CommittedReplayGap,
+) needs { std.sys.Fs } {
+    for cred in creds {
+        if ledger.needs_disk_account(cred) {
+            if gap_load_account(gap, mut chain_db, cred, ledger.base_rewards_applied) is .Some(acct) {
+                ledger.prefill_disk_account(cred, acct)
+            }
+        }
+    }
+}
+
+priv fn prefill_committed_replay_dreps(
+    mut ledger: aorta_ledger.LedgerState,
+    mut chain_db: aorta_storage.ChainDb,
+    creds: [aorta_codec.Credential],
+    gap: CommittedReplayGap,
+) needs { std.sys.Fs } {
+    for cred in creds {
+        if ledger.needs_disk_drep(cred) {
+            if gap_load_drep(gap, mut chain_db, cred) is .Some(rec) {
+                ledger.prefill_disk_drep(cred, rec)
+            }
+        }
+    }
+}
+
+priv fn prefill_committed_replay_gap_unreg_drep_accounts(
+    mut ledger: aorta_ledger.LedgerState,
+    tx_bodies: [aorta_codec.TxBody],
+    gap: CommittedReplayGap,
+) {
+    let unreg_dreps: std.Set<aorta_codec.Credential> = std.Set.new()
+    for body in tx_bodies {
+        for cert in body.certs {
+            if cert is .DRepUnregistration { credential, .. } {
+                let _ = unreg_dreps.insert(credential)
+            }
+        }
+    }
+    if unreg_dreps.is_empty() {
+        return ()
+    }
+    gap.accounts.for_each(|cred: aorta_codec.Credential, acct: aorta_ledger.StakeAccount| {
+        if ledger.needs_disk_account(cred) {
+            if acct.delegated_drep is .Some(dr) {
+                if drep_to_cred_opt(dr) is .Some(dc) && unreg_dreps.contains(dc) {
+                    ledger.prefill_disk_account(cred, acct)
+                }
+            }
+        }
+    })
+}
+
+priv fn prefill_committed_replay_gap_ptrs(
+    mut ledger: aorta_ledger.LedgerState,
+    unreg_ptr_creds: [aorta_codec.Credential],
+    gap: CommittedReplayGap,
+) {
+    if unreg_ptr_creds.is_empty() {
+        return ()
+    }
+    let want: std.Set<aorta_codec.Credential> = std.Set.new()
+    for c in unreg_ptr_creds {
+        let _ = want.insert(c)
+    }
+    gap.ptrs.for_each(|ptr: aorta_ledger.StakingPointer, cred: aorta_codec.Credential| {
+        if want.contains(cred) {
+            ledger.prefill_disk_ptr(ptr, cred)
+        }
+    })
+}
+
 priv fn prefill_era_block_committed_replay(
     mut ledger: aorta_ledger.LedgerState,
     mut chain_db: aorta_storage.ChainDb,
     eblk: aorta_codec.EraBlock,
-    gap_utxos: std.Map<aorta_ledger.LedgerUtxoKey, aorta_codec.TxOut>,
-    gap_spent: std.Set<aorta_ledger.LedgerUtxoKey>,
+    gap: CommittedReplayGap,
 ) needs { std.sys.Fs } {
     if ledger.mode != .DiskBackedFull {
         return ()
@@ -2126,42 +2562,49 @@ priv fn prefill_era_block_committed_replay(
                     }
                 }
                 if !utxo_keys.is_empty() {
-                    prefill_committed_replay_utxos(mut ledger, mut chain_db, utxo_keys.view_of(), gap_utxos, gap_spent)
+                    prefill_committed_replay_utxos(mut ledger, mut chain_db, utxo_keys.view_of(), gap.utxos, gap.spent)
                 }
             }
         },
         .PostByron { block, .. } => {
             let keys = aorta_ledger.collect_tx_bodies_disk_keys(block.tx_bodies.view_of())
-            prefill_committed_replay_utxos(mut ledger, mut chain_db, keys.utxos.view_of(), gap_utxos, gap_spent)
+            prefill_committed_replay_utxos(mut ledger, mut chain_db, keys.utxos.view_of(), gap.utxos, gap.spent)
+            prefill_committed_replay_accounts(mut ledger, mut chain_db, keys.accounts.view_of(), gap)
+            prefill_committed_replay_dreps(mut ledger, mut chain_db, keys.dreps.view_of(), gap)
+            prefill_committed_replay_gap_ptrs(mut ledger, keys.unreg_ptr_creds.view_of(), gap)
             prefill_ledger_keys_from_db(
                 mut ledger,
                 mut chain_db,
                 aorta_ledger.ReferencedDiskKeys {
                     utxos: Vec.new(),
-                    accounts: keys.accounts,
-                    dreps: keys.dreps,
+                    accounts: Vec.new(),
+                    dreps: Vec.new(),
                     unreg_ptr_creds: keys.unreg_ptr_creds,
                 },
                 true,
             )
+            prefill_committed_replay_gap_unreg_drep_accounts(mut ledger, block.tx_bodies.view_of(), gap)
             prefill_unreg_drep_accounts_from_db(mut ledger, chain_db, block.tx_bodies.view_of(), true)
             prefill_dormant_proposal_dreps_from_db(mut ledger, chain_db, block.tx_bodies.view_of(), block.header.body.slot, true)
             prefill_epoch_crossing_from_db(mut ledger, mut chain_db, block.header.body.slot, true, .Speculative)
         },
         .PqDijkstra(pq) => {
             let keys = aorta_ledger.collect_tx_bodies_disk_keys(pq.tx_bodies.view_of())
-            prefill_committed_replay_utxos(mut ledger, mut chain_db, keys.utxos.view_of(), gap_utxos, gap_spent)
+            prefill_committed_replay_utxos(mut ledger, mut chain_db, keys.utxos.view_of(), gap.utxos, gap.spent)
+            prefill_committed_replay_accounts(mut ledger, mut chain_db, keys.accounts.view_of(), gap)
+            prefill_committed_replay_dreps(mut ledger, mut chain_db, keys.dreps.view_of(), gap)
             prefill_ledger_keys_from_db(
                 mut ledger,
                 mut chain_db,
                 aorta_ledger.ReferencedDiskKeys {
                     utxos: Vec.new(),
-                    accounts: keys.accounts,
-                    dreps: keys.dreps,
+                    accounts: Vec.new(),
+                    dreps: Vec.new(),
                     unreg_ptr_creds: keys.unreg_ptr_creds,
                 },
                 true,
             )
+            prefill_committed_replay_gap_unreg_drep_accounts(mut ledger, pq.tx_bodies.view_of(), gap)
             prefill_unreg_drep_accounts_from_db(mut ledger, chain_db, pq.tx_bodies.view_of(), true)
             prefill_dormant_proposal_dreps_from_db(mut ledger, chain_db, pq.tx_bodies.view_of(), pq.header.body.slot, true)
             prefill_epoch_crossing_from_db(mut ledger, mut chain_db, pq.header.body.slot, true, .Speculative)
