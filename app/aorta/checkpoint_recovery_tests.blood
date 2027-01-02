@@ -2707,3 +2707,229 @@ test "M3-5: NodeCore.open_with_config purges live tags on --history-mode none re
         assert !tags_rebuilt.is_empty()
     }
 }
+
+test "replaying_committed reconstructs stake registrations created between acct_base compaction and ledger_checkpoint" {
+    assert SHUTDOWN_TIP_CHECKPOINT_MAX_BYTES == 536_870_912u64
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("aorta-replay-acct-gap")?
+        defer { let _ = (try td.close()).ok() }
+
+        let dev = run_devnet_init(DevnetInitArgs {
+            out_dir: td.path(),
+            pools: 1u64,
+            magic: aorta_types.DEVNET_MAGIC,
+            slot_length_ms: 1_000u64,
+            epoch_length: 100u64,
+            slots_per_kes_period: 1_000u64,
+            base_port: 40820u16,
+        })?
+        let p0 = dev.pools[0].clone()
+        let _ = patch_single_config_shelley_start(dev.shelley_genesis_path, p0.config_path, 300_000_000_000i64)?
+
+        let cold0_seed = aorta_keys.load_cold_skey_file(p0.cold_skey_path)?
+        defer cold0_seed.wipe()
+        let cold0_pk = aorta_crypto.ed25519_public_key(cold0_seed)?
+        let p0_kh = aorta_types.KeyHash { hash: aorta_crypto.blake2b_224(cold0_pk.bytes) }
+        let p0_addr = aorta_ledger.encode_enterprise_address(0u8, .Key(p0_kh))
+        let raw_fresh_seed: [u8; 32] = [0x77u8; 32]
+        let fresh_seed = aorta_crypto.SecretSeed.from_mut_bytes(mut raw_fresh_seed)
+        defer fresh_seed.wipe()
+        let fresh_pk = aorta_crypto.ed25519_public_key(fresh_seed)?
+        let fresh_kh = aorta_types.KeyHash { hash: aorta_crypto.blake2b_224(fresh_pk.bytes) }
+        let stake_cred = aorta_codec.Credential.Key(fresh_kh)
+        let pool0_id = aorta_types.PoolId { hash: p0_kh.hash }
+
+        let blocks: Vec<(u64, Vec<u8>)> = Vec.new()
+        let m_gen = std.sync.Shared.new_mutex(NodeMetrics.new(true))
+        defer std.sync.Shared.release_mutex(move m_gen)
+        let gen_core = NodeCore.open(RunArgs {
+            slot_length_ms: .Some(1_000u64),
+            system_start_now: true,
+            disable_peer_sync: true,
+            ..test_local_bp_run_args(p0, p0.db_path)
+        }, m_gen.share(), NodeLogger.new(.Error, .Json))?
+        {
+            defer gen_core.close()
+            let key_dep = gen_core.ledger.pparams.key_deposit.lovelace
+            let gen_keys = gen_core.ledger.utxos.keys()
+            assert !gen_keys.is_empty()
+            let cur_uk = gen_keys[0u64]
+            let .Some(init_utxo) = gen_core.ledger.utxos.get_cloned(cur_uk) else { assert false; return }
+            let cur_tx_id = cur_uk.tx_id
+            let cur_idx = cur_uk.output_index
+            let cur_coin = init_utxo.value.coin.lovelace
+
+            let s: u64 = 1u64
+            while s < 100u64 && blocks.len() < 4u64 {
+                let (nc, out) = gen_core.on_slot_tick(aorta_types.SlotNo { raw: s })
+                gen_core = move nc
+                if out is .ForgedAndAdopted { slot, envelope_wire, .. } {
+                    blocks.push((slot.raw, envelope_wire))
+                }
+                s += 1u64
+            }
+            assert blocks.len() == 4u64
+
+            let fee1: u64 = 500_000u64
+            let change1 = cur_coin - fee1 - key_dep
+            let tx_reg = build_p41_multi_witness_cert_tx(
+                cur_tx_id,
+                cur_idx,
+                [aorta_codec.TxOut {
+                    address: p0_addr.clone(),
+                    value: aorta_codec.Value.lovelace(change1),
+                    datum: .None,
+                    script_ref: .None,
+                    format: .Babbage,
+                }],
+                [aorta_codec.Certificate.AccountRegistrationDeposit {
+                    credential: stake_cred,
+                    deposit: aorta_types.Coin { lovelace: key_dep },
+                }],
+                fee1,
+                500u64,
+                cold0_seed,
+                cold0_pk,
+                fresh_seed,
+                fresh_pk,
+                fresh_seed,
+                fresh_pk,
+            )?
+            let tx1_id = aorta_ledger.compute_tx_id(tx_reg.body)
+            assert gen_core.on_submit_tx(6u16, tx_reg.encode()) is .Ok(_)
+            let b_reg_ok: bool = false
+            while s < 100u64 && !b_reg_ok {
+                let (nc, out) = gen_core.on_slot_tick(aorta_types.SlotNo { raw: s })
+                gen_core = move nc
+                if out is .ForgedAndAdopted { slot, envelope_wire, .. } {
+                    blocks.push((slot.raw, envelope_wire))
+                    b_reg_ok = true
+                }
+                s += 1u64
+            }
+            assert b_reg_ok
+
+            while s < 100u64 && blocks.len() < 9u64 {
+                let (nc, out) = gen_core.on_slot_tick(aorta_types.SlotNo { raw: s })
+                gen_core = move nc
+                if out is .ForgedAndAdopted { slot, envelope_wire, .. } {
+                    blocks.push((slot.raw, envelope_wire))
+                }
+                s += 1u64
+            }
+            assert blocks.len() == 9u64
+
+            let fee2: u64 = 500_000u64
+            let change2 = change1 - fee2
+            let tx_del = build_p41_multi_witness_cert_tx(
+                tx1_id,
+                0u64,
+                [aorta_codec.TxOut {
+                    address: p0_addr.clone(),
+                    value: aorta_codec.Value.lovelace(change2),
+                    datum: .None,
+                    script_ref: .None,
+                    format: .Babbage,
+                }],
+                [aorta_codec.Certificate.StakeDelegation {
+                    credential: stake_cred,
+                    pool_id: pool0_id,
+                }],
+                fee2,
+                500u64,
+                cold0_seed,
+                cold0_pk,
+                fresh_seed,
+                fresh_pk,
+                fresh_seed,
+                fresh_pk,
+            )?
+            assert gen_core.on_submit_tx(6u16, tx_del.encode()) is .Ok(_)
+            let b_del_ok: bool = false
+            while s < 100u64 && !b_del_ok {
+                let (nc, out) = gen_core.on_slot_tick(aorta_types.SlotNo { raw: s })
+                gen_core = move nc
+                if out is .ForgedAndAdopted { slot, envelope_wire, .. } {
+                    blocks.push((slot.raw, envelope_wire))
+                    b_del_ok = true
+                }
+                s += 1u64
+            }
+            assert b_del_ok
+
+            while s < 100u64 && blocks.len() < 14u64 {
+                let (nc, out) = gen_core.on_slot_tick(aorta_types.SlotNo { raw: s })
+                gen_core = move nc
+                if out is .ForgedAndAdopted { slot, envelope_wire, .. } {
+                    blocks.push((slot.raw, envelope_wire))
+                }
+                s += 1u64
+            }
+            assert blocks.len() == 14u64
+        }
+
+        let (rel_cfg, reopen_cfg) = write_genesis_and_reopen_cfgs(td.path(), p0.config_path, td.path())?
+        let db_path = std.r#test.TempDir.join(td, "replay-acct-gap-db")?
+
+        let m_sync = std.sync.Shared.new_mutex(NodeMetrics.new(false))
+        defer std.sync.Shared.release_mutex(move m_sync)
+        let tip_after_del = {
+            let core = NodeCore.open(RunArgs {
+                history_mode: .Some(.None),
+                disable_peer_sync: true,
+                ..test_relay_run_args(rel_cfg, p0.topology_path, db_path.clone())
+            }, m_sync.share(), NodeLogger.new(.Error, .Json))?
+            defer core.close()
+            core.ledger.mode = .DiskBackedFull
+            let seed_entries: Vec<(aorta_storage.UtxoKey, Vec<u8>, u64)> = Vec.new()
+            core.ledger.utxos.for_each(|uk: aorta_ledger.LedgerUtxoKey, tx_out: aorta_codec.TxOut| {
+                seed_entries.push((
+                    aorta_storage.UtxoKey { tx_id: uk.tx_id, output_index: uk.output_index },
+                    tx_out.encode(),
+                    tx_out.value.coin.lovelace,
+                ))
+            })
+            core.chain_db.ledger.seed_existing_origin(seed_entries.view_of(), core.ledger.era_history.view_of(), false)?
+            core.ledger.evict_disk_cache(seed_entries.len())
+            let cp0 = encode_ledger_checkpoint_cbor(core.ledger, core.chain_db, .Origin, 0u64)
+            aorta_storage.write_ledger_checkpoint(core.chain_db.ledger.dir(), cp0.view_of())?
+
+            core.set_loe_anchor_seq(20u64)
+            for i in 0u64..4u64 {
+                assert core.on_inbound_block(blocks[i].1.clone()) is .Adopted { .. }
+            }
+            let imm_slot0: u64 = match core.chain_db.immutable.tip().point {
+                .Block { slot, .. } => slot.raw,
+                .Origin => 0u64,
+            }
+            assert imm_slot0 > 0u64
+            let _ = core.chain_db.ledger.compact_overlay_at_slot(false, imm_slot0)?
+
+            for i in 4u64..9u64 {
+                assert core.on_inbound_block(blocks[i].1.clone()) is .Adopted { .. }
+            }
+            write_immutable_checkpoint_at_tip(mut core)
+            let cp_pt = core.chain_db.immutable.tip().point
+            assert cp_pt is .Block { slot: cp_slot, .. } && cp_slot.raw > imm_slot0
+
+            for i in 9u64..14u64 {
+                assert core.on_inbound_block(blocks[i].1.clone()) is .Adopted { .. }
+            }
+            core.chain_db.sync_durable()?
+            let _ = (try std.sys.Fs.remove(std.path.join(core.chain_db.ledger.dir(), "shutdown_tip_checkpoint.cbor"))).ok()
+            core.ledger.tip
+        }
+
+        let m_re = std.sync.Shared.new_mutex(NodeMetrics.new(false))
+        defer std.sync.Shared.release_mutex(move m_re)
+        let reopened = NodeCore.open(RunArgs {
+            history_mode: .Some(.None),
+            disable_peer_sync: true,
+            ..test_relay_run_args(reopen_cfg, p0.topology_path, db_path)
+        }, m_re.share(), NodeLogger.new(.Error, .Json))?
+        defer reopened.close()
+        assert reopened.ledger.tip == tip_after_del
+        let acc_opt = lookup_effective_account(mut reopened, stake_cred)
+        assert acc_opt is .Some(acc) && acc.registered && acc.delegated_pool == .Some(pool0_id)
+    }
+}
